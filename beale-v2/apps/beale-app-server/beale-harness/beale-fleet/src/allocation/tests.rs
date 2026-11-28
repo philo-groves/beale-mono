@@ -565,6 +565,59 @@ async fn changed_configuration_is_rejected_before_reserved_instance_preparation(
 }
 
 #[tokio::test]
+async fn reopened_agent_gets_a_fresh_instance_after_environment_deletion() {
+    let root =
+        std::env::temp_dir().join(format!("beale-tombstone-example-{}", uuid::Uuid::new_v4()));
+    let a = allocator(&root);
+    let first = enqueue(&a, spec("tombstone-first")).await;
+    a.store
+        .admit_next(&a.capacity().await.unwrap(), Allocator::now())
+        .unwrap()
+        .unwrap();
+    a.store.confirm_stopped(&first.request.id, true).unwrap();
+    // The container existed before retention deleted it.
+    HostDatabase::open(&root)
+        .unwrap()
+        .with_connection(|db| {
+            db.execute(
+                "INSERT INTO fleet_docker_preparations VALUES(?1,'{}')",
+                [&first.request.instance],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let env = a.store.environment(&first.request.instance).unwrap();
+    let claimed = a
+        .store
+        .retention(
+            &env.instance,
+            env.generation,
+            RetentionAction::ClaimDelete { now: true },
+            Allocator::now(),
+        )
+        .unwrap();
+    for step in [
+        DeletionStep::ContainerRemoved,
+        DeletionStep::VolumeRemoved,
+        DeletionStep::Deleted,
+    ] {
+        a.store
+            .deletion_step(&env.instance, claimed.generation, step)
+            .unwrap();
+    }
+    let retry = enqueue(&a, spec("tombstone-retry")).await;
+    assert_ne!(retry.request.instance, first.request.instance);
+    let admitted = a
+        .store
+        .admit_next(&a.capacity().await.unwrap(), Allocator::now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(admitted.request.id, retry.request.id);
+    drop(a);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn interrupted_exports_are_deleted_by_owned_journal_without_manifest() {
     let root = std::env::temp_dir().join(format!(
         "beale-partial-archive-example-{}",

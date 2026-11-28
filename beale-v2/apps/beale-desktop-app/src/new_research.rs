@@ -1556,11 +1556,11 @@ fn tool_series_kind(tool: &SessionToolSummary) -> Option<&'static str> {
         "runbook_status" => Some("runbook_status"),
         "swarm_spawn_subagent" => Some("swarm_spawn_subagent"),
         "swarm_list_subagents" => Some("swarm_list_subagents"),
-        "swarm_inspect_subagent" => Some("swarm_inspect_subagent"),
         "swarm_message_subagent" => Some("swarm_message_subagent"),
-        "swarm_receive" => Some("swarm_receive"),
+        "swarm_message_parent" => Some("swarm_message_parent"),
         "swarm_stop_subagent" => Some("swarm_stop_subagent"),
         "swarm_handoff" => Some("swarm_handoff"),
+        "swarm_materialize_artifact" => Some("swarm_materialize_artifact"),
         "agent_feedback" => Some("agent_feedback"),
         "goal_status" => Some("goal_status"),
         _ => None,
@@ -1592,12 +1592,49 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
     let swarm_label = match tool.name.as_str() {
         "swarm_spawn_subagent" => {
             let verb = if active { "Spawning" } else { "Spawned" };
-            let count = summary_detail_value(&tool.summary, "Swarm spawn count: ")
-                .and_then(|value| value.parse::<usize>().ok());
-            Some(count.map_or_else(
-                || format!("{verb} subagents"),
-                |count| format!("{verb} {count} subagents"),
-            ))
+            if let Some(role) = summary_detail_value(&tool.summary, "Swarm spawn role: ") {
+                Some(format!("{verb} {role} subagent"))
+            } else {
+                let count = summary_detail_value(&tool.summary, "Swarm spawn count: ")
+                    .and_then(|value| value.parse::<usize>().ok());
+                Some(match count {
+                    Some(1) => format!("{verb} a subagent"),
+                    Some(count) => format!("{verb} {count} subagents"),
+                    None => format!("{verb} a subagent"),
+                })
+            }
+        }
+        "swarm_message_parent" => Some(match summary_detail_value(&tool.summary, "Hand off to ") {
+            Some(role) if active => format!("Handing off to {role}"),
+            Some(role) => format!("Handed off to {role}"),
+            None if active => "Messaging parent".to_owned(),
+            None => "Messaged parent".to_owned(),
+        }),
+        "swarm_materialize_artifact" => {
+            let verb = if active {
+                "Materializing"
+            } else {
+                "Materialized"
+            };
+            Some(
+                summary_detail_value(&tool.summary, "Materialize ")
+                    .filter(|path| *path != "artifact")
+                    .map_or_else(
+                        || format!("{verb} an artifact"),
+                        |path| format!("{verb} {path}"),
+                    ),
+            )
+        }
+        "swarm_handoff" => {
+            let action = summary_detail_value(&tool.summary, "Swarm handoff action: ");
+            let (present, past) = match action {
+                Some("forward") => ("Forwarding", "Forwarded"),
+                Some("complete") => ("Completing", "Completed"),
+                Some("block") => ("Blocking", "Blocked"),
+                Some("cancel") => ("Canceling", "Canceled"),
+                _ => ("Updating", "Updated"),
+            };
+            Some(format!("{} a handoff", if active { present } else { past }))
         }
         "swarm_list_subagents" => Some(
             if active {
@@ -1607,59 +1644,22 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
             }
             .to_owned(),
         ),
-        "swarm_inspect_subagent"
-        | "swarm_message_subagent"
-        | "swarm_stop_subagent"
-        | "swarm_receive"
-        | "swarm_handoff" => {
-            let (prefix, present, past, suffix, fallback) = match tool.name.as_str() {
-                "swarm_inspect_subagent" => (
-                    "Swarm inspect role: ",
-                    "Inspecting",
-                    "Inspected",
-                    " subagent",
-                    "a subagent",
-                ),
-                "swarm_message_subagent" => (
-                    "Swarm message role: ",
-                    "Sending message to",
-                    "Sent message to",
-                    "",
-                    "a subagent",
-                ),
-                "swarm_receive" => (
-                    "Swarm receive role: ",
-                    "Receiving message from",
-                    "Received message from",
-                    "",
-                    "a subagent",
-                ),
-                "swarm_stop_subagent" => (
-                    "Swarm kill role: ",
-                    "Stopping",
-                    "Stopped",
-                    " subagent",
-                    "a subagent",
-                ),
-                _ => (
-                    "Swarm handoff role: ",
-                    "Handing off to",
-                    "Handed off to",
-                    " agent",
-                    "an agent",
-                ),
-            };
-            let verb = if active { present } else { past };
-            let role = summary_detail_value(&tool.summary, prefix).or_else(|| {
-                (tool.name == "swarm_handoff")
-                    .then(|| summary_detail_value(&tool.summary, "Hand off to "))
-                    .flatten()
-            });
-            Some(role.map_or_else(
-                || format!("{verb} {fallback}"),
-                |role| format!("{verb} {role}{suffix}"),
-            ))
-        }
+        "swarm_message_subagent" => Some(
+            if active {
+                "Sending message to a subagent"
+            } else {
+                "Sent message to a subagent"
+            }
+            .to_owned(),
+        ),
+        "swarm_stop_subagent" => Some(
+            if active {
+                "Stopping a subagent"
+            } else {
+                "Stopped a subagent"
+            }
+            .to_owned(),
+        ),
         _ => None,
     };
     if let Some(label) = swarm_label {
@@ -1883,11 +1883,13 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                 "runbook_status" => ("Checking", "Checked", "runbook", "runbooks"),
                 "swarm_spawn_subagent" => ("Spawning", "Spawned", "subagent", "subagents"),
                 "swarm_list_subagents" => ("Checking", "Checked", "subagent", "subagents"),
-                "swarm_inspect_subagent" => ("Inspecting", "Inspected", "subagent", "subagents"),
                 "swarm_message_subagent" => ("Sending", "Sent", "message", "messages"),
-                "swarm_receive" => ("Receiving", "Received", "message", "messages"),
+                "swarm_message_parent" => ("Messaging", "Messaged", "parent", "times"),
                 "swarm_stop_subagent" => ("Stopping", "Stopped", "subagent", "subagents"),
-                "swarm_handoff" => ("Handing off", "Handed off", "agent", "agents"),
+                "swarm_handoff" => ("Updating", "Updated", "handoff", "handoffs"),
+                "swarm_materialize_artifact" => {
+                    ("Materializing", "Materialized", "artifact", "artifacts")
+                }
                 "agent_feedback" => ("Providing", "Provided", "feedback", "feedback"),
                 "goal_status" => ("Marking", "Marked", "status", "times"),
                 _ => unreachable!("only supported tools can form a series"),
@@ -1903,14 +1905,17 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                     .iter()
                     .filter(|tool| tool.name == name)
                     .filter_map(|tool| {
+                        if summary_detail_value(&tool.summary, "Swarm spawn role: ").is_some() {
+                            return Some(1);
+                        }
                         summary_detail_value(&tool.summary, "Swarm spawn count: ")
                             .and_then(|value| value.parse::<usize>().ok())
                     })
                     .collect();
-                if per_call.len() == count {
-                    format!("{verb} {} subagents", per_call.iter().sum::<usize>())
-                } else {
-                    format!("{verb} subagents")
+                match (per_call.len() == count, per_call.iter().sum::<usize>()) {
+                    (true, 1) => format!("{verb} a subagent"),
+                    (true, total) => format!("{verb} {total} subagents"),
+                    _ => format!("{verb} subagents"),
                 }
             } else if name == "swarm_list_subagents" {
                 format!("{verb} subagents")
@@ -1939,17 +1944,11 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                 } else {
                     format!("{verb} {count} messages to subagents")
                 }
-            } else if name == "swarm_receive" {
+            } else if name == "swarm_message_parent" {
                 if count == 1 {
-                    format!("{verb} a subagent message")
+                    format!("{verb} parent")
                 } else {
-                    format!("{verb} {count} subagent messages")
-                }
-            } else if name == "swarm_handoff" {
-                if count == 1 {
-                    format!("{verb} to an agent")
-                } else {
-                    format!("{verb} to {count} agents")
+                    format!("{verb} parent {count} times")
                 }
             } else if count == 1
                 && matches!(
@@ -1963,7 +1962,12 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
             {
                 verb.trim_end_matches(" for").to_owned()
             } else if count == 1 {
-                format!("{verb} a {noun}")
+                let article = if noun.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                    "an"
+                } else {
+                    "a"
+                };
+                format!("{verb} {article} {noun}")
             } else {
                 format!("{verb} {count} {plural}")
             }
@@ -2678,6 +2682,50 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
     button
 }
 
+/// The status line above a Swarm profile's transcript, and whether it reports
+/// a problem. Running profiles show their activity in the header instead.
+fn profile_status_text(
+    status: Option<crate::sessions::ProfileStatus>,
+) -> Option<(&'static str, bool)> {
+    use crate::sessions::ProfileStatus;
+    match status? {
+        ProfileStatus::Queued => Some(("A handoff is queued for this agent.", false)),
+        ProfileStatus::Blocked => Some((
+            "This agent is blocked and cannot continue. Its partial results are retained.",
+            true,
+        )),
+        ProfileStatus::Stopped => Some(("This agent was stopped.", false)),
+        ProfileStatus::Active | ProfileStatus::Completed => None,
+    }
+}
+
+/// Up to four handoffs addressed to `role`: open ones (pending or assigned)
+/// first, newest first within each group. The host lists handoffs newest last.
+fn recent_handoffs<'a>(
+    handoffs: &'a [beale_contracts::v1::SessionSwarmHandoff],
+    role: &str,
+) -> Vec<&'a beale_contracts::v1::SessionSwarmHandoff> {
+    let mut items: Vec<_> = handoffs
+        .iter()
+        .rev()
+        .filter(|item| item.to_role == role)
+        .collect();
+    items.sort_by_key(|item| !matches!(item.status.as_str(), "pending" | "assigned"));
+    items.truncate(4);
+    items
+}
+
+/// The sender and status line of a handoff. The host leaves the sender empty
+/// when it no longer knows the sending agent.
+fn handoff_heading(item: &beale_contracts::v1::SessionSwarmHandoff) -> String {
+    if item.from_role.is_empty() {
+        return format!("From an unknown sender · {}", item.status);
+    }
+    let source = beale_swarms::ProfileId::from_id(&item.from_role)
+        .map_or_else(|| item.from_role.clone(), |role| role.label().to_owned());
+    format!("From {source} · {}", item.status)
+}
+
 pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32) -> El {
     let has_workspaces = !state.workspaces.is_empty();
     let no_workspaces = state.workspace_list_loaded && !has_workspaces;
@@ -2932,50 +2980,28 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
     let visible_role =
         |role: &str| !peer_graph || role == selected_role || role == "main" || role.is_empty();
     if let Some(detail) = &state.active_session {
-        transcript = transcript.child(crate::swarm_controls::session(detail, theme));
+        transcript = transcript.child(crate::swarm_controls::session(
+            detail,
+            crate::swarm_ending(state),
+            theme,
+        ));
         if peer_graph {
-            if let Some(agent) = detail
-                .swarm_agents
-                .iter()
-                .find(|agent| agent.role == selected_role)
+            if let Some((status_text, problem)) =
+                profile_status_text(crate::sessions::profile_status(detail, &selected_role))
             {
-                let status_text = match agent.status.as_str() {
-                    "failed" => Some("The agent's last turn failed. Send a message to retry."),
-                    "queued" => Some("A handoff is queued for this agent."),
-                    "idle"
-                        if !detail
-                            .messages
-                            .iter()
-                            .any(|message| message.agent_role == selected_role) =>
-                    {
-                        Some("Waiting for a handoff or direct instruction.")
-                    }
-                    _ => None,
-                };
-                if let Some(status_text) = status_text {
-                    transcript = transcript.child(
-                        text(status_text)
-                            .key("session-agent-status")
-                            .font(ui_font(12.0, 450.0))
-                            .color(theme.color(if agent.status == "failed" {
-                                "#e07676"
-                            } else {
-                                "#969696"
-                            })),
-                    );
-                }
+                transcript = transcript.child(
+                    text(status_text)
+                        .key("session-agent-status")
+                        .font(ui_font(12.0, 450.0))
+                        .color(theme.color(if problem { "#e07676" } else { "#969696" })),
+                );
             }
-            for (index, item) in detail
-                .swarm_handoffs
-                .iter()
-                .filter(|item| item.to_role == selected_role)
-                .take(4)
+            for (index, item) in recent_handoffs(&detail.swarm_handoffs, &selected_role)
+                .into_iter()
                 .enumerate()
             {
-                let source = beale_swarms::ProfileId::from_id(&item.from_role)
-                    .map_or_else(|| item.from_role.clone(), |role| role.label().to_owned());
                 transcript = transcript.child(
-                    text(format!("From {source} · {}\n{}", item.status, item.task))
+                    text(format!("{}\n{}", handoff_heading(item), item.task))
                         .key(format!("session-handoff-{index}"))
                         .font(ui_font(12.0, 450.0))
                         .color(theme.color("#b8b8b8"))
@@ -3327,6 +3353,105 @@ mod tests {
     use crate::{AuthStatus, Provider, State, view, visual_preview};
     use beale_contracts::v1::{CustomProvider, ModelEntry, SessionToolSummary};
     use rune::{Env, Runtime, TextEdit};
+
+    #[test]
+    fn swarm_profile_status_and_handoffs_follow_host_vocabulary_and_recency() {
+        use beale_contracts::v1::{SessionSwarmAgent, SessionSwarmHandoff};
+        let agent = |id: &str, status: &str| SessionSwarmAgent {
+            id: id.into(),
+            parent_id: String::new(),
+            agent_kind: "deputy".into(),
+            role: "discovery".into(),
+            status: status.into(),
+        };
+        let handoff = |id: &str, from: &str, status: &str| SessionSwarmHandoff {
+            id: id.into(),
+            from_role: from.into(),
+            to_role: "discovery".into(),
+            task: format!("Synthetic task {id}"),
+            status: status.into(),
+        };
+        let texts = |agents: Vec<SessionSwarmAgent>, handoffs: Vec<SessionSwarmHandoff>| {
+            let mut state = visual_preview::fixture("graph-session");
+            let detail = state.active_session.as_mut().unwrap();
+            detail.swarm_agents = agents;
+            detail.swarm_handoffs = handoffs;
+            let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let mut texts = std::collections::BTreeMap::new();
+            for item in runtime.elements() {
+                if let (Some(key), Some(text)) = (item.key, item.text)
+                    && (key == "session-agent-status" || key.starts_with("session-handoff-"))
+                {
+                    texts.insert(key, text);
+                }
+            }
+            texts
+        };
+        // Host states replace the old "failed"/"idle" vocabulary; a blocked
+        // agent is reported unless another agent of the profile is active.
+        let blocked = texts(
+            vec![
+                agent("agent-example-1", "completed"),
+                agent("agent-example-2", "blocked"),
+            ],
+            Vec::new(),
+        );
+        assert!(
+            blocked["session-agent-status"].contains("blocked"),
+            "{blocked:?}"
+        );
+        let active = texts(
+            vec![
+                agent("agent-example-1", "blocked"),
+                agent("agent-example-2", "running"),
+            ],
+            Vec::new(),
+        );
+        assert!(!active.contains_key("session-agent-status"), "{active:?}");
+        let queued = texts(vec![agent("agent-example-1", "queued")], Vec::new());
+        assert!(queued["session-agent-status"].contains("queued"));
+        let stopped = texts(vec![agent("agent-example-1", "stopped")], Vec::new());
+        assert!(stopped["session-agent-status"].contains("stopped"));
+        for quiet in ["completed", "failed", "idle"] {
+            assert!(
+                !texts(vec![agent("agent-example-1", quiet)], Vec::new())
+                    .contains_key("session-agent-status"),
+                "{quiet}"
+            );
+        }
+        // Newest last from the host: open handoffs first, then the newest
+        // closed ones, and an unknown sender reads as such.
+        let handoffs = texts(
+            Vec::new(),
+            vec![
+                handoff("handoff-example-1", "lead", "pending"),
+                handoff("handoff-example-2", "lead", "completed"),
+                handoff("handoff-example-3", "lead", "canceled"),
+                handoff("handoff-example-4", "lead", "completed"),
+                handoff("handoff-example-5", "lead", "blocked"),
+                handoff("handoff-example-6", "", "assigned"),
+            ],
+        );
+        let order: Vec<_> = (0..5)
+            .filter_map(|index| handoffs.get(&format!("session-handoff-{index}")))
+            .map(|text| text.lines().last().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "Synthetic task handoff-example-6",
+                "Synthetic task handoff-example-1",
+                "Synthetic task handoff-example-5",
+                "Synthetic task handoff-example-4",
+            ]
+        );
+        assert!(
+            handoffs["session-handoff-0"].starts_with("From an unknown sender · assigned"),
+            "{handoffs:?}"
+        );
+        assert!(!handoffs.values().any(|text| text.contains("From  ·")));
+    }
 
     #[test]
     fn collapsed_work_shows_only_the_agent_final_message() {
@@ -3860,7 +3985,7 @@ mod tests {
     }
 
     #[test]
-    fn swarm_series_labels_cover_tools_and_received_messages() {
+    fn swarm_series_labels_match_host_tool_summaries() {
         let edit = SessionToolSummary {
             name: "edit".to_owned(),
             summary: "Edit example.txt".to_owned(),
@@ -3869,7 +3994,7 @@ mod tests {
         for (name, summary, active, past, active_plural, past_plural, joined) in [
             (
                 "swarm_list_subagents",
-                "Swarm list",
+                "List subagents",
                 "Checking subagents",
                 "Checked subagents",
                 "Checking subagents",
@@ -3877,49 +4002,49 @@ mod tests {
                 "Checked subagents, edited a file",
             ),
             (
-                "swarm_inspect_subagent",
-                "Swarm inspect role: Scout",
-                "Inspecting Scout subagent",
-                "Inspected Scout subagent",
-                "Inspecting 2 subagents",
-                "Inspected 2 subagents",
-                "Inspected a subagent, edited a file",
-            ),
-            (
                 "swarm_message_subagent",
-                "Swarm message role: Reviewer",
-                "Sending message to Reviewer",
-                "Sent message to Reviewer",
+                "Message subagent",
+                "Sending message to a subagent",
+                "Sent message to a subagent",
                 "Sending 2 subagent messages",
                 "Sent 2 messages to subagents",
                 "Sent a message to a subagent, edited a file",
             ),
             (
-                "swarm_receive",
-                "Swarm receive role: Scout",
-                "Receiving message from Scout",
-                "Received message from Scout",
-                "Receiving 2 subagent messages",
-                "Received 2 subagent messages",
-                "Received a subagent message, edited a file",
-            ),
-            (
                 "swarm_stop_subagent",
-                "Swarm kill role: Scout",
-                "Stopping Scout subagent",
-                "Stopped Scout subagent",
+                "Stop subagent",
+                "Stopping a subagent",
+                "Stopped a subagent",
                 "Stopping 2 subagents",
                 "Stopped 2 subagents",
                 "Stopped a subagent, edited a file",
             ),
             (
                 "swarm_handoff",
-                "Swarm handoff role: Discovery",
-                "Handing off to Discovery agent",
-                "Handed off to Discovery agent",
-                "Handing off to 2 agents",
-                "Handed off to 2 agents",
-                "Handed off to an agent, edited a file",
+                "Swarm handoff action: complete",
+                "Completing a handoff",
+                "Completed a handoff",
+                "Updating 2 handoffs",
+                "Updated 2 handoffs",
+                "Updated a handoff, edited a file",
+            ),
+            (
+                "swarm_message_parent",
+                "Hand off to validation_system",
+                "Handing off to validation_system",
+                "Handed off to validation_system",
+                "Messaging parent 2 times",
+                "Messaged parent 2 times",
+                "Messaged parent, edited a file",
+            ),
+            (
+                "swarm_materialize_artifact",
+                "Materialize received/example.txt",
+                "Materializing received/example.txt",
+                "Materialized received/example.txt",
+                "Materializing 2 artifacts",
+                "Materialized 2 artifacts",
+                "Materialized an artifact, edited a file",
             ),
         ] {
             let tool = SessionToolSummary {
@@ -3927,53 +4052,61 @@ mod tests {
                 summary: summary.to_owned(),
                 ..Default::default()
             };
-            assert_eq!(tool_single_label(&tool, true), active);
-            assert_eq!(tool_single_label(&tool, false), past);
+            assert_eq!(tool_single_label(&tool, true), active, "{name}");
+            assert_eq!(tool_single_label(&tool, false), past, "{name}");
             assert_eq!(
                 combined_tool_series_label(&[&tool, &tool], true),
-                active_plural
+                active_plural,
+                "{name}"
             );
             assert_eq!(
                 combined_tool_series_label(&[&tool, &tool], false),
-                past_plural
+                past_plural,
+                "{name}"
             );
-            assert_eq!(combined_tool_series_label(&[&tool, &edit], false), joined);
+            assert_eq!(
+                combined_tool_series_label(&[&tool, &edit], false),
+                joined,
+                "{name}"
+            );
         }
         let spawn = SessionToolSummary {
             name: "swarm_spawn_subagent".to_owned(),
-            summary: "Swarm spawn count: 2".to_owned(),
+            summary: "Swarm spawn role: investigator".to_owned(),
             ..Default::default()
         };
-        assert_eq!(tool_single_label(&spawn, true), "Spawning 2 subagents");
-        assert_eq!(tool_single_label(&spawn, false), "Spawned 2 subagents");
         assert_eq!(
-            combined_tool_series_label(&[&spawn, &spawn], true),
-            "Spawning 4 subagents"
+            tool_single_label(&spawn, true),
+            "Spawning investigator subagent"
+        );
+        assert_eq!(
+            tool_single_label(&spawn, false),
+            "Spawned investigator subagent"
         );
         assert_eq!(
             combined_tool_series_label(&[&spawn, &spawn], false),
-            "Spawned 4 subagents"
+            "Spawned 2 subagents"
         );
         assert_eq!(
             combined_tool_series_label(&[&spawn, &edit], false),
-            "Spawned 2 subagents, edited a file"
+            "Spawned a subagent, edited a file"
         );
-        let old_spawn = SessionToolSummary {
-            summary: "Spawn swarm subagents".to_owned(),
+        let unknown = SessionToolSummary {
+            summary: "Run tool".to_owned(),
             ..spawn
         };
         assert_eq!(
-            combined_tool_series_label(&[&old_spawn, &old_spawn], false),
+            combined_tool_series_label(&[&unknown, &unknown], false),
             "Spawned subagents"
         );
         let prefixed = SessionToolSummary {
-            name: "swarm_inspect_subagent".to_owned(),
-            summary: "Discovery: Swarm inspect role: Prover".to_owned(),
+            name: "swarm_spawn_subagent".to_owned(),
+            summary: "Discovery: Swarm spawn role: mapper".to_owned(),
             ..Default::default()
         };
         assert_eq!(
             tool_single_label(&prefixed, false),
-            "Inspected Prover subagent"
+            "Spawned mapper subagent"
         );
     }
 

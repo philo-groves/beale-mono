@@ -605,15 +605,15 @@ message SessionSwarmAgent {
   string parent_id = 4;
   string agent_kind = 5;
   string role = 1;
-  string status = 2; // idle, queued, working, or failed.
+  string status = 2; // queued, running, waiting, suspended, completed, blocked, or stopped.
 }
 
 message SessionSwarmHandoff {
-  string id = 1;
-  string from_role = 2;
+  string id = 1;        // Host-derived handoff identity (not necessarily a UUID).
+  string from_role = 2; // Sending profile; empty when the sender is unknown.
   string to_role = 3;
-  string task = 4;
-  string status = 5; // pending, assigned, completed, blocked, or canceled.
+  string task = 4;      // Task question, at most 4096 bytes.
+  string status = 5;    // pending, assigned, completed, blocked, or canceled.
 }
 
 message SessionModelUsage {
@@ -948,8 +948,40 @@ message FleetPairingRequest {
   string code = 1;
 }
 
+// A per-peer revocable Fleet control token, not the host master token.
 message FleetPairingResponse {
   string token = 1;
+}
+
+enum FleetPairingAdminAction {
+  FLEET_PAIRING_ADMIN_ACTION_STATUS = 0;
+  FLEET_PAIRING_ADMIN_ACTION_REARM = 1;
+  FLEET_PAIRING_ADMIN_ACTION_ROTATE_SECRET = 2;
+  FLEET_PAIRING_ADMIN_ACTION_REVOKE_TOKEN = 3;
+  FLEET_PAIRING_ADMIN_ACTION_REVOKE_ALL = 4;
+  FLEET_PAIRING_ADMIN_ACTION_ISSUE_TOKEN = 5;
+}
+
+// Local operator pairing administration; requires the host master token.
+message FleetPairingAdminRequest {
+  FleetPairingAdminAction action = 1;
+  // Token id for REVOKE_TOKEN; peer host id label for ISSUE_TOKEN.
+  string target = 2;
+}
+
+message FleetPairedToken {
+  string id = 1;
+  string label = 2;
+  int64 created_at_ms = 3;
+}
+
+message FleetPairingStatus {
+  bool locked = 1;
+  uint32 consecutive_failures = 2;
+  uint32 failure_limit = 3;
+  repeated FleetPairedToken tokens = 4;
+  // Set only in reply to ISSUE_TOKEN.
+  string issued_token = 5;
 }
 
 message FleetBrowser {

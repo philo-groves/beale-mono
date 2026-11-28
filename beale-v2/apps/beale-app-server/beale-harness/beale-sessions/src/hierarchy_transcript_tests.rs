@@ -276,14 +276,17 @@ async fn transcript(recover: bool, ending: Ending, existing: bool) {
         .unwrap();
     let handoff_id = submitted["handoff_id"].as_str().unwrap().to_owned();
     if !recover {
-        let destination = spawn("destination");
+        // Canceling the leader's own item revokes its custody and records a
+        // correction. (Forwarding its own item records none: the leader chose
+        // to hand it on.) The correction makes the model input differ from the
+        // visible operator text.
+        spawn("destination");
         store
             .local_dispatch(
                 &leader,
-                "forward",
-                SwarmCommand::Handoff(Box::new(HandoffAction::Forward {
+                "cancel",
+                SwarmCommand::Handoff(Box::new(HandoffAction::Cancel {
                     id: handoff_id.clone(),
-                    to: destination,
                 })),
                 Admission::Ready,
             )

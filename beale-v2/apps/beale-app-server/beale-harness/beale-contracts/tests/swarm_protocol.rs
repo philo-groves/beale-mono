@@ -109,9 +109,15 @@ fn worker_review_replies_require_an_explicit_boolean_decision() {
     };
     for approved in [false, true] {
         assert!(
-            reply(serde_json::to_value(WorkerReviewResult { approved }).unwrap())
-                .validate_for(&request)
-                .is_ok()
+            reply(
+                serde_json::to_value(WorkerReviewResult {
+                    approved,
+                    unavailable: false,
+                })
+                .unwrap()
+            )
+            .validate_for(&request)
+            .is_ok()
         );
     }
     for invalid in [

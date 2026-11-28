@@ -560,15 +560,19 @@ impl AccountingStore {
             ensure!(!s.drained_participants.contains(&r.participant_id),"accounting participant is drained for handover");
             validate_group_units(s,r.target.as_ref())?;
             if let Some(existing)=s.reservations.iter_mut().find(|p|p.request.id==r.id){
-                ensure!(existing.request==*r && !existing.canceled,"changed or canceled admission");existing.touched_at_ms=now;
+                ensure!(existing.request==*r,"changed admission");
+                // A waiter that was away past the expiry (suspend, partition,
+                // a slow probe) keeps its place instead of failing its call.
+                if existing.canceled && existing.expired && !existing.admitted && existing.charge.is_none() {existing.canceled=false;existing.expired=false;}
+                ensure!(!existing.canceled,"canceled admission");existing.touched_at_ms=now;
             } else {
-                s.reservations.push(Reservation{request:r.clone(),queued_at_ms:now,touched_at_ms:now,admitted:false,canceled:false,estimate:0,aggregate_target:None,charge:None});
+                s.reservations.push(Reservation{request:r.clone(),queued_at_ms:now,touched_at_ms:now,admitted:false,canceled:false,expired:false,estimate:0,aggregate_target:None,charge:None});
             }
             // A validated queued request also establishes denomination, even
             // if its first call must wait for an exhausted window to reset.
             if s.unit.is_none() {s.unit=r.target.as_ref().map(unit);}
             // Expire abandoned *waiting* tickets, never interrupt in-flight inference.
-            for p in &mut s.reservations {if !p.admitted && now.saturating_sub(p.touched_at_ms)>60000 {p.canceled=true;}}
+            for p in &mut s.reservations {if !p.admitted && !p.canceled && now.saturating_sub(p.touched_at_ms)>60000 {p.canceled=true;p.expired=true;}}
             let active_scans=s.reservations.iter().filter(|p|!p.canceled&&now.saturating_sub(p.touched_at_ms)<=60000).map(|p|(&p.request.participant_id,&p.request.scan_id)).collect::<std::collections::HashSet<_>>().len();
             // Aggregate ceiling is independent of each scan's own ceiling.
             let aggregate=aggregate_target(s,now);
@@ -670,6 +674,7 @@ impl AccountingStore {
                     s.next_at_ms = s.next_at_ms.max(now);
                     p.admitted = true;
                     p.canceled = false;
+                    p.expired = false;
                     p.touched_at_ms = now;
                 }
             } else {
@@ -680,6 +685,7 @@ impl AccountingStore {
                     touched_at_ms: now,
                     admitted: true,
                     canceled: false,
+                    expired: false,
                     estimate: 0,
                     aggregate_target: None,
                     charge: None,
@@ -718,6 +724,7 @@ impl AccountingStore {
                 ensure!(p.request == *r, "changed admission");
                 if !p.admitted {
                     p.canceled = true;
+                    p.expired = false;
                 } else if p.charge.is_none() {
                     // The grant may have been lost before the participant could
                     // record dispatch. Keep its reserved debt as uncertain.
@@ -739,6 +746,7 @@ impl AccountingStore {
                     touched_at_ms: 0,
                     admitted: false,
                     canceled: true,
+                    expired: false,
                     estimate: 0,
                     aggregate_target: None,
                     charge: None,

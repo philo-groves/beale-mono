@@ -28,6 +28,10 @@ pub(crate) enum TurnError {
     Checkpoint,
     /// Recovery after tool activity exhausted; the partial turn is saved.
     RecoveryExhausted,
+    /// Auto-Review was unavailable after accepted tool activity. The turn is
+    /// saved with the review-unavailable answer; replaying its input could
+    /// repeat accepted side effects, so the scheduler finishes it instead.
+    ReviewUnavailableAfterActivity,
 }
 
 impl TurnError {
@@ -37,7 +41,9 @@ impl TurnError {
             TurnError::UnsupportedSwarm => StatusCode::NOT_IMPLEMENTED,
             TurnError::NotFound => StatusCode::NOT_FOUND,
             TurnError::Conflict => StatusCode::CONFLICT,
-            TurnError::Provider | TurnError::RecoveryExhausted => StatusCode::BAD_GATEWAY,
+            TurnError::Provider
+            | TurnError::RecoveryExhausted
+            | TurnError::ReviewUnavailableAfterActivity => StatusCode::BAD_GATEWAY,
             TurnError::Internal | TurnError::Checkpoint => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -54,6 +60,9 @@ impl TurnError {
             TurnError::Provider => "The provider could not complete this turn.",
             TurnError::RecoveryExhausted => {
                 "Provider recovery exhausted; accepted activity is retained."
+            }
+            TurnError::ReviewUnavailableAfterActivity => {
+                "Auto-Review was unavailable; accepted activity is retained."
             }
             TurnError::Internal => "Session request failed.",
             TurnError::Checkpoint => "The completed turn could not be saved after bounded retries.",
@@ -643,10 +652,16 @@ pub(crate) async fn run_one_turn(
         .as_ref()
         .map(|saved| saved.config.enabled_tools.as_slice());
     let mut fleet_prompt_note = fleet_prompt_note(&state.db)?;
-    if let Some(machines) = beale_fleet::machine_prompt_note(&state.db, &request.workspace_id)
-        .await
-        .map_err(|_| TurnError::Internal)?
-    {
+    // The VM inventory starts a PowerShell process; skip it unless some VM
+    // setting can allow commands at all.
+    let machine_note = if fleet_vm_may_run(&state.db)? {
+        beale_fleet::machine_prompt_note(&state.db, &request.workspace_id)
+            .await
+            .map_err(|_| TurnError::Internal)?
+    } else {
+        None
+    };
+    if let Some(machines) = machine_note {
         match &mut fleet_prompt_note {
             Some(note) => {
                 note.push_str("\n\n");
@@ -713,7 +728,9 @@ pub(crate) async fn run_one_turn(
             goal.active_ms as u64,
         )
     });
-    let agent_files = Arc::new(AgentFiles::new().map_err(|error| {
+    // Saved provider context can reference earlier turns' files, so turns
+    // share the session's tree; archiving and the startup sweep remove it.
+    let agent_files = Arc::new(AgentFiles::for_session(&session.id).map_err(|error| {
         beale_host_log::error!("agent files failed: {error:#}");
         TurnError::Internal
     })?);
@@ -872,15 +889,26 @@ pub(crate) async fn run_one_turn(
                     })
                     .await;
             }
+            keep_unsaved_usage(&state.db, &session.id, &model_usage);
             return Err(TurnError::Provider);
         }
         Err(
             beale_agent_loop::LoopError::InvalidCall
             | beale_agent_loop::LoopError::ProviderExhausted { .. },
-        ) => return Err(TurnError::Provider),
+        ) => {
+            keep_unsaved_usage(&state.db, &session.id, &model_usage);
+            return Err(TurnError::Provider);
+        }
         Err(beale_agent_loop::LoopError::Port(error)) => {
             beale_host_log::error!("session turn failed: {error:#}");
-            return Err(TurnError::Internal);
+            if tool_rows.is_empty() {
+                keep_unsaved_usage(&state.db, &session.id, &model_usage);
+                return Err(TurnError::Internal);
+            }
+            // Tools already ran, so replaying this input would repeat their
+            // side effects. Save the partial turn as interrupted instead; a
+            // Swarm turn then reports exhausted recovery below.
+            beale_agent_loop::answers::interrupted(HOST_FAILURE_DETAIL)
         }
     };
     // The shared loop already rejected an empty answer; only the session's
@@ -908,6 +936,7 @@ pub(crate) async fn run_one_turn(
                     })
                     .await;
             }
+            keep_unsaved_usage(&state.db, &session.id, &model_usage);
             return Err(TurnError::Provider);
         }
         answer = beale_agent_loop::answers::interrupted(
@@ -966,15 +995,11 @@ pub(crate) async fn run_one_turn(
         close_unanswered_openai_calls(&mut input);
     }
 
+    // Without a saved context the previous one is retired and the next turn
+    // starts again from the trimmed text history.
     let provider_context_json =
         if provider == Provider::OpenAi && !latest.answer.starts_with(INTERRUPTED_ANSWER) {
-            let context = if provider == Provider::OpenAi {
-                compact_openai_context(&input)
-            } else {
-                input.clone()
-            };
-            let encoded = serde_json::to_string(&context).map_err(|_| TurnError::Internal)?;
-            (encoded.len() <= 8_388_608).then_some(encoded)
+            saved_provider_context(&input)?
         } else {
             None
         };
@@ -1052,13 +1077,19 @@ pub(crate) async fn run_one_turn(
     })
     .await?;
 
-    if local.is_some()
-        && !tool_rows.is_empty()
-        && (latest.answer.starts_with(INTERRUPTED_ANSWER)
-            || (latest.answer.starts_with(REVIEW_UNAVAILABLE_ANSWER)
-                && tool_rows.iter().any(|row| !row.is_error)))
-    {
-        return Err(TurnError::RecoveryExhausted);
+    // A swarm turn with accepted tool activity cannot be replayed without
+    // repeating side effects. An interrupted one exhausts recovery; one that
+    // stopped because review was unavailable is finished by the scheduler so
+    // the hierarchy keeps running.
+    if local.is_some() && !tool_rows.is_empty() {
+        if latest.answer.starts_with(INTERRUPTED_ANSWER) {
+            return Err(TurnError::RecoveryExhausted);
+        }
+        if latest.answer.starts_with(REVIEW_UNAVAILABLE_ANSWER)
+            && tool_rows.iter().any(|row| !row.is_error)
+        {
+            return Err(TurnError::ReviewUnavailableAfterActivity);
+        }
     }
     trim_recent_turns(&mut turns);
     detail(&state.db, &session, &turns).map_err(|error| {
@@ -1068,6 +1099,54 @@ pub(crate) async fn run_one_turn(
             error.into()
         }
     })
+}
+
+/// Detail of the interrupted answer saved when a host operation failed after
+/// tools ran.
+const HOST_FAILURE_DETAIL: &str = "A host operation failed after tool activity.";
+
+/// Largest replayable provider context saved for the next turn. API-key
+/// requests compact server-side well below this; subscription requests do
+/// not compact, so their context grows each turn. Above the bound the next
+/// turn rebuilds its input from the trimmed text history instead.
+const MAX_SAVED_PROVIDER_CONTEXT_BYTES: usize = 2 * MAX_RECENT_HISTORY_BYTES;
+
+/// The encoded OpenAI context to replay next turn, or `None` when it would
+/// exceed [`MAX_SAVED_PROVIDER_CONTEXT_BYTES`].
+fn saved_provider_context(input: &[Value]) -> Result<Option<String>, TurnError> {
+    let encoded =
+        serde_json::to_string(&compact_openai_context(input)).map_err(|_| TurnError::Internal)?;
+    Ok((encoded.len() <= MAX_SAVED_PROVIDER_CONTEXT_BYTES).then_some(encoded))
+}
+
+/// Keeps the billed usage of a turn that ends without a saved turn row.
+/// Best effort: the turn's own failure is what the caller reports.
+fn keep_unsaved_usage(db: &HostDatabase, session_id: &str, usage: &[ModelUsageRow]) {
+    if let Err(error) = db.record_unsaved_turn_usage(session_id, usage) {
+        beale_host_log::error!("unsaved turn usage could not be recorded: {error:#}");
+    }
+}
+
+/// Whether any Fleet VM setting allows commands. Settings default to not
+/// runnable, so without such a row no VM can appear in the prompt and the
+/// Hyper-V inventory is not needed.
+fn fleet_vm_may_run(db: &HostDatabase) -> Result<bool, TurnError> {
+    db.with_connection(|connection| {
+        let exists: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'fleet_vm_settings')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !exists {
+            return Ok(false);
+        }
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fleet_vm_settings WHERE enabled = 1 AND can_run = 1)",
+            [],
+            |row| row.get(0),
+        )?)
+    })
+    .map_err(|_| TurnError::Internal)
 }
 
 pub(super) fn retained_context(
@@ -1154,6 +1233,58 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn saved_provider_context_is_bounded_after_compaction() {
+        let small = vec![
+            json!({"role":"user","content":"Older synthetic task"}),
+            json!({"type":"compaction","encrypted_content":"opaque-example"}),
+            json!({"role":"user","content":"Synthetic task"}),
+        ];
+        let saved: Value =
+            serde_json::from_str(&saved_provider_context(&small).unwrap().unwrap()).unwrap();
+        assert_eq!(saved.as_array().unwrap().len(), 2);
+        assert_eq!(saved[0]["type"], "compaction");
+        // Uncompacted growth past the bound is not replayed; the next turn
+        // rebuilds from text history.
+        let grown: Vec<Value> = (0..3)
+            .map(|_| json!({"type":"function_call_output","call_id":"call-example","output":"x".repeat(MAX_SAVED_PROVIDER_CONTEXT_BYTES / 2)}))
+            .collect();
+        assert_eq!(saved_provider_context(&grown).unwrap(), None);
+        // A compaction item after the growth brings it back under the bound.
+        let mut compacted = grown;
+        compacted.push(json!({"type":"compaction","encrypted_content":"opaque-example"}));
+        assert!(saved_provider_context(&compacted).unwrap().is_some());
+    }
+
+    #[test]
+    fn fleet_vm_inventory_is_needed_only_when_a_vm_can_run() {
+        let root = std::env::temp_dir().join(format!("beale-vm-gate-example-{}", Uuid::new_v4()));
+        let db = HostDatabase::open(&root).unwrap();
+        assert!(!fleet_vm_may_run(&db).unwrap());
+        db.with_connection(|connection| {
+            connection.execute_batch(
+                "CREATE TABLE fleet_vm_settings (vm_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL,
+                     all_workspaces INTEGER NOT NULL, can_run INTEGER NOT NULL, can_clone INTEGER NOT NULL);
+                 INSERT INTO fleet_vm_settings VALUES ('hyper-v:example-a', 1, 1, 0, 0);
+                 INSERT INTO fleet_vm_settings VALUES ('hyper-v:example-b', 0, 1, 1, 0);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!fleet_vm_may_run(&db).unwrap());
+        db.with_connection(|connection| {
+            connection.execute(
+                "UPDATE fleet_vm_settings SET can_run = 1 WHERE vm_id = 'hyper-v:example-a'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(fleet_vm_may_run(&db).unwrap());
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

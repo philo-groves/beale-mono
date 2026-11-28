@@ -302,11 +302,34 @@ async fn automatic_peer_maintenance_recovers_unprepared_claims_after_owner_loss(
     .unwrap();
     worker.abort();
     let _ = worker.await;
+    // Maintenance may resume the recovered scan's queued work on a detached
+    // scheduler (intended after a host restart). End it so nothing holds the
+    // fixture's files during cleanup.
+    let _ = crate::hierarchy::scheduler::stop_scan(&f.state, "scan-example").await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while crate::hierarchy::scheduler::scheduling(&f.state, "scan-example") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     assert!(endpoint.requests.lock().unwrap().is_empty());
     drop(coordinator);
     server.abort();
     let _ = server.await;
-    f.close().await;
+    // The resumed scheduler task drops its host handles just after its hub
+    // closes; retry removal briefly instead of racing that release.
+    f.server.abort();
+    let _ = f.server.await;
+    drop(f.store);
+    drop(f.state);
+    for attempt in 0.. {
+        match std::fs::remove_dir_all(&f.root) {
+            Ok(()) => break,
+            Err(_) if attempt < 50 => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(error) => panic!("fixture cleanup failed: {error}"),
+        }
+    }
 }
 #[tokio::test]
 async fn peer_maintenance_fences_missing_pairing_then_recovers_disabled_peer_without_false_checkpoint()
@@ -497,6 +520,35 @@ async fn peer_maintenance_advances_past_corrupt_and_live_records_across_pages() 
         .summary
         .profile
         .clone();
+    // Paging needs more records than one profile's concurrency limit allows;
+    // remove the saved limit, as in a scan saved before profile limits existed.
+    f.state
+        .db
+        .with_connection(|db| {
+            fn strip(value: &mut Value) {
+                match value {
+                    Value::Object(map) => {
+                        map.remove("max_concurrent");
+                        map.values_mut().for_each(strip);
+                    }
+                    Value::Array(items) => items.iter_mut().for_each(strip),
+                    _ => {}
+                }
+            }
+            let document: String = db.query_row(
+                "SELECT document FROM swarm_scans WHERE id='scan-example'",
+                [],
+                |row| row.get(0),
+            )?;
+            let mut value: Value = serde_json::from_str(&document)?;
+            strip(&mut value);
+            db.execute(
+                "UPDATE swarm_scans SET document=?1 WHERE id='scan-example'",
+                [value.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let mut agents = vec![];
     for index in 0..66 {
         let result = f

@@ -3,11 +3,11 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
 };
-use beale_contracts::v1::SubmitSessionTurnRequest;
 use beale_contracts::v1::{
     AutomationJob, AutomationRun, CancelAutomationRequest, ListAutomationJobsResponse,
 };
-use beale_storage::{AutomationClaim, AutomationJobRow, AutomationRunRow};
+use beale_contracts::v1::{SessionDetail, SubmitSessionTurnRequest};
+use beale_storage::{AutomationClaim, AutomationJobRow, AutomationRunRow, HostDatabase};
 
 use std::{
     sync::Arc,
@@ -39,6 +39,8 @@ pub(super) async fn run_worker(state: SessionState) {
         state.db.clone(),
         state.workspaces.root().to_path_buf(),
     );
+    #[cfg(feature = "swarms")]
+    let mut resume_cursor = String::new();
     loop {
         timer.tick().await;
         #[cfg(feature = "swarms")]
@@ -79,6 +81,7 @@ pub(super) async fn run_worker(state: SessionState) {
                     // Recovered executions and released capacity can make
                     // queued agents eligible.
                     super::hierarchy::scheduler::wake_all(&state);
+                    super::hierarchy::scheduler::resume_idle(&state, &mut resume_cursor).await;
                 }
                 _ => {
                     beale_host_log::error!("Saved worker maintenance could not read host storage.")
@@ -147,67 +150,102 @@ async fn execute_claim(state: SessionState, claim: AutomationClaim) {
         agent_role: String::new(),
         max_concurrent_workers: 0,
     };
-    let heartbeat_state = state.clone();
+    let heartbeat_db = state.db.clone();
     let heartbeat_id = claim.run_id.clone();
     let heartbeat_job_id = claim.job_id.clone();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let stop_status = stop_rx.clone();
-    let (lease_lost_tx, mut lease_lost_rx) = tokio::sync::oneshot::channel();
+    // The first reason the heartbeat stopped the turn.
+    let stopped = Arc::new(std::sync::OnceLock::new());
+    let heartbeat_stopped = stopped.clone();
     let heartbeat = tokio::spawn(async move {
         let mut timer = tokio::time::interval(Duration::from_secs(2));
         timer.tick().await;
         loop {
             timer.tick().await;
-            if heartbeat_state
-                .db
-                .automation_job_canceled(&heartbeat_job_id)
-                .unwrap_or(true)
-            {
-                stop_tx.send_replace(true);
-                break;
+            let beat = heartbeat(&heartbeat_db, &heartbeat_job_id, &heartbeat_id, now_ms());
+            if beat == Heartbeat::Continue {
+                continue;
             }
-            if !heartbeat_state
-                .db
-                .renew_automation_lease(&heartbeat_id, now_ms())
-                .unwrap_or(false)
-            {
-                let _ = lease_lost_tx.send(());
+            let _ = heartbeat_stopped.set(beat);
+            // A stopped turn still saves its activity, so it is never
+            // dropped mid-tool; a canceled run keeps renewing its lease
+            // while it saves.
+            stop_tx.send_replace(true);
+            if beat == Heartbeat::LeaseLost {
                 break;
             }
         }
     });
-    let outcome = tokio::select! {
-        result = run_turn(state.clone(), request, None, Some(stop_rx)) => Some(result),
-        _ = &mut lease_lost_rx => None,
-    };
+    let outcome = run_turn(state.clone(), request, None, Some(stop_rx)).await;
     heartbeat.abort();
     let _ = heartbeat.await;
-    let Some(outcome) = outcome else { return };
-    let canceled = *stop_status.borrow();
-    let (session_id, status, error) = match outcome {
-        Ok(detail) => match detail.summary {
-            Some(summary) if canceled => (Some(summary.id), 4, "Canceled by the user."),
-            Some(summary) => (Some(summary.id), 2, ""),
-            None => (None, 3, "The run completed without a saved session."),
+    let (session_id, status, error) = run_outcome(outcome, stopped.get().copied());
+    match state.db.finish_automation_run(
+        &claim.run_id,
+        session_id.as_deref(),
+        status,
+        error,
+        now_ms(),
+    ) {
+        Ok(true) => {}
+        // The claim already lapsed and was recorded as interrupted.
+        Ok(false) => beale_host_log::error!("Beale automation run lost its claim before saving."),
+        Err(_) => beale_host_log::error!("Beale automation outcome could not be saved."),
+    }
+}
+
+/// What one heartbeat observed about a running automation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Heartbeat {
+    Continue,
+    /// The user canceled the job.
+    Canceled,
+    /// The lease lapsed and the run was recorded as interrupted.
+    LeaseLost,
+}
+
+/// Renews the run's lease and checks for cancellation. Storage errors are
+/// retried on the next beat: the lease outlasts many beats, and an error is
+/// neither a cancellation nor proof that the claim was lost.
+fn heartbeat(db: &HostDatabase, job_id: &str, run_id: &str, now: i64) -> Heartbeat {
+    match db.renew_automation_lease(run_id, now) {
+        Ok(true) => {}
+        Ok(false) => return Heartbeat::LeaseLost,
+        Err(error) => beale_host_log::error!("Automation lease renewal failed: {error:#}"),
+    }
+    match db.automation_job_canceled(job_id) {
+        Ok(true) => Heartbeat::Canceled,
+        Ok(false) => Heartbeat::Continue,
+        Err(error) => {
+            beale_host_log::error!("Automation cancel check failed: {error:#}");
+            Heartbeat::Continue
+        }
+    }
+}
+
+/// The run record for a finished turn: its session, status, and error.
+fn run_outcome(
+    outcome: Result<SessionDetail, TurnError>,
+    stopped: Option<Heartbeat>,
+) -> (Option<String>, i32, &'static str) {
+    match outcome {
+        Ok(detail) => match (detail.summary, stopped) {
+            (Some(summary), Some(Heartbeat::Canceled)) => {
+                (Some(summary.id), 4, "Canceled by the user.")
+            }
+            (Some(summary), Some(Heartbeat::LeaseLost)) => (
+                Some(summary.id),
+                4,
+                "The run stopped after its claim lapsed.",
+            ),
+            (Some(summary), _) => (Some(summary.id), 2, ""),
+            (None, _) => (None, 3, "The run completed without a saved session."),
         },
         Err(TurnError::NotFound) => (None, 3, "The workspace is unavailable."),
         Err(TurnError::Conflict) => (None, 3, "The saved model or feature is unavailable."),
         Err(TurnError::Invalid) => (None, 3, "The saved job configuration is invalid."),
         Err(TurnError::Provider) => (None, 3, "The provider could not complete this run."),
         Err(_) => (None, 3, "The run could not complete."),
-    };
-    if state
-        .db
-        .finish_automation_run(
-            &claim.run_id,
-            session_id.as_deref(),
-            status,
-            error,
-            now_ms(),
-        )
-        .is_err()
-    {
-        beale_host_log::error!("Beale automation outcome could not be saved.");
     }
 }
 
@@ -422,5 +460,86 @@ mod tests {
         assert_eq!(run.error, "The workspace is unavailable.");
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn heartbeat_stops_for_cancel_or_lost_claim_but_not_storage_errors() {
+        let root =
+            std::env::temp_dir().join(format!("beale-automation-example-{}", Uuid::new_v4()));
+        let db = HostDatabase::open(&root).unwrap();
+        let anchor = 1_800_000_000_000_i64;
+        let session = SessionRow {
+            id: Uuid::new_v4().to_string(),
+            workspace_id: Uuid::new_v4().to_string(),
+            title: "Example scheduled session".to_owned(),
+            created_at_ms: anchor,
+            last_message_at_ms: anchor,
+        };
+        db.append_turn(
+            &session,
+            &TurnRow {
+                number: 1,
+                provider: 1,
+                method: 1,
+                model: "model-example".to_owned(),
+                prompt: "Example prompt".to_owned(),
+                answer: "Example answer".to_owned(),
+                duration_ms: 1,
+                internal_prompt: false,
+            },
+            true,
+        )
+        .unwrap();
+        db.add_automation_job(&session, "minute").unwrap();
+        let claim = db.claim_due_automation(anchor + 60_000).unwrap().unwrap();
+        let beat = |now| heartbeat(&db, &claim.job_id, &claim.run_id, now);
+        assert_eq!(beat(anchor + 62_000), Heartbeat::Continue);
+        db.cancel_automation(&claim.job_id, true).unwrap();
+        assert_eq!(beat(anchor + 64_000), Heartbeat::Canceled);
+        // A failing cancel check is retried, never read as a cancellation.
+        db.with_connection(|connection| {
+            connection.execute_batch(
+                "CREATE TEMP VIEW automation_jobs AS SELECT 'missing' AS id, 0 AS broken;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(beat(anchor + 66_000), Heartbeat::Continue);
+        db.with_connection(|connection| {
+            connection.execute_batch("DROP VIEW temp.automation_jobs;")?;
+            Ok(())
+        })
+        .unwrap();
+        // Once the lease lapses and the run is interrupted, the claim is lost.
+        assert_eq!(db.interrupt_automation_runs(anchor + 200_000).unwrap(), 1);
+        assert_eq!(beat(anchor + 200_000), Heartbeat::LeaseLost);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stopped_runs_record_their_session_as_interrupted() {
+        let detail = || {
+            Ok(SessionDetail {
+                summary: Some(beale_contracts::v1::SessionSummary {
+                    id: "session-example".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            run_outcome(detail(), Some(Heartbeat::Canceled)),
+            (Some("session-example".into()), 4, "Canceled by the user.")
+        );
+        assert_eq!(run_outcome(detail(), Some(Heartbeat::LeaseLost)).1, 4);
+        assert_eq!(
+            run_outcome(detail(), None),
+            (Some("session-example".into()), 2, "")
+        );
+        assert_eq!(
+            run_outcome(Err(TurnError::Provider), Some(Heartbeat::Canceled)),
+            (None, 3, "The provider could not complete this run.")
+        );
     }
 }

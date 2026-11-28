@@ -675,6 +675,10 @@ struct State {
     session_stop_id: Option<String>,
     session_submission: Option<sessions::SubmissionControl>,
     session_stopping: bool,
+    /// A background re-read of a running Swarm scan is in flight.
+    swarm_refreshing: bool,
+    /// The scan whose End scan request is in flight.
+    swarm_ending: Option<String>,
     session_error: String,
     session_pending_prompt: Option<String>,
     session_pending_role: String,
@@ -974,6 +978,8 @@ impl Default for State {
             session_stop_id: None,
             session_submission: None,
             session_stopping: false,
+            swarm_refreshing: false,
+            swarm_ending: None,
             session_error: String::new(),
             session_pending_prompt: None,
             session_pending_role: String::new(),
@@ -1567,11 +1573,6 @@ impl State {
             self.new_research_goal_max_turns.clear();
             self.new_research_goal_max_duration_minutes.clear();
         }
-        self.new_research_swarm_id = if extensions_view::swarms_enabled(self) {
-            beale_swarms::BASIC_ID.to_owned()
-        } else {
-            String::new()
-        };
         self.swarm_controls.destinations.clear();
         self.swarm_controls.pacing.clear();
         self.swarm_controls.notice.clear();
@@ -1584,7 +1585,20 @@ impl State {
             self.selected_research_workspace()
                 .map(|item| item.id.clone())
         };
+        // Swarms enablement is per workspace: choose the default mode only
+        // after the new scan's workspace is known.
+        self.reset_new_research_mode();
         self.navigate_to(ViewLocation::NewResearch);
+    }
+
+    /// Basic Subagents when Swarms applies to the new scan's workspace,
+    /// otherwise No Subagents.
+    fn reset_new_research_mode(&mut self) {
+        self.new_research_swarm_id = if extensions_view::swarms_enabled(self) {
+            beale_swarms::BASIC_ID.to_owned()
+        } else {
+            String::new()
+        };
     }
 
     fn start_new_research_in_workspace(&mut self, workspace_id: String) {
@@ -1594,6 +1608,7 @@ impl State {
             self.new_research_prompt.clear();
         }
         self.new_research_workspace_id = Some(workspace_id);
+        self.reset_new_research_mode();
     }
 
     fn finish_session_turn(&mut self, generation: u64, result: Result<SessionDetail, String>) {
@@ -2794,6 +2809,237 @@ fn start_session_load(state: &mut State, id: String) {
             runtime.block_on(sessions::load(&client, addr, &id))
         })();
         handle.update(move |state, _| state.finish_session_load(generation, result));
+    });
+}
+
+/// A Swarm scan overview decoded once per overview change.
+pub(crate) struct SwarmOverview {
+    /// Whether the scan is open with agents that are still active.
+    pub(crate) running: bool,
+    /// The full overview, when this build can parse it.
+    pub(crate) snapshot: Option<beale_contracts::swarm_ui::ScanOverview>,
+}
+
+thread_local! {
+    // An overview can reach 2 MiB and renders run on every timer tick and
+    // stream delta, so decode it only when its text changes.
+    static SWARM_OVERVIEW: std::cell::RefCell<Option<(String, std::rc::Rc<SwarmOverview>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    static SWARM_OVERVIEW_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The decoded overview of a Swarm scan detail, cached by its JSON text.
+pub(crate) fn swarm_overview(detail: &SessionDetail) -> std::rc::Rc<SwarmOverview> {
+    SWARM_OVERVIEW.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((source, overview)) = cache.as_ref()
+            && *source == detail.swarm_overview_json
+        {
+            return overview.clone();
+        }
+        #[cfg(test)]
+        SWARM_OVERVIEW_DECODES.with(|count| count.set(count.get() + 1));
+        let overview = std::rc::Rc::new(SwarmOverview {
+            running: swarm_running(&detail.swarm_overview_json),
+            snapshot: serde_json::from_str(&detail.swarm_overview_json).ok(),
+        });
+        *cache = Some((detail.swarm_overview_json.clone(), overview.clone()));
+        overview
+    })
+}
+
+/// Whether a Swarm overview shows an open scan with agents that are still
+/// active. Reads only the fields it needs, so an overview from a newer host
+/// that the full status view cannot parse still reports a running scan.
+fn swarm_running(overview: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Overview {
+        #[serde(default)]
+        ended_at_ms: Option<i64>,
+        #[serde(default)]
+        agents: Vec<Agent>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Agent {
+        summary: Summary,
+    }
+    #[derive(serde::Deserialize)]
+    struct Summary {
+        state: String,
+    }
+    serde_json::from_str::<Overview>(overview).is_ok_and(|overview| {
+        overview.ended_at_ms.is_none()
+            && overview.agents.iter().any(|agent| {
+                matches!(
+                    agent.summary.state.as_str(),
+                    "queued" | "running" | "waiting" | "suspended"
+                )
+            })
+    })
+}
+
+/// Whether an End scan request for the open session is in flight.
+pub(crate) fn swarm_ending(state: &State) -> bool {
+    state.swarm_ending.is_some()
+        && state.swarm_ending.as_deref()
+            == state
+                .active_session
+                .as_ref()
+                .and_then(|detail| detail.summary.as_ref())
+                .map(|summary| summary.id.as_str())
+}
+
+/// Re-reads an open Swarm scan that is still running but has no attached
+/// stream (after reopening it or restarting Desktop), so its hierarchy and
+/// status keep updating.
+fn refresh_running_swarm(state: &mut State) {
+    if let Some(id) = running_swarm_to_refresh(state) {
+        reload_swarm_detail(state, id);
+    }
+}
+
+/// The open scan to re-read: a running Swarm scan with no stream, load or
+/// re-read in flight, while the scan view is visible.
+fn running_swarm_to_refresh(state: &State) -> Option<String> {
+    if state.primary_view != PrimaryView::NewResearch
+        || state.session_busy
+        || state.session_loading_id.is_some()
+        || state.swarm_refreshing
+    {
+        return None;
+    }
+    let detail = state.active_session.as_ref()?;
+    if detail.swarm_id.is_empty() || !swarm_overview(detail).running {
+        return None;
+    }
+    detail.summary.as_ref().map(|summary| summary.id.clone())
+}
+
+/// Loads the open session's detail in the background and applies it only if
+/// the same session is still open and no turn started meanwhile.
+fn reload_swarm_detail(state: &mut State, id: String) {
+    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    state.swarm_refreshing = true;
+    let generation = state.session_generation;
+    std::thread::spawn(move || {
+        let result = (|| {
+            let addr = connection::configured_addr()
+                .map_err(|_| "Invalid local app-server address".to_owned())?;
+            let client = sessions::client()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+            runtime.block_on(sessions::load(&client, addr, &id))
+        })();
+        handle.update(move |state, _| state.apply_swarm_refresh(generation, &id, result));
+    });
+}
+
+impl State {
+    /// Applies a background re-read of the open scan when the same scan is
+    /// still open, no turn or load started meanwhile, and no stream is attached.
+    fn apply_swarm_refresh(
+        &mut self,
+        generation: u64,
+        id: &str,
+        result: Result<SessionDetail, String>,
+    ) {
+        self.swarm_refreshing = false;
+        let same = self
+            .active_session
+            .as_ref()
+            .and_then(|detail| detail.summary.as_ref())
+            .is_some_and(|summary| summary.id == id);
+        if self.session_generation != generation || !same || self.session_busy {
+            return;
+        }
+        let Ok(detail) = result else {
+            return;
+        };
+        // No stream is attached, so live events and agent timers are
+        // leftovers that would keep finished agents looking active.
+        self.session_live_events.clear();
+        self.session_agent_started_at.clear();
+        if let Some(summary) = &detail.summary
+            && !self.session_summaries.contains(summary)
+        {
+            self.session_summaries.retain(|item| item.id != summary.id);
+            self.session_summaries.insert(0, summary.clone());
+        }
+        // Reloading an open runbook is a request of its own; skip it while the
+        // scan's runbooks are unchanged.
+        let runbooks_changed = self
+            .active_session
+            .as_ref()
+            .is_none_or(|old| old.runbooks != detail.runbooks);
+        self.active_session = Some(detail);
+        subagent_canvas::refresh(self);
+        if runbooks_changed {
+            runbook_canvas::refresh(self);
+        }
+    }
+}
+
+/// Ends the open Swarm scan. An attached stream is stopped through its turn;
+/// otherwise the host ends the scan by session ID.
+pub(crate) fn end_swarm_scan(state: &mut State) {
+    if state.session_busy {
+        stop_session_turn(state);
+        return;
+    }
+    let Some(id) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+        .map(|summary| summary.id.clone())
+    else {
+        return;
+    };
+    if state.swarm_ending.as_deref() == Some(id.as_str()) {
+        return;
+    }
+    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+        state.session_error = "Desktop connection is not ready.".to_owned();
+        return;
+    };
+    state.swarm_ending = Some(id.clone());
+    state.session_error.clear();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let addr = connection::configured_addr()
+                .map_err(|_| "Invalid local app-server address".to_owned())?;
+            let client = sessions::client()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+            runtime.block_on(sessions::stop_swarm(&client, addr, &id))
+        })();
+        handle.update(move |state, _| {
+            if state.swarm_ending.as_deref() == Some(id.as_str()) {
+                state.swarm_ending = None;
+            }
+            // The result belongs to the scan it ended, not to whichever
+            // session is open now.
+            let same = state
+                .active_session
+                .as_ref()
+                .and_then(|detail| detail.summary.as_ref())
+                .is_some_and(|summary| summary.id == id);
+            match result {
+                Ok(()) if same => reload_swarm_detail(state, id),
+                Ok(()) => {}
+                Err(error) if same => state.session_error = error,
+                Err(_) => {}
+            }
+        });
     });
 }
 
@@ -7705,6 +7951,7 @@ fn main() -> std::process::ExitCode {
             });
             if poll_archive {
                 handle.update(|state, _| {
+                    refresh_running_swarm(state);
                     extensions_view::start_feature_load(state);
                     extensions_view::start_research_kit_load(state);
                     if state.primary_view == PrimaryView::Settings
@@ -11908,6 +12155,95 @@ active_runbook_count: 0,
             },
         );
         assert_eq!(state.active_session.unwrap().committed_turn_number, 2);
+    }
+
+    #[test]
+    fn swarm_refresh_updates_summary_and_canvas_and_drops_stale_activity() {
+        use beale_contracts::v1::SessionSubagentSummary;
+        let child = |status: &str| SessionSubagentSummary {
+            id: "child-example".into(),
+            parent_role: "research_deputy".into(),
+            role: "scout".into(),
+            task: "Synthetic task".into(),
+            status: status.into(),
+            completed_at_ms: if status == "active" { 0 } else { 1000 },
+        };
+        let mut state = crate::visual_preview::fixture("stage9-status");
+        let mut detail = state.active_session.clone().unwrap();
+        let id = detail.summary.as_ref().unwrap().id.clone();
+        let other = SessionSummary {
+            id: "other-session-example".into(),
+            ..detail.summary.clone().unwrap()
+        };
+        state.session_summaries = vec![other.clone(), detail.summary.clone().unwrap()];
+        state.session_generation = 4;
+        state.swarm_refreshing = true;
+        state.session_live_events.push(SessionStreamEvent {
+            kind: SessionStreamKind::SubagentStarted as i32,
+            subagent: Some(child("active")),
+            ..Default::default()
+        });
+        state
+            .session_agent_started_at
+            .insert("research_deputy".into(), Instant::now());
+        state.canvas_subagent = Some(subagent_canvas::SubagentCanvas {
+            session_id: id.clone(),
+            summary: child("active"),
+            detail: None,
+            loading: false,
+            error: String::new(),
+            generation: 0,
+        });
+        detail.subagents = vec![child("completed")];
+        let summary = detail.summary.as_mut().unwrap();
+        summary.title = "Synthetic refreshed title".into();
+        summary.last_message_at_ms += 1;
+        // A stale generation or another open session leaves the scan as is.
+        state.apply_swarm_refresh(3, &id, Ok(detail.clone()));
+        assert!(!state.swarm_refreshing);
+        state.apply_swarm_refresh(4, "other-session-example", Ok(detail.clone()));
+        assert_eq!(state.session_live_events.len(), 1);
+        assert_ne!(state.active_session.as_ref(), Some(&detail));
+        state.apply_swarm_refresh(4, &id, Ok(detail.clone()));
+        assert_eq!(state.active_session.as_ref(), Some(&detail));
+        assert!(state.session_live_events.is_empty());
+        assert!(state.session_agent_started_at.is_empty());
+        assert_eq!(
+            state.session_summaries,
+            [detail.summary.clone().unwrap(), other]
+        );
+        assert_eq!(
+            state.canvas_subagent.as_ref().unwrap().summary.status,
+            "completed"
+        );
+    }
+
+    #[test]
+    fn running_swarm_refresh_runs_only_in_the_scan_view() {
+        let mut state = crate::visual_preview::fixture("stage9-status");
+        let id = state
+            .active_session
+            .as_ref()
+            .and_then(|detail| detail.summary.as_ref())
+            .unwrap()
+            .id
+            .clone();
+        state.primary_view = PrimaryView::NewResearch;
+        state.session_busy = false;
+        state.session_loading_id = None;
+        assert_eq!(running_swarm_to_refresh(&state), Some(id));
+        for view in [
+            PrimaryView::Home,
+            PrimaryView::Settings,
+            PrimaryView::Fleet,
+            PrimaryView::Workspace,
+        ] {
+            state.primary_view = view;
+            assert_eq!(running_swarm_to_refresh(&state), None);
+        }
+        state.primary_view = PrimaryView::NewResearch;
+        state.swarm_refreshing = true;
+        assert_eq!(running_swarm_to_refresh(&state), None);
     }
 
     #[test]

@@ -2,17 +2,17 @@
 //! with the trusted leader for host-owned execution; provider credentials stay local.
 
 use beale_contracts::{
-    FLEET_DESCRIPTOR_PATH, FLEET_PAIR_PATH, FLEET_RESEARCH_TOOL_SETTINGS_PATH,
-    FLEET_RESEARCH_TOOLS_PATH, FLEET_TOTP_PROVISION_PATH, FLEET_VIRTUAL_MACHINE_SETTINGS_PATH,
-    FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SERVICE_NAME,
+    FLEET_DESCRIPTOR_PATH, FLEET_PAIR_PATH, FLEET_PAIRING_ADMIN_PATH,
+    FLEET_RESEARCH_TOOL_SETTINGS_PATH, FLEET_RESEARCH_TOOLS_PATH, FLEET_TOTP_PROVISION_PATH,
+    FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
     research_tools::CATALOG,
     v1::{
-        FleetAllowedResearchTool, FleetAppServerDescriptor, FleetPairingRequest,
-        FleetPairingResponse, FleetResearchTool, FleetResearchToolsResponse,
-        FleetSetResearchToolSettingsRequest, FleetSetVirtualMachineSettingsRequest,
-        FleetSystemResources, FleetTotpProvisioningResponse, FleetVirtualMachine,
-        FleetVirtualMachinesResponse,
+        FleetAllowedResearchTool, FleetAppServerDescriptor, FleetPairingAdminAction,
+        FleetPairingAdminRequest, FleetPairingRequest, FleetPairingResponse, FleetPairingStatus,
+        FleetResearchTool, FleetResearchToolsResponse, FleetSetResearchToolSettingsRequest,
+        FleetSetVirtualMachineSettingsRequest, FleetSystemResources, FleetTotpProvisioningResponse,
+        FleetVirtualMachine, FleetVirtualMachinesResponse,
     },
 };
 use futures_util::future::join_all;
@@ -496,14 +496,26 @@ async fn tailnet_status() -> Result<TailnetStatus, String> {
     Err("Tailscale status is unavailable.".to_owned())
 }
 
-pub(crate) async fn read_bounded(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_bounded(response: reqwest::Response) -> Result<Vec<u8>, String> {
+    read_limited(response, 8_192).await
+}
+
+/// Swarm/Fleet control replies carry inventories (allocations, retained
+/// environments, accounting snapshots) that grow with use; they need a larger
+/// bound than pairing and descriptor messages.
+pub(crate) const CONTROL_REPLY_LIMIT: usize = 4 * 1024 * 1024;
+
+pub(crate) async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|_| "App-server response was interrupted.".to_owned())?
     {
-        if bytes.len() + chunk.len() > 8_192 {
+        if bytes.len() + chunk.len() > limit {
             return Err("App-server response is too large.".to_owned());
         }
         bytes.extend_from_slice(&chunk);
@@ -548,6 +560,18 @@ async fn exchange_authenticator_code(
         }
         reqwest::StatusCode::TOO_MANY_REQUESTS => {
             return Err("Too many failed codes. Wait before retrying.".to_owned());
+        }
+        reqwest::StatusCode::LOCKED => {
+            return Err(
+                "Pairing is locked after repeated failed codes. Re-arm pairing from the authenticator QR dialog on the remote host."
+                    .to_owned(),
+            );
+        }
+        reqwest::StatusCode::CONFLICT => {
+            return Err(
+                "The remote app server has too many paired clients. Revoke unused pairings on that host."
+                    .to_owned(),
+            );
         }
         reqwest::StatusCode::FORBIDDEN => {
             return Err("Fleet is disabled on the remote app server.".to_owned());
@@ -603,8 +627,75 @@ pub(crate) async fn provisioning_uri() -> Result<String, String> {
     Ok(reply.otpauth_uri)
 }
 
+fn valid_pairing_status(status: &FleetPairingStatus) -> bool {
+    status.tokens.len() <= 256
+        && status.tokens.iter().all(|token| {
+            uuid::Uuid::parse_str(&token.id).is_ok()
+                && valid_text(&token.label, 160)
+                && token.created_at_ms >= 0
+        })
+        && (status.issued_token.is_empty()
+            || (status.issued_token.len() == 64
+                && status
+                    .issued_token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit())))
+}
+
+/// Local operator pairing control on this host's app server (master token):
+/// status, re-arm after lockout, authenticator secret rotation, revocation,
+/// and labeled token issue for host-to-host registration.
+pub(crate) async fn pairing_admin(
+    action: FleetPairingAdminAction,
+    target: &str,
+) -> Result<FleetPairingStatus, String> {
+    let (client, base, token) = local_fleet_client().await?;
+    let response = client
+        .post(format!("{base}{FLEET_PAIRING_ADMIN_PATH}"))
+        .bearer_auth(token)
+        .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+        .body(
+            FleetPairingAdminRequest {
+                action: action as i32,
+                target: target.to_owned(),
+            }
+            .encode_to_vec(),
+        )
+        .send()
+        .await
+        .map_err(|_| "Could not reach local pairing controls.".to_owned())?;
+    match response.status() {
+        reqwest::StatusCode::OK => {}
+        reqwest::StatusCode::NOT_FOUND => {
+            return Err("The local app server does not support pairing controls.".to_owned());
+        }
+        reqwest::StatusCode::CONFLICT => {
+            return Err("Too many paired clients. Revoke pairings first.".to_owned());
+        }
+        _ => return Err("Pairing control failed.".to_owned()),
+    }
+    if response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        != Some(PROTOBUF_CONTENT_TYPE)
+    {
+        return Err("Invalid pairing control response.".to_owned());
+    }
+    let status = FleetPairingStatus::decode(read_limited(response, 65_536).await?.as_slice())
+        .map_err(|_| "Invalid pairing control response.".to_owned())?;
+    if !valid_pairing_status(&status) {
+        return Err("Invalid pairing control response.".to_owned());
+    }
+    Ok(status)
+}
+
 async fn probe(server: &mut FleetServer, status: &TailnetStatus) -> Result<(), String> {
     let client = remote_client(&server.endpoint, status)?;
+    probe_with(server, &client).await
+}
+
+async fn probe_with(server: &mut FleetServer, client: &Client) -> Result<(), String> {
     let response = client
         .get(format!("{}{FLEET_DESCRIPTOR_PATH}", server.endpoint))
         .bearer_auth(&server.token)
@@ -738,7 +829,44 @@ fn local_endpoint(status: &TailnetStatus) -> Option<String> {
     Some(format!("https://{host}:{port}"))
 }
 
+/// An authenticated connection to one host, probed once and reused for every
+/// request of a single refresh pass. The token stays inside this module.
+#[derive(Clone)]
+pub(crate) struct HostConnection {
+    client: Client,
+    base: String,
+    token: String,
+}
+
+impl HostConnection {
+    /// A control request to `path`: JSON POST with a body, GET otherwise.
+    pub(crate) fn request(
+        &self,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> reqwest::RequestBuilder {
+        let url = format!("{}{path}", self.base);
+        match body {
+            Some(body) => self.client.post(url).json(body),
+            None => self.client.get(url),
+        }
+        .bearer_auth(&self.token)
+    }
+}
+
+/// One refresh pass: a single Tailscale status read and one descriptor probe
+/// per enabled host, with the resulting connections ready for reuse.
+pub(crate) struct ConnectedFleet {
+    pub(crate) snapshot: FleetSnapshot,
+    /// `local` first, then enabled saved servers in saved order.
+    pub(crate) connections: Vec<(String, Result<HostConnection, String>)>,
+}
+
 pub(crate) async fn load() -> Result<FleetSnapshot, String> {
+    connect().await.map(|fleet| fleet.snapshot)
+}
+
+pub(crate) async fn connect() -> Result<ConnectedFleet, String> {
     let saved = read_saved()?;
     let status = tailnet_status().await;
     let mut local = local_placeholder();
@@ -757,41 +885,70 @@ pub(crate) async fn load() -> Result<FleetSnapshot, String> {
     if let Ok(status) = &status {
         local.endpoint = local_endpoint(status).unwrap_or_default();
     }
-    if let Err(error) = probe_local(&mut local).await {
+    let local_connection = local_fleet_client()
+        .await
+        .map(|(client, base, token)| HostConnection {
+            client,
+            base,
+            token,
+        });
+    let local_probe = match &local_connection {
+        Ok(connection) => probe_local(&mut local, connection).await,
+        Err(error) => Err(error.clone()),
+    };
+    if let Err(error) = local_probe {
         local.condition = "Offline".to_owned();
         local.condition_detail = error;
     }
-    let servers = join_all(saved.servers.into_iter().map(|mut server| {
+    let remote = join_all(saved.servers.into_iter().map(|mut server| {
         let status = &status;
         async move {
-            if server.enabled {
-                match status {
-                    Ok(status) => {
-                        if let Err(error) = probe(&mut server, status).await {
-                            if server.condition != "Issue" {
-                                server.condition = "Offline".to_owned();
-                            }
-                            server.condition_detail = error;
-                        }
-                    }
-                    Err(error) => {
-                        server.condition = "Offline".to_owned();
-                        server.condition_detail = error.clone();
-                    }
-                }
+            if !server.enabled {
+                return (server, Err("App server is disabled.".to_owned()));
             }
-            server
+            let connection = match status {
+                Ok(status) => {
+                    let probed = match remote_client(&server.endpoint, status) {
+                        Ok(client) => probe_with(&mut server, &client).await.map(|()| client),
+                        Err(error) => Err(error),
+                    };
+                    probed.map(|client| HostConnection {
+                        client,
+                        base: server.endpoint.clone(),
+                        token: server.token.clone(),
+                    })
+                }
+                Err(error) => Err(error.clone()),
+            };
+            if let Err(error) = &connection {
+                if server.condition != "Issue" {
+                    server.condition = "Offline".to_owned();
+                }
+                server.condition_detail = error.clone();
+            }
+            (server, connection)
         }
     }))
     .await;
-    Ok(FleetSnapshot { local, servers })
+    let mut connections = vec![("local".to_owned(), local_connection)];
+    let mut servers = Vec::with_capacity(remote.len());
+    for (server, connection) in remote {
+        if server.enabled {
+            connections.push((server.id.clone(), connection));
+        }
+        servers.push(server);
+    }
+    Ok(ConnectedFleet {
+        snapshot: FleetSnapshot { local, servers },
+        connections,
+    })
 }
 
-async fn probe_local(server: &mut FleetServer) -> Result<(), String> {
-    let (client, base, token) = local_fleet_client().await?;
-    let response = client
-        .get(format!("{base}{FLEET_DESCRIPTOR_PATH}"))
-        .bearer_auth(token)
+async fn probe_local(server: &mut FleetServer, connection: &HostConnection) -> Result<(), String> {
+    let response = connection
+        .client
+        .get(format!("{}{FLEET_DESCRIPTOR_PATH}", connection.base))
+        .bearer_auth(&connection.token)
         .send()
         .await
         .map_err(|_| "Could not reach the local app server.".to_owned())?;
@@ -844,6 +1001,17 @@ pub(crate) async fn fleet_client(host_id: &str) -> Result<(Client, String, Strin
     probe(&mut server, &status).await?;
     let client = remote_client(&server.endpoint, &status)?;
     Ok((client, server.endpoint, server.token))
+}
+
+/// A single-request connection. Refresh passes use [`connect`] instead so
+/// Tailscale status and the descriptor probe are not repeated per request.
+pub(crate) async fn host_connection(host_id: &str) -> Result<HostConnection, String> {
+    let (client, base, token) = fleet_client(host_id).await?;
+    Ok(HostConnection {
+        client,
+        base,
+        token,
+    })
 }
 
 async fn fetch_virtual_machines(
@@ -1307,11 +1475,17 @@ pub(crate) async fn sync_account_authority(
     let peer = if local.host_id == authority {
         let endpoint = local_endpoint(&tailnet_status().await?)
             .ok_or("The local accounting authority needs a reachable Fleet endpoint.")?;
-        let (_, _, control_token) = local_fleet_client().await?;
+        // The participant receives a revocable token scoped to Fleet control
+        // routes, issued for its host id; never this host's master token.
+        let issued =
+            pairing_admin(FleetPairingAdminAction::IssueToken, &participant.host_id).await?;
+        if issued.issued_token.is_empty() {
+            return Err("The local app server did not issue an accounting pairing.".to_owned());
+        }
         PeerRegistration {
             host_id: local.host_id,
             endpoint,
-            control_token,
+            control_token: issued.issued_token,
             enabled: true,
             protocol_major: PROTOCOL_MAJOR,
         }
@@ -1455,6 +1629,27 @@ mod tests {
         assert_eq!(saved.servers[0].condition, "Checking");
         assert!(saved.servers[0].resources.is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pairing_status_rejects_malformed_tokens_and_ids() {
+        let mut status = FleetPairingStatus {
+            locked: false,
+            consecutive_failures: 0,
+            failure_limit: 10,
+            tokens: vec![beale_contracts::v1::FleetPairedToken {
+                id: uuid::Uuid::nil().to_string(),
+                label: "peer:host-example".to_owned(),
+                created_at_ms: 1,
+            }],
+            issued_token: "a".repeat(64),
+        };
+        assert!(valid_pairing_status(&status));
+        status.issued_token = "not-a-token".to_owned();
+        assert!(!valid_pairing_status(&status));
+        status.issued_token.clear();
+        status.tokens[0].id = "token-example".to_owned();
+        assert!(!valid_pairing_status(&status));
     }
 
     #[test]

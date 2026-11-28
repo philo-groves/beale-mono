@@ -24,9 +24,13 @@ async fn handle(
     headers: HeaderMap,
     body: Bytes,
 ) -> std::result::Result<Json<AccountingReply>, StatusCode> {
-    if headers.get("authorization").and_then(|s| s.to_str().ok())
-        != Some(&format!("Bearer {}", state.token))
-    {
+    // Master token or a paired-peer Fleet token; accounting participants call
+    // this authority with the token their host registered for it.
+    if !beale_storage::fleet_pairing::authorize_bearer(
+        &state.db,
+        &state.token,
+        headers.get("authorization").and_then(|s| s.to_str().ok()),
+    ) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let request: AccountingRequest =
@@ -37,17 +41,37 @@ async fn handle(
         participant_id,
     } = &request
     {
-        let store = AccountingStore::open(state.db.clone()).map_err(|_| StatusCode::CONFLICT)?;
-        if store.host_id().map_err(|_| StatusCode::CONFLICT)? == *participant_id {
+        let store = AccountingStore::open(state.db.clone()).map_err(|e| status(&e))?;
+        if store.host_id().map_err(|e| status(&e))? == *participant_id {
             super::drain(&state.db, group_id, *generation)
                 .await
-                .map_err(|_| StatusCode::CONFLICT)?;
+                .map_err(|e| status(&e))?;
             return Ok(Json(AccountingReply::Saved));
         }
     }
     execute(&state.db, request)
         .map(Json)
-        .map_err(|_| StatusCode::CONFLICT)
+        .map_err(|e| status(&e))
+}
+
+/// A busy or locked authority database is a temporary outage (503), which
+/// participants treat as degraded pacing. Everything else is a rejection of
+/// stale or invalid coordination (409).
+fn status(error: &anyhow::Error) -> StatusCode {
+    use beale_storage::rusqlite::{Error, ErrorCode};
+    let transient = error.chain().any(|cause| {
+        cause.downcast_ref::<Error>().is_some_and(|e| {
+            matches!(
+                e.sqlite_error_code(),
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+            )
+        })
+    });
+    if transient {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::CONFLICT
+    }
 }
 pub(super) fn execute(db: &HostDatabase, request: AccountingRequest) -> Result<AccountingReply> {
     let store = AccountingStore::open(db.clone())?;
@@ -117,4 +141,56 @@ pub(super) fn execute(db: &HostDatabase, request: AccountingRequest) -> Result<A
         } => store.import(*snapshot, &owner_host_id)?,
     }
     Ok(AccountingReply::Saved)
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use beale_storage::fleet_pairing::{FleetPairingStore, PAIRED_CLIENT_LABEL};
+
+    #[tokio::test]
+    async fn accounting_authority_accepts_master_and_unrevoked_peer_tokens() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-accounting-auth-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        let master = "a".repeat(64);
+        let peer = "b".repeat(64);
+        let pairing = FleetPairingStore::open(db.clone()).unwrap();
+        let issued = pairing.issue(&peer, PAIRED_CLIENT_LABEL, false, 1).unwrap();
+        let call = |bearer: Option<String>| {
+            let mut headers = HeaderMap::new();
+            if let Some(bearer) = bearer {
+                headers.insert("authorization", format!("Bearer {bearer}").parse().unwrap());
+            }
+            handle(
+                State(HttpState {
+                    db: db.clone(),
+                    token: master.clone(),
+                }),
+                headers,
+                Bytes::from_static(b"not json"),
+            )
+        };
+        // Authenticated callers reach request decoding; others stop at auth.
+        assert_eq!(
+            call(Some(master.clone())).await.err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            call(Some(peer.clone())).await.err(),
+            Some(StatusCode::BAD_REQUEST)
+        );
+        assert_eq!(
+            call(Some("c".repeat(64))).await.err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(call(None).await.err(), Some(StatusCode::UNAUTHORIZED));
+        assert!(pairing.revoke(&issued.id).unwrap());
+        assert_eq!(call(Some(peer)).await.err(), Some(StatusCode::UNAUTHORIZED));
+        drop(pairing);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

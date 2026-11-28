@@ -11,6 +11,7 @@ use std::{
 pub mod fleet_allocation;
 pub mod fleet_coordination;
 pub mod fleet_executions;
+pub mod fleet_pairing;
 pub mod provider_accounting;
 mod schema;
 pub mod swarm_files;
@@ -302,6 +303,28 @@ fn is_top_level_role(role: &str) -> bool {
     )
 }
 
+fn valid_model_usage(item: &ModelUsageRow) -> bool {
+    !item.agent_id.is_empty()
+        && item.agent_id.len() <= 64
+        && item.model.len() <= 200
+        && item.role.len() <= beale_contracts::swarms::MAX_ID_BYTES
+        && item.duration_ms >= 0
+        && item.observed_at_ms >= 0
+        && item
+            .input_tokens
+            .is_none_or(|value| (0..=1_000_000_000_000).contains(&value))
+        && item
+            .output_tokens
+            .is_none_or(|value| (0..=1_000_000_000_000).contains(&value))
+        && item.cache_read_tokens.is_none_or(|cached| {
+            item.input_tokens
+                .is_some_and(|input| (0..=input).contains(&cached))
+        })
+        && item
+            .work_elapsed_ms
+            .is_none_or(|value| (0..=86_400_000).contains(&value))
+}
+
 fn add_usage_totals(total: &mut SessionUsageTotals, delta: &SessionUsageTotals) {
     total.input_tokens = total.input_tokens.saturating_add(delta.input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(delta.output_tokens);
@@ -465,6 +488,81 @@ impl HostDatabase {
         Ok(Self(Arc::new(Mutex::new(connection)), true))
     }
 
+    /// Keeps billed usage of a turn that failed before its turn row was
+    /// saved. Rows are bounded per call like a saved turn's usage.
+    pub fn record_unsaved_turn_usage(
+        &self,
+        session_id: &str,
+        usage: &[ModelUsageRow],
+    ) -> Result<()> {
+        ensure!(
+            !session_id.is_empty() && session_id.len() <= 64,
+            "invalid usage session"
+        );
+        ensure!(usage.len() <= 2000, "too many model usage rows");
+        ensure!(usage.iter().all(valid_model_usage), "invalid model usage");
+        if usage.is_empty() {
+            return Ok(());
+        }
+        self.with_connection(|connection| {
+            let transaction = connection.transaction()?;
+            for item in usage {
+                transaction.execute(
+                    "INSERT INTO unsaved_turn_model_usage
+                     (session_id, agent_id, role, provider, method, model, input_tokens,
+                      output_tokens, duration_ms, observed_at_ms, cache_read_tokens, work_elapsed_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![
+                        session_id,
+                        item.agent_id,
+                        item.role,
+                        item.provider,
+                        item.method,
+                        item.model,
+                        item.input_tokens,
+                        item.output_tokens,
+                        item.duration_ms,
+                        item.observed_at_ms,
+                        item.cache_read_tokens,
+                        item.work_elapsed_ms
+                    ],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Usage recorded by [`Self::record_unsaved_turn_usage`] for a session.
+    pub fn unsaved_turn_usage(&self, session_id: &str) -> Result<Vec<ModelUsageRow>> {
+        self.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT agent_id, role, provider, method, model, input_tokens, output_tokens,
+                        duration_ms, observed_at_ms, cache_read_tokens, work_elapsed_ms
+                 FROM unsaved_turn_model_usage WHERE session_id = ?1 ORDER BY id LIMIT 2001",
+            )?;
+            let rows = statement
+                .query_map([session_id], |row| {
+                    Ok(ModelUsageRow {
+                        agent_id: row.get(0)?,
+                        role: row.get(1)?,
+                        provider: row.get(2)?,
+                        method: row.get(3)?,
+                        model: row.get(4)?,
+                        input_tokens: row.get(5)?,
+                        output_tokens: row.get(6)?,
+                        duration_ms: row.get(7)?,
+                        observed_at_ms: row.get(8)?,
+                        cache_read_tokens: row.get(9)?,
+                        work_elapsed_ms: row.get(10)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(rows.len() <= 2000, "too many unsaved model usage rows");
+            Ok(rows)
+        })
+    }
+
     pub fn session_model_usage(&self, session_id: &str) -> Result<Vec<ModelUsageRow>> {
         self.with_connection(|connection| {
             let mut statement = connection.prepare(
@@ -504,6 +602,17 @@ impl HostDatabase {
         session_id: &str,
         role: Option<&str>,
     ) -> Result<SessionUsageTotals> {
+        self.usage_totals_in(&[session_id], role)
+    }
+
+    /// Totals across several sessions, such as a swarm scan and the private
+    /// sessions of its subagents.
+    pub fn usage_totals_in(
+        &self,
+        session_ids: &[&str],
+        role: Option<&str>,
+    ) -> Result<SessionUsageTotals> {
+        let session_ids = serde_json::to_string(session_ids)?;
         self.with_connection(|connection| {
             Ok(connection.query_row(
                 "SELECT COALESCE(SUM(COALESCE(input_tokens, 0)), 0),
@@ -515,8 +624,8 @@ impl HostDatabase {
                         COUNT(cache_read_tokens)
                  FROM session_model_usage m JOIN session_turns t
                    ON t.session_id=m.session_id AND t.number=m.turn_number
-                 WHERE m.session_id = ?1 AND (?2 IS NULL OR t.agent_role=?2)",
-                params![session_id, role],
+                 WHERE m.session_id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR t.agent_role=?2)",
+                params![session_ids, role],
                 |row| Ok(SessionUsageTotals {
                     input_tokens: row.get(0)?,
                     output_tokens: row.get(1)?,
@@ -539,6 +648,15 @@ impl HostDatabase {
         session_id: &str,
         role: Option<&str>,
     ) -> Result<Vec<SessionModelUsageRow>> {
+        self.model_totals_in(&[session_id], role)
+    }
+
+    pub fn model_totals_in(
+        &self,
+        session_ids: &[&str],
+        role: Option<&str>,
+    ) -> Result<Vec<SessionModelUsageRow>> {
+        let session_ids = serde_json::to_string(session_ids)?;
         self.with_connection(|connection| {
             let mut statement = connection.prepare(
                 "SELECT m.provider, m.method, m.model, m.role,
@@ -549,11 +667,11 @@ impl HostDatabase {
                         COUNT(m.cache_read_tokens)
                  FROM session_model_usage m JOIN session_turns t
                    ON t.session_id=m.session_id AND t.number=m.turn_number
-                 WHERE m.session_id = ?1 AND (?2 IS NULL OR t.agent_role=?2)
+                 WHERE m.session_id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR t.agent_role=?2)
                  GROUP BY m.provider, m.method, m.model, m.role
                  ORDER BY m.provider, m.method, m.model, m.role LIMIT 1025",
             )?;
-            let rows = statement.query_map(params![session_id, role], |row| Ok(SessionModelUsageRow {
+            let rows = statement.query_map(params![session_ids, role], |row| Ok(SessionModelUsageRow {
                 provider: row.get(0)?, method: row.get(1)?, model: row.get(2)?, role: row.get(3)?,
                 totals: SessionUsageTotals {
                     input_tokens: row.get(4)?, output_tokens: row.get(5)?, measured_calls: row.get(6)?,
@@ -577,23 +695,34 @@ impl HostDatabase {
         session_id: &str,
         role: Option<&str>,
     ) -> Result<Vec<SessionUsageSnapshotRow>> {
+        self.usage_snapshots_in(&[session_id], role)
+    }
+
+    /// Snapshots across several sessions share one work clock: the summed
+    /// turn durations of every included session.
+    pub fn usage_snapshots_in(
+        &self,
+        session_ids: &[&str],
+        role: Option<&str>,
+    ) -> Result<Vec<SessionUsageSnapshotRow>> {
+        let session_ids = serde_json::to_string(session_ids)?;
         const INTERVAL_MS: u64 = 300_000;
         const MAX_SNAPSHOTS: u64 = 2_048;
         self.with_connection(|connection| {
             let mut statement = connection.prepare(
                 "WITH turn_work AS (
-                     SELECT number, duration_ms,
-                            SUM(duration_ms) OVER (ORDER BY number ROWS UNBOUNDED PRECEDING) - duration_ms AS prior_ms
+                     SELECT session_id, number, duration_ms,
+                            SUM(duration_ms) OVER (ORDER BY number, session_id ROWS UNBOUNDED PRECEDING) - duration_ms AS prior_ms
                      FROM session_turns t
-                     WHERE t.session_id = ?1 AND (?2 IS NULL OR t.agent_role=?2)
+                     WHERE t.session_id IN (SELECT value FROM json_each(?1)) AND (?2 IS NULL OR t.agent_role=?2)
                  )
                  SELECT t.prior_ms, t.duration_ms, m.ordinal, m.input_tokens,
                         m.output_tokens, m.cache_read_tokens, m.work_elapsed_ms, m.role
                  FROM turn_work t LEFT JOIN session_model_usage m
-                   ON m.session_id = ?1 AND m.turn_number = t.number
-                 ORDER BY t.number, m.ordinal",
+                   ON m.session_id = t.session_id AND m.turn_number = t.number
+                 ORDER BY t.number, t.session_id, m.ordinal",
             )?;
-            let rows = statement.query_map(params![session_id, role], |row| {
+            let rows = statement.query_map(params![session_ids, role], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
@@ -806,14 +935,18 @@ impl HostDatabase {
         })
     }
 
+    /// Whether the job was canceled. A job that no longer exists counts as
+    /// canceled; a storage error is returned so callers can retry.
     pub fn automation_job_canceled(&self, id: &str) -> Result<bool> {
         self.with_connection(|db| {
-            db.query_row(
-                "SELECT canceled FROM automation_jobs WHERE id = ?1",
-                [id],
-                |row| row.get(0),
-            )
-            .map_err(Into::into)
+            Ok(db
+                .query_row(
+                    "SELECT canceled FROM automation_jobs WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(true))
         })
     }
 
@@ -864,6 +997,8 @@ impl HostDatabase {
         })
     }
 
+    /// Records the outcome of a run that still holds its claim: complete (2),
+    /// failed (3), or interrupted (4), such as a run the user canceled.
     pub fn finish_automation_run(
         &self,
         run_id: &str,
@@ -872,7 +1007,7 @@ impl HostDatabase {
         error: &str,
         finished_at_ms: i64,
     ) -> Result<bool> {
-        ensure!(matches!(status, 2 | 3), "invalid automation finish status");
+        ensure!(matches!(status, 2..=4), "invalid automation finish status");
         ensure!(error.len() <= 512, "automation error is too long");
         self.with_connection(|db| {
             let transaction = db.transaction()?;
@@ -1014,6 +1149,60 @@ impl HostDatabase {
         })
     }
 
+    /// The newest `limit` unarchived sessions a client may list: outside
+    /// `excluded_workspace`, in a registered workspace, and, with
+    /// `exclude_swarm_children`, not a child session of a saved Swarm scan.
+    /// Filtering happens in one query before the limit, so hidden sessions
+    /// never crowd out listed ones.
+    pub fn listed_sessions(
+        &self,
+        excluded_workspace: &str,
+        exclude_swarm_children: bool,
+        limit: usize,
+    ) -> Result<Vec<SessionRow>> {
+        let limit = i64::try_from(limit)?;
+        self.with_connection(|connection| {
+            let children = exclude_swarm_children
+                && connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_local')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?;
+            // A child is an agent of some scan other than its own session.
+            let child_filter = if children {
+                "AND id NOT IN (SELECT json_extract(agent.value, '$.agent_id')
+                     FROM swarm_local, json_each(swarm_local.document, '$.controls') AS agent
+                     WHERE json_extract(agent.value, '$.agent_id') IS NOT NULL
+                       AND json_extract(agent.value, '$.agent_id') != swarm_local.scan_id)"
+            } else {
+                ""
+            };
+            let mut statement = connection.prepare(&format!(
+                "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms FROM sessions
+                 WHERE workspace_id != ?1 AND archived_at_ms IS NULL
+                   AND workspace_id IN (SELECT id FROM workspaces) {child_filter}
+                 ORDER BY created_at_ms DESC LIMIT ?2"
+            ))?;
+            let rows = statement.query_map(params![excluded_workspace, limit], session_from_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(Into::into)
+        })
+    }
+
+    /// Whether the session exists and is archived.
+    pub fn session_archived(&self, id: &str) -> Result<bool> {
+        self.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT archived_at_ms IS NOT NULL FROM sessions WHERE id = ?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(false))
+        })
+    }
+
     pub fn archive_session(&self, id: &str, archived_at_ms: i64) -> Result<bool> {
         self.with_connection(|connection| {
             Ok(connection.execute(
@@ -1036,8 +1225,25 @@ impl HostDatabase {
     }
 
     pub fn archive_items(&self) -> Result<Vec<ArchiveRow>> {
+        self.archive_rows(false, 1025)
+    }
+
+    /// The most recently archived `limit` entries a client may list: Quick
+    /// Chats, and sessions whose workspace is still registered. Filtering
+    /// happens before the limit.
+    pub fn listed_archive_items(&self, limit: usize) -> Result<Vec<ArchiveRow>> {
+        self.archive_rows(true, i64::try_from(limit)?)
+    }
+
+    fn archive_rows(&self, registered_only: bool, limit: i64) -> Result<Vec<ArchiveRow>> {
+        let registered = if registered_only {
+            "AND (s.workspace_id = 'internal:quick-chats'
+                  OR s.workspace_id IN (SELECT id FROM workspaces))"
+        } else {
+            ""
+        };
         self.with_connection(|connection| {
-            let mut statement = connection.prepare(
+            let mut statement = connection.prepare(&format!(
                 "SELECT s.id, COALESCE(q.workspace_id, s.workspace_id), s.title,
                         COALESCE((SELECT model FROM session_turns
                                   WHERE session_id = s.id ORDER BY number DESC LIMIT 1), ''),
@@ -1046,10 +1252,10 @@ impl HostDatabase {
                         s.workspace_id = 'internal:quick-chats', s.last_message_at_ms
                  FROM sessions s
                  LEFT JOIN quick_chat_contexts q ON q.session_id = s.id
-                 WHERE s.archived_at_ms IS NOT NULL
-                 ORDER BY s.archived_at_ms DESC, s.id DESC LIMIT 1025",
-            )?;
-            let rows = statement.query_map([], |row| {
+                 WHERE s.archived_at_ms IS NOT NULL {registered}
+                 ORDER BY s.archived_at_ms DESC, s.id DESC LIMIT ?1"
+            ))?;
+            let rows = statement.query_map([limit], |row| {
                 Ok(ArchiveRow {
                     id: row.get(0)?,
                     workspace_id: row.get(1)?,
@@ -1180,11 +1386,16 @@ impl HostDatabase {
     }
 
     pub fn session_agent_duration_ms(&self, session_id: &str, role: &str) -> Result<u64> {
+        self.agent_duration_ms_in(&[session_id], role)
+    }
+
+    pub fn agent_duration_ms_in(&self, session_ids: &[&str], role: &str) -> Result<u64> {
+        let session_ids = serde_json::to_string(session_ids)?;
         self.with_connection(|connection| {
             let total: i64 = connection.query_row(
                 "SELECT COALESCE(SUM(t.duration_ms),0) FROM session_turns t
-                 WHERE t.session_id=?1 AND t.agent_role=?2",
-                params![session_id, role],
+                 WHERE t.session_id IN (SELECT value FROM json_each(?1)) AND t.agent_role=?2",
+                params![session_ids, role],
                 |row| row.get(0),
             )?;
             u64::try_from(total).map_err(Into::into)
@@ -1553,14 +1764,7 @@ impl HostDatabase {
             )?;
             if let Some(model_usage) = model_usage {
                 for (ordinal, item) in model_usage.iter().enumerate() {
-                    ensure!(!item.agent_id.is_empty() && item.agent_id.len() <= 64
-                        && item.model.len() <= 200 && item.role.len() <= beale_contracts::swarms::MAX_ID_BYTES
-                        && item.duration_ms >= 0 && item.observed_at_ms >= 0
-                        && item.input_tokens.is_none_or(|value| (0..=1_000_000_000_000).contains(&value))
-                        && item.output_tokens.is_none_or(|value| (0..=1_000_000_000_000).contains(&value))
-                        && item.cache_read_tokens.is_none_or(|cached| item.input_tokens.is_some_and(|input| (0..=input).contains(&cached)))
-                        && item.work_elapsed_ms.is_none_or(|value| (0..=86_400_000).contains(&value)),
-                        "invalid model usage");
+                    ensure!(valid_model_usage(item), "invalid model usage");
                     transaction.execute(
                         "INSERT INTO session_model_usage
                          (session_id, turn_number, ordinal, agent_id, role, provider, method, model,
@@ -1587,7 +1791,9 @@ impl HostDatabase {
                      DO UPDATE SET context_json = excluded.context_json",
                     params![session.id, context_role, context_json],
                 )?;
-            } else if agent_role.is_some() {
+            } else {
+                // A turn without a replayable context retires the previous
+                // one; replaying it would silently drop this turn.
                 transaction.execute(
                     "DELETE FROM session_provider_context WHERE session_id=?1 AND agent_role=?2",
                     params![session.id, context_role],
@@ -2932,6 +3138,240 @@ mod tests {
         assert_eq!(models[0].totals.input_tokens, 6_500);
         assert_eq!(models[0].totals.cache_read_tokens, 2_600);
         assert!(db.session_has_campaign_activity(&session.id).unwrap());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Hidden sessions (removed workspaces, Swarm children, Quick Chats) are
+    /// filtered before the page limit, so they cannot crowd out listed ones.
+    #[test]
+    fn listed_sessions_and_archive_filter_before_the_limit() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        db.replace_workspaces(&[WorkspaceRow {
+            id: "workspace-example".into(),
+            name: "Example".into(),
+            directory: "example-directory".into(),
+        }])
+        .unwrap();
+        db.with_connection(|connection| {
+            let transaction = connection.transaction()?;
+            let sessions = [
+                ("listed-old", "workspace-example", 1, None),
+                ("listed-new", "workspace-example", 2, None),
+                ("scan-example", "workspace-example", 3, None),
+                ("child-example", "workspace-example", 4, None),
+                ("removed-a", "workspace-removed", 5, None),
+                ("removed-b", "workspace-removed", 6, None),
+                ("quick-example", "internal:quick-chats", 7, Some(7)),
+                ("archived-listed", "workspace-example", 8, Some(8)),
+                ("archived-removed", "workspace-removed", 9, Some(9)),
+            ];
+            for (id, workspace, created, archived) in sessions {
+                transaction.execute(
+                    "INSERT INTO sessions(id, workspace_id, title, created_at_ms, last_message_at_ms, archived_at_ms)
+                     VALUES (?1, ?2, 'Example', ?3, ?3, ?4)",
+                    params![id, workspace, created, archived],
+                )?;
+                transaction.execute(
+                    "INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer)
+                     VALUES (?1, 1, 1, 1, 'model-example', 'Example prompt', 'Example answer')",
+                    [id],
+                )?;
+            }
+            transaction.execute(
+                "INSERT INTO quick_chat_contexts(session_id, workspace_id) VALUES ('quick-example', '')",
+                [],
+            )?;
+            transaction.commit()?;
+            Ok(())
+        })
+        .unwrap();
+        let ids = |rows: Vec<SessionRow>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
+        // Without Swarm storage there are no children to exclude.
+        assert_eq!(
+            ids(db.listed_sessions("internal:quick-chats", true, 3).unwrap()),
+            ["child-example", "scan-example", "listed-new"]
+        );
+        db.with_connection(|connection| {
+            connection.execute_batch(
+                r#"CREATE TABLE swarm_local(scan_id TEXT PRIMARY KEY, document TEXT NOT NULL);
+                INSERT INTO swarm_local VALUES ('scan-example',
+                  '{"controls":[{"agent_id":"scan-example"},{"agent_id":"child-example"},{"other":1}]}');"#,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ids(db.listed_sessions("internal:quick-chats", true, 2).unwrap()),
+            ["scan-example", "listed-new"]
+        );
+        assert_eq!(
+            ids(db
+                .listed_sessions("internal:quick-chats", true, 1024)
+                .unwrap()),
+            ["scan-example", "listed-new", "listed-old"]
+        );
+        assert_eq!(
+            db.listed_sessions("internal:quick-chats", false, 1024)
+                .unwrap()
+                .len(),
+            4
+        );
+        let archive: Vec<_> = db
+            .listed_archive_items(1024)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(archive, ["archived-listed", "quick-example"]);
+        assert_eq!(db.listed_archive_items(1).unwrap().len(), 1);
+        assert_eq!(db.archive_items().unwrap().len(), 3);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_turn_without_context_retires_the_saved_ordinary_context() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        let session = SessionRow {
+            id: "session-example".to_owned(),
+            workspace_id: "workspace-example".to_owned(),
+            title: "Example session".to_owned(),
+            created_at_ms: 1,
+            last_message_at_ms: 1,
+        };
+        for (number, context) in [(1, Some("[{\"role\":\"user\"}]")), (2, None)] {
+            db.append_turn_with_metadata(
+                &session,
+                &TurnRow {
+                    number,
+                    provider: 1,
+                    method: 1,
+                    model: "model-example".to_owned(),
+                    prompt: "Example prompt".to_owned(),
+                    answer: "Example answer".to_owned(),
+                    duration_ms: 1,
+                    internal_prompt: false,
+                },
+                number == 1,
+                TurnActivity {
+                    tools: &[],
+                    reasoning: &[],
+                    commentary: &[],
+                },
+                None,
+                TurnMetadata {
+                    provider_context_json: context,
+                    ..TurnMetadata::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                db.provider_context(&session.id).unwrap().as_deref(),
+                context
+            );
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn canceled_automation_runs_record_their_session() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        let anchor = 1_800_000_000_000_i64;
+        let session = SessionRow {
+            id: "session-example".to_owned(),
+            workspace_id: "workspace-example".to_owned(),
+            title: "Example scheduled job".to_owned(),
+            created_at_ms: anchor,
+            last_message_at_ms: anchor,
+        };
+        db.append_turn(
+            &session,
+            &TurnRow {
+                number: 1,
+                provider: 1,
+                method: 1,
+                model: "model-example".to_owned(),
+                prompt: "Example prompt".to_owned(),
+                answer: "Example answer".to_owned(),
+                duration_ms: 1,
+                internal_prompt: false,
+            },
+            true,
+        )
+        .unwrap();
+        db.add_automation_job(&session, "minute").unwrap();
+        let claim = db.claim_due_automation(anchor + 60_000).unwrap().unwrap();
+        assert!(!db.automation_job_canceled(&claim.job_id).unwrap());
+        assert!(db.cancel_automation(&claim.job_id, true).unwrap());
+        assert!(db.automation_job_canceled(&claim.job_id).unwrap());
+        assert!(db.automation_job_canceled("job-missing-example").unwrap());
+        assert!(
+            db.finish_automation_run(&claim.run_id, None, 5, "", anchor + 61_000)
+                .is_err()
+        );
+        assert!(
+            db.finish_automation_run(
+                &claim.run_id,
+                Some(&session.id),
+                4,
+                "Canceled by the user.",
+                anchor + 61_000
+            )
+            .unwrap()
+        );
+        let run = db
+            .automation_runs()
+            .unwrap()
+            .into_iter()
+            .find(|run| run.id == claim.run_id)
+            .unwrap();
+        assert_eq!(run.status, 4);
+        assert_eq!(run.session_id.as_deref(), Some(session.id.as_str()));
+        assert_eq!(run.error, "Canceled by the user.");
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unsaved_turn_usage_is_validated_and_kept() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        let usage = ModelUsageRow {
+            agent_id: "main".into(),
+            role: "main".into(),
+            provider: 1,
+            method: 1,
+            model: "model-example".into(),
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            cache_read_tokens: Some(10),
+            work_elapsed_ms: Some(50),
+            duration_ms: 50,
+            observed_at_ms: 1_800_000_000_000,
+        };
+        let invalid = ModelUsageRow {
+            cache_read_tokens: Some(200),
+            ..usage.clone()
+        };
+        assert!(
+            db.record_unsaved_turn_usage("session-example", &[usage.clone(), invalid])
+                .is_err()
+        );
+        assert!(
+            db.record_unsaved_turn_usage("", std::slice::from_ref(&usage))
+                .is_err()
+        );
+        db.record_unsaved_turn_usage("session-example", &[])
+            .unwrap();
+        db.record_unsaved_turn_usage("session-example", std::slice::from_ref(&usage))
+            .unwrap();
+        assert_eq!(db.unsaved_turn_usage("session-example").unwrap(), [usage]);
+        assert!(db.unsaved_turn_usage("session-other").unwrap().is_empty());
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

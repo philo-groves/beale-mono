@@ -26,7 +26,15 @@ pub struct Allocator {
     pub store: AllocationStore,
     pub environments: DockerEnvironments,
     pub source: Arc<dyn CapacitySource>,
+    /// Last full measurement, reused briefly for feasibility queries.
+    measured: Arc<std::sync::Mutex<Option<Capacity>>>,
+    /// Host database used to authenticate paired-peer control tokens.
+    db: HostDatabase,
 }
+
+/// A feasibility answer may reuse a measurement this recent. Admission and
+/// enqueue always measure afresh.
+const FEASIBILITY_MEASUREMENT_MS: i64 = 10_000;
 impl Allocator {
     pub fn new(
         db: HostDatabase,
@@ -34,15 +42,36 @@ impl Allocator {
         source: Arc<dyn CapacitySource>,
     ) -> Result<Self> {
         Ok(Self {
-            store: AllocationStore::open(db)?,
+            store: AllocationStore::open(db.clone())?,
             environments,
             source,
+            measured: Arc::default(),
+            db,
         })
     }
     pub async fn capacity(&self) -> Result<Capacity> {
-        self.source
+        let capacity = self
+            .source
             .measure(&self.environments, &self.store.allocations()?)
-            .await
+            .await?;
+        if let Ok(mut measured) = self.measured.lock() {
+            *measured = Some(capacity.clone());
+        }
+        Ok(capacity)
+    }
+    /// A measurement no older than ten seconds. A full measurement samples
+    /// `docker stats` for about two seconds, longer than a leader should wait
+    /// for every feasibility question.
+    pub async fn recent_capacity(&self) -> Result<Capacity> {
+        let now = Self::now();
+        let cached = self.measured.lock().ok().and_then(|m| m.clone());
+        if let Some(capacity) = cached
+            && now >= capacity.observed_at_ms
+            && now - capacity.observed_at_ms <= FEASIBILITY_MEASUREMENT_MS
+        {
+            return Ok(capacity);
+        }
+        self.capacity().await
     }
     pub fn now() -> i64 {
         std::time::SystemTime::now()
@@ -61,12 +90,16 @@ impl Allocator {
         if self.store.restore_bundle(&row.request.id)?.is_some() {
             return Ok(Some(row));
         }
+        let id = row.request.id.clone();
         let result = async {
             if let Some(instance) = self
                 .environments
                 .store
                 .instance_if_present(row.request.instance.parse()?)?
             {
+                // Checked and recorded under the instance lock, as for a new
+                // instance, so reconciliation cannot interleave.
+                let _owner = self.lock_waiting(row.request.instance.parse()?).await?;
                 ensure!(
                     instance.prepared
                         && instance.stopped
@@ -79,13 +112,15 @@ impl Allocator {
                     self.environments.docker.inspect(&handle).await? == ContainerStatus::Stopped,
                     "retained execution is not stopped"
                 );
-                Ok(())
+                self.store.prepared(&id)
             } else {
                 self.environments
-                    .prepare_revision(
+                    .prepare_revision_if(
                         &row.request.configuration,
                         row.request.configuration_revision,
                         row.request.instance.parse()?,
+                        || Ok(self.store.allocation(&id)?.phase == AllocationPhase::Reserved),
+                        || self.store.prepared(&id),
                     )
                     .await
                     .map(|_| ())
@@ -93,13 +128,36 @@ impl Allocator {
         }
         .await;
         if let Err(error) = result {
-            self.reconcile(&row).await?;
+            // Report the preparation failure; reconciliation retries later.
+            if let Err(reconcile) = self.reconcile(&row).await {
+                beale_host_log::error!("Failed preparation awaits reconciliation: {reconcile:#}");
+            }
             return Err(error);
         }
-        self.store.prepared(&row.request.id)?;
         Ok(Some(self.store.allocation(&row.request.id)?))
     }
     pub async fn reconcile(&self, row: &Allocation) -> Result<()> {
+        self.reconcile_locked(row, false).await
+    }
+    /// Takes an instance lock that maintenance may hold briefly.
+    async fn lock_waiting(&self, id: uuid::Uuid) -> Result<std::fs::File> {
+        for _ in 0..100 {
+            match self.environments.lock(id) {
+                Err(error) if error.is::<crate::docker::InstanceBusy>() => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                other => return other,
+            }
+        }
+        self.environments.lock(id)
+    }
+    /// Reconciles `row` only if its reservation is still past its deadline
+    /// when read under the instance lock: a preparation that finished before
+    /// maintenance took the lock has refreshed the deadline.
+    async fn reconcile_expired(&self, row: &Allocation) -> Result<()> {
+        self.reconcile_locked(row, true).await
+    }
+    async fn reconcile_locked(&self, row: &Allocation, expired_only: bool) -> Result<()> {
         let _owner = self.environments.lock(row.request.instance.parse()?)?;
         // Preparation/launch may have advanced since maintenance took its
         // snapshot. Only the state read under the instance lock proves stop.
@@ -107,7 +165,8 @@ impl Allocator {
         if !matches!(
             row.phase,
             AllocationPhase::Reserved | AllocationPhase::Started
-        ) {
+        ) || (expired_only && row.reservation_deadline_ms >= Self::now())
+        {
             return Ok(());
         }
         match self
@@ -184,6 +243,9 @@ impl Allocator {
     }
     pub fn start_maintenance(&self) -> tokio::task::JoinHandle<()> {
         let service = self.clone();
+        // Image pulls can take minutes; prepare on bounded side tasks so
+        // reconciliation, cleanup and other admissions keep running.
+        let preparing = Arc::new(tokio::sync::Semaphore::new(2));
         tokio::spawn(async move {
             loop {
                 let result = async {
@@ -196,11 +258,19 @@ impl Allocator {
                             AllocationPhase::Reserved | AllocationPhase::Started
                         ) && row.reservation_deadline_ms < Self::now()
                         {
-                            let _ = service.reconcile(&row).await;
+                            let _ = service.reconcile_expired(&row).await;
                         }
                     }
                     service.cleanup().await?;
-                    service.prepare_next().await?;
+                    if let Ok(permit) = preparing.clone().try_acquire_owned() {
+                        let worker = service.clone();
+                        tokio::spawn(async move {
+                            if let Err(error) = worker.prepare_next().await {
+                                beale_host_log::error!("Fleet preparation failed: {error:#}");
+                            }
+                            drop(permit);
+                        });
+                    }
                     anyhow::Ok(())
                 }
                 .await;

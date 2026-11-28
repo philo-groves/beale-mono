@@ -284,6 +284,36 @@ fn queued_result_is_durable_before_release_and_wakes_replay_only_unread() {
 }
 
 #[test]
+fn allocation_block_after_a_started_assignment_releases_the_parent() {
+    let (f, leader) = setup();
+    let dep = spawn(&f, &leader, "spawn", "research", Admission::Ready, false);
+    finish(&f, &leader);
+    // The child started its assignment, then failed before relaunching.
+    let deputy = claim(&f, &dep);
+    f.store.local_failed(&deputy).unwrap();
+    let saved = f.store.load("scan-example", true).unwrap();
+    assert_eq!(saved.assignments[0].state, AssignmentState::Assigned);
+    f.store
+        .allocation_blocked("scan-example", &dep, "Synthetic capacity unavailable")
+        .unwrap();
+    let saved = f.store.load("scan-example", true).unwrap();
+    assert_eq!(saved.assignments[0].state, AssignmentState::Blocked);
+    assert!(
+        saved
+            .agent(&leader.agent_id)
+            .unwrap()
+            .checkpoint
+            .pending_assignments
+            .is_empty()
+    );
+    assert!(
+        claim(&f, &leader.agent_id)
+            .prompt
+            .contains("Synthetic capacity unavailable")
+    );
+}
+
+#[test]
 fn checkpoint_failure_blocks_child_until_success_and_recovery_is_bounded() {
     let (f, leader) = setup();
     let dep = spawn(&f, &leader, "spawn", "research", Admission::Ready, false);

@@ -36,7 +36,8 @@ pub(super) async fn details(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let id = parse_id(&id)?;
-    let _guard = state.quick_chat_lock.lock().await;
+    // Reads see committed turns only; a turn in flight on this or another
+    // chat never blocks loading.
     let (saved, turns) = load_persisted(&state.db, id)?;
     if saved.workspace_id != WORKSPACE_ID {
         return Err(StatusCode::NOT_FOUND);
@@ -230,7 +231,17 @@ pub(super) async fn turn(
     if !request.workspace_id.is_empty() && Uuid::parse_str(&request.workspace_id).is_err() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let _guard = state.quick_chat_lock.lock().await;
+    // Turns on one chat are serialized; other chats, and new chats whose ID
+    // no one else knows yet, never wait on this provider call.
+    let chat_lock = if request.chat_id.is_empty() {
+        None
+    } else {
+        Some(super::session_lock(&state, &parse_id(&request.chat_id)?.to_string()).await)
+    };
+    let _guard = match &chat_lock {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
+    };
     let context = if request.workspace_id.is_empty() {
         NO_WORKSPACE_CONTEXT.to_owned()
     } else {

@@ -65,6 +65,11 @@ pub struct ProfileSnapshot {
     pub profile: ProfileRef,
     pub role: Role,
     pub instruction: String,
+    /// Host limit on live agents of this profile in one scan (1..=64). Absent
+    /// in snapshots saved before the limit existed, which apply no profile
+    /// limit beyond the scan safeguards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,7 +297,9 @@ impl ScanConfig {
                             && p.profile.revision > 0
                             && names.insert(&p.profile.id)
                             && !p.instruction.trim().is_empty()
-                            && p.instruction.len() <= 32_768,
+                            && p.instruction.len() <= 32_768
+                            && p.max_concurrent
+                                .is_none_or(|limit| (1..=64).contains(&limit)),
                         "invalid profile snapshot",
                     )?;
                 }

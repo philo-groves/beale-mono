@@ -74,6 +74,14 @@ SELECT json_extract(i.value,'$.host_id'), json_extract(i.value,'$.id'), s.id,
 FROM swarm_scans s, json_each(s.document,'$.instances') i;
 ";
 
+// Restart maintenance pages through open scans; an indexed end flag keeps it
+// from parsing every scan document. Virtual: computed on write, never stored.
+const OPEN_SCAN_INDEX_V3: &str = "
+ALTER TABLE swarm_scans ADD COLUMN ended INTEGER GENERATED ALWAYS AS
+ (CASE WHEN json_valid(document) THEN json_extract(document,'$.ended_at_ms') IS NOT NULL ELSE 1 END) VIRTUAL;
+CREATE INDEX swarm_scans_open ON swarm_scans(ended, id);
+";
+
 /// Trusted execution callback identity. The host supplies the current clock;
 /// these fields are checked against durable state, never taken as authority alone.
 pub struct ExecutionWriteContext {
@@ -142,9 +150,30 @@ fn new_id() -> String {
     Uuid::new_v4().to_string()
 }
 
+/// The one handoff state machine, shared by model dispatch, executor lifecycle
+/// and host transitions. `routed` means custody was granted through a saved
+/// route (`assignment_context` is set). Only routed work can be completed, and
+/// an unrouted item that was blocked returns to Pending rather than Assigned.
+/// A routed owner may complete work it explicitly blocked earlier.
+pub(super) fn handoff_transition(from: HandoffStatus, to: HandoffStatus, routed: bool) -> bool {
+    use HandoffStatus::*;
+    match (from, to) {
+        (Pending, Assigned | Blocked | Canceled)
+        | (Assigned, Assigned | Blocked | Canceled)
+        | (Blocked, Assigned | Canceled) => true,
+        (Assigned | Blocked, Completed) => routed,
+        (Blocked, Pending) => !routed,
+        _ => false,
+    }
+}
+
 impl ScanState {
     /// Shared by the supervisor and durable coordinator recovery. A completed
-    /// leader is terminal only after every execution and assignment has settled.
+    /// leader is terminal only after every running execution and assignment
+    /// has settled. A fenced execution whose termination is unconfirmed does
+    /// not keep the scan open: it holds no authority, its environment keeps
+    /// cleanup protection until termination is confirmed, and an assignment it
+    /// still owns stays Assigned (which does keep the scan open).
     pub fn ready_to_end(&self) -> Result<bool> {
         let leader = self
             .agents
@@ -155,14 +184,35 @@ impl ScanState {
             leader.summary.state,
             AgentState::Blocked | AgentState::Stopped
         ) || (leader.summary.state == AgentState::Completed
-            && self
+            && !self
                 .attempts
                 .iter()
-                .all(|a| a.state == ExecutionState::Stopped)
+                .any(|a| a.state == ExecutionState::Running)
             && !self
                 .assignments
                 .iter()
                 .any(|a| matches!(a.state, AssignmentState::Queued | AssignmentState::Assigned))))
+    }
+
+    /// Whether the saved per-profile limit forbids another live agent of
+    /// `profile`. Queued, running and suspended agents count; completed,
+    /// blocked and stopped ones do not.
+    fn profile_full(&self, profile: &ProfileRef) -> bool {
+        let Some(limit) = self.config.profile(profile).and_then(|p| p.max_concurrent) else {
+            return false;
+        };
+        let live = self
+            .agents
+            .iter()
+            .filter(|a| {
+                a.summary.profile.id == profile.id
+                    && matches!(
+                        a.summary.state,
+                        AgentState::Queued | AgentState::Running | AgentState::Suspended
+                    )
+            })
+            .count();
+        live >= usize::try_from(limit).unwrap_or(usize::MAX)
     }
 
     pub fn agent(&self, id: &str) -> Result<&AgentRecord> {
@@ -431,7 +481,10 @@ fn write_scan(tx: &Transaction<'_>, state: &mut ScanState) -> Result<()> {
 impl SwarmStore {
     /// Explicit initialization: a host that does not load Swarms creates no Swarms tables.
     pub fn open(db: HostDatabase) -> Result<Self> {
-        db.migrate_schema("swarms", &[SCHEMA, INSTANCE_OWNERSHIP_V2])?;
+        db.migrate_schema(
+            "swarms",
+            &[SCHEMA, INSTANCE_OWNERSHIP_V2, OPEN_SCAN_INDEX_V3],
+        )?;
         db.migrate_schema("swarm-local", &[local::SCHEMA])?;
         db.migrate_schema("swarm-peer-workers", &[peer_workers::SCHEMA])?;
         db.migrate_schema(
@@ -581,6 +634,10 @@ impl SwarmStore {
                 return Ok(serde_json::from_value(result)?);
             }
             ensure!(state.ended_at_ms.is_none(), "scan has ended");
+            ensure!(
+                !state.profile_full(&profile),
+                "profile concurrent agent limit reached"
+            );
             let child_id = new_id();
             let assignment_id = new_id();
             let result = SpawnResult::Queued {
@@ -823,18 +880,10 @@ impl SwarmStore {
                 "stale handoff revision"
             );
             ensure!(
-                matches!(
-                    (handoff.status, change.status),
-                    (
-                        HandoffStatus::Pending,
-                        HandoffStatus::Assigned | HandoffStatus::Blocked | HandoffStatus::Canceled
-                    ) | (
-                        HandoffStatus::Assigned,
-                        HandoffStatus::Completed | HandoffStatus::Blocked | HandoffStatus::Canceled
-                    ) | (
-                        HandoffStatus::Blocked,
-                        HandoffStatus::Assigned | HandoffStatus::Canceled
-                    )
+                handoff_transition(
+                    handoff.status,
+                    change.status,
+                    handoff.assignment_context.is_some()
                 ),
                 "invalid handoff transition"
             );
@@ -1540,6 +1589,22 @@ pub enum EnvironmentChange {
 }
 
 impl SwarmStore {
+    /// IDs of scans that have not ended, in bounded pages after `after`.
+    pub fn open_scans(&self, after: &str, limit: usize) -> Result<Vec<String>> {
+        self.db.with_connection(|db| {
+            let mut query = db.prepare(
+                "SELECT id FROM swarm_scans WHERE ended=0 AND id>?1 ORDER BY id LIMIT ?2",
+            )?;
+            let ids = query
+                .query_map(
+                    crate::rusqlite::params![after, i64::try_from(limit)?],
+                    |r| r.get::<_, String>(0),
+                )?
+                .collect::<crate::rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })
+    }
+
     pub fn end_scan(&self, scan: &str, now_ms: i64) -> Result<()> {
         ensure!(now_ms >= 0, "invalid scan end time");
         self.transaction(|tx| {
@@ -1665,15 +1730,26 @@ fn end_scan_in_transaction(tx: &Transaction<'_>, state: &mut ScanState, now_ms: 
     }
     let deadline = retention_deadline(state, now_ms)?;
     state.ended_at_ms = Some(now_ms);
+    // Pending and Assigned work ends with the scan. Blocked work stays Blocked
+    // so an operator follow-up that reopens the scan can still retry it.
+    let mut canceled = Vec::new();
     for handoff in &mut state.handoffs {
-        if !matches!(
+        if matches!(
             handoff.status,
-            HandoffStatus::Completed | HandoffStatus::Canceled
+            HandoffStatus::Pending | HandoffStatus::Assigned
         ) {
             handoff.status = HandoffStatus::Canceled;
             handoff.revision = next(handoff.revision)?;
+            canceled.push((
+                handoff
+                    .assignment_context
+                    .clone()
+                    .unwrap_or_else(|| handoff.request.parent_id.clone()),
+                handoff.request.id.clone(),
+            ));
         }
     }
+    local::retire_canceled(tx, &state.config.scan_id, &canceled)?;
     // Revoke API authority atomically, without claiming managed processes stopped.
     for attempt in &mut state.attempts {
         if attempt.state != ExecutionState::Stopped {

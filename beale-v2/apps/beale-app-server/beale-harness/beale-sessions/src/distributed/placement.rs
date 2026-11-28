@@ -107,6 +107,36 @@ fn spec(
         restore: None,
     }
 }
+/// Shared bound for one round of destination capacity queries.
+const FEASIBILITY_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Asks every destination at once, so one slow or offline host cannot use up
+/// the time of the others. `None` means the host did not answer in time.
+async fn feasibilities<K>(
+    queries: Vec<(K, AllocationClient, AllocationSpec)>,
+) -> Vec<(K, AllocationSpec, Option<Feasibility>)> {
+    let deadline = tokio::time::Instant::now() + FEASIBILITY_WAIT;
+    let answers =
+        futures_util::future::join_all(queries.iter().map(|(_, client, query)| async move {
+            let request = HostAllocationRequest::Feasibility {
+                spec: query.clone(),
+            };
+            tokio::time::timeout_at(deadline, client.send(&request)).await
+        }))
+        .await;
+    queries
+        .into_iter()
+        .zip(answers)
+        .map(|((key, _, query), answer)| {
+            let decision = match answer {
+                Ok(Ok(HostAllocationReply::Feasibility { decision })) => Some(decision),
+                _ => None,
+            };
+            (key, query, decision)
+        })
+        .collect()
+}
+
 pub(crate) async fn admission(state: &SessionState, turn: &LocalTurn) -> Admission {
     let result=async{
         let saved=SwarmStore::open(state.db.clone())?.load(&turn.scan_id,true)?;
@@ -116,20 +146,25 @@ pub(crate) async fn admission(state: &SessionState, turn: &LocalTurn) -> Admissi
         let leader=beale_storage::fleet_executions::FleetExecutionStore::open(state.db.clone())?.host_id()?;
         let bytes=input_bytes(state,&turn.scan_id)?;
         let mut release=false;
-        let deadline=tokio::time::Instant::now()+std::time::Duration::from_secs(10);
+        let mut unknown=false;
+        let mut queries=Vec::new();
         for d in &saved.config.destinations {
-            if tokio::time::Instant::now()>=deadline {break;}
             let query=spec(&saved,&leader,("prospective-child",&turn.agent_id),uuid::Uuid::new_v4().to_string(),&d.configuration_id,bytes,false);
             let Ok(paired)=peer(state,&d.host_id) else {continue;};
             let Ok(client)=AllocationClient::new(&paired) else {continue;};
-            let response=match tokio::time::timeout_at(deadline.min(tokio::time::Instant::now()+std::time::Duration::from_secs(2)),client.send(&HostAllocationRequest::Feasibility{spec:query})).await{Ok(Ok(response))=>response,_=>continue};
-            match response{
-                HostAllocationReply::Feasibility{decision:Feasibility::Ready}=>return Ok(Admission::Ready),
-                HostAllocationReply::Feasibility{decision:Feasibility::ReleaseParent{..}}=>release=true,
-                _=>(),
+            queries.push(((),client,query));
+        }
+        // A host measurement samples `docker stats`; an unanswered host is
+        // unknown rather than full.
+        for ((),_,decision) in feasibilities(queries).await {
+            match decision{
+                Some(Feasibility::Ready)=>return Ok(Admission::Ready),
+                Some(Feasibility::ReleaseParent{..})=>release=true,
+                Some(Feasibility::Denied{..})=>(),
+                None=>unknown=true,
             }
         }
-        Ok(if release && turn.role==Role::Deputy {Admission::YieldParent{reason:"Queued until your checkpoint and confirmed suspension release execution capacity".into()}}else{Admission::Denied{reason:"No selected destination has sufficient measured RAM/storage. Stop lingering subagents using swarm_stop_subagent or add capacity; local fallback is disabled.".into()}})
+        Ok(if release && turn.role==Role::Deputy {Admission::YieldParent{reason:"Queued until your checkpoint and confirmed suspension release execution capacity".into()}}else if unknown {Admission::Denied{reason:"A selected destination did not report its capacity in time; check Fleet connectivity and Docker responsiveness, then retry. Local fallback is disabled.".into()}}else{Admission::Denied{reason:"No selected destination has sufficient measured RAM/storage. Stop lingering subagents using swarm_stop_subagent or add capacity; local fallback is disabled.".into()}})
     }.await;
     result.unwrap_or_else(|error:anyhow::Error|{beale_host_log::error!("Swarm feasibility unavailable: {error:#}");Admission::Denied{reason:"Selected destination capacity is unknown; check Fleet connectivity, runtime readiness, and RAM/storage measurements.".into()}})
 }
@@ -314,9 +349,7 @@ async fn select_destination(
         .restore
         .as_ref()
         .context("pending destination requires an exported bundle")?;
-    let mut waiting = None;
-    let mut chosen = None;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut queries = Vec::new();
     for destination in &saved.config.destinations {
         if destination.host_id == bundle.target.host_id {
             continue;
@@ -329,29 +362,22 @@ async fn select_destination(
         };
         let mut query = specification.clone();
         query.configuration = destination.configuration_id.clone();
-        let response = tokio::time::timeout_at(
-            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(2)),
-            client.send(&HostAllocationRequest::Feasibility {
-                spec: query.clone(),
-            }),
-        )
-        .await;
-        match response {
-            Ok(Ok(HostAllocationReply::Feasibility {
-                decision: Feasibility::Ready | Feasibility::ReleaseParent { .. },
-            })) => {
-                chosen = Some((destination.host_id.clone(), query));
+        queries.push((destination.host_id.clone(), client, query));
+    }
+    // Destinations keep their configured preference order: the first ready
+    // one wins, else the first that will queue the work.
+    let mut waiting = None;
+    let mut chosen = None;
+    for (host, query, decision) in feasibilities(queries).await {
+        match decision {
+            Some(Feasibility::Ready | Feasibility::ReleaseParent { .. }) => {
+                chosen = Some((host, query));
                 break;
             }
-            Ok(Ok(HostAllocationReply::Feasibility {
-                decision: Feasibility::Denied { .. },
-            })) if waiting.is_none() => {
-                waiting = Some((destination.host_id.clone(), query));
+            Some(Feasibility::Denied { .. }) if waiting.is_none() => {
+                waiting = Some((host, query));
             }
             _ => (),
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break;
         }
     }
     let (host, specification) = chosen
@@ -498,7 +524,10 @@ async fn run_queued(
     };
     let client = AllocationClient::new(&paired)?;
     sync_host(&state.db, saved, &client).await?;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    let mut deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
+    // Admitted work is being prepared on the owning host (image pull, create,
+    // probe). That is bounded separately from the queue wait.
+    let mut preparing = false;
     let allocation = loop {
         if crate::engine::stop_requested(&stop)
             || store
@@ -543,6 +572,14 @@ async fn run_queued(
                 // Transfer has its own bounded deadline and renewed leases.
                 // Inspect its prepared result before applying queue timeout.
                 continue;
+            }
+            Ok(HostAllocationReply::Allocation { allocation })
+                if allocation.phase == AllocationPhase::Reserved
+                    && !allocation.prepared
+                    && !preparing =>
+            {
+                preparing = true;
+                deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(900);
             }
             Ok(HostAllocationReply::Allocation { allocation })
                 if matches!(

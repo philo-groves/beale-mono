@@ -312,6 +312,18 @@ impl DockerStore {
             "SELECT EXISTS(SELECT 1 FROM fleet_docker_instances WHERE id=?1 UNION ALL SELECT 1 FROM fleet_docker_preparations WHERE id=?1)",
             [id], |r| r.get(0))?))
     }
+    /// Removes the creation intent of an instance that Docker confirmed was
+    /// never created (no container handle, never prepared). Caller holds the
+    /// instance lock. Absence of intent then proves the allocation never ran.
+    pub(crate) fn forget_unstarted(&self, id: uuid::Uuid) -> Result<()> {
+        self.db.with_connection(|db| {
+            db.execute(
+                "DELETE FROM fleet_docker_instances WHERE id=?1 AND json_extract(document,'$.handle') IS NULL AND json_extract(document,'$.prepared')=0",
+                [id.to_string()],
+            )?;
+            Ok(())
+        })
+    }
     /// Caller holds the cross-process instance lock for the whole operation.
     pub fn save_instance(&self, row: &Instance) -> Result<()> {
         self.db.with_connection(|db| {

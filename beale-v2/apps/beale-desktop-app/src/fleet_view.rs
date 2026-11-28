@@ -1,4 +1,5 @@
 use crate::design::{FadeText, SIDENAV_ACTIVE_FOREGROUND};
+use beale_contracts::v1::{FleetPairingAdminAction, FleetPairingStatus};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::{Color, El, Icon, Pixels, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 
@@ -102,6 +103,10 @@ pub(crate) struct FleetState {
     qr_loading: bool,
     qr_error: String,
     qr_generation: u64,
+    pairing: Option<FleetPairingStatus>,
+    pairing_busy: bool,
+    pairing_error: String,
+    pairing_confirm: Option<FleetPairingAdminAction>,
 }
 
 impl Default for FleetState {
@@ -146,6 +151,10 @@ impl Default for FleetState {
             qr_loading: false,
             qr_error: String::new(),
             qr_generation: 0,
+            pairing: None,
+            pairing_busy: false,
+            pairing_error: String::new(),
+            pairing_confirm: None,
         }
     }
 }
@@ -308,7 +317,8 @@ pub(crate) fn start_load(state: &mut State) {
     if state.primary_view == PrimaryView::Fleet
         && state.fleet_section == FleetSection::VirtualMachines
     {
-        crate::swarm_controls::refresh(state);
+        // Periodic and navigation loads never queue a back-to-back re-run.
+        crate::swarm_controls::poll(state);
         start_virtual_machine_load(state);
         return;
     }
@@ -703,17 +713,30 @@ fn start_qr(state: &mut State) {
     state.fleet.qr_loading = true;
     state.fleet.qr_error.clear();
     state.fleet.qr_pixels = None;
+    state.fleet.pairing = None;
+    state.fleet.pairing_error.clear();
+    state.fleet.pairing_confirm = None;
     state.fleet.qr_generation = state.fleet.qr_generation.wrapping_add(1);
     let generation = state.fleet.qr_generation;
     std::thread::spawn(move || {
-        let result = (|| {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| "Could not initialize the local connection.".to_owned())?;
-            let uri = runtime.block_on(fleet_connection::provisioning_uri())?;
-            qr_pixels(&uri)
-        })();
+        let (result, pairing) = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => (
+                runtime
+                    .block_on(fleet_connection::provisioning_uri())
+                    .and_then(|uri| qr_pixels(&uri)),
+                runtime.block_on(fleet_connection::pairing_admin(
+                    FleetPairingAdminAction::Status,
+                    "",
+                )),
+            ),
+            Err(_) => {
+                let error = "Could not initialize the local connection.".to_owned();
+                (Err(error.clone()), Err(error))
+            }
+        };
         handle.update(move |state, _| {
             if state.fleet.qr_generation != generation {
                 return;
@@ -723,8 +746,172 @@ fn start_qr(state: &mut State) {
                 Ok(pixels) => state.fleet.qr_pixels = Some(pixels),
                 Err(error) => state.fleet.qr_error = error,
             }
+            match pairing {
+                Ok(status) => state.fleet.pairing = Some(status),
+                Err(error) => state.fleet.pairing_error = error,
+            }
         });
     });
+}
+
+/// Local operator pairing controls. Rotation also reloads the QR code because
+/// earlier authenticator entries stop producing valid codes.
+fn start_pairing_action(state: &mut State, action: FleetPairingAdminAction) {
+    if state.fleet.pairing_busy {
+        return;
+    }
+    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+        state.fleet.pairing_error = "Desktop is not ready.".to_owned();
+        return;
+    };
+    state.fleet.pairing_busy = true;
+    state.fleet.pairing_confirm = None;
+    state.fleet.pairing_error.clear();
+    let generation = state.fleet.qr_generation;
+    std::thread::spawn(move || {
+        let (status, pixels) = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => {
+                let status = runtime.block_on(fleet_connection::pairing_admin(action, ""));
+                let pixels = (status.is_ok() && action == FleetPairingAdminAction::RotateSecret)
+                    .then(|| {
+                        runtime
+                            .block_on(fleet_connection::provisioning_uri())
+                            .and_then(|uri| qr_pixels(&uri))
+                    });
+                (status, pixels)
+            }
+            Err(_) => (
+                Err("Could not initialize the local connection.".to_owned()),
+                None,
+            ),
+        };
+        handle.update(move |state, _| {
+            if state.fleet.qr_generation != generation {
+                return;
+            }
+            state.fleet.pairing_busy = false;
+            match status {
+                Ok(status) => state.fleet.pairing = Some(status),
+                Err(error) => state.fleet.pairing_error = error,
+            }
+            match pixels {
+                Some(Ok(pixels)) => {
+                    state.fleet.qr_pixels = Some(pixels);
+                    state.fleet.qr_error.clear();
+                }
+                Some(Err(error)) => {
+                    state.fleet.qr_pixels = None;
+                    state.fleet.qr_error = error;
+                }
+                None => {}
+            }
+        });
+    });
+}
+
+fn pairing_summary(status: &FleetPairingStatus) -> String {
+    if status.locked {
+        "Locked after repeated failed codes".to_owned()
+    } else if status.consecutive_failures > 0 {
+        format!(
+            "Ready ({} of {} failed codes before lockout)",
+            status.consecutive_failures, status.failure_limit
+        )
+    } else {
+        "Ready".to_owned()
+    }
+}
+
+fn pairing_controls(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    let status = state.fleet.pairing.as_ref()?;
+    let note = |value: &'static str| {
+        text(value)
+            .font(ui_font(13.0, 400.0))
+            .color(theme.color("#969696"))
+            .wrap()
+    };
+    let mut controls = col()
+        .w_full()
+        .gap(8.0)
+        .child(stat_row("Pairing", pairing_summary(status), theme))
+        .child(stat_row(
+            "Paired Clients",
+            status.tokens.len().to_string(),
+            theme,
+        ));
+    if state.fleet.pairing_busy {
+        return Some(controls.child(note("Updating pairing…")));
+    }
+    let mut buttons = row().w_full().gaps(8.0, 8.0);
+    match state.fleet.pairing_confirm {
+        Some(FleetPairingAdminAction::RotateSecret) => {
+            controls = controls.child(note(
+                "A new secret replaces this QR code. Existing authenticator entries stop working; paired clients stay connected.",
+            ));
+            buttons = buttons
+                .child(
+                    form_button("Confirm New Secret", theme)
+                        .key("fleet-pairing-rotate-confirm")
+                        .on_press(|s: &mut State| {
+                            start_pairing_action(s, FleetPairingAdminAction::RotateSecret)
+                        }),
+                )
+                .child(
+                    form_button("Cancel", theme)
+                        .key("fleet-pairing-cancel")
+                        .on_press(|s: &mut State| s.fleet.pairing_confirm = None),
+                );
+        }
+        Some(FleetPairingAdminAction::RevokeAll) => {
+            controls = controls.child(note(
+                "Every paired client and registered host loses access to this app server and must pair again.",
+            ));
+            buttons = buttons
+                .child(
+                    form_button("Confirm Revoke", theme)
+                        .key("fleet-pairing-revoke-confirm")
+                        .on_press(|s: &mut State| {
+                            start_pairing_action(s, FleetPairingAdminAction::RevokeAll)
+                        }),
+                )
+                .child(
+                    form_button("Cancel", theme)
+                        .key("fleet-pairing-cancel")
+                        .on_press(|s: &mut State| s.fleet.pairing_confirm = None),
+                );
+        }
+        _ => {
+            if status.locked {
+                buttons = buttons.child(
+                    form_button("Re-arm Pairing", theme)
+                        .key("fleet-pairing-rearm")
+                        .on_press(|s: &mut State| {
+                            start_pairing_action(s, FleetPairingAdminAction::Rearm)
+                        }),
+                );
+            }
+            buttons = buttons.child(
+                form_button("New Secret", theme)
+                    .key("fleet-pairing-rotate")
+                    .on_press(|s: &mut State| {
+                        s.fleet.pairing_confirm = Some(FleetPairingAdminAction::RotateSecret)
+                    }),
+            );
+            if !status.tokens.is_empty() {
+                buttons = buttons.child(
+                    form_button("Revoke Paired Clients", theme)
+                        .key("fleet-pairing-revoke")
+                        .on_press(|s: &mut State| {
+                            s.fleet.pairing_confirm = Some(FleetPairingAdminAction::RevokeAll)
+                        }),
+                );
+            }
+        }
+    }
+    Some(controls.child(buttons))
 }
 fn tab_button(
     tab: FleetTab,
@@ -2044,6 +2231,10 @@ fn close_qr(state: &mut State) {
     state.fleet.qr_pixels = None;
     state.fleet.qr_loading = false;
     state.fleet.qr_error.clear();
+    state.fleet.pairing = None;
+    state.fleet.pairing_busy = false;
+    state.fleet.pairing_error.clear();
+    state.fleet.pairing_confirm = None;
 }
 
 pub(crate) fn qr_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
@@ -2084,6 +2275,17 @@ pub(crate) fn qr_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         },
         theme,
     ));
+    if let Some(controls) = pairing_controls(state, theme) {
+        body = body.child(controls);
+    }
+    if !state.fleet.pairing_error.is_empty() {
+        body = body.child(
+            text(state.fleet.pairing_error.clone())
+                .font(ui_font(13.0, 400.0))
+                .color(theme.color("#e07676"))
+                .wrap(),
+        );
+    }
     let actions = row().w_full().child(el().grow(1.0)).child(
         form_button("Close", theme)
             .key("fleet-qr-close")
@@ -2317,6 +2519,54 @@ mod tests {
         let (width, height) = pixels.size();
         assert_eq!(width, height);
         assert!((120..=400).contains(&width));
+    }
+
+    #[test]
+    fn locked_pairing_offers_rearm_and_destructive_controls_need_confirmation() {
+        let mut state = State {
+            primary_view: PrimaryView::Fleet,
+            ..State::default()
+        };
+        state.fleet.qr_dialog_open = true;
+        state.fleet.pairing = Some(FleetPairingStatus {
+            locked: true,
+            consecutive_failures: 10,
+            failure_limit: 10,
+            tokens: vec![beale_contracts::v1::FleetPairedToken {
+                id: uuid::Uuid::nil().to_string(),
+                label: "paired-client".to_owned(),
+                created_at_ms: 1,
+            }],
+            issued_token: String::new(),
+        });
+        let mut runtime = Runtime::new(state, crate::view, (840.0, 900.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("fleet-qr-dialog").is_some());
+        assert!(runtime.find("fleet-pairing-rearm").is_some());
+        assert!(runtime.find("fleet-pairing-rotate").is_some());
+        assert!(runtime.find("fleet-pairing-revoke-confirm").is_none());
+        let (x, y) = runtime.find("fleet-pairing-revoke").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        runtime.frame(1.0);
+        assert_eq!(
+            runtime.state.fleet.pairing_confirm,
+            Some(FleetPairingAdminAction::RevokeAll)
+        );
+        assert!(runtime.find("fleet-pairing-revoke-confirm").is_some());
+        assert!(runtime.find("fleet-pairing-rearm").is_none());
+        let (x, y) = runtime.find("fleet-pairing-cancel").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        runtime.frame(1.0);
+        assert_eq!(runtime.state.fleet.pairing_confirm, None);
+        assert!(runtime.find("fleet-pairing-rearm").is_some());
     }
 
     #[test]

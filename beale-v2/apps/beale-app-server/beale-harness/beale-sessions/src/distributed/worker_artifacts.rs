@@ -11,7 +11,9 @@ impl Worker<'_> {
         call: &InferenceCall,
         mut result: Value,
     ) -> Result<Value> {
-        if serde_json::to_vec(&result)?.len() <= MAX_DOCUMENT_BYTES / 4 {
+        // Larger outputs become an accepted artifact plus a preview, so one
+        // result cannot dominate the bounded worker conversation.
+        if serde_json::to_vec(&result)?.len() <= MAX_DOCUMENT_BYTES / 16 {
             return Ok(result);
         }
         let output = result["output"]
@@ -253,6 +255,10 @@ impl Worker<'_> {
                 hash(&chunk.bytes) == chunk.sha256
                     && metadata.as_ref().is_none_or(|old| old == &chunk.artifact),
                 "downloaded artifact chunk changed"
+            );
+            ensure!(
+                !chunk.bytes.is_empty() || offset == chunk.artifact.size,
+                "artifact download made no progress"
             );
             file.write_all(&chunk.bytes).await?;
             file.sync_all().await?;

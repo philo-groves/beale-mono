@@ -79,6 +79,7 @@ fn build(definition: WorkflowDefinition) -> Result<SwarmDefinition, String> {
             profile: node.profile.clone(),
             role: node.role,
             instruction: profile.instruction().into(),
+            max_concurrent: Some(profile.runtime_max_concurrent()),
         });
     }
     let snapshot=DefinitionSnapshot{id:definition.id.clone(),revision:definition.revision,

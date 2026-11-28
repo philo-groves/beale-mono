@@ -14,9 +14,30 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const HOST_OWNER: &str = "host";
 
 /// Ordered host migrations; version N is `HOST_MIGRATIONS[N - 1]`.
-pub const HOST_MIGRATIONS: &[&str] = &[HOST_V1, HOST_V2];
+pub const HOST_MIGRATIONS: &[&str] = &[HOST_V1, HOST_V2, HOST_V3];
 
 const HOST_V2: &str = "ALTER TABLE session_turns ADD COLUMN model_prompt TEXT;";
+
+/// Billed provider usage from turns that failed before a turn row was saved,
+/// so it has no turn to belong to. The session may never have been created.
+const HOST_V3: &str = "
+CREATE TABLE unsaved_turn_model_usage (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    provider INTEGER NOT NULL,
+    method INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    duration_ms INTEGER NOT NULL,
+    observed_at_ms INTEGER NOT NULL,
+    cache_read_tokens INTEGER,
+    work_elapsed_ms INTEGER
+);
+CREATE INDEX unsaved_turn_model_usage_observed ON unsaved_turn_model_usage(observed_at_ms);
+";
 
 #[test]
 fn model_prompt_migration_preserves_existing_transcript_and_is_idempotent() {

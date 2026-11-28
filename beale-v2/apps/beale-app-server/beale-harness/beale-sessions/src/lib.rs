@@ -18,13 +18,12 @@ use beale_contracts::{
     session_stream_frame,
     v1::{
         ArchiveEntry, AuthMethod, GoalStatus, ListArchiveResponse, ListSessionsResponse,
-        ProviderId, ReasoningEffort, SessionAgentMetrics, SessionCommentary, SessionDetail,
-        SessionGoal, SessionMessage, SessionModelUsage, SessionReasoningSummary, SessionRole,
-        SessionStreamEvent, SessionStreamKind, SessionSubagentDetail, SessionSubagentItem,
-        SessionSubagentSummary, SessionSummary, SessionSwarmAgent, SessionSwarmConfig,
-        SessionSwarmHandoff, SessionTokenUsage, SessionToolDetailPage, SessionToolSummary,
-        SessionUsageSnapshot, SubmitSessionTurnRequest, SurfaceScopeState, SwarmNodeConcurrency,
-        SwarmNodeModel, WorkspaceSurface,
+        ProviderId, ReasoningEffort, SessionCommentary, SessionDetail, SessionGoal, SessionMessage,
+        SessionModelUsage, SessionReasoningSummary, SessionRole, SessionStreamEvent,
+        SessionStreamKind, SessionSubagentDetail, SessionSubagentItem, SessionSubagentSummary,
+        SessionSummary, SessionSwarmConfig, SessionTokenUsage, SessionToolDetailPage,
+        SessionToolSummary, SessionUsageSnapshot, SubmitSessionTurnRequest, SurfaceScopeState,
+        SwarmNodeConcurrency, SwarmNodeModel, WorkspaceSurface,
     },
 };
 
@@ -253,7 +252,44 @@ fn tool_summary(name: &str, arguments: &Value) -> String {
     if name == beale_webfetch::TOOL_NAME {
         return beale_webfetch::summary(arguments);
     }
+    if let Some(summary) = swarm_tool_summary(name, arguments) {
+        return summary;
+    }
     base_tool_summary(name, arguments)
+}
+
+/// Short summaries for Swarm coordination tools, which clients turn into
+/// transcript labels ("Spawned investigator subagent", "Handed off to ...").
+fn swarm_tool_summary(name: &str, arguments: &Value) -> Option<String> {
+    let text = |pointer: &str| {
+        arguments
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.chars().take(120).collect::<String>())
+    };
+    Some(match name {
+        "swarm_spawn_subagent" => text("/profile/id").map_or_else(
+            || "Spawn subagent".to_owned(),
+            |role| format!("Swarm spawn role: {role}"),
+        ),
+        "swarm_list_subagents" => "List subagents".to_owned(),
+        "swarm_message_subagent" => "Message subagent".to_owned(),
+        "swarm_stop_subagent" => "Stop subagent".to_owned(),
+        "swarm_handoff" => text("/action").map_or_else(
+            || "Update handoff".to_owned(),
+            |action| format!("Swarm handoff action: {action}"),
+        ),
+        "swarm_message_parent" => text("/handoff/to_profile").map_or_else(
+            || "Message parent".to_owned(),
+            |role| format!("Hand off to {role}"),
+        ),
+        "swarm_materialize_artifact" => text("/destination").map_or_else(
+            || "Materialize artifact".to_owned(),
+            |path| format!("Materialize {path}"),
+        ),
+        _ => return None,
+    })
 }
 
 fn goal_status_summary(arguments: &Value) -> String {
@@ -456,6 +492,8 @@ const RECENT_TURNS: usize = 64;
 const MAX_RECENT_HISTORY_BYTES: usize = 1_048_576;
 const MAX_HISTORY_BYTES: usize = 4_194_304;
 const TOOL_PAGE_BYTES: usize = 8_000;
+/// Entries returned by the session and archive lists: the newest ones.
+const MAX_LISTED_SESSIONS: usize = 1_024;
 // Swarm scheduling and history reconstruction recognize these exact saved
 // answers; every agent loop shares one definition.
 use beale_agent_loop::answers::{INTERRUPTED_ANSWER, REVIEW_UNAVAILABLE_ANSWER, STOPPED_ANSWER};
@@ -592,7 +630,6 @@ struct SessionState {
     session_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
 
     turn_stops: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
-    quick_chat_lock: Arc<Mutex<()>>,
     #[cfg(feature = "swarms")]
     worker_recovery: Arc<std::sync::Mutex<Vec<distributed::WorkerRecovery>>>,
     #[cfg(feature = "swarms")]
@@ -697,10 +734,12 @@ fn session_router(state: SessionState) -> Router {
     let router = router.route(runbooks::CELL_RUN_PATH, post(run_runbook_cell));
 
     #[cfg(feature = "swarms")]
-    let router = router.route(
-        beale_contracts::SWARM_TEMPLATES_PATH,
-        get(list_swarm_templates),
-    );
+    let router = router
+        .route(
+            beale_contracts::SWARM_TEMPLATES_PATH,
+            get(list_swarm_templates),
+        )
+        .route(beale_contracts::SESSION_SWARM_STOP_PATH, post(stop_swarm));
     let router = router.layer(DefaultBodyLimit::max(20_000));
     #[cfg(feature = "swarms")]
     let router = router.merge(distributed::router());
@@ -723,6 +762,7 @@ fn build_state_with_runtime(
     features::migrate(&db)?;
     system_prompt::ensure_file(workspaces.root())?;
     let credentials = Arc::new(CredentialStore::at(workspaces.root().to_path_buf()));
+    sweep_agent_files_once();
     Ok(SessionState {
         token,
         db,
@@ -733,7 +773,6 @@ fn build_state_with_runtime(
         session_locks: Arc::new(Mutex::new(HashMap::new())),
 
         turn_stops: Arc::new(Mutex::new(HashMap::new())),
-        quick_chat_lock: Arc::new(Mutex::new(())),
         #[cfg(feature = "swarms")]
         worker_recovery: Arc::new(std::sync::Mutex::new(Vec::new())),
         #[cfg(feature = "swarms")]
@@ -741,6 +780,25 @@ fn build_state_with_runtime(
         #[cfg(feature = "swarms")]
         swarm_scans: Arc::default(),
     })
+}
+
+/// Removes idle session agent-file trees once per process, off the startup
+/// path. Saved contexts of recent sessions keep their files.
+fn sweep_agent_files_once() {
+    static SWEEP: std::sync::Once = std::sync::Once::new();
+    SWEEP.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("beale-agent-files-sweep".to_owned())
+            .spawn(|| {
+                let removed = AgentFiles::sweep();
+                if removed > 0 {
+                    beale_host_log::info!("Removed {removed} idle agent file directories.");
+                }
+            });
+        if spawned.is_err() {
+            beale_host_log::error!("Agent file cleanup could not start.");
+        }
+    });
 }
 
 #[cfg(feature = "memories")]
@@ -870,14 +928,74 @@ fn summary(session: &StoredSession) -> SessionSummary {
     }
 }
 
-fn swarm_state(
+/// Usage, models, snapshots and duration attributed to one Swarm profile.
+#[cfg(feature = "swarms")]
+/// Usage for one profile across the scan session and the private sessions of
+/// every agent using that profile (subagent turns are saved under the agent's
+/// own id, the leader's under the scan id).
+pub(crate) fn role_metrics(
     db: &HostDatabase,
-    session_id: &str,
-) -> Result<(Vec<SessionSwarmAgent>, Vec<SessionSwarmHandoff>), StatusCode> {
-    {
-        let _ = (db, session_id);
-        Ok((Vec::new(), Vec::new()))
-    }
+    session_ids: &[&str],
+    role: &str,
+) -> Result<beale_contracts::v1::SessionAgentMetrics, StatusCode> {
+    let count = |value| u64::try_from(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    let scoped_usage =
+        |totals: beale_storage::SessionUsageTotals| -> Result<SessionTokenUsage, StatusCode> {
+            Ok(SessionTokenUsage {
+                input_tokens: count(totals.input_tokens)?,
+                output_tokens: count(totals.output_tokens)?,
+                measured_calls: count(totals.measured_calls)?,
+                total_calls: count(totals.total_calls)?,
+                cache_read_tokens: count(totals.cache_read_tokens)?,
+                cache_input_tokens: count(totals.cache_input_tokens)?,
+                cache_measured_calls: count(totals.cache_measured_calls)?,
+            })
+        };
+    let totals = db
+        .usage_totals_in(session_ids, Some(role))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let models = db
+        .model_totals_in(session_ids, Some(role))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let snapshots = db
+        .usage_snapshots_in(session_ids, Some(role))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(beale_contracts::v1::SessionAgentMetrics {
+        role: role.to_owned(),
+        token_usage: Some(scoped_usage(totals)?),
+        model_usage: models
+            .into_iter()
+            .map(|item| {
+                Ok(SessionModelUsage {
+                    provider: item.provider,
+                    method: item.method,
+                    model: item.model,
+                    role: item.role,
+                    usage: Some(scoped_usage(item.totals)?),
+                })
+            })
+            .collect::<Result<_, StatusCode>>()?,
+        usage_snapshots: snapshots
+            .into_iter()
+            .map(|point| {
+                Ok(SessionUsageSnapshot {
+                    work_duration_ms: point.work_duration_ms,
+                    input_tokens: count(point.totals.input_tokens)?,
+                    output_tokens: count(point.totals.output_tokens)?,
+                    cache_read_tokens: count(point.totals.cache_read_tokens)?,
+                    cache_input_tokens: count(point.totals.cache_input_tokens)?,
+                    measured_calls: count(point.totals.measured_calls)?,
+                    total_calls: count(point.totals.total_calls)?,
+                    cache_measured_calls: count(point.totals.cache_measured_calls)?,
+                    main_usage: Some(scoped_usage(point.main_totals)?),
+                    subagent_usage: Some(scoped_usage(point.subagent_totals)?),
+                })
+            })
+            .collect::<Result<_, StatusCode>>()?,
+        duration_ms: db
+            .agent_duration_ms_in(session_ids, role)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    })
 }
 
 fn subagent_summary(row: &SessionChildSummaryRow) -> Result<SessionSubagentSummary, StatusCode> {
@@ -901,7 +1019,8 @@ fn detail(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let first_turn = turns[0].number;
-    let (swarm_agents, swarm_handoffs) = swarm_state(db, &session.id)?;
+    // Swarm agents, handoffs and per-profile metrics are filled in from the
+    // saved scan by `hierarchy::enrich`.
     let mut tools = db
         .tool_summaries_since(&session.id, first_turn)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1073,55 +1192,6 @@ fn detail(
         })
         .collect::<Result<Vec<_>, StatusCode>>()?;
     let (runbook_count, active_runbook_count, runbooks) = session_runbook_summary(db, session)?;
-    let mut agent_metrics = Vec::with_capacity(swarm_agents.len());
-    for agent in &swarm_agents {
-        let role = agent.role.as_str();
-        let totals = db
-            .session_usage_totals_for_role(&session.id, Some(role))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let models = db
-            .session_model_totals_for_role(&session.id, Some(role))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let snapshots = db
-            .session_usage_snapshots_for_role(&session.id, Some(role))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        agent_metrics.push(SessionAgentMetrics {
-            role: agent.role.clone(),
-            token_usage: Some(scoped_usage(totals)?),
-            model_usage: models
-                .into_iter()
-                .map(|item| {
-                    Ok(SessionModelUsage {
-                        provider: item.provider,
-                        method: item.method,
-                        model: item.model,
-                        role: item.role,
-                        usage: Some(scoped_usage(item.totals)?),
-                    })
-                })
-                .collect::<Result<_, StatusCode>>()?,
-            usage_snapshots: snapshots
-                .into_iter()
-                .map(|point| {
-                    Ok(SessionUsageSnapshot {
-                        work_duration_ms: point.work_duration_ms,
-                        input_tokens: count(point.totals.input_tokens)?,
-                        output_tokens: count(point.totals.output_tokens)?,
-                        cache_read_tokens: count(point.totals.cache_read_tokens)?,
-                        cache_input_tokens: count(point.totals.cache_input_tokens)?,
-                        measured_calls: count(point.totals.measured_calls)?,
-                        total_calls: count(point.totals.total_calls)?,
-                        cache_measured_calls: count(point.totals.cache_measured_calls)?,
-                        main_usage: Some(scoped_usage(point.main_totals)?),
-                        subagent_usage: Some(scoped_usage(point.subagent_totals)?),
-                    })
-                })
-                .collect::<Result<_, StatusCode>>()?,
-            duration_ms: db
-                .session_agent_duration_ms(&session.id, role)
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        });
-    }
     #[allow(unused_mut)]
     let mut result = SessionDetail {
         committed_turn_number: u64::try_from(latest.number)
@@ -1131,9 +1201,9 @@ fn detail(
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         swarm_overview_json: String::new(),
         scoped_review_rules: Vec::new(),
-        swarm_agents,
-        swarm_handoffs,
-        agent_metrics,
+        swarm_agents: Vec::new(),
+        swarm_handoffs: Vec::new(),
+        agent_metrics: Vec::new(),
         subagents: db
             .session_children(&session.id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1212,28 +1282,25 @@ async fn list(
     if !authorized(&headers, &state.token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    // The newest sessions in registered workspaces, without Swarm child
+    // sessions, filtered in one query before the page bound.
     let rows = state
         .db
-        .sessions_excluding(quick_chat::WORKSPACE_ID)
+        .listed_sessions(
+            quick_chat::WORKSPACE_ID,
+            cfg!(feature = "swarms"),
+            MAX_LISTED_SESSIONS,
+        )
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if rows.len() > 1_024 {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-    let mut sessions = Vec::new();
+    let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
-        #[cfg(feature = "swarms")]
-        if is_swarm_child(&state.db, &row.id).map_err(TurnError::status)? {
-            continue;
-        }
-        if state.workspaces.contains(&row.workspace_id)? {
-            sessions.push(SessionSummary {
-                id: row.id,
-                workspace_id: row.workspace_id,
-                title: row.title,
-                last_message_at_ms: u64::try_from(row.last_message_at_ms)
-                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            });
-        }
+        sessions.push(SessionSummary {
+            id: row.id,
+            workspace_id: row.workspace_id,
+            title: row.title,
+            last_message_at_ms: u64::try_from(row.last_message_at_ms)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        });
     }
     Ok(response(ListSessionsResponse { sessions }))
 }
@@ -1269,6 +1336,13 @@ async fn archive(
     {
         return Err(StatusCode::NOT_FOUND);
     }
+    // Model-readable turn files leave with the session. The session lock is
+    // still held, so no turn can add files while the tree is removed.
+    let files_id = id.clone();
+    match tokio::task::spawn_blocking(move || AgentFiles::remove_session(&files_id)).await {
+        Ok(Ok(())) => {}
+        _ => beale_host_log::error!("archived session agent files could not be removed"),
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1279,18 +1353,14 @@ async fn list_archive(
     if !authorized(&headers, &state.token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    // The most recently archived entries in registered workspaces (and Quick
+    // Chats), filtered in one query before the page bound.
     let rows = state
         .db
-        .archive_items()
+        .listed_archive_items(MAX_LISTED_SESSIONS)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if rows.len() > 1_024 {
-        return Err(StatusCode::INTERNAL_SERVER_ERROR);
-    }
     let mut entries = Vec::with_capacity(rows.len());
     for row in rows {
-        if !row.quick_chat && !state.workspaces.contains(&row.workspace_id)? {
-            continue;
-        }
         if row.turn_count <= 0 {
             return Err(StatusCode::INTERNAL_SERVER_ERROR);
         }
@@ -1693,6 +1763,26 @@ async fn stop_turn(
     let stops = state.turn_stops.lock().await;
     let stop = stops.get(&id).ok_or(StatusCode::NOT_FOUND)?;
     stop.send_replace(true);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ends a saved Swarm scan, including one no client is attached to.
+#[cfg(feature = "swarms")]
+async fn stop_swarm(
+    State(state): State<SessionState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let id = parse_id(&id)?.to_string();
+    if !hierarchy::saved(&state.db, &id) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    hierarchy::scheduler::stop_scan(&state, &id)
+        .await
+        .map_err(engine::TurnError::status)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2114,6 +2204,76 @@ mod tests {
         let result = until_stopped(std::future::pending::<()>(), &mut stop).await;
         assert!(result.is_none());
         assert!(stop_requested(&stop));
+    }
+
+    #[test]
+    fn swarm_tool_summaries_name_roles_actions_and_paths() {
+        assert_eq!(
+            tool_summary(
+                "swarm_spawn_subagent",
+                &json!({"profile":{"id":"investigator","revision":1}})
+            ),
+            "Swarm spawn role: investigator"
+        );
+        assert_eq!(
+            tool_summary("swarm_handoff", &json!({"action":"complete","id":"h"})),
+            "Swarm handoff action: complete"
+        );
+        assert_eq!(
+            tool_summary(
+                "swarm_message_parent",
+                &json!({"message":"m","handoff":{"to_profile":"validation_system"}})
+            ),
+            "Hand off to validation_system"
+        );
+        assert_eq!(
+            tool_summary(
+                "swarm_message_parent",
+                &json!({"message":"m","handoff":null})
+            ),
+            "Message parent"
+        );
+        assert_eq!(
+            tool_summary(
+                "swarm_materialize_artifact",
+                &json!({"artifact":"a","destination":"received/example.txt"})
+            ),
+            "Materialize received/example.txt"
+        );
+        assert_eq!(tool_summary("read", &json!({"path":"x"})), "Read x");
+    }
+
+    #[cfg(feature = "swarms")]
+    #[tokio::test]
+    async fn swarm_stop_requires_auth_and_a_saved_scan() {
+        let root =
+            std::env::temp_dir().join(format!("beale-swarm-stop-example-{}", Uuid::new_v4()));
+        let state = build_state(
+            "example-token".to_owned(),
+            WorkspaceStore::at(root.clone()).unwrap(),
+        )
+        .unwrap();
+        let app = Router::new()
+            .route(beale_contracts::SESSION_SWARM_STOP_PATH, post(stop_swarm))
+            .with_state(state);
+        let path =
+            beale_contracts::SESSION_SWARM_STOP_PATH.replace("{id}", &Uuid::new_v4().to_string());
+        for (auth, expected) in [
+            (None, StatusCode::UNAUTHORIZED),
+            (Some("Bearer example-token"), StatusCode::NOT_FOUND),
+        ] {
+            let mut request = Request::builder().method("POST").uri(&path);
+            if let Some(auth) = auth {
+                request = request.header("authorization", auth);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -3119,6 +3279,97 @@ mod tests {
             app.oneshot(request).await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
+    }
+
+    /// Long-lived hosts accumulate sessions (each automation run creates
+    /// one). The lists return the newest page instead of failing, and hidden
+    /// sessions do not count toward it.
+    #[tokio::test]
+    async fn session_lists_return_the_newest_page_past_the_bound() {
+        let root = std::env::temp_dir().join(format!("beale-session-example-{}", Uuid::new_v4()));
+        let workspace_id = Uuid::new_v4().to_string();
+        let removed_workspace = Uuid::new_v4().to_string();
+        let db = HostDatabase::open(&root).unwrap();
+        crate::features::migrate(&db).unwrap();
+        db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            id: workspace_id.clone(),
+            name: "Example Workspace".to_owned(),
+            directory: "example-directory".to_owned(),
+        }])
+        .unwrap();
+        let total = MAX_LISTED_SESSIONS + 6;
+        db.with_connection(|connection| {
+            let transaction = connection.transaction()?;
+            for index in 0..total * 2 {
+                let (workspace, archived) = match index {
+                    // The newest rows belong to a removed workspace.
+                    index if index >= total * 2 - 4 => (&removed_workspace, None),
+                    index if index % 2 == 0 => (&workspace_id, None),
+                    index => (&workspace_id, Some(index as i64)),
+                };
+                let id = format!("00000000-0000-4000-8000-{index:012}");
+                transaction.execute(
+                    "INSERT INTO sessions(id, workspace_id, title, created_at_ms, last_message_at_ms, archived_at_ms)
+                     VALUES (?1, ?2, 'Example session', ?3, ?3, ?4)",
+                    beale_storage::rusqlite::params![id, workspace, index as i64, archived],
+                )?;
+                transaction.execute(
+                    "INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer)
+                     VALUES (?1, 1, 1, 1, 'model-example', 'Example prompt', 'Example answer')",
+                    [&id],
+                )?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })
+        .unwrap();
+        let app = router(
+            "example-token".to_owned(),
+            WorkspaceStore::at(root.clone()).unwrap(),
+        )
+        .unwrap();
+        let get = |path: &str| {
+            Request::builder()
+                .uri(path)
+                .header("authorization", "Bearer example-token")
+                .body(Body::empty())
+                .unwrap()
+        };
+        let reply = app.clone().oneshot(get(SESSIONS_PATH)).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = to_bytes(reply.into_body(), 1 << 22).await.unwrap();
+        let sessions = ListSessionsResponse::decode(body).unwrap().sessions;
+        assert_eq!(sessions.len(), MAX_LISTED_SESSIONS);
+        assert!(sessions.iter().all(|s| s.workspace_id == workspace_id));
+        assert_eq!(
+            sessions[0].id,
+            format!("00000000-0000-4000-8000-{:012}", total * 2 - 6)
+        );
+        let reply = app.clone().oneshot(get(ARCHIVE_PATH)).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body = to_bytes(reply.into_body(), 1 << 22).await.unwrap();
+        let entries = ListArchiveResponse::decode(body).unwrap().entries;
+        assert_eq!(entries.len(), MAX_LISTED_SESSIONS);
+        assert!(entries.iter().all(|e| e.workspace_id == workspace_id));
+        // Archiving removes the session's model-readable turn files.
+        let archived = format!("00000000-0000-4000-8000-{:012}", 0);
+        let files = AgentFiles::for_session(&archived).unwrap();
+        files
+            .write("results/example.txt", b"Synthetic output")
+            .unwrap();
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/sessions/{archived}/archive"))
+            .header("authorization", "Bearer example-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(!files.root().exists());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

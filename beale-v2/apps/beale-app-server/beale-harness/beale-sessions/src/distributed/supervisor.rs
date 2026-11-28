@@ -93,9 +93,15 @@ pub(super) async fn supervise_assignment_with_checkpoint(
             if report.termination_confirmed {
                 checkpoint(&progress)?;
             }
+            // A committed final answer is written only by Finish, the worker's
+            // last operation. Once termination is confirmed, a slow heartbeat
+            // or an observation error that won the race must not discard it.
             let disposition = match report.reason {
                 StopReason::Canceled => WorkerDisposition::Canceled,
                 StopReason::RootExited if progress.answer.is_some() => WorkerDisposition::Completed,
+                _ if report.termination_confirmed && progress.answer.is_some() => {
+                    WorkerDisposition::Completed
+                }
                 _ => WorkerDisposition::Failed,
             };
             reconcile_owned_attempt(
@@ -154,6 +160,17 @@ pub(super) fn reconcile_owned_attempt(
         store.worker_bootstrap(&identity.attempt_id)?.identity == *identity,
         "reconciliation identity mismatch"
     );
+    use beale_storage::swarm_state::WorkerDisposition;
+    // Derived only from the attempt's final, fenced state, so every owner
+    // that reconciles this attempt reaches the same disposition.
+    let disposition = if disposition == WorkerDisposition::Completed
+        && termination_confirmed
+        && review_outage(store, identity)?
+    {
+        WorkerDisposition::Retry
+    } else {
+        disposition
+    };
     #[cfg(feature = "runbooks")]
     let runbooks = RunbookReconciliation(identity);
     #[cfg(feature = "findings")]
@@ -171,6 +188,33 @@ pub(super) fn reconcile_owned_attempt(
         now_ms,
         extensions,
     )
+}
+
+/// Whether the worker ended its turn because Auto-Review was unavailable before
+/// any tool succeeded. Nothing ran that a retry could repeat, so the agent is
+/// retried with backoff (as the leader is) rather than completing its
+/// assignment with that answer, which could end the scan during an outage.
+fn review_outage(
+    store: &beale_storage::swarm_state::SwarmStore,
+    identity: &ExecutionIdentity,
+) -> Result<bool> {
+    let answer = store.worker_progress(&identity.attempt_id)?.answer;
+    if !answer.as_deref().is_some_and(|answer| {
+        answer.starts_with(beale_agent_loop::answers::REVIEW_UNAVAILABLE_ANSWER)
+    }) {
+        return Ok(false);
+    }
+    Ok(store
+        .load(&identity.scan_id, true)?
+        .events
+        .iter()
+        .filter(|event| {
+            event.agent_id == identity.agent_id
+                && event.kind == "worker-event"
+                && event.payload["attempt_id"] == identity.attempt_id.as_str()
+                && event.payload["event"]["kind"] == "tool_outcome"
+        })
+        .all(|event| event.payload["event"]["result"]["is_error"] == true))
 }
 
 /// Starts the trusted worker only after a fresh lease, then monitors it without

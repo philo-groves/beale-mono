@@ -77,6 +77,7 @@ fn config() -> ScanConfig {
                     profile: profile(id),
                     role,
                     instruction: "Work within the synthetic example scope.".into(),
+                    max_concurrent: None,
                 })
                 .collect(),
                 leader_rule: ReviewRuleSnapshot {
@@ -1152,7 +1153,7 @@ fn pacing_replay_survives_handover_without_admitting_stale_work() {
 // Recreate the previous owner schema on an isolated fixture to exercise upgrade,
 // without a compatibility reader or changes to the persisted scan documents.
 fn restore_v1_instance_schema(db: &HostDatabase) {
-    db.with_connection(|db| {db.execute_batch("DROP TABLE swarm_instance_owners; UPDATE schema_versions SET version=1 WHERE owner='swarms';")?;Ok(())}).unwrap();
+    db.with_connection(|db| {db.execute_batch("DROP INDEX swarm_scans_open; ALTER TABLE swarm_scans DROP COLUMN ended; DROP TABLE swarm_instance_owners; UPDATE schema_versions SET version=1 WHERE owner='swarms';")?;Ok(())}).unwrap();
 }
 
 #[test]
@@ -1180,7 +1181,11 @@ fn instance_ownership_upgrade_preserves_existing_claims() {
     let before = f.store.load("scan-example", true).unwrap();
     restore_v1_instance_schema(&f.db);
     let reopened = f.reopen();
-    assert_eq!(f.db.schema_version("swarms").unwrap(), 2);
+    assert_eq!(f.db.schema_version("swarms").unwrap(), 3);
+    assert_eq!(
+        reopened.open_scans("", 16).unwrap(),
+        vec!["scan-example".to_owned()]
+    );
     assert_eq!(reopened.load("scan-example", true).unwrap(), before);
     let owner =
         f.db.with_connection(|db| {
@@ -1192,6 +1197,8 @@ fn instance_ownership_upgrade_preserves_existing_claims() {
         })
         .unwrap();
     assert_eq!(owner, ("scan-example".into(), agent.clone()));
+    reopened.end_scan("scan-example", 3000).unwrap();
+    assert!(reopened.open_scans("", 16).unwrap().is_empty());
 }
 
 #[test]

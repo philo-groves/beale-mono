@@ -99,6 +99,140 @@ impl RetryPolicy {
     }
 }
 
+/// Text kept from an elided tool output or argument.
+const ELIDED_PREVIEW_BYTES: usize = 2_048;
+/// Values at or below this size are never worth eliding.
+const ELIDE_MIN_BYTES: usize = 4_096;
+pub const ELIDED_NOTE: &str = "[Earlier tool content elided to keep this agent's context within its bounded size. Rerun the tool or read its retained artifact if the full content is needed again.]";
+
+/// Shortens the oldest large tool outputs and string tool arguments until the
+/// serialized conversation fits `budget`. The newest `keep_recent` items are
+/// never changed, so the current round stays exact. Covers OpenAI Responses
+/// (`function_call`/`function_call_output`), Chat (`tool_calls`, `role: tool`),
+/// and Anthropic (`tool_use` inputs and `tool_result` blocks) items. Returns
+/// whether anything changed.
+pub fn compact_tool_content(input: &mut [Value], budget: usize, keep_recent: usize) -> bool {
+    let mut size = serde_json::to_vec(&*input).map_or(0, |v| v.len());
+    if size <= budget {
+        return false;
+    }
+    let end = input.len().saturating_sub(keep_recent);
+    let mut changed = false;
+    for item in &mut input[..end] {
+        if size <= budget {
+            break;
+        }
+        for slot in tool_content_slots(item) {
+            if size <= budget {
+                break;
+            }
+            let saved = elide(slot);
+            if saved > 0 {
+                size = size.saturating_sub(saved);
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Mutable references to the large text fields of one tool-related item.
+fn tool_content_slots(item: &mut Value) -> Vec<&mut Value> {
+    let kind = item.get("type").and_then(Value::as_str).map(str::to_owned);
+    let role = item.get("role").and_then(Value::as_str).map(str::to_owned);
+    let Some(object) = item.as_object_mut() else {
+        return Vec::new();
+    };
+    let mut slots = Vec::new();
+    match (kind.as_deref(), role.as_deref()) {
+        (Some("function_call_output"), _) => slots.extend(object.get_mut("output")),
+        (Some("function_call"), _) => slots.extend(object.get_mut("arguments")),
+        (_, Some("tool")) => slots.extend(object.get_mut("content")),
+        (_, Some("assistant")) => {
+            for (key, value) in object.iter_mut() {
+                let Some(entries) = value.as_array_mut() else {
+                    continue;
+                };
+                match key.as_str() {
+                    "tool_calls" => {
+                        for call in entries {
+                            if let Some(arguments) = call.pointer_mut("/function/arguments") {
+                                slots.push(arguments);
+                            }
+                        }
+                    }
+                    // Anthropic tool calls carry their arguments as an `input` object.
+                    "content" => {
+                        for block in entries {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_use")
+                                && let Some(input) = block.get_mut("input")
+                            {
+                                slots.push(input);
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
+        }
+        (_, Some("user")) => {
+            if let Some(blocks) = object.get_mut("content").and_then(Value::as_array_mut) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                        continue;
+                    }
+                    match block.get_mut("content") {
+                        Some(Value::Array(parts)) => {
+                            for part in parts {
+                                if let Some(text) = part.get_mut("text") {
+                                    slots.push(text);
+                                }
+                            }
+                        }
+                        Some(content) => slots.push(content),
+                        None => (),
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    slots
+}
+
+/// Replaces a long string with a preview and note; returns the bytes saved.
+/// Argument strings that held JSON stay valid JSON.
+fn elide(slot: &mut Value) -> usize {
+    if slot.is_object() {
+        // An argument object (Anthropic `tool_use.input`) must stay an object.
+        let before = slot.to_string().len();
+        if before <= ELIDE_MIN_BYTES || slot.get("elided").is_some() {
+            return 0;
+        }
+        *slot = json!({ "elided": ELIDED_NOTE });
+        return before.saturating_sub(slot.to_string().len());
+    }
+    let Some(text) = slot.as_str() else {
+        return 0;
+    };
+    if text.len() <= ELIDE_MIN_BYTES || text.contains(ELIDED_NOTE) {
+        return 0;
+    }
+    let before = Value::String(text.to_owned()).to_string().len();
+    let replacement = if serde_json::from_str::<Value>(text).is_ok_and(|v| v.is_object()) {
+        json!({ "elided": ELIDED_NOTE }).to_string()
+    } else {
+        let mut cut = ELIDED_PREVIEW_BYTES.min(text.len());
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!("{}\n{ELIDED_NOTE}", &text[..cut])
+    };
+    let after = Value::String(replacement.clone()).to_string().len();
+    *slot = Value::String(replacement);
+    before.saturating_sub(after)
+}
+
 /// Appends a tool result in the provider's message format. With batching,
 /// Anthropic `tool_result` blocks are collected and sent as one user message
 /// when the round ends.
@@ -137,6 +271,68 @@ mod tests {
             name: name.into(),
             arguments: arguments.into(),
         }
+    }
+
+    #[test]
+    fn compaction_elides_oldest_tool_content_first_and_keeps_recent_exact() {
+        let big = "x".repeat(200_000);
+        let arguments = json!({"path": "example.txt", "content": big}).to_string();
+        let mut input = vec![
+            json!({"role":"user","content":"Synthetic assignment"}),
+            json!({"type":"function_call","call_id":"a","name":"write","arguments":arguments}),
+            json!({"type":"function_call_output","call_id":"a","output":big}),
+            json!({"role":"tool","tool_call_id":"b","content":big}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":big}]}),
+            json!({"type":"function_call_output","call_id":"d","output":big}),
+        ];
+        assert!(compact_tool_content(&mut input, 400_000, 1));
+        assert!(serde_json::to_vec(&input).unwrap().len() <= 400_000);
+        assert_eq!(input[0]["content"], "Synthetic assignment");
+        // Argument strings that held JSON stay parseable.
+        let saved: Value = serde_json::from_str(input[1]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(saved["elided"], ELIDED_NOTE);
+        assert!(input[2]["output"].as_str().unwrap().ends_with(ELIDED_NOTE));
+        // The newest item is never changed.
+        assert_eq!(input[5]["output"].as_str().unwrap().len(), 200_000);
+        // Compaction is idempotent once under budget.
+        let snapshot = input.clone();
+        assert!(!compact_tool_content(&mut input, 400_000, 1));
+        assert_eq!(input, snapshot);
+    }
+
+    #[test]
+    fn compaction_reaches_chat_and_anthropic_tool_results() {
+        let big = "y".repeat(100_000);
+        let mut input = vec![
+            json!({"role":"assistant","tool_calls":[{"id":"b","type":"function","function":{"name":"write","arguments":json!({"content":big}).to_string()}}]}),
+            json!({"role":"tool","tool_call_id":"b","content":big}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":big}]}]}),
+            json!({"role":"user","content":"Recent"}),
+        ];
+        assert!(compact_tool_content(&mut input, 10_000, 1));
+        assert!(serde_json::to_vec(&input).unwrap().len() <= 10_000);
+        assert!(
+            input[2]["content"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .ends_with(ELIDED_NOTE)
+        );
+    }
+
+    #[test]
+    fn compaction_keeps_anthropic_tool_inputs_as_objects() {
+        let big = "z".repeat(100_000);
+        let mut input = vec![
+            json!({"role":"assistant","content":[{"type":"text","text":"Writing"},{"type":"tool_use","id":"e","name":"write","input":{"path":"example.txt","content":big}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"e","content":"Written"}]}),
+            json!({"role":"user","content":"Recent"}),
+        ];
+        assert!(compact_tool_content(&mut input, 10_000, 1));
+        assert!(serde_json::to_vec(&input).unwrap().len() <= 10_000);
+        let block = &input[0]["content"][1];
+        assert_eq!(block["input"], json!({ "elided": ELIDED_NOTE }));
+        assert_eq!(block["id"], "e");
+        assert_eq!(input[0]["content"][0]["text"], "Writing");
     }
 
     #[test]

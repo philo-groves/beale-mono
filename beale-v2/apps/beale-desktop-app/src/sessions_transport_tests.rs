@@ -1,9 +1,80 @@
 use super::*;
-use axum::{Router, body::Body, response::IntoResponse, routing::post};
+use axum::{
+    Router,
+    body::Body,
+    response::IntoResponse,
+    routing::{get, post},
+};
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
+
+// Oversized replies are refused while reading, whether or not they declare a
+// length, instead of being buffered whole first.
+#[tokio::test]
+async fn scan_replies_are_read_within_the_reply_limit() {
+    let detail = SessionDetail {
+        model: "example-model".into(),
+        ..Default::default()
+    };
+    let small = detail.encode_to_vec();
+    let app = Router::new()
+        .route(
+            "/small",
+            get(move || {
+                let small = small.clone();
+                async move { ([(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)], small) }
+            }),
+        )
+        .route(
+            "/declared",
+            get(|| async {
+                (
+                    [(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)],
+                    vec![0u8; MAX_REPLY_BYTES + 1],
+                )
+            }),
+        )
+        .route(
+            "/endless",
+            get(|| async {
+                let chunks = futures_util::stream::repeat_with(|| {
+                    Ok::<_, std::io::Error>(vec![0u8; 64 * 1024])
+                });
+                (
+                    [(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)],
+                    Body::from_stream(chunks),
+                )
+                    .into_response()
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = client().unwrap();
+    let fetch = |path: &'static str| {
+        let client = client.clone();
+        async move {
+            let response = client.get(url(addr, path)).send().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(10), decode::<SessionDetail>(response))
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(fetch("/small").await, Ok(detail));
+    for path in ["/declared", "/endless"] {
+        assert_eq!(
+            fetch(path).await,
+            Err("Scan response is too large".to_owned()),
+            "{path}"
+        );
+    }
+    server.abort();
+    let _ = server.await;
+}
 
 // A newer submission attached to the same Swarm detaches the older stream. The
 // older stream ends without a stop request; the scan keeps running.

@@ -3,8 +3,8 @@ use crate::{AUTH_HANDLE, State, ThemeStyle, fleet_connection, ui_font};
 use beale_contracts::{
     pacing::{self, AccountBinding, AccountingReply, AccountingRequest, AccountingSnapshot},
     swarm_allocation::{
-        self, Allocation, DeletionStep, DiscardPreview, HostAllocationReply, HostAllocationRequest,
-        RetainedEnvironment, RetentionAction,
+        self, Allocation, AllocationPhase, DeletionStep, DiscardPreview, HostAllocationReply,
+        HostAllocationRequest, RetainedEnvironment, RetentionAction,
     },
     swarm_container::{self, ConfigurationReadiness, ImageConfiguration, LinuxArchitecture},
     swarm_ui::ScanOverview,
@@ -151,13 +151,21 @@ pub(crate) async fn request<T: DeserializeOwned>(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> Result<T, String> {
-    let (client, base, token) = fleet_connection::fleet_client(host).await?;
-    let req = match body {
-        Some(body) => client.post(format!("{base}{path}")).json(&body),
-        None => client.get(format!("{base}{path}")),
-    };
-    let response = req
-        .bearer_auth(token)
+    request_on(
+        &fleet_connection::host_connection(host).await?,
+        path,
+        body.as_ref(),
+    )
+    .await
+}
+/// A request on a connection already probed for this refresh pass.
+async fn request_on<T: DeserializeOwned>(
+    connection: &fleet_connection::HostConnection,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<T, String> {
+    let response = connection
+        .request(path, body)
         .send()
         .await
         .map_err(|_| "App-server connection unavailable.".to_owned())?;
@@ -167,9 +175,10 @@ pub(crate) async fn request<T: DeserializeOwned>(
             response.status().as_u16()
         ));
     }
-    serde_json::from_slice(&fleet_connection::read_bounded(response).await?).map_err(|_| {
-        "Unsupported app-server response; rebuild participating hosts together.".into()
-    })
+    serde_json::from_slice(
+        &fleet_connection::read_limited(response, fleet_connection::CONTROL_REPLY_LIMIT).await?,
+    )
+    .map_err(|_| "Unsupported app-server response; rebuild participating hosts together.".into())
 }
 fn body(value: &impl Serialize) -> Result<serde_json::Value, String> {
     serde_json::to_value(value).map_err(|_| "Could not encode host request.".into())
@@ -182,8 +191,43 @@ struct InventorySnapshot {
     storage: Vec<(String, beale_contracts::v1::FleetSystemResources)>,
     error: String,
 }
+/// Hosts whose inventory is fetched at the same time during one pass.
+const INVENTORY_CONCURRENCY: usize = 4;
+
+/// Runs `fetch` for every reachable host with at most `limit` hosts in flight,
+/// keeping host order. Unreachable hosts keep their connection error.
+async fn for_each_host<C, T, F, Fut>(
+    targets: Vec<(String, String, Result<C, String>)>,
+    limit: usize,
+    fetch: F,
+) -> Vec<(String, String, Result<T, String>)>
+where
+    F: Fn(C) -> Fut,
+    Fut: std::future::Future<Output = Result<T, String>>,
+{
+    use futures_util::StreamExt;
+    futures_util::stream::iter(targets.into_iter().map(|(id, name, connection)| {
+        let pending = connection.map(&fetch);
+        async move {
+            let result = match pending {
+                Ok(pending) => pending.await,
+                Err(error) => Err(error),
+            };
+            (id, name, result)
+        }
+    }))
+    .buffered(limit.max(1))
+    .collect()
+    .await
+}
+
 async fn fetch_inventory() -> Result<InventorySnapshot, String> {
-    let fleet = fleet_connection::load().await?;
+    // One Tailscale status read and descriptor probe per host for the whole
+    // pass; both inventory requests reuse that connection.
+    let fleet_connection::ConnectedFleet {
+        snapshot: fleet,
+        mut connections,
+    } = fleet_connection::connect().await?;
     let storage = std::iter::once(&fleet.local)
         .chain(fleet.servers.iter().filter(|s| s.enabled))
         .filter_map(|s| {
@@ -213,33 +257,59 @@ async fn fetch_inventory() -> Result<InventorySnapshot, String> {
     let mut choices = Vec::new();
     let mut inventories = Vec::new();
     let mut errors = Vec::new();
-    for (connection, name) in &hosts {
-        match request::<Vec<ConfigurationReadiness>>(
-            connection,
-            swarm_container::CONFIGURATIONS_PATH,
-            None,
-        )
-        .await
-        {
+    let inventory_request = body(&HostAllocationRequest::Inventory)?;
+    let targets = hosts
+        .iter()
+        .map(|(id, name)| {
+            let connection = connections
+                .iter()
+                .position(|(candidate, _)| candidate == id)
+                .map(|index| connections.swap_remove(index).1)
+                .unwrap_or_else(|| Err("App server is unavailable.".to_owned()));
+            (id.clone(), name.clone(), connection)
+        })
+        .collect();
+    let results = for_each_host(targets, INVENTORY_CONCURRENCY, |connection| {
+        let inventory_request = &inventory_request;
+        async move {
+            let (configurations, allocations) = futures_util::join!(
+                request_on::<Vec<ConfigurationReadiness>>(
+                    &connection,
+                    swarm_container::CONFIGURATIONS_PATH,
+                    None,
+                ),
+                request_on::<HostAllocationReply>(
+                    &connection,
+                    swarm_allocation::PATH,
+                    Some(inventory_request),
+                ),
+            );
+            Ok((configurations, allocations))
+        }
+    })
+    .await;
+    for (connection, name, result) in results {
+        let (configurations, allocations) = match result {
+            Ok(replies) => replies,
+            Err(e) => {
+                errors.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        match configurations {
             Ok(configs) => choices.extend(configs.into_iter().map(|readiness| DestinationChoice {
                 host_name: name.clone(),
                 readiness,
             })),
             Err(e) => errors.push(format!("{name}: {e}")),
         }
-        match request::<HostAllocationReply>(
-            connection,
-            swarm_allocation::PATH,
-            Some(body(&HostAllocationRequest::Inventory)?),
-        )
-        .await
-        {
+        match allocations {
             Ok(HostAllocationReply::Inventory {
                 allocations,
                 environments,
             }) => inventories.push(HostInventory {
-                connection: connection.clone(),
-                name: name.clone(),
+                connection,
+                name,
                 allocations,
                 environments,
             }),
@@ -270,11 +340,27 @@ fn apply_inventory(state: &mut State, epoch: u64, result: Result<InventorySnapsh
         Err(error) => state.swarm_controls.refresh_error = error,
     }
 }
+/// User-triggered refresh: a request that lands during a load or mutation is
+/// queued and runs once that work completes.
 pub(crate) fn refresh(state: &mut State) {
     if state.swarm_controls.loading || state.swarm_controls.inventory_mutating {
         state.swarm_controls.refresh_pending = true;
         return;
     }
+    start_inventory_load(state);
+}
+
+/// Periodic or navigation refresh: skipped while a load or mutation is in
+/// flight (both deliver fresh inventory), so a slow pass is never re-run
+/// back to back.
+pub(crate) fn poll(state: &mut State) {
+    if state.swarm_controls.loading || state.swarm_controls.inventory_mutating {
+        return;
+    }
+    start_inventory_load(state);
+}
+
+fn start_inventory_load(state: &mut State) {
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
         return;
     };
@@ -973,7 +1059,12 @@ fn add_pacing(state: &mut State) {
     state.swarm_controls.error.clear();
 }
 
-pub(crate) fn session(detail: &beale_contracts::v1::SessionDetail, theme: ThemeStyle<'_>) -> El {
+/// `ending` is whether an End scan request for this scan is in flight.
+pub(crate) fn session(
+    detail: &beale_contracts::v1::SessionDetail,
+    ending: bool,
+    theme: ThemeStyle<'_>,
+) -> El {
     let mut view = col().key("session-swarm-overview").w_full().gap(6.0);
     for warning in &detail.pacing_warnings {
         view = view.child(label(warning, theme));
@@ -981,7 +1072,17 @@ pub(crate) fn session(detail: &beale_contracts::v1::SessionDetail, theme: ThemeS
     if detail.swarm_id.is_empty() {
         return view;
     }
-    let Ok(snapshot) = serde_json::from_str::<ScanOverview>(&detail.swarm_overview_json) else {
+    let overview = crate::swarm_overview(detail);
+    // Decided apart from the full overview: a scan from a newer host can
+    // still be ended when its status cannot be displayed.
+    if overview.running {
+        view = view.child(if ending {
+            label("Ending scan…", theme)
+        } else {
+            button("session-end-swarm-scan", "End scan", theme).on_press(crate::end_swarm_scan)
+        });
+    }
+    let Some(snapshot) = overview.snapshot.as_ref() else {
         return view.child(label("Swarm status unavailable. Refresh from a compatible app server; this scan retains its saved execution configuration.",theme));
     };
     view=view.child(label(format!("{} · definition revision {} · {}",snapshot.definition_id,snapshot.definition_revision,if snapshot.destinations.is_empty(){"Local execution".into()}else{format!("{} saved destinations",snapshot.destinations.len())}),theme))
@@ -1104,8 +1205,11 @@ pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
         );
     }
     for inventory in &c.inventories {
+        // Canceled rows are history; listing them buries live work.
         for a in inventory.allocations.iter().filter(|a| {
-            state.fleet.tab != crate::fleet_view::FleetTab::Enabled || a.request.domain == "docker"
+            a.phase != AllocationPhase::Canceled
+                && (state.fleet.tab != crate::fleet_view::FleetTab::Enabled
+                    || a.request.domain == "docker")
         }) {
             views.push(label(
                 format!(
@@ -1373,7 +1477,7 @@ pub(crate) fn preview(state: &mut State, variant: &str) {
             "Accounting authority unavailable. Local pacing is degraded and remains best effort."
                 .into(),
         ];
-        let overview=ScanOverview{revision:2,definition_id:"basic".into(),definition_revision:1,leader_rule:"Coordinate work and review handoffs. Delegate dedicated research to deputies and workers.".into(),destinations:vec![Destination{host_id:"host-example".into(),configuration_id:"image-example".into()}],pacing:vec![],agents:vec![beale_contracts::swarm_ui::AgentOverview{summary:AgentSummary{id:"deputy-example".into(),parent_id:Some("leader-example".into()),profile:ProfileRef{id:"research_deputy".into(),revision:1},role:Role::Deputy,state:AgentState::Suspended,revision:2},pending_assignments:1,queued_wakes:1,termination_unconfirmed:true,unknown_commands:1,resumable:true}]};
+        let overview=ScanOverview{ended_at_ms:None,revision:2,definition_id:"basic".into(),definition_revision:1,leader_rule:"Coordinate work and review handoffs. Delegate dedicated research to deputies and workers.".into(),destinations:vec![Destination{host_id:"host-example".into(),configuration_id:"image-example".into()}],pacing:vec![],agents:vec![beale_contracts::swarm_ui::AgentOverview{summary:AgentSummary{id:"deputy-example".into(),parent_id:Some("leader-example".into()),profile:ProfileRef{id:"research_deputy".into(),revision:1},role:Role::Deputy,state:AgentState::Suspended,revision:2},pending_assignments:1,queued_wakes:1,termination_unconfirmed:true,unknown_commands:1,resumable:true}]};
         detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
     }
 }
@@ -1603,6 +1707,7 @@ mod tests {
     fn reconnect_status_keeps_uncertain_work_and_saved_rule_distinct_from_completion() {
         use beale_contracts::swarms::*;
         let overview = ScanOverview {
+            ended_at_ms: None,
             revision: 3,
             definition_id: "basic".into(),
             definition_revision: 1,
@@ -1641,7 +1746,13 @@ mod tests {
         s.active_session = Some(detail);
         let mut rt = Runtime::new(
             s,
-            |s, _| session(s.active_session.as_ref().unwrap(), s.appearance.style()),
+            |s, _| {
+                session(
+                    s.active_session.as_ref().unwrap(),
+                    false,
+                    s.appearance.style(),
+                )
+            },
             (700.0, 900.0),
             Env::new(true, 1.0),
         );
@@ -1677,6 +1788,95 @@ mod tests {
             .join("\n");
         assert!(!text.contains("Completed"));
         assert!(text.contains("Completion awaiting reconciliation"));
+    }
+    #[test]
+    fn end_scan_follows_the_open_scan_state_not_the_overview_schema() {
+        let running = r#"{"agents":[{"summary":{"state":"suspended"}}]}"#;
+        let detail = |overview: &str| beale_contracts::v1::SessionDetail {
+            summary: Some(beale_contracts::v1::SessionSummary {
+                id: "scan-example".into(),
+                ..Default::default()
+            }),
+            swarm_id: "basic".into(),
+            swarm_overview_json: overview.into(),
+            ..Default::default()
+        };
+        let texts = |detail: beale_contracts::v1::SessionDetail, ending: bool| {
+            let mut s = state();
+            s.active_session = Some(detail);
+            s.swarm_ending = ending.then(|| "scan-example".to_owned());
+            let mut rt = Runtime::new(
+                s,
+                |s, _| {
+                    session(
+                        s.active_session.as_ref().unwrap(),
+                        crate::swarm_ending(s),
+                        s.appearance.style(),
+                    )
+                },
+                (700.0, 900.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                )
+        };
+        // An overview this build cannot fully parse still offers End scan.
+        let newer = texts(detail(running), false);
+        assert!(newer.contains("Swarm status unavailable"), "{newer}");
+        assert!(newer.contains("End scan"), "{newer}");
+        assert!(texts(detail(running), true).contains("Ending scan"));
+        // An ended scan offers nothing to end, whatever its agents say.
+        let ended = texts(
+            detail(r#"{"ended_at_ms":1000,"agents":[{"summary":{"state":"suspended"}}]}"#),
+            false,
+        );
+        assert!(!ended.contains("End scan"), "{ended}");
+        assert!(!texts(detail("not json"), false).contains("End scan"));
+    }
+    #[test]
+    fn session_overview_is_decoded_once_per_overview_change() {
+        let decodes = || crate::SWARM_OVERVIEW_DECODES.with(std::cell::Cell::get);
+        let s = crate::visual_preview::fixture("stage9-status");
+        let start = decodes();
+        let mut rt = Runtime::new(
+            s,
+            |s, _| {
+                session(
+                    s.active_session.as_ref().unwrap(),
+                    crate::swarm_ending(s),
+                    s.appearance.style(),
+                )
+            },
+            (700.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        for _ in 0..3 {
+            rt.frame(0.0);
+        }
+        // The End scan check and the status view share one decode.
+        assert!(rt.find("session-end-swarm-scan").is_some());
+        assert_eq!(decodes() - start, 1);
+        rt.update(|s, _| {
+            s.active_session.as_mut().unwrap().pacing_warnings = vec!["Synthetic warning".into()];
+        });
+        rt.frame(0.0);
+        assert_eq!(decodes() - start, 1);
+        rt.update(|s, _| {
+            let d = s.active_session.as_mut().unwrap();
+            let mut o: ScanOverview = serde_json::from_str(&d.swarm_overview_json).unwrap();
+            o.ended_at_ms = Some(1000);
+            d.swarm_overview_json = serde_json::to_string(&o).unwrap();
+        });
+        rt.frame(0.0);
+        assert_eq!(decodes() - start, 2);
+        assert!(rt.find("session-end-swarm-scan").is_none());
     }
     #[test]
     fn cleanup_claim_hides_keep_and_delete_and_pending_outputs_require_preview() {
@@ -1966,6 +2166,71 @@ mod tests {
         assert_eq!(s.swarm_controls.error, "Synthetic mutation rejection");
         assert_eq!(s.swarm_controls.refresh_error, "Synthetic refresh outage");
         assert!(!s.swarm_controls.inventory_mutating);
+    }
+    #[test]
+    fn periodic_poll_during_a_load_does_not_queue_a_rerun() {
+        let mut s = state();
+        s.swarm_controls.loading = true;
+        s.swarm_controls.inventory_epoch = 5;
+        poll(&mut s);
+        assert!(!s.swarm_controls.refresh_pending);
+        assert_eq!(s.swarm_controls.inventory_epoch, 5);
+        s.swarm_controls.loading = false;
+        s.swarm_controls.inventory_mutating = true;
+        poll(&mut s);
+        assert!(!s.swarm_controls.refresh_pending);
+        // An explicit refresh is still queued behind the in-flight work.
+        refresh(&mut s);
+        assert!(s.swarm_controls.refresh_pending);
+        assert_eq!(s.swarm_controls.inventory_epoch, 5);
+    }
+    #[tokio::test]
+    async fn inventory_hosts_are_fetched_in_parallel_with_a_bound_and_keep_order() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut targets = (0..9)
+            .map(|index| {
+                (
+                    format!("host-{index}"),
+                    format!("Example {index}"),
+                    Ok(index),
+                )
+            })
+            .collect::<Vec<_>>();
+        targets.insert(
+            3,
+            (
+                "host-offline".into(),
+                "Offline example".into(),
+                Err("Synthetic probe failure".into()),
+            ),
+        );
+        let started = std::time::Instant::now();
+        let results = for_each_host(targets, INVENTORY_CONCURRENCY, |index: usize| {
+            let (active, peak, calls) = (active.clone(), peak.clone(), calls.clone());
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok(index * 10)
+            }
+        })
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 9);
+        assert_eq!(peak.load(Ordering::SeqCst), INVENTORY_CONCURRENCY);
+        assert!(started.elapsed() < std::time::Duration::from_millis(9 * 40));
+        assert_eq!(results.len(), 10);
+        assert_eq!(results[3].0, "host-offline");
+        assert_eq!(results[3].2, Err("Synthetic probe failure".to_owned()));
+        assert_eq!(results[9].0, "host-8");
+        assert_eq!(results[9].2, Ok(80));
     }
     #[test]
     fn native_only_inventory_keeps_container_empty_state() {

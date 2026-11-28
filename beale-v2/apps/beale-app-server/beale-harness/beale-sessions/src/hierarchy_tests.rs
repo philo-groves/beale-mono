@@ -895,6 +895,38 @@ async fn provider_recovery_preserves_exchange_and_deduplicates_tool_replies() {
         let store = beale_storage::swarm_state::SwarmStore::open(state.db.clone()).unwrap();
         let scan = &detail.summary.as_ref().unwrap().id;
         let saved = store.load(scan, true).unwrap();
+        // Session detail carries one metrics entry per profile in use and the
+        // scan's handoffs, not the former empty placeholder.
+        let roles: Vec<_> = detail
+            .agent_metrics
+            .iter()
+            .map(|m| m.role.as_str())
+            .collect();
+        assert!(roles.contains(&"leader"), "{mode}: {roles:?}");
+        assert!(roles.contains(&"research_deputy"), "{mode}: {roles:?}");
+        assert_eq!(
+            roles.len(),
+            roles.iter().collect::<HashSet<_>>().len(),
+            "{mode}: duplicate profile metrics"
+        );
+        // Subagent turns are saved under the agent's own session id; the
+        // profile metrics must still count them.
+        if saved.agents.iter().any(|a| {
+            a.summary.profile.id == "research_deputy"
+                && a.summary.state == beale_contracts::swarms::AgentState::Completed
+        }) {
+            let deputy = detail
+                .agent_metrics
+                .iter()
+                .find(|m| m.role == "research_deputy")
+                .unwrap();
+            assert!(
+                deputy.token_usage.as_ref().unwrap().total_calls > 0,
+                "{mode}: subagent usage missing from profile metrics"
+            );
+        }
+        // Ending an already ended scan from any client is a no-op.
+        hierarchy::scheduler::stop_scan(&state, scan).await.unwrap();
         let expected = if mode == "distinct" { 2 } else { 1 };
         assert_eq!(saved.assignments.len(), expected, "{mode}");
         assert_eq!(
@@ -905,10 +937,25 @@ async fn provider_recovery_preserves_exchange_and_deduplicates_tool_replies() {
                 .len(),
             expected
         );
-        let exhausted = matches!(
-            mode,
-            "changed" | "exhausted" | "empty-exhausted" | "review-exhausted"
-        );
+        // A review outage after an accepted spawn finishes the leader turn
+        // with the review-unavailable answer; it neither replays the spawn nor
+        // stops the tree, and the deputy's result wakes the leader again.
+        let exhausted = matches!(mode, "changed" | "exhausted" | "empty-exhausted");
+        if mode == "review-exhausted" {
+            assert_eq!(calls.load(Ordering::SeqCst), 4);
+            assert!(
+                detail.messages.iter().any(|m| m
+                    .text
+                    .starts_with(beale_agent_loop::answers::REVIEW_UNAVAILABLE_ANSWER)),
+                "{detail:?}"
+            );
+            assert!(
+                !saved
+                    .events
+                    .iter()
+                    .any(|e| e.payload["provider_exhausted"] == true)
+            );
+        }
         assert!(
             saved.agents.iter().all(|a| a.summary.state
                 == if exhausted {
@@ -921,11 +968,7 @@ async fn provider_recovery_preserves_exchange_and_deduplicates_tool_replies() {
         if exhausted {
             assert_eq!(
                 calls.load(Ordering::SeqCst),
-                if matches!(mode, "changed" | "review-exhausted") {
-                    3
-                } else {
-                    4
-                }
+                if mode == "changed" { 3 } else { 4 }
             );
             assert!(
                 saved

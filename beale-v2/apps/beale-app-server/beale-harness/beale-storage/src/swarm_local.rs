@@ -112,8 +112,9 @@ fn active(state: &ScanState, agent: &str) -> bool {
 
 /// Whether an operator message can be queued for `agent`. A stopped leader is
 /// resumable only after every one of its executions stopped; an unconfirmed
-/// termination could otherwise run alongside its replacement.
-fn operator_target(state: &ScanState, local: &LocalState, agent: &str) -> Result<()> {
+/// termination could otherwise run alongside its replacement. Returns whether
+/// the message resumes a parked agent (see [`parked`]).
+fn operator_target(state: &ScanState, local: &LocalState, agent: &str) -> Result<bool> {
     let control = local
         .controls
         .iter()
@@ -126,11 +127,19 @@ fn operator_target(state: &ScanState, local: &LocalState, agent: &str) -> Result
         );
         ensure!(!active(state, agent), "leader execution is still stopping");
     }
+    let resumes = parked(control);
     ensure!(
-        local.inbox.iter().filter(|m| m.to == agent).count() < 1024,
+        resumes || local.inbox.iter().filter(|m| m.to == agent).count() < 1024,
         "mailbox requires draining"
     );
-    Ok(())
+    Ok(resumes)
+}
+
+/// An agent that is never scheduled until an explicit message resumes it:
+/// stopped, or blocked by exhausted recovery. Its mailbox does not drain, so
+/// the resuming delivery itself is exempt from the ordinary mailbox limit.
+fn parked(control: &LocalControl) -> bool {
+    control.stop_requested || control.failures >= 3
 }
 pub(super) fn set_state(state: &mut ScanState, id: &str, status: AgentState) -> Result<()> {
     let agent = state
@@ -208,6 +217,103 @@ fn enqueue_message(
     agent.summary.revision = next(agent.summary.revision)?;
     Ok(())
 }
+
+/// Delivers a host lifecycle notice from `child` to its parent. A parent
+/// parked by exhausted recovery does not read its mailbox until someone
+/// resumes it, so the grandparent also receives the notice and can resume,
+/// replace or stop that branch. The original stays in the parent's mailbox
+/// for a later retry.
+fn notify_parent(
+    state: &mut ScanState,
+    local: &mut LocalState,
+    operation: &str,
+    child: &str,
+    message: &str,
+) -> Result<()> {
+    let Some(parent) = state.agent(child)?.summary.parent_id.clone() else {
+        return Ok(());
+    };
+    enqueue_lifecycle(state, local, operation, child, &parent, message)?;
+    let parent_parked = local
+        .controls
+        .iter()
+        .any(|c| c.agent_id == parent && !c.stop_requested && c.failures >= 3);
+    if parent_parked && let Some(grandparent) = state.agent(&parent)?.summary.parent_id.clone() {
+        let prefix = format!(
+            "Blocked child {parent} cannot act on this notice from its child {child} until you resume it with swarm_message_subagent; the notice stays in its mailbox. Notice: "
+        );
+        let end = message.floor_char_boundary(16384usize.saturating_sub(prefix.len()));
+        enqueue_lifecycle(
+            state,
+            local,
+            &format!("{operation}-escalated"),
+            &parent,
+            &grandparent,
+            &format!("{prefix}{}", &message[..end]),
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether some agent could still run: a live control, no unfinished
+/// execution, a committed parent release when one is pending, and unread mail
+/// or a queued state. Mirrors the scheduler's launch candidates.
+pub(super) fn pending_work(state: &ScanState, local: &LocalState) -> bool {
+    state.agents.iter().any(|agent| {
+        let id = agent.summary.id.as_str();
+        let Some(control) = local.controls.iter().find(|c| c.agent_id == id) else {
+            return false;
+        };
+        if parked(control) || active(state, id) {
+            return false;
+        }
+        if let Some(parent) = &control.release_parent
+            && (active(state, parent)
+                || !local
+                    .controls
+                    .iter()
+                    .any(|c| &c.agent_id == parent && (c.yield_committed || c.failures >= 3)))
+        {
+            return false;
+        }
+        agent.summary.state == AgentState::Queued
+            || local
+                .inbox
+                .iter()
+                .any(|m| m.to == id && m.sequence > agent.checkpoint.inbox_cursor)
+    })
+}
+
+/// Retires handoffs that scan end canceled, so a reopened owner receives a
+/// custody correction instead of an executable delivery. Scans without local
+/// hierarchy state and owners without a local control have nothing to retire.
+pub(super) fn retire_canceled(
+    tx: &Transaction<'_>,
+    scan: &str,
+    canceled: &[(String, String)],
+) -> Result<()> {
+    if canceled.is_empty() {
+        return Ok(());
+    }
+    let Some(raw) = tx
+        .query_row(
+            "SELECT document FROM swarm_local WHERE scan_id=?1",
+            [scan],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let mut local: LocalState = serde_json::from_str(&raw)?;
+    for (owner, id) in canceled {
+        if local.controls.iter().any(|c| &c.agent_id == owner) {
+            handoffs::retire(&mut local, owner, id)?;
+        }
+    }
+    write_local(tx, scan, &local)
+}
+
 pub(super) fn prune_pending(state: &mut ScanState) {
     for a in &mut state.agents {
         a.checkpoint.pending_assignments.retain(|id| {
@@ -295,24 +401,20 @@ impl SwarmStore {
             }
             control.failures = 3;
             set_state(&mut state, agent, AgentState::Blocked)?;
-            handoffs::lifecycle(&mut state, &mut local, agent, HandoffStatus::Blocked)?;
-            for assignment in state
-                .assignments
-                .iter_mut()
-                .filter(|a| a.child_id == agent && a.state == AssignmentState::Queued)
-            {
+            let blocked =
+                handoffs::lifecycle(&mut state, &mut local, agent, HandoffStatus::Blocked)?;
+            // An assignment the child already started (Assigned) but cannot
+            // continue is as blocked as one that never launched; leaving it
+            // would keep the parent suspended and the scan open.
+            for assignment in state.assignments.iter_mut().filter(|a| {
+                a.child_id == agent
+                    && matches!(a.state, AssignmentState::Queued | AssignmentState::Assigned)
+            }) {
                 assignment.state = AssignmentState::Blocked;
             }
-            if let Some(parent) = state.agent(agent)?.summary.parent_id.clone() {
-                enqueue_lifecycle(
-                    &mut state,
-                    &mut local,
-                    &format!("allocation-blocked-{agent}"),
-                    agent,
-                    &parent,
-                    reason,
-                )?;
-            }
+            let operation = format!("allocation-blocked-{agent}");
+            notify_parent(&mut state, &mut local, &operation, agent, reason)?;
+            handoffs::notify_blocked(&mut state, &mut local, &operation, agent, &blocked)?;
             prune_pending(&mut state);
             write_local(tx, scan, &local)?;
             write_scan(tx, &mut state)
@@ -425,7 +527,7 @@ impl SwarmStore {
             let mut state = read_scan(tx, scan)?;
             ensure!(state.ended_at_ms.is_none(), "scan has ended");
             let mut local = read_local(tx, scan)?;
-            operator_target(&state, &local, agent)?;
+            let resumes = operator_target(&state, &local, agent)?;
             let target = local
                 .controls
                 .iter_mut()
@@ -434,8 +536,8 @@ impl SwarmStore {
             target.stop_requested = false;
             target.failures = 0;
             handoffs::retry(&mut state, &mut local, agent)?;
-            enqueue(
-                &mut state, &mut local, operation, "operator", agent, message,
+            enqueue_message(
+                &mut state, &mut local, operation, "operator", agent, message, resumes,
             )?;
             write_scan(tx, &mut state)?;
             write_local(tx, scan, &local)?;
@@ -458,7 +560,7 @@ impl SwarmStore {
         self.db.with_connection(|db| {
             let state = read_scan(db, scan)?;
             let local = read_local(db, scan)?;
-            operator_target(&state, &local, agent)
+            operator_target(&state, &local, agent).map(|_| ())
         })
     }
 
@@ -905,6 +1007,12 @@ fn dispatch_command(
                     state.agents.len() < 1024,
                     ToolError::rejected("scan agent safeguard reached")
                 );
+                ensure!(
+                    !state.profile_full(&spawn.profile),
+                    ToolError::rejected(
+                        "this profile's concurrent agent limit is reached; wait for one of its agents to finish, or stop one, before spawning another"
+                    )
+                );
                 let role = profile.role;
                 let child = new_id();
                 let assignment = new_id();
@@ -1016,6 +1124,7 @@ fn dispatch_command(
                     || state.agent(&message.child_id)?.summary.state != AgentState::Completed,
                 ToolError::rejected("start a fresh independent reviewer")
             );
+            let resumes = parked(child);
             child.stop_requested = false;
             child.failures = 0;
             handoffs::retry(&mut state, &mut local, &message.child_id)?;
@@ -1049,13 +1158,14 @@ fn dispatch_command(
                     .pending_assignments
                     .push(id);
             }
-            enqueue(
+            enqueue_message(
                 &mut state,
                 &mut local,
                 operation,
                 &actor.id,
                 &message.child_id,
                 &message.message,
+                resumes,
             )?;
             json!({"queued":true,"child_id":message.child_id})
         }
@@ -1352,7 +1462,7 @@ pub(super) fn finish_turn(
     if matches!(status, AgentState::Completed | AgentState::Stopped) {
         // Finishing inference is not a supported assessment. An unresolved owned
         // handoff remains recoverable instead of being falsely completed.
-        handoffs::lifecycle(
+        let blocked = handoffs::lifecycle(
             &mut state,
             &mut local,
             &turn.agent_id,
@@ -1372,23 +1482,16 @@ pub(super) fn finish_turn(
                 AssignmentState::Completed
             };
         }
-        if let Some(parent) = state.agent(&turn.agent_id)?.summary.parent_id.clone() {
-            let prefix = format!(
-                "Child {} {}. Result: ",
-                turn.agent_id,
-                if stop { "stopped" } else { "completed" },
-            );
-            let end = answer.floor_char_boundary(16384 - prefix.len());
-            let message = format!("{prefix}{}", &answer[..end]);
-            enqueue_lifecycle(
-                &mut state,
-                &mut local,
-                &format!("result-{}", turn.attempt_id),
-                &turn.agent_id,
-                &parent,
-                &message,
-            )?;
-        }
+        let prefix = format!(
+            "Child {} {}. Result: ",
+            turn.agent_id,
+            if stop { "stopped" } else { "completed" },
+        );
+        let end = answer.floor_char_boundary(16384 - prefix.len());
+        let message = format!("{prefix}{}", &answer[..end]);
+        let operation = format!("result-{}", turn.attempt_id);
+        notify_parent(&mut state, &mut local, &operation, &turn.agent_id, &message)?;
+        handoffs::notify_blocked(&mut state, &mut local, &operation, &turn.agent_id, &blocked)?;
     }
     prune_pending(&mut state);
     write_scan(tx, &mut state)?;
@@ -1444,7 +1547,7 @@ pub(super) fn fail_turn(
         stop_branch(&mut state, &mut local, &turn.agent_id)?;
     }
     if exhausted && turn.role != Role::Leader {
-        handoffs::lifecycle(
+        let blocked = handoffs::lifecycle(
             &mut state,
             &mut local,
             &turn.agent_id,
@@ -1456,20 +1559,19 @@ pub(super) fn fail_turn(
         }) {
             a.state = AssignmentState::Blocked;
         }
-        if let Some(parent) = state.agent(&turn.agent_id)?.summary.parent_id.clone() {
-            enqueue_lifecycle(
-                &mut state,
-                &mut local,
-                &format!("blocked-{}", turn.attempt_id),
-                &turn.agent_id,
-                &parent,
-                if exhausted_at == Some("worker") {
-                    "Assigned child execution stopped; partial results and recovery state are retained. Reconcile uncertain effects before retrying or replacing this branch."
-                } else {
-                    "Child recovery exhausted three attempts; partial results are retained. Decide whether to retry or stop this branch."
-                },
-            )?;
-        }
+        let operation = format!("blocked-{}", turn.attempt_id);
+        notify_parent(
+            &mut state,
+            &mut local,
+            &operation,
+            &turn.agent_id,
+            if exhausted_at == Some("worker") {
+                "Assigned child execution stopped; partial results and recovery state are retained. Reconcile uncertain effects before retrying or replacing this branch."
+            } else {
+                "Child recovery exhausted three attempts; partial results are retained. Decide whether to retry or stop this branch."
+            },
+        )?;
+        handoffs::notify_blocked(&mut state, &mut local, &operation, &turn.agent_id, &blocked)?;
         prune_pending(&mut state);
     }
     write_scan(tx, &mut state)?;
@@ -1485,10 +1587,10 @@ pub(super) fn recovered_artifact_notice(
     operation: &str,
     message: &str,
 ) -> Result<()> {
-    if let Some(parent) = state.agent(agent)?.summary.parent_id.clone() {
+    if state.agent(agent)?.summary.parent_id.is_some() {
         let scan = state.config.scan_id.clone();
         let mut local = read_local(tx, &scan)?;
-        enqueue_lifecycle(state, &mut local, operation, agent, &parent, message)?;
+        notify_parent(state, &mut local, operation, agent, message)?;
         write_local(tx, &scan, &local)?;
     }
     Ok(())

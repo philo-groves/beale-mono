@@ -395,6 +395,62 @@ fn assigned_worker_process_fixture() {
 }
 
 #[tokio::test]
+async fn restart_maintenance_skips_archived_scans() {
+    let f = Fixture::new().await;
+    f.store
+        .reconcile_worker(&f.attempt.id, true, WorkerDisposition::Failed, unix_ms())
+        .unwrap();
+    f.store
+        .local_message(
+            "scan-example",
+            "resume-example",
+            &f.deputy,
+            "Continue synthetic work",
+        )
+        .unwrap();
+    // Not resumed before the leader committed a turn.
+    assert!(!crate::hierarchy::scheduler::resumable(
+        &f.state,
+        "scan-example"
+    ));
+    let time = unix_ms();
+    f.state
+        .db
+        .append_turn(
+            &beale_storage::SessionRow {
+                id: "scan-example".into(),
+                workspace_id: "workspace-example".into(),
+                title: "Synthetic scan".into(),
+                created_at_ms: time,
+                last_message_at_ms: time,
+            },
+            &beale_storage::TurnRow {
+                number: 1,
+                provider: beale_contracts::v1::ProviderId::Custom as i32,
+                method: beale_contracts::v1::AuthMethod::ApiKey as i32,
+                model: "custom-example::example".into(),
+                prompt: "Coordinate the synthetic fixture".into(),
+                answer: "Delegated".into(),
+                duration_ms: 0,
+                internal_prompt: false,
+            },
+            true,
+        )
+        .unwrap();
+    // The deputy has unread work; only the archive keeps it from resuming.
+    assert!(crate::hierarchy::scheduler::resumable(
+        &f.state,
+        "scan-example"
+    ));
+    assert!(f.state.db.archive_session("scan-example", time).unwrap());
+    assert!(!crate::hierarchy::scheduler::resumable(
+        &f.state,
+        "scan-example"
+    ));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn owning_supervisor_accepts_real_worker_transcript_only_after_process_termination() {
     let f = Fixture::new().await;
     let (server, calls) = inference_provider(&f, false).await;
@@ -4809,21 +4865,27 @@ async fn worker_leader_review_uses_the_saved_rule_even_with_global_rules_disable
             .result["approved"],
         false
     );
+    // An unreachable review service is a decision-less, receipted outcome:
+    // the call did not run and the worker ends its round gracefully instead
+    // of retrying into an execution failure.
     let mut unavailable = request.clone();
     unavailable.operation_id = "review-service-unavailable-example".into();
-    assert_eq!(
+    // The gateway retries a decision-less review twice before answering.
+    let reply = acknowledged(
         client
-            .send(&unavailable, Duration::from_secs(5))
+            .send(&unavailable, Duration::from_secs(60))
             .await
-            .unwrap_err()
-            .kind,
-        TransportFailure::Retryable
+            .unwrap(),
     );
-    assert!(
+    assert_eq!(reply["approved"], false);
+    assert_eq!(reply["unavailable"], true);
+    assert_eq!(
         reopened
             .replay_worker_mutation(credential.bearer(), &unavailable, unix_ms())
             .unwrap()
-            .is_none()
+            .unwrap()
+            .result,
+        reply
     );
     drop(reopened);
     f.close().await;

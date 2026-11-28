@@ -181,7 +181,7 @@ pub async fn recover_page(
 }
 
 fn store(state: &HostState, headers: &HeaderMap) -> Result<FleetExecutionStore, StatusCode> {
-    if !crate::http::authorized(headers, &state.token) {
+    if !crate::http::fleet_authorized(headers, &state.token, &state.db) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     FleetExecutionStore::open(state.db.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)

@@ -55,8 +55,8 @@ pub enum Phase {
         /// Batched Anthropic results not yet sent in this round.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         batch: Vec<Value>,
-        /// Conversation length before this round's provider output, restored
-        /// when a stop discards the unfinished round.
+        /// Conversation length before this round's provider output. Context
+        /// compaction keeps everything after it exact.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prior_input_len: Option<usize>,
     },
@@ -128,7 +128,15 @@ pub struct LoopConfig {
     /// Treat a final step with neither text nor tool calls as a provider
     /// failure before tools ran, or as an interrupted answer after.
     pub reject_empty_answer: bool,
+    /// Serialized conversation size above which the oldest tool content is
+    /// elided after each tool result. Assigned workers ship their whole
+    /// conversation in bounded checkpoint and inference documents.
+    pub context_budget: Option<usize>,
 }
+
+/// Worker conversation budget, below the 1 MiB worker document bound with room
+/// for the checkpoint envelope, continuation items, and the current round.
+pub const WORKER_CONTEXT_BUDGET: usize = 640 * 1024;
 
 /// The per-turn tool activity safeguard shared by Swarm agents.
 pub const SWARM_TOOL_ACTIVITY_LIMIT: u32 = 512;
@@ -152,6 +160,7 @@ impl LoopConfig {
             assistant_text_fallback: false,
             interrupt_after_activity: true,
             reject_empty_answer: true,
+            context_budget: None,
         }
     }
 
@@ -174,6 +183,7 @@ impl LoopConfig {
             assistant_text_fallback: true,
             interrupt_after_activity: false,
             reject_empty_answer: true,
+            context_budget: Some(WORKER_CONTEXT_BUDGET),
         }
     }
 }
@@ -236,6 +246,18 @@ pub trait AgentPorts: Send {
         state: &LoopState,
         step: &ModelStep,
     ) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Observes a completed step whose output the loop discards: a step that
+    /// a stop overtook, or an empty step that is retried. The provider still
+    /// billed it, so hosts that account usage record the step's usage here.
+    fn observe_discarded_step(
+        &mut self,
+        state: &LoopState,
+        step: &ModelStep,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        let _ = (state, step);
+        std::future::ready(Ok(()))
+    }
 
     /// Runs one call. An error means its outcome is uncertain; the loop stops
     /// without recording a result.
@@ -387,10 +409,12 @@ async fn infer_step<P: AgentPorts>(
                     .retry
                     .retry_empty(state.provider_failures.saturating_add(1), recovering)
             {
+                ports.observe_discarded_step(state, &step).await?;
                 state.provider_failures = state.provider_failures.saturating_add(1);
                 return retry_step(state, config, ports, operation_id).await;
             }
             if ports.stop_requested() {
+                ports.observe_discarded_step(state, &step).await?;
                 state.finish(Ending::Stopped, answers::STOPPED_ANSWER.into());
             } else {
                 state.provider_failures = 0;
@@ -464,25 +488,19 @@ async fn tool_step<P: AgentPorts>(
     config: &LoopConfig,
     ports: &mut P,
 ) -> Result<bool, LoopError> {
-    let Phase::Tools {
-        calls,
-        prior_input_len,
-        ..
-    } = &state.phase
-    else {
+    let Phase::Tools { calls, .. } = &state.phase else {
         return Err(LoopError::Port(anyhow::anyhow!("not in a tool phase")));
     };
     let pending = calls
         .first()
         .cloned()
         .ok_or_else(|| LoopError::Port(anyhow::anyhow!("tool phase has no pending call")))?;
-    let prior_input_len = *prior_input_len;
     if ports.stop_requested() {
-        // A stop discards the unfinished round, including its provider output.
-        if let Some(length) = prior_input_len {
-            state.input.truncate(length);
-        }
-        state.finish(Ending::Stopped, answers::STOPPED_ANSWER.into());
+        // Keep the round's provider output and every result already given,
+        // and answer the calls that will not run. A saved conversation then
+        // records exactly which calls executed before the stop.
+        close_remaining_calls(state, config, STOPPED_CALL_OUTPUT);
+        end_round(state, Ending::Stopped, answers::STOPPED_ANSWER.into());
         ports.checkpoint(state, Checkpoint::Transition).await?;
         return Ok(true);
     }
@@ -577,6 +595,18 @@ fn append_result(state: &mut LoopState, config: &LoopConfig, call_id: &str, outp
             output,
         );
     }
+    if let Some(budget) = config.context_budget {
+        // Keep this round exact (its provider output and every result so
+        // far); older rounds shrink first.
+        let keep = match &state.phase {
+            Phase::Tools {
+                prior_input_len: Some(start),
+                ..
+            } => state.input.len().saturating_sub(*start).max(1),
+            _ => 1,
+        };
+        compact_tool_content(&mut state.input, budget, keep);
+    }
 }
 
 /// Removes the finished call; after the last one the round's batched results
@@ -597,6 +627,23 @@ fn advance(state: &mut LoopState) {
         state.phase = Phase::Infer {
             operation_id: Uuid::new_v4().to_string(),
         };
+    }
+}
+
+/// Result given for a call a stop prevented from running.
+const STOPPED_CALL_OUTPUT: &str = "Tool was not run because the user stopped the turn.";
+
+/// Answers every call still pending in this round with `output`.
+fn close_remaining_calls(state: &mut LoopState, config: &LoopConfig, output: &str) {
+    let Phase::Tools { calls, .. } = &state.phase else {
+        return;
+    };
+    let ids: Vec<String> = calls
+        .iter()
+        .map(|pending| pending.call.id.clone())
+        .collect();
+    for id in ids {
+        append_result(state, config, &id, output);
     }
 }
 

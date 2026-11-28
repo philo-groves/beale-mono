@@ -184,6 +184,10 @@ pub struct Reservation {
     pub touched_at_ms: u64,
     pub admitted: bool,
     pub canceled: bool,
+    /// Canceled only because its waiter stopped polling for 60 seconds. A
+    /// returning waiter revives it; an explicit cancel clears this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
     pub estimate: u64,
     /// Account rate reserved at admission, independent of this scan's target.
     pub aggregate_target: Option<PacingTarget>,

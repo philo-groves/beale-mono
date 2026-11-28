@@ -156,7 +156,10 @@ impl AllocationStore {
             let ids=q.query_map(params![lifecycle.leader,lifecycle.scan],|r|r.get::<_,String>(0))?.collect::<crate::rusqlite::Result<Vec<_>>>()?;drop(q);
             for id in ids {
                 let mut environment=retained(tx,&id)?;
-                if lifecycle.ended_at_ms.is_none() {ensure!(environment.deletion==DeletionStep::Retained,"reopen conflicts with private environment deletion");}
+                // A finished deletion is a tombstone: the reopened scan simply
+                // has no environment for that agent. Only an in-flight deletion
+                // conflicts, because its claim may still remove live state.
+                if lifecycle.ended_at_ms.is_none() {ensure!(matches!(environment.deletion,DeletionStep::Retained|DeletionStep::Deleted),"reopen conflicts with private environment deletion");}
                 if environment.deletion!=DeletionStep::Retained {continue;}
                 environment.ended_at_ms=lifecycle.ended_at_ms;
                 environment.deadline_ms=lifecycle.ended_at_ms.map(|n|n.checked_add(i64::try_from(lifecycle.retention_seconds)?.checked_mul(1000).context("retention overflow")?).context("deadline overflow")).transpose()?;
@@ -380,11 +383,18 @@ impl AllocationStore {
                 }
                 if let Some(parent)=&row.request.release_parent {
                     let parent=rows.iter().find(|r| &r.request.id==parent).context("release dependency missing")?;
-                    if matches!(parent.phase,AllocationPhase::Reserved|AllocationPhase::Started) {continue;}
+                    // `release_parent` names the parent a child *may* displace.
+                    // When the child fits while the running parent stays charged,
+                    // both run concurrently; only a child that needs the parent's
+                    // capacity waits for its confirmed release.
+                    let concurrent=active(parent) && fits(&row.request,capacity,&rows,None)?;
+                    if !concurrent {
+                    if active(parent) {continue;}
                     if !matches!(parent.phase,AllocationPhase::Retained|AllocationPhase::Canceled) {continue;}
                     if parent.phase==AllocationPhase::Retained {
                         let protected=retained(tx,&parent.request.instance)?;
                         if !protected.checkpoint_confirmed || !protected.references.is_empty() {continue;}
+                    }
                     }
                 }
                 if rows.iter().any(|other| active(other) && other.request.instance==row.request.instance) || !fits(&row.request,capacity,&rows,None)? {continue;}
@@ -465,6 +475,12 @@ impl AllocationStore {
         })
     }
     pub fn prepared(&self, id: &str) -> Result<()> {
+        self.prepared_at(id, unix_ms())
+    }
+    /// Preparation may outlast the admission deadline (image pulls); a
+    /// prepared reservation gets a fresh launch window instead of being
+    /// reclaimed as soon as it becomes usable.
+    pub fn prepared_at(&self, id: &str, now: i64) -> Result<()> {
         self.transaction(|tx| {
             let mut row = read(tx, id)?;
             ensure!(
@@ -472,6 +488,9 @@ impl AllocationStore {
                 "allocation is not reserved"
             );
             row.prepared = true;
+            row.reservation_deadline_ms = row
+                .reservation_deadline_ms
+                .max(now.checked_add(300_000).context("clock overflow")?);
             write(tx, &row)
         })
     }
@@ -836,4 +855,12 @@ fn feasible(
         }
     }
     Ok(Feasibility::Denied{reason:"Insufficient RAM or storage after reservations and the requesting parent's safe release; stop lingering subagents using swarm_stop_subagent or add capacity.".into()})
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }

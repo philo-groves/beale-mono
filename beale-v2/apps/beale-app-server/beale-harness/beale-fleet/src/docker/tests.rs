@@ -760,3 +760,32 @@ fn failed_preflight_success_write_remains_retryable() {
     drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn unconfirmed_absence_keeps_creation_intent_and_only_unstarted_rows_are_forgotten() {
+    let root = root();
+    let env = recovery_environment(&root);
+    let id = uuid::Uuid::new_v4();
+    let mut row = retained_instance(&env.store, id);
+    row.handle = None;
+    env.store.insert(&row).unwrap();
+    // Docker is unreachable: absence is unproven, so the intent stays.
+    assert!(
+        env.docker
+            .clear_unstarted(env.store.host(), id)
+            .await
+            .is_err()
+    );
+    assert!(env.store.instance_if_present(id).unwrap().is_some());
+    env.store.forget_unstarted(id).unwrap();
+    assert!(env.store.instance_if_present(id).unwrap().is_none());
+    // A row with a container handle is never forgotten.
+    let other = uuid::Uuid::new_v4();
+    env.store
+        .insert(&retained_instance(&env.store, other))
+        .unwrap();
+    env.store.forget_unstarted(other).unwrap();
+    assert!(env.store.instance_if_present(other).unwrap().is_some());
+    drop(env);
+    std::fs::remove_dir_all(root).unwrap();
+}

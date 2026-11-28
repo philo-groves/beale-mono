@@ -169,7 +169,8 @@ impl SwarmStore {
 /// Subagents can run while the leader's turn ends. A running execution keeps
 /// the scan open so its result is reconciled; the scheduler ends the scan once
 /// its executions finish. Fenced executions (termination unconfirmed) do not
-/// keep it open.
+/// keep it open. Like scheduler closeout, unread mail or queued work that an
+/// agent can still run keeps the scan open for the scheduler to deliver.
 fn finalize_terminal_coordinator(
     tx: &Transaction<'_>,
     turn: &LocalTurn,
@@ -185,6 +186,7 @@ fn finalize_terminal_coordinator(
             .iter()
             .any(|a| a.state == ExecutionState::Running)
         && state.ready_to_end()?
+        && !local::pending_work(&state, &local::read_local(tx, &turn.scan_id)?)
     {
         end_scan_in_transaction(tx, &mut state, now_ms)?;
     }

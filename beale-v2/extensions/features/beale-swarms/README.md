@@ -18,7 +18,7 @@ Saved bundled and custom views restore the complete snapshot independently of in
 
 Restored views own their metadata and use reference-counted handles. The cache retains at most 1,024 snapshots, refreshing recency on a hit and evicting the least recently used entry on insertion. This bounds cached views rather than the number of saved revisions that can be opened. Active callers keep their views through eviction; unused evicted views are released, and reopening rebuilds them from the saved snapshot. Invalid snapshots do not evict valid entries or change their recency.
 
-The Graph crate, feature ID, peer scheduler, sibling messaging, sequential pipeline, and legacy-only Scout/Reviewer/Prover profiles are removed. There are no compatibility aliases or conversion readers. Retired development sessions are explicitly unsupported and left untouched. Client protocol 2.49 includes Swarm DTOs, the template route, and live/committed turn boundaries; retired sequential-timer field tags remain reserved. Update clients and servers together.
+The Graph crate, feature ID, peer scheduler, sibling messaging, sequential pipeline, and legacy-only Scout/Reviewer/Prover profiles are removed. There are no compatibility aliases or conversion readers. Retired development sessions are explicitly unsupported and left untouched. Client protocol 2.49 introduced Swarm DTOs (current protocol: 2.51), the template route, and live/committed turn boundaries; retired sequential-timer field tags remain reserved. Update clients and servers together.
 
 Run `cargo test -p beale-swarms` from `beale-v2/` for declarative workflow and durable handoff acceptance tests.
 

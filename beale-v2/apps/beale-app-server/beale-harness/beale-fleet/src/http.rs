@@ -8,20 +8,24 @@ use axum::{
 };
 use beale_contracts::{
     FLEET_BROWSER_PREFERRED_PATH, FLEET_BROWSER_REMOVE_PATH, FLEET_BROWSER_SETTINGS_PATH,
-    FLEET_BROWSERS_PATH, FLEET_DESCRIPTOR_PATH, FLEET_PAIR_PATH, FLEET_RESEARCH_TOOL_SETTINGS_PATH,
-    FLEET_RESEARCH_TOOLS_PATH, FLEET_TOTP_PROVISION_PATH, FLEET_VIRTUAL_MACHINE_SETTINGS_PATH,
-    FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE, PROTOCOL_MAJOR, PROTOCOL_MINOR,
-    SERVICE_NAME,
+    FLEET_BROWSERS_PATH, FLEET_DESCRIPTOR_PATH, FLEET_PAIR_PATH, FLEET_PAIRING_ADMIN_PATH,
+    FLEET_RESEARCH_TOOL_SETTINGS_PATH, FLEET_RESEARCH_TOOLS_PATH, FLEET_TOTP_PROVISION_PATH,
+    FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE,
+    PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
     v1::{
-        FleetAddBrowserRequest, FleetAppServerDescriptor, FleetBrowsersResponse,
-        FleetPairingRequest, FleetPairingResponse, FleetRemoveBrowserRequest,
+        FleetAddBrowserRequest, FleetAppServerDescriptor, FleetBrowsersResponse, FleetPairedToken,
+        FleetPairingAdminAction, FleetPairingAdminRequest, FleetPairingRequest,
+        FleetPairingResponse, FleetPairingStatus, FleetRemoveBrowserRequest,
         FleetResearchToolsResponse, FleetSetBrowserSettingsRequest,
         FleetSetPreferredBrowserRequest, FleetSetResearchToolSettingsRequest,
         FleetSetVirtualMachineSettingsRequest, FleetTotpProvisioningResponse, FleetVirtualMachine,
         FleetVirtualMachinesResponse,
     },
 };
-use beale_storage::HostDatabase;
+use beale_storage::{
+    HostDatabase,
+    fleet_pairing::{FleetPairingStore, PAIRED_CLIENT_LABEL, PairingGuard},
+};
 use prost::Message;
 use ring::{
     hmac,
@@ -35,6 +39,10 @@ use std::{
 };
 use tokio::{process::Command, time::timeout};
 
+/// Consecutive failed pairing codes after which pairing stays locked until the
+/// local operator re-arms it or rotates the authenticator secret.
+pub(crate) const PAIRING_FAILURE_LIMIT: u32 = 10;
+
 #[derive(Clone)]
 struct HttpState {
     token: String,
@@ -43,52 +51,81 @@ struct HttpState {
     attempts: Arc<Mutex<Attempts>>,
 }
 
+/// In-memory backoff between attempts. The failure count, lockout, and
+/// redeemed steps persist in [`PairingGuard`] so a restart does not reset them.
 #[derive(Default)]
 struct Attempts {
-    failures: u32,
     retry_after: Option<Instant>,
-    last_accepted_step: Option<u64>,
 }
 
 impl Attempts {
     fn redeem(
         &mut self,
+        guard: &mut PairingGuard,
         secret: &[u8],
         candidate: &str,
         now: Instant,
         unix_seconds: u64,
     ) -> Result<(), StatusCode> {
+        if guard.locked {
+            return Err(StatusCode::LOCKED);
+        }
         if self.retry_after.is_some_and(|until| now < until) {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let step = unix_seconds / 30;
-        let matched = (step.saturating_sub(1)..=step.saturating_add(1)).find(|counter| {
-            candidate.len() == 6
-                && candidate.bytes().all(|byte| byte.is_ascii_digit())
-                && totp(secret, *counter).is_some_and(|expected| {
-                    expected
-                        .as_bytes()
-                        .iter()
-                        .zip(candidate.as_bytes())
-                        .fold(0_u8, |difference, (left, right)| {
-                            difference | (left ^ right)
-                        })
-                        == 0
-                })
-        });
-        if let Some(counter) =
-            matched.filter(|counter| self.last_accepted_step.is_none_or(|used| *counter > used))
-        {
-            self.last_accepted_step = Some(counter);
-            self.failures = 0;
+        let window = step.saturating_sub(1)..=step.saturating_add(1);
+        guard.used_steps.retain(|used| window.contains(used));
+        let well_formed =
+            candidate.len() == 6 && candidate.bytes().all(|byte| byte.is_ascii_digit());
+        // Each step in the window is redeemable once; using a later step does
+        // not invalidate an earlier unused one.
+        let matched = window
+            .filter(|counter| !guard.used_steps.contains(counter))
+            .find(|counter| {
+                well_formed
+                    && totp(secret, *counter).is_some_and(|expected| {
+                        expected
+                            .as_bytes()
+                            .iter()
+                            .zip(candidate.as_bytes())
+                            .fold(0_u8, |difference, (left, right)| {
+                                difference | (left ^ right)
+                            })
+                            == 0
+                    })
+            });
+        if let Some(counter) = matched {
+            guard.used_steps.push(counter);
+            guard.failures = 0;
             self.retry_after = None;
             return Ok(());
         }
-        self.failures = self.failures.saturating_add(1);
-        let seconds = 1_u64 << self.failures.saturating_sub(1).min(6);
+        guard.failures = guard.failures.saturating_add(1);
+        let seconds = 1_u64 << guard.failures.saturating_sub(1).min(6);
         self.retry_after = Some(now + Duration::from_secs(seconds));
+        if guard.failures >= PAIRING_FAILURE_LIMIT {
+            guard.locked = true;
+            return Err(StatusCode::LOCKED);
+        }
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+fn random_hex_token() -> Result<String, StatusCode> {
+    let mut bytes = [0_u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 fn totp(secret: &[u8], counter: u64) -> Option<String> {
@@ -141,6 +178,7 @@ pub fn router_with_backend(
         .route(FLEET_DESCRIPTOR_PATH, get(descriptor))
         .route(FLEET_TOTP_PROVISION_PATH, get(provision))
         .route(FLEET_PAIR_PATH, post(pair))
+        .route(FLEET_PAIRING_ADMIN_PATH, post(pairing_admin))
         .route(FLEET_BROWSERS_PATH, get(list_browsers).post(add_browser))
         .route(FLEET_BROWSER_REMOVE_PATH, post(remove_browser))
         .route(FLEET_BROWSER_SETTINGS_PATH, post(set_browser_settings))
@@ -166,8 +204,9 @@ pub fn router_with_backend(
         .merge(containers)
 }
 
+/// Fleet control routes accept the master token or a paired-peer token.
 fn require_fleet_access(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCode> {
-    if !authorized(headers, &state.token) {
+    if !fleet_authorized(headers, &state.token, &state.db) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(())
@@ -491,6 +530,19 @@ pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
             == 0
 }
 
+/// Master token (constant time) or an unrevoked paired-peer token. Used by
+/// every Fleet control route a paired peer may reach; provisioning and pairing
+/// administration stay master-token-only through [`authorized`].
+pub(crate) fn fleet_authorized(headers: &HeaderMap, token: &str, db: &HostDatabase) -> bool {
+    beale_storage::fleet_pairing::authorize_bearer(
+        db,
+        token,
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+    )
+}
+
 async fn provision(
     State(state): State<HttpState>,
     headers: HeaderMap,
@@ -544,17 +596,129 @@ async fn pair(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .as_secs();
-    state
-        .attempts
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .redeem(&secret, &request.code, now, unix_seconds)?;
+    let store =
+        FleetPairingStore::open(state.db.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let token = {
+        // Serializes redemption with administration; no await while held.
+        let mut attempts = state
+            .attempts
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut guard = store
+            .guard()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let outcome = attempts.redeem(&mut guard, &secret, &request.code, now, unix_seconds);
+        store
+            .save_guard(&guard)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        outcome?;
+        let token = random_hex_token()?;
+        store
+            .issue(&token, PAIRED_CLIENT_LABEL, false, unix_ms())
+            .map_err(|_| StatusCode::CONFLICT)?;
+        token
+    };
     Ok((
         [
             (header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        FleetPairingResponse { token: state.token }.encode_to_vec(),
+        FleetPairingResponse { token }.encode_to_vec(),
+    ))
+}
+
+/// Local operator pairing control, authenticated by the master token only:
+/// status, re-arm after lockout, secret rotation, token revocation, and
+/// labeled token issue for host-to-host registration.
+async fn pairing_admin(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<([(header::HeaderName, &'static str); 2], Vec<u8>), StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    protobuf_request(&headers)?;
+    let request = FleetPairingAdminRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let action =
+        FleetPairingAdminAction::try_from(request.action).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let store =
+        FleetPairingStore::open(state.db.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let internal = |_| StatusCode::INTERNAL_SERVER_ERROR;
+    let issued_token = {
+        let mut attempts = state
+            .attempts
+            .lock()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match action {
+            FleetPairingAdminAction::Status => String::new(),
+            FleetPairingAdminAction::Rearm => {
+                store.rearm().map_err(internal)?;
+                attempts.retry_after = None;
+                String::new()
+            }
+            FleetPairingAdminAction::RotateSecret => {
+                let mut secret = [0_u8; 20];
+                SystemRandom::new()
+                    .fill(&mut secret)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                state
+                    .db
+                    .rotate_fleet_totp_secret(&secret)
+                    .map_err(internal)?;
+                store.reset_guard().map_err(internal)?;
+                attempts.retry_after = None;
+                String::new()
+            }
+            FleetPairingAdminAction::RevokeToken => {
+                if uuid::Uuid::parse_str(&request.target).is_err() {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                if !store.revoke(&request.target).map_err(internal)? {
+                    return Err(StatusCode::NOT_FOUND);
+                }
+                String::new()
+            }
+            FleetPairingAdminAction::RevokeAll => {
+                store.revoke_all().map_err(internal)?;
+                String::new()
+            }
+            FleetPairingAdminAction::IssueToken => {
+                if !beale_contracts::swarms::valid_id(&request.target) {
+                    return Err(StatusCode::BAD_REQUEST);
+                }
+                let token = random_hex_token()?;
+                store
+                    .issue(&token, &format!("peer:{}", request.target), true, unix_ms())
+                    .map_err(|_| StatusCode::CONFLICT)?;
+                token
+            }
+        }
+    };
+    let guard = store.guard().map_err(internal)?;
+    let tokens = store
+        .tokens()
+        .map_err(internal)?
+        .into_iter()
+        .map(|token| FleetPairedToken {
+            id: token.id,
+            label: token.label,
+            created_at_ms: token.created_ms,
+        })
+        .collect();
+    Ok((
+        [
+            (header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        FleetPairingStatus {
+            locked: guard.locked,
+            consecutive_failures: guard.failures,
+            failure_limit: PAIRING_FAILURE_LIMIT,
+            tokens,
+            issued_token,
+        }
+        .encode_to_vec(),
     ))
 }
 
@@ -562,9 +726,7 @@ async fn descriptor(
     State(state): State<HttpState>,
     headers: HeaderMap,
 ) -> Result<([(header::HeaderName, &'static str); 1], Vec<u8>), StatusCode> {
-    if !authorized(&headers, &state.token) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
+    require_fleet_access(&state, &headers)?;
     let (os_name, os_vendor) = match std::env::consts::OS {
         "windows" => ("Windows", "Microsoft"),
         "macos" => ("macOS", "Apple"),
@@ -1103,34 +1265,137 @@ mod tests {
         assert_eq!(totp(secret, 59 / 30).as_deref(), Some("287082"));
         let now = Instant::now();
         let mut attempts = Attempts::default();
+        let mut guard = PairingGuard::default();
         assert_eq!(
-            attempts.redeem(secret, "000000", now, 59),
+            attempts.redeem(&mut guard, secret, "000000", now, 59),
             Err(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(
-            attempts.redeem(secret, "287082", now, 59),
+            attempts.redeem(&mut guard, secret, "287082", now, 59),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
         assert!(
             attempts
-                .redeem(secret, "287082", now + Duration::from_secs(1), 59)
+                .redeem(
+                    &mut guard,
+                    secret,
+                    "287082",
+                    now + Duration::from_secs(1),
+                    59
+                )
                 .is_ok()
         );
+        assert_eq!(guard.failures, 0);
         assert_eq!(
-            attempts.redeem(secret, "287082", now + Duration::from_secs(2), 59),
+            attempts.redeem(
+                &mut guard,
+                secret,
+                "287082",
+                now + Duration::from_secs(2),
+                59
+            ),
             Err(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(
-            attempts.redeem(secret, "000000", now + Duration::from_secs(2), 89),
+            attempts.redeem(
+                &mut guard,
+                secret,
+                "000000",
+                now + Duration::from_secs(2),
+                89
+            ),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
         assert_eq!(
-            attempts.redeem(secret, "000000", now + Duration::from_secs(3), 89),
+            attempts.redeem(
+                &mut guard,
+                secret,
+                "000000",
+                now + Duration::from_secs(3),
+                89
+            ),
             Err(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(
-            attempts.redeem(secret, "000000", now + Duration::from_secs(4), 89),
+            attempts.redeem(
+                &mut guard,
+                secret,
+                "000000",
+                now + Duration::from_secs(4),
+                89
+            ),
             Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+    }
+
+    #[test]
+    fn each_window_step_redeems_once_without_rejecting_earlier_unused_steps() {
+        let secret = b"12345678901234567890";
+        let unix = 100 * 30;
+        let [previous, current, next] = [99, 100, 101].map(|step| totp(secret, step).unwrap());
+        assert!(previous != current && current != next && previous != next);
+        let mut attempts = Attempts::default();
+        let mut guard = PairingGuard::default();
+        let mut at = Instant::now();
+        let mut redeem = |code: &str, unix: u64| {
+            at += Duration::from_secs(120);
+            attempts.redeem(&mut guard, secret, code, at, unix)
+        };
+        // A later step is accepted first; the earlier valid step still works.
+        assert!(redeem(&next, unix).is_ok());
+        assert!(redeem(&current, unix).is_ok());
+        assert_eq!(redeem(&current, unix), Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(redeem(&next, unix), Err(StatusCode::UNAUTHORIZED));
+        assert!(redeem(&previous, unix).is_ok());
+        assert_eq!(redeem(&previous, unix), Err(StatusCode::UNAUTHORIZED));
+        // Steps outside the window are pruned and never accepted.
+        let later = 103 * 30;
+        assert_eq!(redeem(&next, later), Err(StatusCode::UNAUTHORIZED));
+        assert!(redeem(&totp(secret, 103).unwrap(), later).is_ok());
+        assert_eq!(guard.used_steps, vec![103]);
+    }
+
+    #[test]
+    fn consecutive_failures_lock_pairing_until_rearmed() {
+        let secret = b"12345678901234567890";
+        let unix = 200 * 30;
+        let valid = totp(secret, 200).unwrap();
+        let wrong = if valid == "000000" {
+            "000001"
+        } else {
+            "000000"
+        };
+        let mut attempts = Attempts::default();
+        let mut guard = PairingGuard::default();
+        let mut at = Instant::now();
+        for attempt in 1..PAIRING_FAILURE_LIMIT {
+            at += Duration::from_secs(120);
+            assert_eq!(
+                attempts.redeem(&mut guard, secret, wrong, at, unix),
+                Err(StatusCode::UNAUTHORIZED),
+                "{attempt}"
+            );
+        }
+        at += Duration::from_secs(120);
+        assert_eq!(
+            attempts.redeem(&mut guard, secret, wrong, at, unix),
+            Err(StatusCode::LOCKED)
+        );
+        assert!(guard.locked);
+        // A locked host rejects even the valid code without counting it.
+        at += Duration::from_secs(3_600);
+        assert_eq!(
+            attempts.redeem(&mut guard, secret, &valid, at, unix),
+            Err(StatusCode::LOCKED)
+        );
+        assert_eq!(guard.failures, PAIRING_FAILURE_LIMIT);
+        assert!(guard.used_steps.is_empty());
+        guard.locked = false;
+        guard.failures = 0;
+        assert!(
+            attempts
+                .redeem(&mut guard, secret, &valid, at, unix)
+                .is_ok()
         );
     }
 
@@ -1266,11 +1531,315 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(token.token, "example-token");
+        assert_ne!(token.token, "example-token");
+        assert!(token.token.len() == 64 && token.token.bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(
             app.oneshot(pair_request()).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn bearer_request(method: &str, path: &str, bearer: &str, body: Vec<u8>) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", PROTOBUF_CONTENT_TYPE)
+            .header("authorization", format!("Bearer {bearer}"))
+            .body(Body::from(body))
+            .unwrap()
+    }
+
+    async fn admin(
+        app: &Router,
+        bearer: &str,
+        action: FleetPairingAdminAction,
+        target: &str,
+    ) -> (StatusCode, Option<FleetPairingStatus>) {
+        let request = FleetPairingAdminRequest {
+            action: action as i32,
+            target: target.to_owned(),
+        };
+        let response = app
+            .clone()
+            .oneshot(bearer_request(
+                "POST",
+                FLEET_PAIRING_ADMIN_PATH,
+                bearer,
+                request.encode_to_vec(),
+            ))
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        (
+            status,
+            FleetPairingStatus::decode(bytes)
+                .ok()
+                .filter(|_| status == StatusCode::OK),
+        )
+    }
+
+    async fn pair_with(app: &Router, code: String) -> (StatusCode, String) {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(FLEET_PAIR_PATH)
+                    .header("content-type", PROTOBUF_CONTENT_TYPE)
+                    .body(Body::from(FleetPairingRequest { code }.encode_to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4_096)
+            .await
+            .unwrap();
+        let token = FleetPairingResponse::decode(bytes)
+            .map(|reply| reply.token)
+            .unwrap_or_default();
+        (status, token)
+    }
+
+    fn current_code(db: &HostDatabase) -> String {
+        let step = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 30;
+        totp(&db.fleet_totp_secret().unwrap().unwrap(), step).unwrap()
+    }
+
+    #[tokio::test]
+    async fn paired_peer_tokens_reach_fleet_routes_and_are_revocable() {
+        use beale_contracts::{
+            swarm_container::CONFIGURATIONS_PATH, swarm_host::HOST_EXECUTION_PATH,
+        };
+        let root =
+            std::env::temp_dir().join(format!("beale-pairing-example-{}", uuid::Uuid::new_v4()));
+        let db = HostDatabase::open(&root).unwrap();
+        crate::migrate(&db).unwrap();
+        let app = router("example-token".to_owned(), db.clone(), root.clone());
+        let status = |request: Request<Body>| {
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        assert_eq!(
+            status(bearer_request(
+                "GET",
+                FLEET_TOTP_PROVISION_PATH,
+                "example-token",
+                vec![]
+            ))
+            .await,
+            StatusCode::OK
+        );
+        let (paired, peer) = pair_with(&app, current_code(&db)).await;
+        assert_eq!(paired, StatusCode::OK);
+        // The peer token authenticates every Fleet control route the master
+        // token served for paired hosts.
+        for path in [
+            FLEET_DESCRIPTOR_PATH,
+            FLEET_BROWSERS_PATH,
+            FLEET_RESEARCH_TOOLS_PATH,
+            HOST_EXECUTION_PATH,
+            CONFIGURATIONS_PATH,
+        ] {
+            assert_eq!(
+                status(bearer_request("GET", path, &peer, vec![])).await,
+                StatusCode::OK,
+                "{path}"
+            );
+        }
+        // Provisioning and pairing administration stay master-token-only.
+        assert_eq!(
+            status(bearer_request(
+                "GET",
+                FLEET_TOTP_PROVISION_PATH,
+                &peer,
+                vec![]
+            ))
+            .await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            admin(&app, &peer, FleetPairingAdminAction::Status, "")
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (code, Some(listed)) =
+            admin(&app, "example-token", FleetPairingAdminAction::Status, "").await
+        else {
+            panic!("pairing status unavailable");
+        };
+        assert_eq!(code, StatusCode::OK);
+        assert!(!listed.locked && listed.failure_limit == PAIRING_FAILURE_LIMIT);
+        assert_eq!(listed.tokens.len(), 1);
+        assert!(!format!("{listed:?}").contains(&peer));
+        let paired_id = listed.tokens[0].id.clone();
+
+        // Host-to-host registration receives a labeled token that replaces
+        // the previous one for the same peer host.
+        let (_, first) = admin(
+            &app,
+            "example-token",
+            FleetPairingAdminAction::IssueToken,
+            "host-example",
+        )
+        .await;
+        let first = first.unwrap().issued_token;
+        let (_, second) = admin(
+            &app,
+            "example-token",
+            FleetPairingAdminAction::IssueToken,
+            "host-example",
+        )
+        .await;
+        let second = second.unwrap();
+        assert_eq!(second.tokens.len(), 2);
+        assert_eq!(
+            status(bearer_request("GET", FLEET_DESCRIPTOR_PATH, &first, vec![])).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(bearer_request(
+                "GET",
+                FLEET_DESCRIPTOR_PATH,
+                &second.issued_token,
+                vec![]
+            ))
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            admin(
+                &app,
+                "example-token",
+                FleetPairingAdminAction::IssueToken,
+                "bad host"
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Rotation replaces the authenticator secret and re-arms pairing.
+        let before = db.fleet_totp_secret().unwrap().unwrap();
+        let stale_code = current_code(&db);
+        assert_eq!(
+            admin(
+                &app,
+                "example-token",
+                FleetPairingAdminAction::RotateSecret,
+                ""
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_ne!(db.fleet_totp_secret().unwrap().unwrap(), before);
+        let fresh_code = current_code(&db);
+        if stale_code != fresh_code {
+            assert_eq!(
+                pair_with(&app, stale_code).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+            admin(&app, "example-token", FleetPairingAdminAction::Rearm, "").await;
+        }
+
+        // A persisted lockout rejects valid codes until the operator re-arms.
+        FleetPairingStore::open(db.clone())
+            .unwrap()
+            .save_guard(&PairingGuard {
+                failures: PAIRING_FAILURE_LIMIT,
+                locked: true,
+                used_steps: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(
+            pair_with(&app, fresh_code.clone()).await.0,
+            StatusCode::LOCKED
+        );
+        let (_, Some(locked)) =
+            admin(&app, "example-token", FleetPairingAdminAction::Status, "").await
+        else {
+            panic!("pairing status unavailable");
+        };
+        assert!(locked.locked);
+        let (_, Some(rearmed)) =
+            admin(&app, "example-token", FleetPairingAdminAction::Rearm, "").await
+        else {
+            panic!("pairing status unavailable");
+        };
+        assert!(!rearmed.locked && rearmed.consecutive_failures == 0);
+        let (repaired, third) = pair_with(&app, fresh_code).await;
+        assert_eq!(repaired, StatusCode::OK);
+
+        // Revocation by id and revoke-all; the master token keeps working.
+        assert_eq!(
+            admin(
+                &app,
+                "example-token",
+                FleetPairingAdminAction::RevokeToken,
+                &paired_id
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            admin(
+                &app,
+                "example-token",
+                FleetPairingAdminAction::RevokeToken,
+                &paired_id
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(bearer_request("GET", FLEET_DESCRIPTOR_PATH, &peer, vec![])).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            status(bearer_request("GET", FLEET_DESCRIPTOR_PATH, &third, vec![])).await,
+            StatusCode::OK
+        );
+        let (_, Some(cleared)) = admin(
+            &app,
+            "example-token",
+            FleetPairingAdminAction::RevokeAll,
+            "",
+        )
+        .await
+        else {
+            panic!("pairing status unavailable");
+        };
+        assert!(cleared.tokens.is_empty());
+        for token in [&third, &second.issued_token] {
+            assert_eq!(
+                status(bearer_request("GET", FLEET_DESCRIPTOR_PATH, token, vec![])).await,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            status(bearer_request(
+                "GET",
+                FLEET_DESCRIPTOR_PATH,
+                "example-token",
+                vec![]
+            ))
+            .await,
+            StatusCode::OK
+        );
+        drop(app);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -170,6 +170,17 @@ pub(crate) fn verify_codex_account(identity: &str) -> Result<()> {
         .unwrap_or(Ok(()))
 }
 
+/// The accounting authority answered and rejected a request as stale or
+/// invalid. Retrying the same request cannot succeed.
+#[derive(Debug)]
+pub(crate) struct AuthorityRejected;
+impl std::fmt::Display for AuthorityRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("accounting authority rejected stale or invalid coordination")
+    }
+}
+impl std::error::Error for AuthorityRejected {}
+
 async fn remote(
     db: &HostDatabase,
     binding: &AccountBinding,
@@ -195,13 +206,16 @@ async fn remote(
         Ok(response) => response,
         Err(_) => return Ok(None),
     };
-    if response.status().is_server_error() {
+    // The authority answers 409 when it evaluated and refused an entry; only
+    // that is a permanent rejection. Authentication, routing, and decoding
+    // failures (401/404/400/413, redirects) happen during token rotation or
+    // version skew, so the entry stays queued as if the authority were down.
+    if response.status() == reqwest::StatusCode::CONFLICT {
+        return Err(AuthorityRejected.into());
+    }
+    if !response.status().is_success() {
         return Ok(None);
     }
-    ensure!(
-        response.status().is_success(),
-        "accounting authority rejected stale or invalid coordination"
-    );
     ensure!(
         response
             .content_length()
@@ -228,13 +242,23 @@ async fn remote(
 pub async fn flush(db: &HostDatabase) -> Result<bool> {
     flush_group(db, None).await
 }
+/// Reconciles queued usage and cancellations. Every entry is attempted on its
+/// own: one that the authority rejects is quarantined (its charge stays settled
+/// locally) instead of blocking the group, and once an authority is
+/// unreachable its remaining entries wait for the next pass rather than each
+/// paying a connection timeout.
 async fn flush_group(db: &HostDatabase, group: Option<&str>) -> Result<bool> {
     let store = AccountingStore::open(db.clone())?;
     let mut reconciled = true;
+    let mut unreachable = std::collections::HashSet::<String>::new();
     for entry in store.outbox()? {
         if group.is_some_and(|id| id != entry.request.group_id)
             || entry.charge.is_none() && !entry.canceled
         {
+            continue;
+        }
+        if unreachable.contains(&entry.request.group_id) {
+            reconciled = false;
             continue;
         }
         let outcome = async {
@@ -261,10 +285,17 @@ async fn flush_group(db: &HostDatabase, group: Option<&str>) -> Result<bool> {
                     store.cancel(&entry.request)?;
                 }
             } else {
-                match remote(db, &binding, &operation).await? {
-                    Some(AccountingReply::Saved) => (),
-                    None => return Ok(false),
-                    _ => anyhow::bail!("invalid accounting acknowledgement"),
+                match remote(db, &binding, &operation).await {
+                    Ok(Some(AccountingReply::Saved)) => (),
+                    Ok(None) => return Ok(false),
+                    Err(error) if error.is::<AuthorityRejected>() => {
+                        store.warn(
+                            &entry.request.scan_id,
+                            "The accounting authority rejected queued usage; it remains counted locally but not in shared pacing.",
+                        )?;
+                    }
+                    Ok(Some(_)) => anyhow::bail!("invalid accounting acknowledgement"),
+                    Err(error) => return Err(error),
                 }
             }
             store.acknowledge(&entry.request.id)?;
@@ -273,8 +304,10 @@ async fn flush_group(db: &HostDatabase, group: Option<&str>) -> Result<bool> {
         .await;
         match outcome {
             Ok(true) => (),
-            Ok(false) => reconciled = false,
-            Err(error) if group.is_some() => return Err(error),
+            Ok(false) => {
+                reconciled = false;
+                unreachable.insert(entry.request.group_id.clone());
+            }
             Err(_) => {
                 store.warn(
                     &entry.request.scan_id,
@@ -364,7 +397,13 @@ pub(crate) fn observe_usage(
             charge.output_tokens = output;
             charge.cache_read_tokens = cached;
             record.entry.observed_charge = Some(charge);
-            record.store.enqueue(&record.entry)
+            // Best effort: the observation stays in memory and is written with
+            // the final or dropped attempt. A busy database must not abort a
+            // response the provider has already billed.
+            if let Err(error) = record.store.enqueue(&record.entry) {
+                beale_host_log::error!("Streamed usage is pending persistence: {error:#}");
+            }
+            Ok(())
         })
         .unwrap_or(Ok(()))
 }
@@ -433,6 +472,23 @@ async fn admitted(
         .iter()
         .find(|t| t.budget_group_id == binding.group_id)
         .cloned();
+    // An automatic account group exists only on this host; another Fleet host
+    // using the same provider account keeps its own allowance. Say so rather
+    // than presenting single-host pacing as account-wide. The notice is
+    // informational: failing to read peers or save it never fails the call.
+    if !scan.config.pacing.is_empty()
+        && !binding.limited_identity
+        && binding.participants.len() < 2
+        && FleetCoordinationStore::open(context.db.clone())
+            .and_then(|fleet| fleet.peers())
+            .is_ok_and(|peers| peers.iter().any(|peer| peer.enabled))
+        && let Err(error) = store.warn(
+            &context.scan,
+            "This provider account is paced on this host only. Other Fleet hosts using the same account are not combined until they share an explicit accounting group.",
+        )
+    {
+        beale_host_log::error!("Shared-account pacing notice was not saved: {error:#}");
+    }
     if !scan.config.pacing.is_empty() {
         ensure!(
             !scan
@@ -674,48 +730,21 @@ pub fn dispatch<'a>(
         }
         .context("provider response timed out")?;
         if let Some(attempt) = &mut attempt {
-            let snapshot = attempt.store.snapshot(&attempt.entry.request.group_id)?;
-            let price = snapshot.prices.iter().find(|p| p.model == model);
-            let mut charge = price_charge(
-                &attempt.entry.request.id,
-                result.as_ref().ok().and_then(|s| s.usage.as_ref()),
-                price,
-                attempt
-                    .entry
-                    .request
-                    .target
-                    .as_ref()
-                    .or(attempt.entry.allocation.as_ref()),
-            );
-            if result
-                .as_ref()
-                .ok()
-                .and_then(|s| s.usage.as_ref())
-                .is_none()
-                && let Some(record) = &attempt.usage
-                && let Ok(record) = record.lock()
-                && let Some(observed) = &record.entry.observed_charge
-            {
-                charge = observed.clone();
+            // A busy host database must not lose a billed charge: retry the
+            // idempotent settlement briefly. If it still fails, the attempt's
+            // drop re-queues the charge once more, and an entry left without
+            // one is recovered as uncertain on the next start. The provider's
+            // result is returned either way.
+            let mut settled = settle_attempt(attempt, model, &result);
+            for delay in [100, 400, 1_600] {
+                if settled.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                settled = settle_attempt(attempt, model, &result);
             }
-            if result.is_err() {
-                charge.uncertain = true;
-            }
-            if charge.amount.is_none() {
-                attempt.store.warn(
-                    &attempt.entry.request.scan_id,
-                    "Pricing or usage is unavailable; provider cost is unknown, not zero.",
-                )?;
-            }
-            attempt.entry.charge = Some(charge.clone());
-            attempt.store.enqueue(&attempt.entry)?;
-            if snapshot.binding.as_ref().is_some_and(|b| {
-                attempt
-                    .store
-                    .host_id()
-                    .is_ok_and(|host| host == b.owner_host_id)
-            }) {
-                attempt.store.settle(&attempt.entry.request, &charge)?;
+            if let Err(error) = settled {
+                beale_host_log::error!("Provider usage accounting is pending: {error:#}");
             }
         }
         drop(attempt);
@@ -723,6 +752,56 @@ pub fn dispatch<'a>(
         // is separate so an authority outage cannot lose a completed research result.
         result
     })
+}
+
+/// Records the final charge for a completed or failed provider call.
+fn settle_attempt(attempt: &mut Attempt, model: &str, result: &Result<ProviderStep>) -> Result<()> {
+    let snapshot = attempt.store.snapshot(&attempt.entry.request.group_id)?;
+    let price = snapshot.prices.iter().find(|p| p.model == model);
+    let mut charge = price_charge(
+        &attempt.entry.request.id,
+        result.as_ref().ok().and_then(|s| s.usage.as_ref()),
+        price,
+        attempt
+            .entry
+            .request
+            .target
+            .as_ref()
+            .or(attempt.entry.allocation.as_ref()),
+    );
+    if result
+        .as_ref()
+        .ok()
+        .and_then(|s| s.usage.as_ref())
+        .is_none()
+        && let Some(record) = &attempt.usage
+        && let Ok(record) = record.lock()
+        && let Some(observed) = &record.entry.observed_charge
+    {
+        charge = observed.clone();
+    }
+    if result.is_err() {
+        charge.uncertain = true;
+    }
+    // Set before any write, so the attempt's drop re-queues this charge if a
+    // write below fails.
+    attempt.entry.charge = Some(charge.clone());
+    if charge.amount.is_none() {
+        attempt.store.warn(
+            &attempt.entry.request.scan_id,
+            "Pricing or usage is unavailable; provider cost is unknown, not zero.",
+        )?;
+    }
+    attempt.store.enqueue(&attempt.entry)?;
+    if snapshot.binding.as_ref().is_some_and(|b| {
+        attempt
+            .store
+            .host_id()
+            .is_ok_and(|host| host == b.owner_host_id)
+    }) {
+        attempt.store.settle(&attempt.entry.request, &charge)?;
+    }
+    Ok(())
 }
 
 pub fn start_maintenance(db: HostDatabase) -> Result<tokio::task::JoinHandle<()>> {

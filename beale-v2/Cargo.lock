@@ -428,6 +428,7 @@ dependencies = [
  "anyhow",
  "axum",
  "beale-contracts",
+ "beale-host-log",
  "beale-storage",
  "chrono",
  "futures-util",

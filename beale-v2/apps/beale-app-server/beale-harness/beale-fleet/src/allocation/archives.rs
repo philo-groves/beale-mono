@@ -205,15 +205,20 @@ impl Allocator {
         if root.join("manifest.json").try_exists()? {
             return self.read_bundle(&id);
         }
+        // The bundle identity binds one stopped execution, so a component
+        // finished by an earlier, interrupted export is reused: retries make
+        // progress instead of restarting every capture.
         for kind in [ArchiveKind::Workspace, ArchiveKind::State] {
             let final_path = root.join(format!("{}.tar", kind.name()));
-            let path = root.join(format!("{}.part", kind.name()));
-            self.environments
-                .docker
-                .checkpoint_archive(&handle, &path, kind == ArchiveKind::State)
-                .await?;
-            let (sha256, bytes) = file_digest(&path)?;
-            fs::rename(&path, &final_path)?;
+            if !final_path.try_exists()? {
+                let path = root.join(format!("{}.part", kind.name()));
+                self.environments
+                    .docker
+                    .checkpoint_archive(&handle, &path, kind == ArchiveKind::State)
+                    .await?;
+                fs::rename(&path, &final_path)?;
+            }
+            let (sha256, bytes) = file_digest(&final_path)?;
             bundle.archives.push(EnvironmentArchive {
                 kind,
                 sha256,
@@ -221,19 +226,30 @@ impl Allocator {
             });
         }
         if full {
-            let path = root.join("image.part");
-            let tag = format!(
-                "beale-retained:{}-{}",
-                target.instance_id, target.identity.generation
-            );
-            bundle.image_digest = Some(
-                self.environments
-                    .docker
-                    .save_root(&handle, &tag, &path)
-                    .await?,
-            );
-            let (sha256, bytes) = file_digest(&path)?;
-            fs::rename(&path, root.join("image.tar"))?;
+            let final_path = root.join("image.tar");
+            let digest_path = root.join("image-digest.txt");
+            let digest = if final_path.try_exists()? && digest_path.try_exists()? {
+                fs::read_to_string(&digest_path)?.trim().to_owned()
+            } else {
+                let path = root.join("image.part");
+                let tag = format!(
+                    "beale-retained:{}-{}",
+                    target.instance_id, target.identity.generation
+                );
+                let docker = &self.environments.docker;
+                // A commit left by an interrupted export would otherwise be
+                // orphaned when the tag moves to the new commit.
+                let _ = docker.remove_image(&tag).await;
+                let digest = docker.save_root(&handle, &tag, &path).await?;
+                fs::rename(&path, &final_path)?;
+                write_new(&digest_path, digest.as_bytes())?;
+                // The saved archive is the checkpoint; the committed image is
+                // not needed on this host.
+                let _ = docker.remove_image(&tag).await;
+                digest
+            };
+            bundle.image_digest = Some(digest);
+            let (sha256, bytes) = file_digest(&final_path)?;
             bundle.archives.push(EnvironmentArchive {
                 kind: ArchiveKind::Image,
                 sha256,

@@ -1258,3 +1258,153 @@ async fn restart_maintenance_settles_known_degraded_usage_once_while_authority_i
     maintenance.abort();
     let _ = maintenance.await;
 }
+
+/// A remote authority that answers every request with `status`.
+async fn scripted_authority(
+    leader: &Fixture,
+    owner: &str,
+    status: axum::http::StatusCode,
+) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    FleetCoordinationStore::open(leader.db.clone()).unwrap();
+    leader
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "INSERT INTO fleet_coordination_peers VALUES(?1,?2,?3,1,?4)",
+                beale_storage::rusqlite::params![
+                    owner,
+                    origin,
+                    "b".repeat(64),
+                    beale_contracts::PROTOCOL_MAJOR
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = axum::Router::new().route(
+        PATH,
+        axum::routing::post(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async move { status }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (hits, server)
+}
+
+fn remote_fixture(owner: &str) -> Fixture {
+    let mut f = Fixture::new();
+    f.binding.group_id = "remote-account-example".into();
+    f.binding.owner_host_id = owner.into();
+    f.store
+        .bind(
+            &route_key(Provider::Xai, AuthMode::ApiKey, "example"),
+            f.binding.clone(),
+        )
+        .unwrap();
+    f.scan("scan-a", Some(f.target()));
+    f.store
+        .price(
+            &f.binding.group_id,
+            Price {
+                model: "example".into(),
+                currency_or_credit: "USD".into(),
+                input_micros: 1_000_000,
+                output_micros: 1_000_000,
+                cached_input_micros: 1_000_000,
+            },
+        )
+        .unwrap();
+    f
+}
+
+fn queued_usage(f: &Fixture, id: &str) -> OutboxEntry {
+    let request = f.request(id, "scan-a");
+    OutboxEntry {
+        request: request.clone(),
+        allocation: request.target.clone(),
+        charge: Some(charge_for(id)),
+        canceled: false,
+        local_admitted: false,
+        dispatched: true,
+        local_estimate: 0,
+        observed_charge: None,
+    }
+}
+
+fn charge_for(id: &str) -> Charge {
+    Charge {
+        attempt_id: id.into(),
+        amount: Some(10),
+        quality: CostQuality::Estimated,
+        uncertain: false,
+        input_tokens: Some(10),
+        output_tokens: Some(0),
+        cache_read_tokens: None,
+    }
+}
+
+#[tokio::test]
+async fn rejected_queued_usage_is_quarantined_instead_of_blocking_the_group() {
+    let f = remote_fixture("rejecting-authority-example");
+    let (hits, server) = scripted_authority(
+        &f,
+        "rejecting-authority-example",
+        axum::http::StatusCode::CONFLICT,
+    )
+    .await;
+    f.store.enqueue(&queued_usage(&f, "rejected-a")).unwrap();
+    f.store.enqueue(&queued_usage(&f, "rejected-b")).unwrap();
+    // Group-scoped flushes run before every admission; a rejection must not
+    // become an error that fails every later call for the group.
+    flush_group(&f.db, Some(&f.binding.group_id)).await.unwrap();
+    assert!(f.store.outbox().unwrap().is_empty());
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unreachable_authority_is_tried_once_per_flush() {
+    let f = remote_fixture("busy-authority-example");
+    let (hits, server) = scripted_authority(
+        &f,
+        "busy-authority-example",
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    for id in ["queued-a", "queued-b", "queued-c"] {
+        f.store.enqueue(&queued_usage(&f, id)).unwrap();
+    }
+    assert!(!flush_group(&f.db, Some(&f.binding.group_id)).await.unwrap());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(f.store.outbox().unwrap().len(), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn unauthorized_or_unknown_route_keeps_usage_queued() {
+    // A rotated token or an authority that predates the route is temporary;
+    // only an evaluated 409 rejection may discard queued usage.
+    for (index, status) in [
+        axum::http::StatusCode::UNAUTHORIZED,
+        axum::http::StatusCode::NOT_FOUND,
+        axum::http::StatusCode::BAD_REQUEST,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("skewed-authority-example-{index}");
+        let f = remote_fixture(&name);
+        let (hits, server) = scripted_authority(&f, &name, status).await;
+        f.store.enqueue(&queued_usage(&f, "kept-a")).unwrap();
+        f.store.enqueue(&queued_usage(&f, "kept-b")).unwrap();
+        assert!(!flush_group(&f.db, Some(&f.binding.group_id)).await.unwrap());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{status}");
+        assert_eq!(f.store.outbox().unwrap().len(), 2, "{status}");
+        server.abort();
+    }
+}

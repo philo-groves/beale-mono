@@ -93,14 +93,32 @@ async fn decode<T: Message + Default>(response: reqwest::Response) -> Result<T, 
     {
         return Err("Invalid app-server scan response".to_owned());
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|_| "Could not read scan response".to_owned())?;
-    if bytes.len() > MAX_REPLY_BYTES {
-        return Err("Scan response is too large".to_owned());
+    let bytes = read_bounded(response, MAX_REPLY_BYTES).await?;
+    T::decode(bytes.as_slice()).map_err(|_| "Invalid app-server scan response".to_owned())
+}
+
+/// Reads a reply body chunk by chunk and stops once it exceeds `limit`, so an
+/// oversized reply is never buffered whole.
+async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    const TOO_LARGE: &str = "Scan response is too large";
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(TOO_LARGE.to_owned());
     }
-    T::decode(bytes).map_err(|_| "Invalid app-server scan response".to_owned())
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Could not read scan response".to_owned())?
+    {
+        if bytes.len().saturating_add(chunk.len()) > limit {
+            return Err(TOO_LARGE.to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn usage_values(usage: &beale_contracts::v1::SessionTokenUsage) -> [u128; 7] {
@@ -354,6 +372,41 @@ pub(crate) fn swarm_definition(
     (saved.id == detail.swarm_id).then_some(saved)
 }
 
+/// The combined host state of the Swarm agents running one profile, ordered
+/// so a later variant outranks an earlier one when agents disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ProfileStatus {
+    /// Every agent finished its assignments.
+    Completed,
+    /// An agent was stopped before it finished.
+    Stopped,
+    /// An agent cannot continue (repeated failures or a lost coordinator).
+    Blocked,
+    /// An assignment or message waits for an agent that is not running.
+    Queued,
+    /// An agent is running, waiting on input, or suspended on delegated work.
+    Active,
+}
+
+/// The status of `role` across the scan's agents, from the host's lowercase
+/// agent states. Any active agent wins. `None` when no agent runs the profile
+/// or none reports a state this build knows.
+pub(crate) fn profile_status(detail: &SessionDetail, role: &str) -> Option<ProfileStatus> {
+    detail
+        .swarm_agents
+        .iter()
+        .filter(|agent| agent.role == role)
+        .filter_map(|agent| match agent.status.as_str() {
+            "running" | "waiting" | "suspended" => Some(ProfileStatus::Active),
+            "queued" => Some(ProfileStatus::Queued),
+            "blocked" => Some(ProfileStatus::Blocked),
+            "stopped" => Some(ProfileStatus::Stopped),
+            "completed" => Some(ProfileStatus::Completed),
+            _ => None,
+        })
+        .max()
+}
+
 fn valid_swarm_state(detail: &SessionDetail) -> bool {
     if detail.swarm_handoffs.len() > 128 {
         return false;
@@ -362,29 +415,36 @@ fn valid_swarm_state(detail: &SessionDetail) -> bool {
         if detail.swarm_overview_json.len() > 2 * 1024 * 1024 || detail.swarm_id.is_empty() {
             return false;
         }
-        let Ok(overview) = serde_json::from_str::<beale_contracts::swarm_ui::ScanOverview>(
-            &detail.swarm_overview_json,
-        ) else {
-            return false;
-        };
-        let mut ids = std::collections::BTreeSet::new();
-        if overview.definition_id != detail.swarm_id
-            || overview.definition_revision == 0
-            || overview.leader_rule.len() > 32768
-            || overview.agents.len() > 1024
-            || overview.destinations.len() > 128
-            || overview.pacing.len() > 64
-            || !overview.agents.iter().all(|a| {
-                beale_contracts::swarms::valid_id(&a.summary.id) && ids.insert(&a.summary.id)
-            })
-            || overview.agents.iter().any(|a| {
-                a.summary
-                    .parent_id
-                    .as_ref()
-                    .is_some_and(|p| !ids.contains(p))
-            })
+        // Malformed JSON is rejected. A well-formed overview this build cannot
+        // read (fields or states added by a newer host) is shown as
+        // unavailable instead of rejecting the scan.
+        if !serde_json::from_str::<serde_json::Value>(&detail.swarm_overview_json)
+            .is_ok_and(|value| value.is_object())
         {
             return false;
+        }
+        if let Ok(overview) = serde_json::from_str::<beale_contracts::swarm_ui::ScanOverview>(
+            &detail.swarm_overview_json,
+        ) {
+            let mut ids = std::collections::BTreeSet::new();
+            if overview.definition_id != detail.swarm_id
+                || overview.definition_revision == 0
+                || overview.leader_rule.len() > 32768
+                || overview.agents.len() > 1024
+                || overview.destinations.len() > 128
+                || overview.pacing.len() > 64
+                || !overview.agents.iter().all(|a| {
+                    beale_contracts::swarms::valid_id(&a.summary.id) && ids.insert(&a.summary.id)
+                })
+                || overview.agents.iter().any(|a| {
+                    a.summary
+                        .parent_id
+                        .as_ref()
+                        .is_some_and(|p| !ids.contains(p))
+                })
+            {
+                return false;
+            }
         }
     }
     let saved = swarm_definition(detail);
@@ -397,19 +457,11 @@ fn valid_swarm_state(detail: &SessionDetail) -> bool {
     if !detail.swarm_agents.iter().all(|agent| {
         beale_swarms::ProfileId::from_id(&agent.role)
             .is_some_and(|role| graph.is_some_and(|graph| graph.nodes.contains(&role)))
-            && matches!(
-                agent.status.as_str(),
-                "idle"
-                    | "queued"
-                    | "working"
-                    | "failed"
-                    | "running"
-                    | "waiting"
-                    | "suspended"
-                    | "completed"
-                    | "blocked"
-                    | "stopped"
-            )
+            // Known statuses render specifically; a status added by a newer
+            // host is shown as text rather than rejecting the scan.
+            && !agent.status.is_empty()
+            && agent.status.len() <= 32
+            && agent.status.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
             && identities.insert(if agent.id.is_empty() {
                 agent.role.as_str()
             } else {
@@ -428,18 +480,24 @@ fn valid_swarm_state(detail: &SessionDetail) -> bool {
     {
         return false;
     }
+    // Handoff IDs are host-derived identities (not necessarily UUIDs), and
+    // any profile in the saved definition may send or receive one.
+    let in_graph = |role: &str| {
+        beale_swarms::ProfileId::from_id(role)
+            .is_some_and(|role| graph.is_some_and(|graph| graph.nodes.contains(&role)))
+    };
     detail.swarm_handoffs.iter().all(|item| {
-        uuid::Uuid::parse_str(&item.id).is_ok()
+        beale_contracts::swarms::valid_id(&item.id)
             && !item.task.trim().is_empty()
             && item.task.len() <= 4_096
-            && matches!(
-                item.status.as_str(),
-                "pending" | "assigned" | "completed" | "blocked" | "canceled"
-            )
-            && beale_swarms::ProfileId::from_id(&item.from_role)
-                .is_some_and(|role| graph.is_some_and(|graph| graph.is_top_level(role)))
-            && beale_swarms::ProfileId::from_id(&item.to_role)
-                .is_some_and(|role| graph.is_some_and(|graph| graph.is_top_level(role)))
+            && !item.status.is_empty()
+            && item.status.len() <= 32
+            && item
+                .status
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_')
+            && (item.from_role.is_empty() || in_graph(&item.from_role))
+            && in_graph(&item.to_role)
     })
 }
 
@@ -495,7 +553,8 @@ pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
         && valid_swarm_state(detail)
         && detail.subagents.len() <= 1_024
         && detail.subagents.iter().all(valid_subagent_summary)
-        && detail.agent_metrics.len() <= 8
+        // One entry per Swarm profile in use; definitions allow up to 64.
+        && detail.agent_metrics.len() <= 64
         && detail.agent_metrics.iter().all(|item| {
             !item.role.is_empty()
                 && item.role.len() <= beale_contracts::swarms::MAX_ID_BYTES
@@ -1053,6 +1112,11 @@ async fn submit_authenticated_stream(
             break;
         };
         for event in decoder.push(&chunk)? {
+            // A newer host may send event kinds this build does not know.
+            // Skip them rather than abandoning a scan that keeps running.
+            if SessionStreamKind::try_from(event.kind).is_err() {
+                continue;
+            }
             if !valid_stream_event(&event) {
                 return Err("Invalid app-server scan stream event".to_owned());
             }
@@ -1085,6 +1149,29 @@ async fn submit_authenticated_stream(
         }
     }
     Err("Scan stream ended before completion".to_owned())
+}
+
+/// Ends a Swarm scan by session ID, whether or not a stream is attached.
+pub(crate) async fn stop_swarm(client: &Client, addr: SocketAddr, id: &str) -> Result<(), String> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return Err("Invalid scan ID".to_owned());
+    }
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let path = beale_contracts::SESSION_SWARM_STOP_PATH.replace("{id}", id);
+    let response = client
+        .post(url(addr, &path))
+        .timeout(Duration::from_secs(10))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "Could not end the scan; the app server is unavailable.".to_owned())?;
+    match response.status() {
+        StatusCode::NO_CONTENT => Ok(()),
+        StatusCode::CONFLICT => {
+            Err("The scan is busy with another request; try ending it again.".to_owned())
+        }
+        status => Err(format!("Could not end the scan ({status}).")),
+    }
 }
 
 pub(crate) async fn stop_turn(
@@ -1510,8 +1597,12 @@ mod tests {
         }
         assert!(!valid_detail(&oversized));
         let mut invalid = detail;
-        invalid.swarm_agents[1].status = "unknown".to_owned();
+        invalid.swarm_agents[1].status = "Not a status".to_owned();
         assert!(!valid_detail(&invalid));
+        // A lowercase status added by a newer host is displayed, not rejected.
+        let mut newer = invalid.clone();
+        newer.swarm_agents[1].status = "draining".to_owned();
+        assert!(valid_detail(&newer));
     }
 
     #[test]
@@ -1555,6 +1646,7 @@ mod tests {
             ..Default::default()
         };
         let mut overview = ScanOverview {
+            ended_at_ms: None,
             revision: 1,
             definition_id: "basic".into(),
             definition_revision: 1,
@@ -1582,6 +1674,12 @@ mod tests {
         };
         detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
         assert!(valid_swarm_state(&detail));
+        // A field added by a newer host leaves the scan readable.
+        let mut newer = serde_json::to_value(&overview).unwrap();
+        newer["added_by_newer_host_example"] = serde_json::json!(true);
+        detail.swarm_overview_json = newer.to_string();
+        assert!(valid_swarm_state(&detail));
+        detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
         overview.agents.push(overview.agents[0].clone());
         detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
         assert!(!valid_swarm_state(&detail));
@@ -1602,6 +1700,7 @@ mod tests {
     fn live_swarm_status_uses_validated_stream_detail() {
         use beale_contracts::{swarm_ui::*, swarms::*};
         let overview = ScanOverview {
+            ended_at_ms: None,
             revision: 1,
             definition_id: "basic".into(),
             definition_revision: 1,

@@ -26,6 +26,9 @@ pub struct ScanOverview {
     pub destinations: Vec<Destination>,
     pub pacing: Vec<PacingTarget>,
     pub agents: Vec<AgentOverview>,
+    /// When the scan ended; absent while it is open (or reopened).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

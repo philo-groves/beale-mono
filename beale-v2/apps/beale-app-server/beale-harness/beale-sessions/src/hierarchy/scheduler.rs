@@ -27,6 +27,18 @@ struct Tuning {
     publish_debounce: Duration,
     /// Live status interval without changes.
     publish_fallback: Duration,
+    /// Delay before retrying an agent after its first and later failed turns,
+    /// so a brief provider outage does not exhaust bounded recovery at once.
+    retry_backoff: [Duration; 2],
+    /// Ticks the scheduler keeps retrying launchable agents whose launches
+    /// came back idle before it closes (resume maintenance can restart it).
+    idle_retries: u32,
+    /// The same bound for a scheduler that restart maintenance started with
+    /// no client attached; it holds the session lock, so it gives up sooner.
+    resume_idle_retries: u32,
+    /// First and longest wait between restart-maintenance resumes of one scan
+    /// whose previous resume launched nothing.
+    resume_backoff: [Duration; 2],
 }
 
 const TUNING: Tuning = if cfg!(test) {
@@ -35,6 +47,10 @@ const TUNING: Tuning = if cfg!(test) {
         min_pass: Duration::from_millis(5),
         publish_debounce: Duration::from_millis(10),
         publish_fallback: Duration::from_millis(250),
+        retry_backoff: [Duration::from_millis(20), Duration::from_millis(40)],
+        idle_retries: 50,
+        resume_idle_retries: 10,
+        resume_backoff: [Duration::from_millis(500), Duration::from_secs(4)],
     }
 } else {
     Tuning {
@@ -42,6 +58,10 @@ const TUNING: Tuning = if cfg!(test) {
         min_pass: Duration::from_millis(50),
         publish_debounce: Duration::from_millis(100),
         publish_fallback: Duration::from_secs(1),
+        retry_backoff: [Duration::from_secs(15), Duration::from_secs(60)],
+        idle_retries: 300,
+        resume_idle_retries: 15,
+        resume_backoff: [Duration::from_secs(60), Duration::from_secs(1800)],
     }
 };
 
@@ -136,6 +156,233 @@ pub(crate) fn wake(state: &SessionState, scan: &str) {
     if let Some(hub) = state.swarm_scans.scans().get(scan) {
         hub.signal();
     }
+}
+
+/// When restart maintenance last resumed a scan, how long it waits before the
+/// next try, and the scan's launch count at that time.
+struct Resumed {
+    at: tokio::time::Instant,
+    delay: Duration,
+    launches: usize,
+}
+
+/// Starts a detached scheduler for open scans that have eligible work but no
+/// running scheduler, such as after an app-server restart: worker recovery
+/// can queue results for a suspended leader while no request is attached.
+/// Pages through scans with `cursor`. A scan whose last resume launched
+/// nothing waits twice as long before the next one, up to a bound, so work
+/// that only looks launchable cannot keep restarting a scheduler.
+pub(crate) async fn resume_idle(state: &SessionState, cursor: &mut String) {
+    static RESUMED: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Resumed>>> =
+        std::sync::OnceLock::new();
+    let resumed = RESUMED.get_or_init(Default::default);
+    let Ok(store) = store(&state.db) else {
+        return;
+    };
+    let Ok(page) = store.open_scans(cursor, 16) else {
+        return;
+    };
+    match page.last() {
+        Some(last) => *cursor = last.clone(),
+        None => {
+            cursor.clear();
+            return;
+        }
+    }
+    for scan in page {
+        if state.swarm_scans.scans().contains_key(&scan) {
+            continue;
+        }
+        let Some((request, launches)) = resume_request(state, &store, &scan) else {
+            continue;
+        };
+        if let Ok(mut recent) = resumed.lock() {
+            let now = tokio::time::Instant::now();
+            recent.retain(|_, r| now.duration_since(r.at) < TUNING.resume_backoff[1] * 2);
+            match recent.get_mut(&scan) {
+                Some(r) if now.duration_since(r.at) < r.delay => continue,
+                Some(r) => {
+                    r.delay = if r.launches == launches {
+                        (r.delay * 2).min(TUNING.resume_backoff[1])
+                    } else {
+                        TUNING.resume_backoff[0]
+                    };
+                    r.at = now;
+                    r.launches = launches;
+                }
+                None => {
+                    recent.insert(
+                        scan.clone(),
+                        Resumed {
+                            at: now,
+                            delay: TUNING.resume_backoff[0],
+                            launches,
+                        },
+                    );
+                }
+            }
+        }
+        let lock = session_lock(state, &scan).await;
+        let started = {
+            let mut scans = state.swarm_scans.scans();
+            if scans.contains_key(&scan) {
+                None
+            } else if let Ok(guard) = lock.clone().try_lock_owned() {
+                let hub = ScanHub::new(scan.clone());
+                scans.insert(scan.clone(), hub.clone());
+                Some((guard, hub))
+            } else {
+                None
+            }
+        };
+        if let Some((guard, hub)) = started {
+            beale_host_log::info!("Resuming queued Swarm work without an attached client");
+            hub.phase.send_replace(HubPhase::Running);
+            tokio::spawn(schedule(
+                state.clone(),
+                hub,
+                request,
+                lock,
+                guard,
+                TUNING.resume_idle_retries,
+            ));
+        }
+    }
+}
+
+/// A request for a saved Swarm scan that has eligible agents, built from the
+/// scan's own leader route, with the scan's launch count; `None` when nothing
+/// is waiting or the scan must not run without a client: its session is
+/// archived or not yet saved, its workspace is gone, or an interrupted leader
+/// turn still awaits coordinator recovery (children never run before it).
+fn resume_request(
+    state: &SessionState,
+    store: &beale_storage::swarm_state::SwarmStore,
+    scan: &str,
+) -> Option<(SubmitSessionTurnRequest, usize)> {
+    // Only scans whose leader already committed a turn: an interrupted first
+    // turn belongs to coordinator recovery, not to a new scheduler.
+    if !matches!(state.db.session(scan), Ok(Some(_)))
+        || !matches!(state.db.session_archived(scan), Ok(false))
+        || !store
+            .coordinator_recovery_page(Some(scan), "")
+            .is_ok_and(|pending| pending.is_empty())
+    {
+        return None;
+    }
+    let saved = store.load(scan, true).ok()?;
+    if !matches!(
+        saved.config.mode,
+        beale_contracts::swarms::ScanMode::Swarm { .. }
+    ) {
+        return None;
+    }
+    let local = store.local_state(scan).ok()?;
+    if candidates(&saved, &local).is_empty() {
+        return None;
+    }
+    let leader = saved
+        .agents
+        .iter()
+        .find(|a| a.summary.role == Role::Leader)?;
+    let model = local
+        .settings
+        .models
+        .iter()
+        .find(|m| m.profile == leader.summary.profile.id)?;
+    // A removed workspace takes its scans with it, as for a client's submission.
+    if !matches!(
+        state.workspaces.contains(&saved.config.workspace_id),
+        Ok(true)
+    ) {
+        return None;
+    }
+    let request = SubmitSessionTurnRequest {
+        session_id: scan.to_owned(),
+        workspace_id: saved.config.workspace_id.clone(),
+        provider: model.provider,
+        method: model.method,
+        model: model.model.clone(),
+        prompt: "Resume queued Swarm work".into(),
+        ..Default::default()
+    };
+    Some((request, saved.attempts.len()))
+}
+
+/// Ends a Swarm scan from any client. A running scheduler is stopped the same
+/// way an attached request's Stop does it (running turns finish their managed
+/// tools, the leader's branch stops, the scan ends). A scheduler that already
+/// decided to close would ignore the stop, so this waits for it to close and
+/// then ends the scan directly: the leader's branch is stopped and the scan
+/// ended under the session lock.
+pub(crate) async fn stop_scan(state: &SessionState, scan: &str) -> Result<(), TurnError> {
+    loop {
+        // Phase changes to Closing happen under the registry lock after the
+        // scheduler checked for a stop, so a stop sent here is never lost.
+        let closing = {
+            let scans = state.swarm_scans.scans();
+            match scans.get(scan) {
+                Some(hub) => match hub.phase() {
+                    HubPhase::Starting | HubPhase::Running | HubPhase::Stopping => {
+                        hub.stop.send_replace(true);
+                        return Ok(());
+                    }
+                    HubPhase::Closing | HubPhase::Closed => Some(hub.clone()),
+                },
+                None => None,
+            }
+        };
+        if let Some(hub) = closing {
+            let mut phase = hub.phase.subscribe();
+            let _ = phase.wait_for(|phase| *phase == HubPhase::Closed).await;
+            continue;
+        }
+        let lock = session_lock(state, scan).await;
+        let _guard = {
+            let scans = state.swarm_scans.scans();
+            if scans.contains_key(scan) {
+                continue;
+            }
+            // An ordinary turn or archive holds the same lock.
+            lock.try_lock_owned().map_err(|_| TurnError::Conflict)?
+        };
+        let store = store(&state.db)?;
+        let saved = store.load(scan, true).map_err(|_| TurnError::NotFound)?;
+        if saved.ended_at_ms.is_some() {
+            return Ok(());
+        }
+        let leader = saved
+            .agents
+            .iter()
+            .find(|a| a.summary.role == Role::Leader)
+            .ok_or(TurnError::Internal)?
+            .summary
+            .id
+            .clone();
+        store
+            .local_stop(scan, &leader)
+            .map_err(|_| TurnError::Internal)?;
+        store
+            .end_scan(scan, now()?)
+            .map_err(|_| TurnError::Internal)?;
+        let saved = store.load(scan, true).map_err(|_| TurnError::Internal)?;
+        if let Err(error) = distributed::placement::sync_lifecycle(state, &saved).await {
+            beale_host_log::error!("Ended scan retention update remains pending: {error:#}");
+        }
+        return Ok(());
+    }
+}
+
+/// Whether restart maintenance would resume `scan` (ignoring its backoff).
+#[cfg(test)]
+pub(crate) fn resumable(state: &SessionState, scan: &str) -> bool {
+    store(&state.db).is_ok_and(|store| resume_request(state, &store, scan).is_some())
+}
+
+/// Whether a scheduler is registered for `scan`.
+#[cfg(test)]
+pub(crate) fn scheduling(state: &SessionState, scan: &str) -> bool {
+    state.swarm_scans.scans().contains_key(scan)
 }
 
 /// Signals every running scan, after host-wide maintenance.
@@ -236,6 +483,9 @@ impl Attachment {
 
 enum Entry {
     Wait(Arc<ScanHub>),
+    /// The scheduler is still running but its scan has already ended (the
+    /// leader just finished). Wait for it to close, then reopen the scan.
+    WaitClosed(Arc<ScanHub>),
     Start(OwnedMutexGuard<()>, Arc<Mutex<()>>, Arc<ScanHub>),
 }
 
@@ -251,6 +501,9 @@ pub(crate) async fn start_or_attach(
             let mut scans = state.swarm_scans.scans();
             match scans.get(&scan) {
                 Some(hub) => match hub.phase() {
+                    HubPhase::Running if scan_ended(state, &scan)? => {
+                        Entry::WaitClosed(hub.clone())
+                    }
                     HubPhase::Running => {
                         // Queue while holding the registry, so an idle
                         // scheduler deciding to close sees this wake.
@@ -283,6 +536,12 @@ pub(crate) async fn start_or_attach(
                     .wait_for(|phase| matches!(phase, HubPhase::Running | HubPhase::Closed))
                     .await;
             }
+            Entry::WaitClosed(hub) => {
+                let mut phase = hub.phase.subscribe();
+                let _ = phase
+                    .wait_for(|phase| matches!(phase, HubPhase::Closed))
+                    .await;
+            }
             Entry::Start(guard, lock, hub) => {
                 let attachment = hub.attach();
                 // Setup and scheduling run detached: a request dropped during
@@ -299,7 +558,7 @@ pub(crate) async fn start_or_attach(
                         }
                         hub.phase.send_replace(HubPhase::Running);
                         let _ = ready.send(Ok(()));
-                        schedule(state, hub, request, lock, guard).await;
+                        schedule(state, hub, request, lock, guard, TUNING.idle_retries).await;
                     }
                 });
                 return match prepared.await {
@@ -310,6 +569,16 @@ pub(crate) async fn start_or_attach(
             }
         }
     }
+}
+
+/// Whether the saved scan has ended, so a follow-up must reopen it rather
+/// than queue into a scheduler that is about to close.
+fn scan_ended(state: &SessionState, scan: &str) -> Result<bool, TurnError> {
+    Ok(store(&state.db)?
+        .load(scan, true)
+        .map_err(|_| TurnError::Internal)?
+        .ended_at_ms
+        .is_some())
 }
 
 /// Publishes the outcome and removes the hub. The session lock is released
@@ -338,6 +607,7 @@ async fn schedule(
     request: SubmitSessionTurnRequest,
     lock: Arc<Mutex<()>>,
     guard: OwnedMutexGuard<()>,
+    idle_limit: u32,
 ) {
     let publisher = tokio::spawn(publish(state.clone(), hub.clone(), request.clone()));
     // A panic while scheduling still publishes an outcome and removes the hub.
@@ -345,7 +615,7 @@ async fn schedule(
         let state = state.clone();
         let hub = hub.clone();
         async move {
-            match drive(&state, &hub, &request, &lock).await {
+            match drive(&state, &hub, &request, &lock, idle_limit).await {
                 Ok(stopped) => closeout(&state, &hub.scan, &request, stopped).await,
                 Err(error) => Err(error),
             }
@@ -374,12 +644,13 @@ async fn drive(
     hub: &Arc<ScanHub>,
     request: &SubmitSessionTurnRequest,
     lock: &Arc<Mutex<()>>,
+    idle_limit: u32,
 ) -> Result<bool, TurnError> {
     let scan = hub.scan.clone();
     let mut stop = hub.stop.subscribe();
     let mut tasks = JoinSet::new();
     // Each launch task's agent and the wake count its pass started from.
-    let mut launched = HashMap::<tokio::task::Id, (String, u64)>::new();
+    let mut launched = HashMap::<tokio::task::Id, (String, u64, Role)>::new();
     // Each in-flight agent's stop signal: set when the scan stops or when the
     // agent's branch is stopped while it runs.
     let mut in_flight = HashMap::<String, watch::Sender<bool>>::new();
@@ -392,6 +663,14 @@ async fn drive(
     let mut failure = None;
     let mut maintenance = true;
     let mut last_pass: Option<tokio::time::Instant> = None;
+    // Consecutive failed passes; a transient storage error retries on the
+    // next tick instead of ending scheduling for the whole scan.
+    let mut pass_errors = 0u32;
+    // Consecutive failed launches per agent. One agent's errors block that
+    // agent after three attempts; they never stop its siblings.
+    let mut launch_errors = HashMap::<String, u32>::new();
+    // Consecutive idle rounds spent retrying launchable work; reset by any run.
+    let mut idle_retries = 0u32;
     loop {
         if !stopping && *stop.borrow_and_update() {
             stopping = true;
@@ -413,6 +692,7 @@ async fn drive(
             match pass(state, &scan, maintenance).await {
                 Ok(view) => {
                     maintenance = false;
+                    pass_errors = 0;
                     for agent in &view.branch_stopped {
                         if let Some(agent_stop) = in_flight.get(agent) {
                             agent_stop.send_replace(true);
@@ -425,6 +705,7 @@ async fn drive(
                             continue;
                         }
                         let agent = candidate.agent.clone();
+                        let role = candidate.role;
                         let (agent_stop, agent_stopped) = watch::channel(false);
                         let handle = tasks.spawn(launch(
                             state.clone(),
@@ -436,19 +717,24 @@ async fn drive(
                             hub.events.clone(),
                             workers.clone(),
                         ));
-                        launched.insert(handle.id(), (agent.clone(), seen));
+                        launched.insert(handle.id(), (agent.clone(), seen, role));
                         in_flight.insert(agent, agent_stop);
                     }
                 }
                 Err(error) => {
-                    failure = Some(error);
+                    pass_errors += 1;
+                    beale_host_log::error!(
+                        "Swarm scheduling pass failed ({pass_errors} of 3): {error:?}"
+                    );
+                    if pass_errors >= 3 {
+                        failure = Some(error);
+                    }
                 }
             }
         }
         if tasks.is_empty() {
-            if failure.is_some() {
-                break;
-            }
+            // A requested stop is applied even when scheduling failed, so
+            // queued work does not resume on the next follow-up.
             if stopping {
                 // Stop the branch only after every execution finished, as a
                 // running turn records its own stopped answer first.
@@ -466,9 +752,60 @@ async fn drive(
                 hub.phase.send_replace(HubPhase::Closing);
                 break;
             }
-            {
+            if failure.is_some() {
+                // A stop that arrived with the failure is still applied, so
+                // the scan ends instead of staying open.
                 let _scans = state.swarm_scans.scans();
-                if hub.wakes.load(Ordering::SeqCst) == seen {
+                if *hub.stop.borrow() {
+                    continue;
+                }
+                hub.phase.send_replace(HubPhase::Closing);
+                break;
+            }
+            if pass_errors > 0 {
+                // Retry the failed pass after a tick rather than closing on
+                // a view that was never read.
+                tokio::select! {
+                    changed = stop.changed() => {
+                        if changed.is_err() {
+                            stopping = true;
+                        }
+                    }
+                    _ = tokio::time::sleep(TUNING.tick) => {}
+                }
+                maintenance = true;
+                continue;
+            }
+            // An idle launch can be transient (an instance lock held by
+            // maintenance, an allocation still reconciling) and no wake follows
+            // it. While launchable work remains, retry on the tick instead of
+            // closing with that work stranded, up to a bound.
+            if hub.wakes.load(Ordering::SeqCst) == seen
+                && !dormant.is_empty()
+                && idle_retries < idle_limit
+                && pending_launches(state, &scan).await
+            {
+                idle_retries += 1;
+                tokio::select! {
+                    changed = stop.changed() => {
+                        if changed.is_err() {
+                            stopping = true;
+                        }
+                    }
+                    _ = hub.wake.notified() => {}
+                    _ = tokio::time::sleep(TUNING.tick) => {}
+                }
+                // Host-wide recovery and reconciliation are not needed on
+                // every idle tick; run them periodically while retrying.
+                maintenance = idle_retries.is_multiple_of(5);
+                dormant.clear();
+                continue;
+            }
+            {
+                // Decide under the registry lock, where follow-ups queue and
+                // `stop_scan` sends its stop, so neither is missed.
+                let _scans = state.swarm_scans.scans();
+                if hub.wakes.load(Ordering::SeqCst) == seen && !*hub.stop.borrow() {
                     hub.phase.send_replace(HubPhase::Closing);
                     break;
                 }
@@ -494,17 +831,48 @@ async fn drive(
                     }
                     None => continue,
                 };
-                if let Some((agent, started)) = launched.remove(&id) {
+                if let Some((agent, started, role)) = launched.remove(&id) {
                     in_flight.remove(&agent);
                     match result {
                         Ok(Launched::Ran) => {
+                            launch_errors.remove(&agent);
+                            idle_retries = 0;
                             dormant.clear();
                         }
                         Ok(Launched::Idle) => {
                             dormant.insert(agent, started);
                         }
-                        Err(error) => {
+                        // A leader launch error is a host fault that
+                        // coordinator recovery owns; report it to the client.
+                        Err(error) if role == Role::Leader => {
                             failure.get_or_insert(error);
+                        }
+                        Err(error) => {
+                            let count = launch_errors.entry(agent.clone()).or_default();
+                            *count += 1;
+                            beale_host_log::error!(
+                                "Swarm agent launch failed ({count} of 3): {error:?}"
+                            );
+                            if *count >= 3 {
+                                launch_errors.remove(&agent);
+                                if let Err(error) = store(&state.db).and_then(|store| {
+                                    store
+                                        .allocation_blocked(
+                                            &scan,
+                                            &agent,
+                                            "This subagent could not be started after repeated host errors; its saved work is retained. Retry or replace it.",
+                                        )
+                                        .map_err(|_| TurnError::Internal)
+                                }) {
+                                    beale_host_log::error!(
+                                        "Swarm agent could not be blocked: {error:?}"
+                                    );
+                                }
+                                maintenance = true;
+                            } else {
+                                // Retry at the next wake or tick.
+                                dormant.insert(agent, started);
+                            }
                         }
                     }
                 }
@@ -519,6 +887,11 @@ async fn drive(
         }
     }
     match failure {
+        // The stop was applied; closeout ends the scan.
+        Some(error) if stopping => {
+            beale_host_log::error!("Swarm scheduling failed while stopping: {error:?}");
+            Ok(true)
+        }
         Some(error) => Err(error),
         None => Ok(stopping),
     }
@@ -567,6 +940,23 @@ async fn pass(state: &SessionState, scan: &str, maintenance: bool) -> Result<Pas
     .map_err(|_| TurnError::Internal)?
 }
 
+/// Whether any agent is still launchable (the cheap claim conditions hold).
+async fn pending_launches(state: &SessionState, scan: &str) -> bool {
+    let state = state.clone();
+    let scan = scan.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let Ok(store) = store(&state.db) else {
+            return false;
+        };
+        match (store.load(&scan, true), store.local_state(&scan)) {
+            (Ok(saved), Ok(local)) => !candidates(&saved, &local).is_empty(),
+            _ => false,
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
 fn executing(saved: &beale_storage::swarm_state::ScanState, agent: &str) -> bool {
     saved
         .attempts
@@ -574,10 +964,34 @@ fn executing(saved: &beale_storage::swarm_state::ScanState, agent: &str) -> bool
         .any(|a| a.agent_id == agent && a.state != ExecutionState::Stopped)
 }
 
-/// Mirrors the cheap conditions of the local claim: a live control, no
-/// running attempt, a committed parent release when one is pending, and
-/// unread input or a queued state.
+/// Unfinished executions a scan may hold before a claim is refused. Fenced
+/// executions whose termination is unconfirmed still occupy a slot.
+const CLAIM_CAPACITY: usize = 64;
+
+/// Mirrors the cheap conditions of the local claim, including its execution
+/// capacity: when unfinished executions fill it (for example fenced ones
+/// awaiting termination confirmation), nothing is launchable, so idle passes
+/// and maintenance resumes do not churn until a slot frees.
 fn candidates(
+    saved: &beale_storage::swarm_state::ScanState,
+    local: &beale_storage::swarm_state::LocalState,
+) -> Vec<Candidate> {
+    if saved
+        .attempts
+        .iter()
+        .filter(|a| a.state != ExecutionState::Stopped)
+        .count()
+        >= CLAIM_CAPACITY
+    {
+        return Vec::new();
+    }
+    waiting(saved, local)
+}
+
+/// Agents with work to run regardless of execution capacity: a live control,
+/// no unfinished attempt, a committed parent release when one is pending, and
+/// unread input or a queued state.
+fn waiting(
     saved: &beale_storage::swarm_state::ScanState,
     local: &beale_storage::swarm_state::LocalState,
 ) -> Vec<Candidate> {
@@ -619,6 +1033,15 @@ fn candidates(
         .collect()
 }
 
+/// Backoff before retrying an agent that has failed `failures` turns in a row.
+fn retry_delay(failures: u32) -> Option<Duration> {
+    match failures {
+        0 => None,
+        1 => Some(TUNING.retry_backoff[0]),
+        _ => Some(TUNING.retry_backoff[1]),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn launch(
     state: SessionState,
@@ -631,8 +1054,32 @@ async fn launch(
     workers: Arc<tokio::sync::OnceCell<distributed::LocalWorkerHost>>,
 ) -> Result<Launched, TurnError> {
     let store = store(&state.db)?;
-    let snapshot = store.load(&scan, true).map_err(|_| TurnError::Internal)?;
     let agent = candidate.agent.as_str();
+    {
+        // Back off after a failed turn. The task stays in flight while it
+        // waits, so the scheduler keeps the scan alive for the retry.
+        let failures = store
+            .local_state(&scan)
+            .map_err(|_| TurnError::Internal)?
+            .controls
+            .iter()
+            .find(|c| c.agent_id == agent)
+            .map_or(0, |c| c.failures);
+        if let Some(delay) = retry_delay(failures) {
+            let mut stopped = stop.clone();
+            tokio::select! {
+                () = tokio::time::sleep(delay) => {}
+                () = async {
+                    while !*stopped.borrow_and_update() {
+                        if stopped.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                } => return Ok(Launched::Idle),
+            }
+        }
+    }
+    let snapshot = store.load(&scan, true).map_err(|_| TurnError::Internal)?;
     if candidate.fleet {
         let ran = distributed::placement::run_pending(&state, &snapshot, agent, Some(stop))
             .await
@@ -658,7 +1105,7 @@ async fn launch(
         .map_err(|_| TurnError::Internal)?
         .ok_or(TurnError::Internal)?;
     let Some(turn) = store
-        .local_claim_owned(&scan, agent, now()?, 64, owner_key)
+        .local_claim_owned(&scan, agent, now()?, CLAIM_CAPACITY, owner_key)
         .map_err(|_| TurnError::Internal)?
     else {
         distributed::discard_unclaimed_lock(&state, owner_key, owner);
@@ -770,14 +1217,34 @@ async fn run_leader(
     )
     .await;
     tagged.finish().await;
-    match result {
+    let finished = match &result {
         Ok(detail) => {
             let answer = detail.messages.last().map_or("", |m| m.text.as_str());
+            // Nothing accepted ran: retrying the same input (after backoff) is safe.
             if answer.starts_with(REVIEW_UNAVAILABLE_ANSWER)
                 || answer.starts_with(INTERRUPTED_ANSWER)
             {
                 store.local_failed(turn).map_err(|_| TurnError::Internal)?;
-            } else if engine::save_checkpoint(true, || {
+                None
+            } else {
+                Some(answer.to_owned())
+            }
+        }
+        // Accepted tools ran before review became unavailable. Finish the saved
+        // turn rather than replaying it; child results still wake the leader
+        // and the saved answer asks the operator for a follow-up.
+        Err(TurnError::ReviewUnavailableAfterActivity) => {
+            Some(REVIEW_UNAVAILABLE_ANSWER.to_owned())
+        }
+        Err(_) => None,
+    };
+    match result {
+        Ok(_) | Err(TurnError::ReviewUnavailableAfterActivity) => {
+            let Some(answer) = finished else {
+                return Ok(());
+            };
+            let answer = answer.as_str();
+            if engine::save_checkpoint(true, || {
                 let context = json!({"session_id":turn.session_id,"saved":true});
                 research_files::checkpoint(state, turn, &context)?;
                 store.local_finish(
@@ -878,7 +1345,16 @@ async fn closeout(
 ) -> Result<SessionDetail, TurnError> {
     let store = store(&state.db)?;
     let saved = store.load(scan, true).map_err(|_| TurnError::Internal)?;
-    if saved.ready_to_end().map_err(|_| TurnError::Internal)? || stopped {
+    // A completed leader does not end the scan while another agent still has
+    // unread mail or queued work (for example a child waiting out a retry, a
+    // scheduler that gave up on idle launches, or execution capacity held by
+    // fenced executions); that work resumes later.
+    let pending = !waiting(
+        &saved,
+        &store.local_state(scan).map_err(|_| TurnError::Internal)?,
+    )
+    .is_empty();
+    if stopped || (saved.ready_to_end().map_err(|_| TurnError::Internal)? && !pending) {
         store
             .end_scan(scan, now()?)
             .map_err(|_| TurnError::Internal)?;
@@ -931,4 +1407,74 @@ async fn closeout(
     beale_storage::provider_accounting::AccountingStore::open(state.db.clone())
         .map_err(|_| TurnError::Internal)?;
     live_detail(state, scan, request, now()? as u64).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+    use beale_contracts::swarms::{
+        ExecutionAttempt, RetentionPolicy, ScanConfig, ScanMode, VERSION,
+    };
+    use beale_storage::swarm_state::{LocalModel, LocalSettings, SwarmStore};
+
+    #[test]
+    fn fenced_executions_filling_capacity_leave_nothing_launchable_but_keep_work_pending() {
+        let root =
+            std::env::temp_dir().join(format!("beale-scheduler-capacity-{}", uuid::Uuid::new_v4()));
+        let store = SwarmStore::open(beale_storage::HostDatabase::open(&root).unwrap()).unwrap();
+        let scan = uuid::Uuid::new_v4().to_string();
+        let saved = store
+            .create_scan(
+                ScanConfig {
+                    version: VERSION,
+                    scan_id: scan.clone(),
+                    workspace_id: "workspace-example".into(),
+                    mode: ScanMode::Swarm {
+                        snapshot: Box::new(beale_swarms::BASIC_SWARM.snapshot.clone()),
+                    },
+                    authorized_scope: "Synthetic capacity fixture".into(),
+                    enabled_tools: vec![],
+                    provider_routes: vec![],
+                    destinations: vec![],
+                    pacing: vec![],
+                    retention: RetentionPolicy::default(),
+                },
+                true,
+                true,
+            )
+            .unwrap();
+        let leader = saved.agents[0].summary.id.clone();
+        store
+            .local_initialize(
+                &scan,
+                LocalSettings {
+                    models: vec![LocalModel {
+                        profile: "leader".into(),
+                        provider: 1,
+                        method: 1,
+                        model: "example-model".into(),
+                    }],
+                    reasoning_effort: 0,
+                },
+                "Coordinate synthetic work",
+            )
+            .unwrap();
+        let mut saved = store.load(&scan, true).unwrap();
+        let local = store.local_state(&scan).unwrap();
+        assert_eq!(candidates(&saved, &local).len(), 1);
+        // Fenced executions of other agents fill every claim slot.
+        saved.attempts = (0..CLAIM_CAPACITY)
+            .map(|n| ExecutionAttempt {
+                id: format!("attempt-example-{n}"),
+                agent_id: format!("agent-example-{n}"),
+                generation: 1,
+                expires_at_ms: 1,
+                state: ExecutionState::TerminationUnconfirmed,
+            })
+            .collect();
+        assert!(candidates(&saved, &local).is_empty());
+        assert_eq!(waiting(&saved, &local)[0].agent, leader);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

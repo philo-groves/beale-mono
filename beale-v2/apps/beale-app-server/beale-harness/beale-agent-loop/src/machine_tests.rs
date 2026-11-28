@@ -9,6 +9,8 @@ struct Script {
     attempts: Vec<(usize, bool)>,
     executed: Vec<String>,
     observed: usize,
+    /// Usage of completed steps whose output the loop discarded.
+    discarded: Vec<Option<InferenceUsage>>,
     checkpoints: Vec<LoopState>,
     /// Provider outcomes consumed when each checkpoint was taken.
     consumed: Vec<usize>,
@@ -40,6 +42,14 @@ impl AgentPorts for Script {
         _step: &ModelStep,
     ) -> impl Future<Output = anyhow::Result<()>> + Send {
         self.observed += 1;
+        async { Ok(()) }
+    }
+    fn observe_discarded_step(
+        &mut self,
+        _state: &LoopState,
+        step: &ModelStep,
+    ) -> impl Future<Output = anyhow::Result<()>> + Send {
+        self.discarded.push(step.usage.clone());
         async { Ok(()) }
     }
     fn run_tool(
@@ -155,6 +165,54 @@ async fn tool_rounds_append_results_in_the_provider_format() {
 }
 
 #[tokio::test]
+async fn compaction_keeps_the_current_round_exact() {
+    let arguments = |name: &str| json!({ "path": name, "pad": "p".repeat(60_000) }).to_string();
+    let function_call = |id: &str| json!({"type":"function_call","call_id":id,"name":"read","arguments":arguments(id)});
+    let mut script = Script::default();
+    script.outcomes.push_back(completed(
+        "First",
+        vec![call("call-a", "read", &arguments("call-a"))],
+        vec![function_call("call-a")],
+    ));
+    script.outcomes.push_back(completed(
+        "Second",
+        vec![
+            call("call-b", "read", &arguments("call-b")),
+            call("call-c", "read", &arguments("call-c")),
+        ],
+        vec![function_call("call-b"), function_call("call-c")],
+    ));
+    script.outcomes.push_back(completed("Done", vec![], vec![]));
+    let mut state = LoopState::new(MessageFormat::Responses, user());
+    let mut config = LoopConfig::session(false, false);
+    config.context_budget = Some(150_000);
+    finish(&mut script, &mut state, config).await;
+    // The older round shrinks; the first result of the round in progress
+    // when the second result arrived stays exact.
+    assert!(
+        state.input[2]["output"]
+            .as_str()
+            .unwrap()
+            .ends_with(ELIDED_NOTE)
+    );
+    assert!(
+        !state.input[3]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains(ELIDED_NOTE)
+    );
+    assert!(
+        !state.input[4]["arguments"]
+            .as_str()
+            .unwrap()
+            .contains(ELIDED_NOTE)
+    );
+    assert_eq!(state.input[5]["call_id"], "call-b");
+    assert!(state.input[5]["output"].as_str().unwrap().len() > 60_000);
+    assert!(state.input[6]["output"].as_str().unwrap().len() > 60_000);
+}
+
+#[tokio::test]
 async fn anthropic_results_batch_per_round_only_when_configured() {
     for (batch, messages) in [(true, 1), (false, 2)] {
         let mut script = Script::default();
@@ -259,6 +317,9 @@ async fn empty_steps_retry_only_while_recovering() {
     assert_eq!(done.answer, "Recovered");
     assert_eq!(script.attempts.len(), 3);
     assert!(script.attempts[2].1);
+    // The retried empty step was billed; it is reported, not observed.
+    assert_eq!(script.observed, 2);
+    assert_eq!(script.discarded.len(), 1);
     // Before any tool runs an empty step is not retried.
     let mut script = Script::default();
     script.outcomes.push_back(completed("", vec![], vec![]));
@@ -429,15 +490,22 @@ async fn assistant_text_fallback_keeps_answers_without_continuation() {
     }
 }
 
+/// A stop between the calls of one round keeps the round's provider output
+/// and the results of calls that already ran, and answers the rest as not
+/// run. The saved conversation then records that `call-a` executed.
 #[tokio::test]
-async fn stop_before_a_call_discards_the_unfinished_round() {
+async fn stop_between_calls_keeps_executed_results_and_closes_the_rest() {
     let mut script = Script {
         stop_on_call: Some(1),
         ..Default::default()
     };
     script.outcomes.push_back(completed(
         "Checking",
-        vec![call("call-a", "read", "{}"), call("call-b", "read", "{}")],
+        vec![
+            call("call-a", "write", "{}"),
+            call("call-b", "read", "{}"),
+            call("call-c", "read", "{}"),
+        ],
         vec![json!({"role":"assistant","content":"Checking"})],
     ));
     script
@@ -448,7 +516,36 @@ async fn stop_before_a_call_discards_the_unfinished_round() {
     assert_eq!(done.ending, Ending::Stopped);
     assert_eq!(done.answer, answers::STOPPED_ANSWER);
     assert_eq!(script.executed, ["call-a"]);
-    assert_eq!(state.input, user());
+    assert_eq!(state.input.len(), 5);
+    assert_eq!(state.input[1]["content"], "Checking");
+    assert_eq!(state.input[2]["tool_call_id"], "call-a");
+    assert_eq!(state.input[2]["content"], "write output {}");
+    for (item, id) in state.input[3..].iter().zip(["call-b", "call-c"]) {
+        assert_eq!(item["tool_call_id"], id);
+        assert_eq!(item["content"], STOPPED_CALL_OUTPUT);
+    }
+    // Batched Anthropic results reach the conversation as one message.
+    let mut script = Script {
+        stop_on_call: Some(1),
+        ..Default::default()
+    };
+    script.outcomes.push_back(completed(
+        "",
+        vec![call("call-a", "write", "{}"), call("call-b", "read", "{}")],
+        vec![json!({"role":"assistant","content":[{"type":"tool_use","id":"call-a"}]})],
+    ));
+    script
+        .outcomes
+        .push_back(completed("Unused", vec![], vec![]));
+    let mut state = LoopState::new(MessageFormat::Anthropic, user());
+    let done = finish(&mut script, &mut state, LoopConfig::session(false, true)).await;
+    assert_eq!(done.ending, Ending::Stopped);
+    assert_eq!(state.input.len(), 3);
+    let blocks = state.input[2]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["tool_use_id"], "call-a");
+    assert_eq!(blocks[1]["tool_use_id"], "call-b");
+    assert_eq!(blocks[1]["content"], STOPPED_CALL_OUTPUT);
 }
 
 #[tokio::test]
@@ -457,17 +554,33 @@ async fn stop_after_a_provider_step_does_not_record_it() {
         stop_after_infer: true,
         ..Default::default()
     };
-    script.outcomes.push_back(completed(
-        "Checking",
-        vec![call("call-a", "read", "{}")],
-        vec![],
-    ));
+    script
+        .outcomes
+        .push_back(InferOutcome::Completed(ModelStep {
+            text: "Checking".into(),
+            calls: vec![call("call-a", "read", "{}")],
+            usage: Some(InferenceUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+                cache_read_tokens: None,
+            }),
+            ..Default::default()
+        }));
     let mut state = LoopState::new(MessageFormat::Chat, user());
     let done = finish(&mut script, &mut state, LoopConfig::session(false, false)).await;
     assert_eq!(done.ending, Ending::Stopped);
     assert_eq!(script.observed, 0);
     assert!(script.executed.is_empty());
     assert_eq!(state.input, user());
+    // The billed step is still reported for usage accounting.
+    assert_eq!(
+        script.discarded,
+        [Some(InferenceUsage {
+            input_tokens: 120,
+            output_tokens: 30,
+            cache_read_tokens: None,
+        })]
+    );
 }
 
 #[tokio::test]

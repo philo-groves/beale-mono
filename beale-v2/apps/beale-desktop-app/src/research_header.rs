@@ -370,17 +370,11 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
                         .is_some_and(|next| selected_role.as_deref() == Some(next.id()));
                 let label = role.label();
                 let tab_label = role_tab_label(role, narrow);
-                let status = state
-                    .active_session
-                    .as_ref()
-                    .and_then(|detail| {
-                        detail
-                            .swarm_agents
-                            .iter()
-                            .find(|agent| agent.role == role_id)
-                    })
-                    .map_or("idle", |agent| agent.status.as_str());
-                let activity_label = agent_activity_label(state, &role_id, status == "working");
+                let working = state.active_session.as_ref().is_some_and(|detail| {
+                    crate::sessions::profile_status(detail, &role_id)
+                        == Some(crate::sessions::ProfileStatus::Active)
+                });
+                let activity_label = agent_activity_label(state, &role_id, working);
                 tabs = tabs.child(
                     tab(
                         format!("header-agent-tab-{role_id}"),
@@ -505,6 +499,46 @@ mod tests {
     }
 
     #[test]
+    fn header_tabs_read_host_agent_states_and_any_active_agent_wins() {
+        let agent = |id: &str, status: &str| SessionSwarmAgent {
+            id: id.to_owned(),
+            parent_id: String::new(),
+            agent_kind: "deputy".to_owned(),
+            role: "discovery".to_owned(),
+            status: status.to_owned(),
+        };
+        let discovery_texts = |agents: Vec<SessionSwarmAgent>| {
+            let mut state = visual_preview::fixture("graph-session");
+            state.active_session.as_mut().unwrap().swarm_agents = agents;
+            let mut runtime = Runtime::new(state, view, (1500.0, 720.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            agent_tab_texts(&runtime)
+                .into_iter()
+                .filter(|(_, path, _)| path.contains("header-agent-tab-discovery"))
+                .map(|(text, _, _)| text)
+                .collect::<Vec<_>>()
+        };
+        // A finished agent listed first does not hide a later running one.
+        for active in ["running", "waiting", "suspended"] {
+            let texts = discovery_texts(vec![
+                agent("agent-example-1", "completed"),
+                agent("agent-example-2", active),
+            ]);
+            assert!(
+                texts.contains(&"0 Subagents".to_owned()),
+                "{active}: {texts:?}"
+            );
+        }
+        for inactive in ["queued", "completed", "blocked", "stopped", "working"] {
+            let texts = discovery_texts(vec![agent("agent-example-1", inactive)]);
+            assert!(
+                texts.contains(&"Inactive".to_owned()),
+                "{inactive}: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn header_activity_labels_follow_live_role_scoped_subagents() {
         let mut state = visual_preview::fixture("graph-session");
         assert_eq!(agent_activity_label(&state, "discovery", false), "Inactive");
@@ -513,7 +547,7 @@ mod tests {
             parent_id: String::new(),
             agent_kind: String::new(),
             role: "discovery".to_owned(),
-            status: "working".to_owned(),
+            status: "running".to_owned(),
         }];
         assert_eq!(
             agent_activity_label(&state, "discovery", true),

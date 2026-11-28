@@ -1601,10 +1601,58 @@ pub mod v1 {
         pub code: String,
     }
 
+    /// The returned token is a per-peer revocable Fleet control token, not
+    /// the host master token. Its format (64 hex characters) is unchanged.
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct FleetPairingResponse {
         #[prost(string, tag = "1")]
         pub token: String,
+    }
+
+    /// Local operator pairing administration; the host master token only.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum FleetPairingAdminAction {
+        Status = 0,
+        Rearm = 1,
+        RotateSecret = 2,
+        RevokeToken = 3,
+        RevokeAll = 4,
+        IssueToken = 5,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct FleetPairingAdminRequest {
+        #[prost(enumeration = "FleetPairingAdminAction", tag = "1")]
+        pub action: i32,
+        /// Token id for `RevokeToken`; peer host id label for `IssueToken`.
+        #[prost(string, tag = "2")]
+        pub target: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct FleetPairedToken {
+        #[prost(string, tag = "1")]
+        pub id: String,
+        #[prost(string, tag = "2")]
+        pub label: String,
+        #[prost(int64, tag = "3")]
+        pub created_at_ms: i64,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct FleetPairingStatus {
+        #[prost(bool, tag = "1")]
+        pub locked: bool,
+        #[prost(uint32, tag = "2")]
+        pub consecutive_failures: u32,
+        #[prost(uint32, tag = "3")]
+        pub failure_limit: u32,
+        #[prost(message, repeated, tag = "4")]
+        pub tokens: Vec<FleetPairedToken>,
+        /// Set only in reply to `IssueToken`.
+        #[prost(string, tag = "5")]
+        pub issued_token: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1785,8 +1833,34 @@ mod fleet_virtual_machine_tests {
     }
 }
 
+#[cfg(test)]
+mod fleet_pairing_admin_tests {
+    use super::v1::{
+        FleetPairingAdminAction, FleetPairingAdminRequest, FleetPairingResponse, FleetPairingStatus,
+    };
+    use prost::Message;
+
+    #[test]
+    fn admin_request_defaults_to_status_and_pairing_reply_is_unchanged() {
+        let request = FleetPairingAdminRequest::decode([].as_slice()).unwrap();
+        assert_eq!(request.action(), FleetPairingAdminAction::Status);
+        assert!(request.target.is_empty());
+        let status = FleetPairingStatus::decode([0x08, 0x01].as_slice()).unwrap();
+        assert!(status.locked && status.tokens.is_empty() && status.issued_token.is_empty());
+        let token = "a".repeat(64);
+        let mut bytes = vec![0x0a, 64];
+        bytes.extend(token.as_bytes());
+        assert_eq!(
+            FleetPairingResponse::decode(bytes.as_slice())
+                .unwrap()
+                .token,
+            token
+        );
+    }
+}
+
 pub const PROTOCOL_MAJOR: u32 = 2;
-pub const PROTOCOL_MINOR: u32 = 50;
+pub const PROTOCOL_MINOR: u32 = 51;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1826,6 +1900,8 @@ pub const SESSION_TURNS_PATH: &str = "/v1/sessions/turns";
 pub const QUICK_CHAT_TURNS_PATH: &str = "/v1/quick-chats/turns";
 pub const SESSION_TURN_STREAM_PATH: &str = "/v1/sessions/turns/stream";
 pub const SESSION_TURN_STOP_PATH: &str = "/v1/sessions/turns/{id}/stop";
+/// Ends a Swarm scan by session ID, whether or not a client is attached.
+pub const SESSION_SWARM_STOP_PATH: &str = "/v1/sessions/{id}/swarm/stop";
 pub const SESSION_TURN_ID_HEADER: &str = "x-beale-turn-id";
 pub const SESSION_TOOL_DETAIL_PATH: &str = "/v1/sessions/{id}/tools/{tool_id}";
 pub const SESSION_SUBAGENT_DETAIL_PATH: &str = "/v1/sessions/{id}/subagents/{agent_id}";
@@ -1840,6 +1916,7 @@ pub const FEATURE_SCOPE_PATH: &str = "/v1/features/scope";
 pub const FLEET_DESCRIPTOR_PATH: &str = "/v1/fleet/descriptor";
 pub const FLEET_TOTP_PROVISION_PATH: &str = "/v1/fleet/totp-provision";
 pub const FLEET_PAIR_PATH: &str = "/v1/fleet/pair";
+pub const FLEET_PAIRING_ADMIN_PATH: &str = "/v1/fleet/pairing";
 pub const FLEET_BROWSERS_PATH: &str = "/v1/fleet/browsers";
 pub const FLEET_BROWSER_SETTINGS_PATH: &str = "/v1/fleet/browsers/settings";
 pub const FLEET_BROWSER_PREFERRED_PATH: &str = "/v1/fleet/browsers/preferred";

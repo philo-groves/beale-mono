@@ -384,6 +384,32 @@ pub async fn review_agent(
 ) -> ReviewDecision {
     let provider = request.provider;
     let mode = request.mode;
+    review_agent_checked(db, client, credentials, request, scan, agent)
+        .await
+        .unwrap_or_else(|error| {
+            beale_host_log::error!("scoped review failed: {error:#}");
+            ReviewDecision {
+                approved: false,
+                reviewed: false,
+                reason: review_failure_reason(provider, mode, &error),
+            }
+        })
+}
+
+/// Like [`review_agent`], except that a host database failure (busy, locked,
+/// or an I/O error inside SQLite) is returned as an error. It says nothing
+/// about the reviewed call or the reviewer, so a caller that records review
+/// decisions durably retries instead of recording an outage.
+pub async fn review_agent_checked(
+    db: &HostDatabase,
+    client: &ProviderClient,
+    credentials: &CredentialStore,
+    request: ReviewRequest<'_>,
+    scan: &str,
+    agent: &str,
+) -> Result<ReviewDecision> {
+    let provider = request.provider;
+    let mode = request.mode;
     let outcome = match agent_review_scope(db, scan, agent) {
         Ok(scope) => {
             beale_providers::pacing::scope(
@@ -396,13 +422,27 @@ pub async fn review_agent(
         }
         Err(error) => Err(error),
     };
-    outcome.unwrap_or_else(|error| {
-        beale_host_log::error!("scoped review failed: {error:#}");
-        ReviewDecision {
-            approved: false,
-            reviewed: false,
-            reason: review_failure_reason(provider, mode, &error),
+    match outcome {
+        Ok(decision) => Ok(decision),
+        Err(error) if database_failure(&error) => Err(error),
+        Err(error) => {
+            beale_host_log::error!("scoped review failed: {error:#}");
+            Ok(ReviewDecision {
+                approved: false,
+                reviewed: false,
+                reason: review_failure_reason(provider, mode, &error),
+            })
         }
+    }
+}
+
+/// A SQLite engine failure, as opposed to a missing row or a provider error.
+fn database_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<beale_storage::rusqlite::Error>(),
+            Some(beale_storage::rusqlite::Error::SqliteFailure(..))
+        )
     })
 }
 

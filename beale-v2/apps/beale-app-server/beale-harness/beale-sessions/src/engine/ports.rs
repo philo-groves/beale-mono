@@ -54,6 +54,32 @@ fn elapsed_ms(since: Instant) -> i64 {
 }
 
 impl EnginePorts<'_> {
+    /// Records one completed provider call's usage and streams the update.
+    async fn record_usage(&mut self, step: &ModelStep) {
+        let node = self.active_model.node_id.clone();
+        self.model_usage.push(ModelUsageRow {
+            agent_id: node.clone(),
+            role: node.clone(),
+            provider: self.active_model.provider,
+            method: self.active_model.method,
+            model: self.active_model.model.clone(),
+            input_tokens: step.usage.as_ref().map(|usage| usage.input_tokens as i64),
+            output_tokens: step.usage.as_ref().map(|usage| usage.output_tokens as i64),
+            cache_read_tokens: step
+                .usage
+                .as_ref()
+                .and_then(|usage| usage.cache_read_tokens.map(|count| count as i64)),
+            work_elapsed_ms: Some(elapsed_ms(self.started)),
+            duration_ms: elapsed_ms(self.call_started),
+            observed_at_ms: unix_now_ms(),
+        });
+        if let Some(tx) = &self.progress
+            && let Some(item) = self.model_usage.last()
+        {
+            let _ = tx.send(usage_update(item, &node)).await;
+        }
+    }
+
     fn event(&self, kind: SessionStreamKind) -> SessionStreamEvent {
         SessionStreamEvent {
             turn_number: 0,
@@ -261,28 +287,8 @@ impl AgentPorts for EnginePorts<'_> {
     }
 
     async fn observe_step(&mut self, _state: &LoopState, step: &ModelStep) -> anyhow::Result<()> {
+        self.record_usage(step).await;
         let node = self.active_model.node_id.clone();
-        self.model_usage.push(ModelUsageRow {
-            agent_id: node.clone(),
-            role: node.clone(),
-            provider: self.active_model.provider,
-            method: self.active_model.method,
-            model: self.active_model.model.clone(),
-            input_tokens: step.usage.as_ref().map(|usage| usage.input_tokens as i64),
-            output_tokens: step.usage.as_ref().map(|usage| usage.output_tokens as i64),
-            cache_read_tokens: step
-                .usage
-                .as_ref()
-                .and_then(|usage| usage.cache_read_tokens.map(|count| count as i64)),
-            work_elapsed_ms: Some(elapsed_ms(self.started)),
-            duration_ms: elapsed_ms(self.call_started),
-            observed_at_ms: unix_now_ms(),
-        });
-        if let Some(tx) = &self.progress
-            && let Some(item) = self.model_usage.last()
-        {
-            let _ = tx.send(usage_update(item, &node)).await;
-        }
         for summary in &step.reasoning_summaries {
             if summary.trim().is_empty() {
                 continue;
@@ -305,6 +311,16 @@ impl AgentPorts for EnginePorts<'_> {
                 agent_role: node,
             });
         }
+        Ok(())
+    }
+
+    async fn observe_discarded_step(
+        &mut self,
+        _state: &LoopState,
+        step: &ModelStep,
+    ) -> anyhow::Result<()> {
+        // The step's text and calls are discarded, but the call was billed.
+        self.record_usage(step).await;
         Ok(())
     }
 

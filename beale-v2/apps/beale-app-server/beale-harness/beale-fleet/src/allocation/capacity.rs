@@ -78,22 +78,20 @@ pub async fn measure(
         ],
     )
     .await?;
-    let mut usage = BTreeMap::new();
-    for line in std::str::from_utf8(&raw)?
-        .lines()
-        .filter(|s| !s.trim().is_empty())
-    {
-        let row: Stats = serde_json::from_str(line)?;
-        usage.insert(
-            row.id,
-            parse_bytes(
-                row.memory
-                    .split('/')
-                    .next()
-                    .context("Docker memory measurement missing")?,
-            )?,
-        );
+    // Docker prints `-- / --` (or similar) for containers whose stats are
+    // unavailable, including unrelated ones. Only Beale's own containers must
+    // be measurable; any other unreadable row is left out.
+    let mut beale = BTreeSet::new();
+    for allocation in allocations {
+        if let Some(instance) = env
+            .store
+            .instance_if_present(allocation.request.instance.parse()?)?
+            && let Some(handle) = &instance.handle
+        {
+            beale.insert(handle.id.clone());
+        }
     }
+    let usage = parse_stats(&raw, &beale)?;
     let mut measured_memory = BTreeMap::new();
     let mut measured_storage = BTreeSet::new();
     for allocation in allocations {
@@ -147,6 +145,33 @@ pub async fn measure(
         measured_memory,
         measured_storage,
     })
+}
+/// Memory use per container from `docker stats --format {{json .}}` lines.
+/// Unreadable rows are skipped unless they belong to a Beale container.
+fn parse_stats(raw: &[u8], beale: &BTreeSet<String>) -> Result<BTreeMap<String, u64>> {
+    let mut usage = BTreeMap::new();
+    for line in std::str::from_utf8(raw)?
+        .lines()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let row: Stats = serde_json::from_str(line)?;
+        let parsed = row
+            .memory
+            .split('/')
+            .next()
+            .context("Docker memory measurement missing")
+            .and_then(parse_bytes);
+        match parsed {
+            Ok(bytes) => {
+                usage.insert(row.id, bytes);
+            }
+            Err(error) if beale.contains(&row.id) => {
+                return Err(error.context("Beale container memory could not be measured"));
+            }
+            Err(_) => (),
+        }
+    }
+    Ok(usage)
 }
 fn parse_bytes(value: &str) -> Result<u64> {
     let value = value.trim();
@@ -425,5 +450,20 @@ mod tests {
         assert!(mem_available("MemTotal: 90000000 kB").is_err());
         assert_eq!(parse_bytes("1.5GiB").unwrap(), 1_610_612_736);
         assert!(parse_bytes("unknown").is_err());
+    }
+    #[test]
+    fn unreadable_stats_rows_only_fail_for_beale_containers() {
+        let raw = concat!(
+            r#"{"ID":"beale-example","MemUsage":"10MiB / 1GiB"}"#,
+            "\n",
+            r#"{"ID":"other-example","MemUsage":"-- / --"}"#,
+            "\n"
+        );
+        let beale = BTreeSet::from(["beale-example".to_owned()]);
+        let usage = parse_stats(raw.as_bytes(), &beale).unwrap();
+        assert_eq!(usage.get("beale-example"), Some(&10_485_760));
+        assert!(!usage.contains_key("other-example"));
+        let beale = BTreeSet::from(["other-example".to_owned()]);
+        assert!(parse_stats(raw.as_bytes(), &beale).is_err());
     }
 }

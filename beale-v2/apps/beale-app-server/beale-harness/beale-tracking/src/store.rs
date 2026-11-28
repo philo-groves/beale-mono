@@ -136,7 +136,14 @@ impl TrackingStore for HostDatabase {
                         SUM(COALESCE(cache_read_tokens, 0)),
                         SUM(CASE WHEN cache_read_tokens IS NOT NULL THEN COALESCE(input_tokens, 0) ELSE 0 END),
                         COUNT(cache_read_tokens)
-                 FROM session_model_usage WHERE observed_at_ms >= ?1
+                 FROM (SELECT observed_at_ms, role, provider, method, model, input_tokens, output_tokens,
+                              duration_ms, cache_read_tokens
+                         FROM session_model_usage WHERE observed_at_ms >= ?1
+                       UNION ALL
+                       -- Billed calls of turns that failed before a turn row was saved.
+                       SELECT observed_at_ms, role, provider, method, model, input_tokens, output_tokens,
+                              duration_ms, cache_read_tokens
+                         FROM unsaved_turn_model_usage WHERE observed_at_ms >= ?1)
                  GROUP BY day, role, provider, method, model ORDER BY day, provider, model, role LIMIT 2001")?;
             let rows = statement.query_map([since_ms], |row| Ok(ModelUsageDayRow {
                 day_start_ms: row.get(0)?, role: row.get(1)?, provider: row.get(2)?,
@@ -304,6 +311,18 @@ mod tests {
             (0, 0, 0)
         );
         assert!(db.model_usage_days(day + 86_400_000).unwrap().is_empty());
+        // A billed call of a turn that failed before saving still counts.
+        db.record_unsaved_turn_usage(
+            &session.id,
+            &[ModelUsageRow {
+                observed_at_ms: day + 4_000,
+                ..usage[0].clone()
+            }],
+        )
+        .unwrap();
+        let rows = db.model_usage_days(day).unwrap();
+        assert_eq!(rows[0].role, "main");
+        assert_eq!((rows[0].input_tokens, rows[0].total_calls), (200, 2));
         let other = SessionRow {
             id: "other-session-example".into(),
             ..session.clone()

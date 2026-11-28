@@ -7,6 +7,10 @@ pub enum WorkerDisposition {
     Completed,
     Canceled,
     Failed,
+    /// The turn ended before any of its work took effect (for example,
+    /// Auto-Review was unavailable before a tool succeeded). The agent is
+    /// queued again within its bounded recovery instead of completing.
+    Retry,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +75,7 @@ impl crate::TurnExtension for AcceptWorker<'_> {
                 true,
             )?,
             WorkerDisposition::Failed => local::fail_turn(tx, self.turn, Some("worker"), true)?,
+            WorkerDisposition::Retry => local::fail_turn(tx, self.turn, None, true)?,
         }
         fence_in_transaction(tx, &self.turn.scan_id, &self.turn.attempt_id, true)?;
         acknowledge(
@@ -180,6 +185,9 @@ impl SwarmStore {
             }
             WorkerDisposition::Failed => {
                 "Assigned execution recovery exhausted. Partial results and uncertain effects require parent reconciliation before new research."
+            }
+            WorkerDisposition::Retry => {
+                "Assigned execution paused before any tool took effect; the assignment will be retried."
             }
         };
         let retained = if completed {

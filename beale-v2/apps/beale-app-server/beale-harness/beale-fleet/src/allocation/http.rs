@@ -24,9 +24,7 @@ async fn dispatch(
     headers: HeaderMap,
     Json(request): Json<HostAllocationRequest>,
 ) -> Result<Json<HostAllocationReply>, StatusCode> {
-    if headers.get("authorization").and_then(|h| h.to_str().ok())
-        != Some(format!("Bearer {}", host.token).as_str())
-    {
+    if !crate::http::fleet_authorized(&headers, &host.token, &host.allocator.db) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     // Preserve concrete bounded host diagnoses; never forward guest output,
@@ -45,6 +43,7 @@ async fn dispatch(
 async fn specification(
     allocator: &Allocator,
     spec: &AllocationSpec,
+    recent: bool,
 ) -> Result<(AllocationRequest, Capacity)> {
     ensure!(
         [
@@ -69,7 +68,10 @@ async fn specification(
         .environments()?
         .into_iter()
         .filter(|r| {
+            // A deleted environment is a tombstone: a reopened scan gets a
+            // fresh instance rather than resuming one that no longer exists.
             spec.restore.is_none()
+                && r.deletion != DeletionStep::Deleted
                 && r.leader == spec.leader
                 && r.scan == spec.scan
                 && r.agent == spec.agent
@@ -151,7 +153,11 @@ async fn specification(
                 AllocationPhase::Reserved | AllocationPhase::Started
             )
     });
-    let capacity = allocator.capacity().await?;
+    let capacity = if recent {
+        allocator.recent_capacity().await?
+    } else {
+        allocator.capacity().await?
+    };
     // A shared filesystem appears once even when Docker and app-server storage
     // use different paths. Separate VM/backing volumes each impose a bound.
     let bytes = (DEFAULT_STORAGE / 2)
@@ -239,7 +245,7 @@ pub async fn handle(
             Ok(HostAllocationReply::Complete)
         }
         HostAllocationRequest::Feasibility { spec } => {
-            let (r, c) = specification(allocator, &spec).await?;
+            let (r, c) = specification(allocator, &spec, true).await?;
             Ok(HostAllocationReply::Feasibility {
                 decision: allocator.store.feasibility(&r, &c, Allocator::now())?,
             })
@@ -251,7 +257,7 @@ pub async fn handle(
                 }
                 (bound, allocator.capacity().await?)
             } else {
-                let (r, c) = specification(allocator, &spec).await?;
+                let (r, c) = specification(allocator, &spec, false).await?;
                 (allocator.store.bind_spec(&spec, &r)?, c)
             };
             Ok(HostAllocationReply::Allocation {

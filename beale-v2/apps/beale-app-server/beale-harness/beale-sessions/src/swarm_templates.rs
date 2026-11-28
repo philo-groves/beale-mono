@@ -1,10 +1,55 @@
 //! Host-owned custom Swarm templates. Scan creation snapshots the selected definition.
 
 use beale_contracts::v1::SwarmTemplate;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+};
 
 const MAX_FILES: usize = 64;
 const MAX_TEMPLATE_BYTES: u64 = 16_384;
+/// Directory entries inspected per load, so a huge directory stays cheap.
+const MAX_ENTRIES: usize = 4096;
+
+/// Lists at most `MAX_FILES` regular `.json` files of at most
+/// `MAX_TEMPLATE_BYTES`, chosen by path order after filtering, so other
+/// entries never take a slot.
+fn template_paths(directory: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut paths = entries
+        .take(MAX_ENTRIES)
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+                && fs::symlink_metadata(path)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_TEMPLATE_BYTES)
+        })
+        .collect::<Vec<_>>();
+    paths.sort();
+    paths.truncate(MAX_FILES);
+    paths
+}
+
+/// Reads at most `MAX_TEMPLATE_BYTES`, even if the file grew or was replaced
+/// after it was listed. A larger or non-regular file is skipped.
+fn read_template(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    file.take(MAX_TEMPLATE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    u64::try_from(raw.len())
+        .is_ok_and(|len| len <= MAX_TEMPLATE_BYTES)
+        .then_some(raw)
+}
 
 pub(super) fn load(root: &Path) -> Vec<SwarmTemplate> {
     let directory = root.join("swarm-templates");
@@ -13,27 +58,9 @@ pub(super) fn load(root: &Path) -> Vec<SwarmTemplate> {
     {
         return Vec::new();
     }
-    let Ok(entries) = fs::read_dir(directory) else {
-        return Vec::new();
-    };
-    let mut paths = entries
-        .take(MAX_FILES * 4)
-        .flatten()
-        .map(|entry| entry.path())
-        .collect::<Vec<_>>();
-    paths.sort();
     let mut templates = Vec::new();
-    for path in paths.into_iter().take(MAX_FILES) {
-        if path.extension().is_none_or(|extension| extension != "json") {
-            continue;
-        }
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() > MAX_TEMPLATE_BYTES {
-            continue;
-        }
-        let Ok(definition_json) = fs::read_to_string(&path) else {
+    for path in template_paths(&directory) {
+        let Some(definition_json) = read_template(&path) else {
             continue;
         };
         let Ok(id) = beale_swarms::register_template(&definition_json) else {
@@ -55,6 +82,49 @@ pub(super) fn load(root: &Path) -> Vec<SwarmTemplate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_entries_never_take_template_slots_and_reads_are_bounded() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-swarm-template-slots-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let directory = root.join("swarm-templates");
+        fs::create_dir_all(&directory).unwrap();
+        // Entries that sort before the template: directories, other
+        // extensions, and an oversized JSON file.
+        for index in 0..(MAX_FILES + 8) {
+            fs::create_dir_all(directory.join(format!("a-directory-{index:03}.json"))).unwrap();
+            fs::write(
+                directory.join(format!("b-notes-{index:03}.txt")),
+                "synthetic",
+            )
+            .unwrap();
+        }
+        fs::write(
+            directory.join("c-oversized.json"),
+            "x".repeat(usize::try_from(MAX_TEMPLATE_BYTES).unwrap() + 1),
+        )
+        .unwrap();
+        let raw = include_str!(
+            "../../../../../extensions/features/beale-swarms/examples/example-review.json"
+        );
+        fs::write(directory.join("z-example.json"), raw).unwrap();
+        let loaded = load(&root);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].definition_json, raw);
+        assert_eq!(
+            template_paths(&directory),
+            vec![directory.join("z-example.json")]
+        );
+        assert!(read_template(&directory.join("c-oversized.json")).is_none());
+        assert_eq!(
+            read_template(&directory.join("z-example.json")).as_deref(),
+            Some(raw)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn catalog_edits_get_new_ids_without_changing_saved_snapshots() {
         let root = std::env::temp_dir().join(format!(

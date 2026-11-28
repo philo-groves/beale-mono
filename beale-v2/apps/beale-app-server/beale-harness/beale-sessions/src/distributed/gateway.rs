@@ -25,6 +25,19 @@ pub(crate) fn router() -> Router<SessionState> {
         .layer(DefaultBodyLimit::max(MAX_DOCUMENT_BYTES))
 }
 
+/// Whether an error came from host storage (SQLite or filesystem) rather than
+/// from an authority or validation decision.
+pub(super) fn storage_fault(error: &anyhow::Error) -> bool {
+    // A missing row is an answer (for example a deleted credential), not a
+    // fault; only engine failures such as busy, locked or I/O errors count.
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<beale_storage::rusqlite::Error>(),
+            Some(beale_storage::rusqlite::Error::SqliteFailure(..))
+        ) || cause.is::<std::io::Error>()
+    })
+}
+
 pub(super) fn unavailable(error: anyhow::Error) -> StatusCode {
     beale_host_log::error!("worker operation was not acknowledged: {error:#}");
     StatusCode::SERVICE_UNAVAILABLE
@@ -69,6 +82,14 @@ pub(super) fn model_for_agent(
     Ok((*choices[index]).clone())
 }
 
+/// A completed review: approved, denied, or no decision because the review
+/// service could not be reached. Storage and authority failures stay errors.
+pub(super) enum ReviewDecision {
+    Approved,
+    Denied,
+    Unavailable,
+}
+
 pub(super) async fn review(
     state: &SessionState,
     store: &SwarmStore,
@@ -77,13 +98,28 @@ pub(super) async fn review(
     tool: &str,
     arguments: &Value,
 ) -> Result<(), StatusCode> {
+    match review_decision(state, store, request, caller, tool, arguments).await? {
+        ReviewDecision::Approved => Ok(()),
+        ReviewDecision::Denied => Err(StatusCode::FORBIDDEN),
+        ReviewDecision::Unavailable => Err(StatusCode::SERVICE_UNAVAILABLE),
+    }
+}
+
+pub(super) async fn review_decision(
+    state: &SessionState,
+    store: &SwarmStore,
+    request: &WorkerRequest,
+    caller: &CallerContext,
+    tool: &str,
+    arguments: &Value,
+) -> Result<ReviewDecision, StatusCode> {
     let leader_reviews =
         caller.agent.role == Role::Leader && !beale_swarms::coordination_tool(tool);
     if !leader_reviews
         && !matches!(tool, "bash" | "powershell" | "plugin_call")
         && !tool_runtime::requires_call_review(tool)
     {
-        return Ok(());
+        return Ok(ReviewDecision::Approved);
     }
     let model = selected_model(store, request, caller).map_err(unavailable)?;
     let validated = engine::validate_request(&SubmitSessionTurnRequest {
@@ -92,37 +128,67 @@ pub(super) async fn review(
         model: model.model.clone(),
         prompt: "Review assigned worker operation".into(),
         ..Default::default()
-    })
-    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let call = beale_safety::review_agent(
-        &state.db,
-        &state.provider,
-        &state.credentials,
-        beale_safety::ReviewRequest {
-            provider: validated.provider,
-            mode: validated.mode,
-            model: &model.model,
-            name: tool,
-            arguments,
-            workspace_context: &caller.authorized_scope,
-        },
-        &request.scan_id,
-        &request.agent_id,
-    );
-    let decision = tokio::select! {
-        decision=call=>decision,
-        _=async {loop {tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            let live=store.load(&request.scan_id,true).is_ok_and(|scan|scan.ended_at_ms.is_none() && scan.attempts.iter().any(|a|a.id==request.attempt_id && a.generation==request.generation && a.state==beale_contracts::swarms::ExecutionState::Running && a.expires_at_ms>tool_runtime::unix_ms()));
-            if !live {break}
-        }}=>return Err(StatusCode::UNAUTHORIZED),
+    });
+    let Ok(validated) = validated else {
+        return Ok(ReviewDecision::Unavailable);
     };
-    if decision.approved {
-        Ok(())
-    } else if decision.reviewed {
-        Err(StatusCode::FORBIDDEN)
-    } else {
-        Err(StatusCode::SERVICE_UNAVAILABLE)
+    // A decision-less review (provider error or timeout) is retried twice
+    // more, as the worker's transport retries did before review outages
+    // became a graceful round ending. Only a persistent outage is reported.
+    // A host database failure is never recorded as an outage: the worker's
+    // request fails and is retried with the same operation.
+    let mut database_failure = false;
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(250) * (1 << (attempt - 1))).await;
+        }
+        let call = beale_safety::review_agent_checked(
+            &state.db,
+            &state.provider,
+            &state.credentials,
+            beale_safety::ReviewRequest {
+                provider: validated.provider,
+                mode: validated.mode,
+                model: &model.model,
+                name: tool,
+                arguments,
+                workspace_context: &caller.authorized_scope,
+            },
+            &request.scan_id,
+            &request.agent_id,
+        );
+        let decision = tokio::select! {
+            decision=call=>decision,
+            _=async {loop {tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                // A storage fault proves nothing about authority; keep
+                // waiting rather than revoking a healthy worker.
+                let live=match store.load(&request.scan_id,true){
+                    Ok(scan)=>scan.ended_at_ms.is_none() && scan.attempts.iter().any(|a|a.id==request.attempt_id && a.generation==request.generation && a.state==beale_contracts::swarms::ExecutionState::Running && a.expires_at_ms>tool_runtime::unix_ms()),
+                    Err(error)=>storage_fault(&error),
+                };
+                if !live {break}
+            }}=>return Err(StatusCode::UNAUTHORIZED),
+        };
+        let decision = match decision {
+            Ok(decision) => decision,
+            Err(error) => {
+                beale_host_log::error!("worker review could not read host storage: {error:#}");
+                database_failure = true;
+                continue;
+            }
+        };
+        database_failure = false;
+        if decision.approved {
+            return Ok(ReviewDecision::Approved);
+        }
+        if decision.reviewed {
+            return Ok(ReviewDecision::Denied);
+        }
     }
+    if database_failure {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    Ok(ReviewDecision::Unavailable)
 }
 
 async fn dispatch(
@@ -222,7 +288,7 @@ async fn dispatch(
             .worker_runtime_request(bearer, &request, tool_runtime::unix_ms())
             .map_err(unavailable)?,
         WorkerOperation::Review { call } => {
-            let approved = match review(
+            let decision = review_decision(
                 &state,
                 &store,
                 &request,
@@ -230,11 +296,10 @@ async fn dispatch(
                 &call.name,
                 &call.arguments,
             )
-            .await
-            {
-                Ok(()) => true,
-                Err(StatusCode::FORBIDDEN) => false,
-                Err(error) => return Err(error),
+            .await?;
+            let result = WorkerReviewResult {
+                approved: matches!(decision, ReviewDecision::Approved),
+                unavailable: matches!(decision, ReviewDecision::Unavailable),
             };
             store
                 .dispatch_mutation(
@@ -242,7 +307,7 @@ async fn dispatch(
                     WORKER_AUDIENCE,
                     &request,
                     tool_runtime::unix_ms(),
-                    |_, _| Ok(serde_json::to_value(WorkerReviewResult { approved })?),
+                    |_, _| Ok(serde_json::to_value(result)?),
                 )
                 .map_err(unavailable)?
         }
@@ -281,16 +346,30 @@ async fn dispatch(
                 .map_err(unavailable)?
         }
         WorkerOperation::Canonical { tool, arguments } => {
-            match review(&state, &store, &request, &caller, tool, arguments).await {
-                Ok(()) => (),
-                Err(StatusCode::FORBIDDEN) => {
-                    let acknowledgement = store.dispatch_mutation(
-                        bearer, WORKER_AUDIENCE, &request, tool_runtime::unix_ms(),
-                        |_, _| Ok(json!({"output":"The leader did not approve this tool call.","is_error":true})),
-                    ).map_err(unavailable)?;
-                    return Ok(Json(WorkerReply::Acknowledged { acknowledgement }));
-                }
-                Err(error) => return Err(error),
+            let blocked = match review_decision(&state, &store, &request, &caller, tool, arguments)
+                .await?
+            {
+                ReviewDecision::Approved => None,
+                ReviewDecision::Denied => Some(
+                    json!({"output":"The leader did not approve this tool call.","is_error":true}),
+                ),
+                ReviewDecision::Unavailable => Some(json!({
+                    "output": beale_agent_loop::answers::REVIEW_UNAVAILABLE_ANSWER,
+                    "is_error": true,
+                    "review_unavailable": true,
+                })),
+            };
+            if let Some(result) = blocked {
+                let acknowledgement = store
+                    .dispatch_mutation(
+                        bearer,
+                        WORKER_AUDIENCE,
+                        &request,
+                        tool_runtime::unix_ms(),
+                        |_, _| Ok(result),
+                    )
+                    .map_err(unavailable)?;
+                return Ok(Json(WorkerReply::Acknowledged { acknowledgement }));
             }
 
             #[cfg(feature = "surfaces")]
@@ -525,6 +604,12 @@ async fn dispatch(
                     }
 
                     let redactor = tool_runtime::host_redactor(&state);
+                    // The prepared turn's session, as every other canonical
+                    // route uses; a leader's session is its scan, not its agent.
+                    let turn = store
+                        .worker_progress(&request.attempt_id)
+                        .map_err(unavailable)?
+                        .turn;
                     let outcome = store.dispatch_mutation(
                         bearer,
                         WORKER_AUDIENCE,
@@ -535,7 +620,7 @@ async fn dispatch(
                                 &beale_findings::transaction_store(tx),
                                 &beale_findings::ToolContext {
                                     workspace_id: &request.workspace_id,
-                                    session_id: &request.agent_id,
+                                    session_id: &turn.session_id,
                                     evidence_role: None,
                                     pending: &[],
                                 },

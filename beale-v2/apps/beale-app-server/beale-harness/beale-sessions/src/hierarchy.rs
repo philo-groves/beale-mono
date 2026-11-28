@@ -4,6 +4,7 @@ use beale_contracts::swarms::{AgentState, ExecutionState, ToolOperationState};
 use beale_contracts::swarms::{
     ProviderRoute, RetentionPolicy, Role, ScanConfig, ScanMode, VERSION,
 };
+use beale_contracts::v1::{SessionSwarmAgent, SessionSwarmHandoff};
 use beale_storage::swarm_state::{LocalModel, LocalSettings, SwarmStore};
 use std::time::Duration;
 
@@ -71,7 +72,7 @@ fn enabled_tools(state: &SessionState, workspace: &str) -> anyhow::Result<Vec<St
     Ok(names)
 }
 
-pub(super) fn saved(db: &HostDatabase, id: &str) -> bool {
+pub(crate) fn saved(db: &HostDatabase, id: &str) -> bool {
     db.with_connection(|c| {
         let exists: bool = c.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='swarm_local')",
@@ -103,6 +104,9 @@ pub(super) fn applies(
     Ok(!request.swarm_id.is_empty() || saved(db, &request.session_id))
 }
 
+/// Handoffs included in a session detail; older ones remain in the scan.
+const MAX_DETAIL_HANDOFFS: usize = 128;
+
 pub(super) fn enrich(
     db: &HostDatabase,
     id: &str,
@@ -123,6 +127,7 @@ pub(super) fn enrich(
             leader_rule: snapshot.leader_rule.instruction.clone(),
             destinations: state.config.destinations.clone(),
             pacing: state.config.pacing.clone(),
+            ended_at_ms: state.ended_at_ms,
             agents: state
                 .agents
                 .iter()
@@ -180,6 +185,52 @@ pub(super) fn enrich(
             agent_kind: format!("{:?}", a.summary.role).to_lowercase(),
             role: a.summary.profile.id.clone(),
             status: format!("{:?}", a.summary.state).to_lowercase(),
+        })
+        .collect();
+    // One metrics entry per profile in use (several agents can share one).
+    let mut roles = Vec::<&str>::new();
+    for agent in &state.agents {
+        if !roles.contains(&agent.summary.profile.id.as_str()) {
+            roles.push(&agent.summary.profile.id);
+        }
+    }
+    detail.agent_metrics = roles
+        .into_iter()
+        .map(|role| {
+            let sessions = std::iter::once(id)
+                .chain(
+                    state
+                        .agents
+                        .iter()
+                        .filter(|a| a.summary.profile.id == role && a.summary.role != Role::Leader)
+                        .map(|a| a.summary.id.as_str()),
+                )
+                .collect::<Vec<_>>();
+            crate::role_metrics(db, &sessions, role)
+        })
+        .collect::<Result<_, _>>()?;
+    // The most recent handoffs, newest last, bounded for clients.
+    detail.swarm_handoffs = state
+        .handoffs
+        .iter()
+        .rev()
+        .take(MAX_DETAIL_HANDOFFS)
+        .rev()
+        .map(|h| {
+            let from_role = state
+                .agents
+                .iter()
+                .find(|a| a.summary.id == h.request.from_agent)
+                .map(|a| a.summary.profile.id.clone())
+                .unwrap_or_default();
+            let question = h.request.task.question.as_str();
+            SessionSwarmHandoff {
+                id: h.request.id.clone(),
+                from_role,
+                to_role: h.request.destination_profile.id.clone(),
+                task: question[..question.floor_char_boundary(4_096)].to_owned(),
+                status: format!("{:?}", h.status).to_lowercase(),
+            }
         })
         .collect();
     if let Some(leader) = state.agents.iter().find(|a| a.summary.role == Role::Leader) {

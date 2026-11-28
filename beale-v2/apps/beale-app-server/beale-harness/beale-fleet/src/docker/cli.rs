@@ -199,6 +199,21 @@ impl Docker {
             .await?;
         Ok(digest)
     }
+    /// Removes a Beale-created image reference (for example a
+    /// `beale-retained:` commit tag) once its archive is saved.
+    pub(crate) async fn remove_image(&self, reference: &str) -> Result<()> {
+        ensure!(
+            reference.starts_with("beale-retained:"),
+            "only Beale retained images are removed"
+        );
+        self.run(
+            &args(&["image", "rm", "--", reference]),
+            None,
+            Duration::from_secs(60),
+        )
+        .await?;
+        Ok(())
+    }
     pub(crate) async fn load_root(
         &self,
         digest: &str,
@@ -803,6 +818,62 @@ impl Docker {
         )
         .await?;
         Ok(())
+    }
+    /// After a failed preparation that never produced a container handle:
+    /// returns true only when Docker answered that no container with this
+    /// instance's name exists, after removing its labeled volume if one was
+    /// created. A daemon error is not proof of absence.
+    pub async fn clear_unstarted(&self, host: &str, instance: uuid::Uuid) -> Result<bool> {
+        let name = format!("beale-swarm-{instance}");
+        let names = self
+            .run(
+                &args(&[
+                    "container",
+                    "ls",
+                    "--all",
+                    "--filter",
+                    &format!("name=^{name}$"),
+                    "--format",
+                    "{{.Names}}",
+                ]),
+                None,
+                Duration::from_secs(15),
+            )
+            .await?;
+        if std::str::from_utf8(&names)?
+            .lines()
+            .any(|n| n.trim() == name)
+        {
+            return Ok(false);
+        }
+        let volume = format!("beale-swarm-workspace-{instance}");
+        let volumes = self
+            .run(
+                &args(&[
+                    "volume",
+                    "ls",
+                    "--filter",
+                    &format!("name=^{volume}$"),
+                    "--format",
+                    "{{.Name}}",
+                ]),
+                None,
+                Duration::from_secs(15),
+            )
+            .await?;
+        if std::str::from_utf8(&volumes)?
+            .lines()
+            .any(|n| n.trim() == volume)
+        {
+            self.check_volume(&volume, host, instance).await?;
+            self.run(
+                &args(&["volume", "rm", "--", &volume]),
+                None,
+                Duration::from_secs(30),
+            )
+            .await?;
+        }
+        Ok(true)
     }
     pub async fn delete_volume_step(&self, handle: &ContainerHandle) -> Result<()> {
         ensure!(

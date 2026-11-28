@@ -202,7 +202,9 @@ pub(super) async fn dispatch(
     let result = tokio::select! {
         result=call=>result,
         _=async {loop {tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            if store.authorize(bearer,beale_contracts::swarms::WORKER_AUDIENCE,request,tool_runtime::unix_ms()).is_err(){break}
+            // Only a real authority failure stops the call; a storage fault
+            // is retried on the next check.
+            if let Err(error)=store.authorize(bearer,beale_contracts::swarms::WORKER_AUDIENCE,request,tool_runtime::unix_ms()) && !super::gateway::storage_fault(&error) {break}
         }}=>return Err(StatusCode::UNAUTHORIZED),
     };
     let output = match result {

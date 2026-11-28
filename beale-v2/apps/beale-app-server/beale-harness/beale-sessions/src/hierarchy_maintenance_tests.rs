@@ -144,6 +144,17 @@ async fn recovery_after_request(publication: bool) {
             .is_some()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // The recovered result wakes the leader: maintenance resumes it without a
+    // client. Let that turn finish before checking that later ticks are no-ops.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while crate::hierarchy::scheduler::scheduling(state, &scan)
+            || crate::hierarchy::scheduler::resumable(state, &scan)
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
     let saved = store.load(&scan, true).unwrap();
     if publication {
         let events: Vec<_> = saved

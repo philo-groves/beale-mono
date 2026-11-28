@@ -715,6 +715,20 @@ fn waiting_cancellation_and_abandoned_tickets_do_not_cancel_active_work() {
             .canceled
     );
     f.store.settle(&first, &charge("first", Some(100))).unwrap();
+    // A waiter that returns after the expiry keeps polling instead of failing;
+    // an explicitly canceled ticket stays canceled.
+    f.store.admit(&abandoned, 140000).unwrap();
+    assert!(
+        !f.store
+            .snapshot(&first.group_id)
+            .unwrap()
+            .reservations
+            .iter()
+            .find(|r| r.request.id == "abandoned")
+            .unwrap()
+            .canceled
+    );
+    assert!(f.store.admit(&waiting, 140001).is_err());
 }
 
 #[test]

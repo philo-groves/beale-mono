@@ -76,7 +76,24 @@ impl DockerEnvironments {
         revision: u64,
         instance: uuid::Uuid,
     ) -> Result<Instance> {
+        self.prepare_revision_if(configuration, revision, instance, || Ok(true), || Ok(()))
+            .await
+    }
+    /// Like `prepare_revision`, but rechecks `wanted` under the instance lock
+    /// before any Docker change, so a cancel that won the lock first is not
+    /// followed by creating a container nobody will use. `prepared` runs under
+    /// the same lock after a successful preparation, so reconciliation cannot
+    /// reclaim the new instance before its owner records it.
+    pub async fn prepare_revision_if(
+        &self,
+        configuration: &str,
+        revision: u64,
+        instance: uuid::Uuid,
+        wanted: impl FnOnce() -> Result<bool>,
+        prepared: impl FnOnce() -> Result<()>,
+    ) -> Result<Instance> {
         let _owner = self.lock(instance)?;
+        ensure!(wanted()?, "allocation was canceled before preparation");
         let config = self.store.configuration(configuration)?.configuration;
         ensure!(
             config.revision == revision,
@@ -85,13 +102,16 @@ impl DockerEnvironments {
         self.store.begin_preparation(&config, instance)?;
         let result = self.prepare_inner(&config, instance).await;
         match &result {
-            Ok(row) => self.store.finish_preparation(
-                instance,
-                &config,
-                Readiness::Ready,
-                None,
-                Some(&row.image.digest),
-            )?,
+            Ok(row) => {
+                self.store.finish_preparation(
+                    instance,
+                    &config,
+                    Readiness::Ready,
+                    None,
+                    Some(&row.image.digest),
+                )?;
+                prepared()?;
+            }
             Err(error) => {
                 // Only our bounded stage context crosses the client boundary.
                 let reason = error
@@ -166,6 +186,11 @@ impl DockerEnvironments {
             }
             Err(error) => {
                 // Retain partial state for explicit recovery, never recreate it.
+                // A timed-out Docker command may still be creating the
+                // container; only a completed failure can prove absence.
+                let timed_out = error
+                    .chain()
+                    .any(|cause| cause.is::<tokio::time::error::Elapsed>());
                 if let Ok(handle) = self
                     .docker
                     .discover(self.store.host(), instance, &row.image)
@@ -174,6 +199,16 @@ impl DockerEnvironments {
                     row.stopped = self.docker.stop(&handle).await.unwrap_or(false);
                     row.handle = Some(handle);
                     self.store.save_instance(&row)?;
+                } else if !timed_out
+                    && self
+                        .docker
+                        .clear_unstarted(self.store.host(), instance)
+                        .await
+                        .unwrap_or(false)
+                {
+                    // Docker confirmed nothing was created: drop the intent so
+                    // reconciliation can release the reservation.
+                    self.store.forget_unstarted(instance)?;
                 }
                 Err(error).context("Container startup or readiness failed; verify image entrypoint, configured user, writable storage, and static Linux runtime compatibility")
             }

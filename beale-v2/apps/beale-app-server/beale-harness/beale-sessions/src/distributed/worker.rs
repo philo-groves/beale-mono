@@ -287,7 +287,12 @@ impl Worker<'_> {
             Claim::Dispatch | Claim::RetryLeader => (),
             _ => anyhow::bail!("worker remote operation has an unresolved outcome"),
         }
-        for attempt in 0..3 {
+        // Retryable failures (a dropped connection, a per-agent lock still held
+        // by the original handler, a busy host database) are retried with
+        // backoff within the lease. Every retry replays the same operation
+        // identity, so nothing runs twice.
+        let mut attempt = 0u32;
+        loop {
             self.deadline()?;
             match self.transport.send_waiting(&request).await {
                 Ok(WorkerReply::Acknowledged { acknowledgement }) => {
@@ -298,14 +303,17 @@ impl Worker<'_> {
                 }
                 Ok(_) => anyhow::bail!("unexpected worker operation response"),
                 Err(error) => {
-                    if error.kind != TransportFailure::Retryable || attempt == 2 {
+                    if error.kind != TransportFailure::Retryable || attempt >= MAX_REMOTE_RETRIES {
                         return Err(error.into());
                     }
-                    tokio::time::sleep(Duration::from_millis(250) * (1 << attempt)).await;
+                    let delay = (Duration::from_millis(250) * (1 << attempt.min(5)))
+                        .min(Duration::from_secs(5));
+                    let remaining = self.deadline()?.saturating_duration_since(Instant::now());
+                    tokio::time::sleep(delay.min(remaining)).await;
+                    attempt += 1;
                 }
             }
         }
-        unreachable!("bounded retry returns on its final attempt")
     }
     async fn publish_checkpoint(&self) -> Result<u64> {
         let saved = self
@@ -558,6 +566,12 @@ impl Worker<'_> {
                             }
                         }
                         Ok(value)
+                            if serde_json::from_value::<WorkerReviewResult>(value.clone())?
+                                .unavailable =>
+                        {
+                            review_unavailable_result()
+                        }
+                        Ok(value)
                             if !serde_json::from_value::<WorkerReviewResult>(value.clone())?
                                 .approved =>
                         {
@@ -575,23 +589,9 @@ impl Worker<'_> {
                 }
             }
         } else {
-            let approval = self
-                .remote(self.request(
-                    pending.review_id.clone(),
-                    WorkerOperation::Review {
-                        call: ToolInvocation {
-                            id: call.id.clone(),
-                            name: call.name.clone(),
-                            arguments: arguments.clone(),
-                        },
-                    },
-                ))
-                .await?;
-            if !serde_json::from_value::<WorkerReviewResult>(approval)?.approved {
-                return self
-                    .reject_call(pending, "The leader did not approve this tool call.")
-                    .await;
-            }
+            // The gateway reviews canonical calls against the arguments it
+            // will execute (after attachments become artifact IDs), so a
+            // separate worker-side review would only repeat it.
             self.attachments(call, &mut arguments).await?;
             self.remote(self.request(
                 operation.clone(),
@@ -812,7 +812,11 @@ impl AgentPorts for WorkerPorts<'_, '_> {
                 .unwrap_or_else(|| outcome.result.to_string());
             Ok(ToolOutcome {
                 model_output,
-                review_unavailable: false,
+                review_unavailable: outcome
+                    .result
+                    .get("review_unavailable")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
                 operations: outcome.operations,
             })
         }
@@ -1012,6 +1016,22 @@ pub async fn worker_entry(launch: WorkerLaunch) -> Result<()> {
     let result = run_assigned(launch).await;
     beale_tools::process::terminate_worker_group()?;
     result
+}
+
+/// Retries of one leader operation after retryable failures: 250 ms doubling
+/// to 2 s, about four seconds in all and bounded by the worker lease. Long
+/// enough for a dropped request's handler to release its per-agent lock; a
+/// persistent host fault still stops the worker for reconciliation.
+const MAX_REMOTE_RETRIES: u32 = 4;
+
+/// The tool result for a call that review could not decide. The shared loop
+/// ends the round with its review-unavailable answer, as local sessions do.
+fn review_unavailable_result() -> Value {
+    json!({
+        "output": beale_agent_loop::answers::REVIEW_UNAVAILABLE_ANSWER,
+        "is_error": true,
+        "review_unavailable": true,
+    })
 }
 
 #[cfg(test)]

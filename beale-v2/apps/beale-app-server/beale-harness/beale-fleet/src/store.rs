@@ -123,6 +123,8 @@ pub trait FleetStore {
     ) -> Result<()>;
     fn fleet_totp_secret(&self) -> Result<Option<Vec<u8>>>;
     fn get_or_create_fleet_totp_secret(&self, candidate: &[u8]) -> Result<Vec<u8>>;
+    /// Replaces the authenticator secret; earlier authenticator entries stop working.
+    fn rotate_fleet_totp_secret(&self, secret: &[u8]) -> Result<()>;
 }
 
 impl FleetStore for HostDatabase {
@@ -408,6 +410,18 @@ impl FleetStore for HostDatabase {
             Ok(secret)
         })
     }
+
+    fn rotate_fleet_totp_secret(&self, secret: &[u8]) -> Result<()> {
+        ensure!(secret.len() == 20, "invalid Fleet TOTP secret length");
+        self.with_connection(|connection| {
+            connection.execute(
+                "INSERT INTO fleet_totp_secret(id, secret) VALUES (1, ?1)
+                 ON CONFLICT(id) DO UPDATE SET secret = excluded.secret",
+                [secret],
+            )?;
+            Ok(())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -532,6 +546,12 @@ mod tests {
         drop(db);
         let reopened = open(&root);
         assert_eq!(reopened.fleet_totp_secret().unwrap().unwrap(), [7; 20]);
+        assert!(reopened.rotate_fleet_totp_secret(&[9; 19]).is_err());
+        reopened.rotate_fleet_totp_secret(&[9; 20]).unwrap();
+        assert_eq!(
+            reopened.get_or_create_fleet_totp_secret(&[8; 20]).unwrap(),
+            [9; 20]
+        );
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }

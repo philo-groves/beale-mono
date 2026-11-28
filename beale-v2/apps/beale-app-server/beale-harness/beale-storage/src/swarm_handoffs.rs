@@ -8,45 +8,97 @@ fn owner(h: &WorkflowHandoff) -> &str {
         .unwrap_or(&h.request.parent_id)
 }
 
+/// Retired IDs kept for the custody correction prepended to each claim. The
+/// oldest are dropped first, so the correction cannot grow without bound.
+const MAX_RETIRED_HANDOFFS: usize = 64;
+/// Blocked handoff IDs named in one parent notice.
+const MAX_NOTICE_HANDOFFS: usize = 64;
+
+/// Applies an executor outcome to every non-terminal handoff `agent` owns.
+/// Returns the IDs this call newly blocked so the caller can name them to the
+/// owner's parent. Canceled items lose their executable delivery and receive
+/// a custody correction.
 pub(super) fn lifecycle(
     state: &mut ScanState,
     local: &mut LocalState,
     agent: &str,
     status: HandoffStatus,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut changed = vec![];
+    for h in &mut state.handoffs {
+        // An explicit model block is already Blocked and must never become
+        // retryable merely because its executor later finishes or fails.
+        if owner(h) == agent
+            && h.status != status
+            && handoff_transition(h.status, status, h.assignment_context.is_some())
+        {
+            h.status = status;
+            h.revision = next(h.revision)?;
+            changed.push(h.request.id.clone());
+        }
+    }
     let control = local
         .controls
         .iter_mut()
         .find(|c| c.agent_id == agent)
         .context("missing control")?;
-    let mut blocked = vec![];
-    for h in &mut state.handoffs {
-        if owner(h) == agent
-            && !matches!(h.status, HandoffStatus::Completed | HandoffStatus::Canceled)
-            && h.status != status
-        {
-            // An explicit model block is already Blocked and must never become
-            // retryable merely because its executor later finishes or fails.
-            if status == HandoffStatus::Blocked {
-                control.recoverable_handoffs.push(h.request.id.clone());
-                blocked.push(h.request.id.clone());
-            } else {
-                control
-                    .recoverable_handoffs
-                    .retain(|id| id != &h.request.id);
-            }
-            h.status = status;
-            h.revision = next(h.revision)?;
+    for id in &changed {
+        control.recoverable_handoffs.retain(|item| item != id);
+        if status == HandoffStatus::Blocked {
+            control.recoverable_handoffs.push(id.clone());
         }
     }
-    for id in blocked {
-        drop_inputs(local, agent, &id);
+    for id in &changed {
+        match status {
+            HandoffStatus::Blocked => drop_inputs(local, agent, id),
+            HandoffStatus::Canceled => retire(local, agent, id)?,
+            _ => (),
+        }
     }
-    Ok(())
+    Ok(if status == HandoffStatus::Blocked {
+        changed
+    } else {
+        vec![]
+    })
+}
+
+/// Names handoffs an executor outcome blocked to the owner's parent, so the
+/// parent can retry them (`swarm_message_subagent`), re-route or cancel them.
+pub(super) fn notify_blocked(
+    state: &mut ScanState,
+    local: &mut LocalState,
+    operation: &str,
+    agent: &str,
+    blocked: &[String],
+) -> Result<()> {
+    let Some(parent) = state.agent(agent)?.summary.parent_id.clone() else {
+        return Ok(());
+    };
+    if blocked.is_empty() {
+        return Ok(());
+    }
+    let listed = &blocked[..blocked.len().min(MAX_NOTICE_HANDOFFS)];
+    let more = blocked.len() - listed.len();
+    let mut message = format!(
+        "Child {agent} left handoffs blocked; they are retained. Message the child with swarm_message_subagent to retry them, forward them to another direct child, or cancel them. Blocked handoffs: {}",
+        serde_json::to_string(listed)?
+    );
+    if more > 0 {
+        message.push_str(&format!(" and {more} more"));
+    }
+    enqueue_lifecycle(
+        state,
+        local,
+        &format!("{operation}-blocked-handoffs"),
+        agent,
+        &parent,
+        &message,
+    )
 }
 
 /// Only an explicit parent/operator message retries executor-blocked work.
-/// Claiming unrelated inbox work is not a retry decision.
+/// Claiming unrelated inbox work is not a retry decision. Routed work becomes
+/// Assigned again; work that was blocked before routing returns to Pending.
 pub(super) fn retry(state: &mut ScanState, local: &mut LocalState, agent: &str) -> Result<()> {
     let control = local
         .controls
@@ -59,7 +111,12 @@ pub(super) fn retry(state: &mut ScanState, local: &mut LocalState, agent: &str) 
             && owner(h) == agent
             && h.status == HandoffStatus::Blocked
         {
-            h.status = HandoffStatus::Assigned;
+            let routed = h.assignment_context.is_some();
+            h.status = if routed {
+                HandoffStatus::Assigned
+            } else {
+                HandoffStatus::Pending
+            };
             h.revision = next(h.revision)?;
             let request = h.request.clone();
             let operation = format!("handoff-retry-{}-{}", request.id, h.revision);
@@ -70,7 +127,13 @@ pub(super) fn retry(state: &mut ScanState, local: &mut LocalState, agent: &str) 
                 &operation,
                 "harness",
                 agent,
-                "Retry executor-blocked handoff with retained evidence",
+                // Both forms keep the documented retry wording; unrouted work
+                // is retried by routing it, never by executing it in place.
+                if routed {
+                    "Retry executor-blocked handoff with retained evidence"
+                } else {
+                    "Retry executor-blocked handoff by routing it along its saved path"
+                },
             )?;
             let mail = local.inbox.last_mut().context("missing retry mail")?;
             mail.handoff = Some(request);
@@ -93,7 +156,8 @@ fn drop_inputs(local: &mut LocalState, agent: &str, id: &str) {
         .retain(|sequence| local.inbox.iter().any(|m| m.sequence == *sequence));
 }
 
-fn retire(local: &mut LocalState, agent: &str, id: &str) -> Result<()> {
+/// Removes `agent`'s executable delivery and retry eligibility for `id`.
+fn release<'a>(local: &'a mut LocalState, agent: &str, id: &str) -> Result<&'a mut LocalControl> {
     drop_inputs(local, agent, id);
     let control = local
         .controls
@@ -101,9 +165,19 @@ fn retire(local: &mut LocalState, agent: &str, id: &str) -> Result<()> {
         .find(|c| c.agent_id == agent)
         .context("missing control")?;
     control.recoverable_handoffs.retain(|item| item != id);
-    if !control.retired_handoffs.iter().any(|item| item == id) {
-        control.retired_handoffs.push(id.into());
-    }
+    Ok(control)
+}
+
+/// Revokes custody and records a correction for the agent's next claims.
+pub(super) fn retire(local: &mut LocalState, agent: &str, id: &str) -> Result<()> {
+    let control = release(local, agent, id)?;
+    control.retired_handoffs.retain(|item| item != id);
+    control.retired_handoffs.push(id.into());
+    let excess = control
+        .retired_handoffs
+        .len()
+        .saturating_sub(MAX_RETIRED_HANDOFFS);
+    control.retired_handoffs.drain(..excess);
     Ok(())
 }
 
@@ -131,9 +205,24 @@ pub(super) fn dispatch(
     let owner_id = owner(&saved).to_owned();
     let owns = owner_id == actor.id;
     let parent_controls = state.agent(&owner_id)?.summary.parent_id.as_ref() == Some(&actor.id);
+    let routed = saved.assignment_context.is_some();
+    let transition = |to: HandoffStatus| {
+        ensure!(
+            handoff_transition(saved.status, to, routed),
+            ToolError::conflict(format!(
+                "handoff cannot move from {:?} to {to:?}",
+                saved.status
+            ))
+        );
+        Ok::<_, anyhow::Error>(())
+    };
     let mut outcome = None;
+    // A delivery that resumes a recipient its recovery or a stop parked must
+    // not be refused by the ordinary mailbox limit: only that turn drains it.
+    let mut resumes = false;
     let (status, recipient) = match action {
         HandoffAction::Forward { to, .. } => {
+            transition(HandoffStatus::Assigned)?;
             ensure!(
                 owns || (parent_controls
                     && saved.status == HandoffStatus::Blocked
@@ -141,14 +230,17 @@ pub(super) fn dispatch(
                 ToolError::rejected("handoff belongs to another agent")
             );
             let target = state.agent(&to)?.summary.clone();
-            let upstream = saved.assignment_context.is_none()
-                && actor.role == Role::Deputy
-                && actor.parent_id.as_ref() == Some(&to);
+            let upstream =
+                !routed && actor.role == Role::Deputy && actor.parent_id.as_ref() == Some(&to);
+            // A deputy delegates only work its leader routed to it. An unrouted
+            // item (submitted by its own worker) goes to the leader first, even
+            // when the saved route returns to the same deputy profile.
             let downstream = target.parent_id.as_ref() == Some(&actor.id)
                 && match actor.role {
                     Role::Leader => target.profile == saved.request.destination_profile,
                     Role::Deputy => {
-                        actor.profile == saved.request.destination_profile
+                        routed
+                            && actor.profile == saved.request.destination_profile
                             && target.role == Role::Worker
                     }
                     Role::Worker => false,
@@ -168,10 +260,20 @@ pub(super) fn dispatch(
                 !target_control.stop_requested,
                 ToolError::rejected("handoff recipient is stopped")
             );
+            // An independent reviewer takes exactly one handoff, before it first
+            // runs. Only the same item may return to it (a retry or re-route).
             ensure!(
-                !target_control.independent || target.state != AgentState::Completed,
+                !target_control.independent
+                    || (target.state != AgentState::Completed
+                        && (to == owner_id
+                            || (!state.attempts.iter().any(|a| a.agent_id == to)
+                                && !state.handoffs.iter().any(|h| {
+                                    h.request.id != saved.request.id
+                                        && h.assignment_context.as_deref() == Some(to.as_str())
+                                })))),
                 ToolError::rejected("start a fresh independent reviewer")
             );
+            resumes = target_control.failures >= 3;
             // Forwarding to a completed reusable deputy creates normal resumed work.
             // The envelope travels separately, so even a 64 KiB handoff fits intact.
             if matches!(target.state, AgentState::Completed | AgentState::Blocked) {
@@ -204,7 +306,13 @@ pub(super) fn dispatch(
                 .failures = 0;
             state.handoffs[index].assignment_context = Some(to.clone());
             if owner_id != to {
-                retire(local, &owner_id, &saved.request.id)?;
+                // An owner that forwards its own item already knows it no
+                // longer holds it; only revoked custody needs a correction.
+                if owns {
+                    release(local, &owner_id, &saved.request.id)?;
+                } else {
+                    retire(local, &owner_id, &saved.request.id)?;
+                }
             }
             let target_control = local
                 .controls
@@ -224,6 +332,31 @@ pub(super) fn dispatch(
                 owns,
                 ToolError::rejected("only the handoff owner can complete it")
             );
+            // Completion is the destination stage's assessment: the owner must
+            // be that deputy or one of its workers, holding routed custody.
+            let stage = match actor.role {
+                Role::Deputy => actor.profile.id.clone(),
+                Role::Worker => state
+                    .agent(actor.parent_id.as_deref().context("worker has no parent")?)?
+                    .summary
+                    .profile
+                    .id
+                    .clone(),
+                Role::Leader => String::new(),
+            };
+            ensure!(
+                stage == saved.request.destination_profile.id,
+                ToolError::rejected(
+                    "only the destination stage can complete a handoff; forward it along its saved route"
+                )
+            );
+            ensure!(
+                routed,
+                ToolError::rejected(
+                    "handoff has not been routed to the destination stage; forward it to your parent"
+                )
+            );
+            transition(HandoffStatus::Completed)?;
             ensure!(
                 result.completion == Completion::Complete,
                 ToolError::invalid("use block for incomplete work")
@@ -242,6 +375,7 @@ pub(super) fn dispatch(
                 owns,
                 ToolError::rejected("only the handoff owner can block it")
             );
+            transition(HandoffStatus::Blocked)?;
             (HandoffStatus::Blocked, actor.parent_id.clone())
         }
         HandoffAction::Cancel { .. } => {
@@ -249,6 +383,7 @@ pub(super) fn dispatch(
                 owns || parent_controls,
                 ToolError::rejected("handoff cancellation requires owner or immediate parent")
             );
+            transition(HandoffStatus::Canceled)?;
             (
                 HandoffStatus::Canceled,
                 if owns {
@@ -279,13 +414,14 @@ pub(super) fn dispatch(
     h.revision = next(h.revision)?;
     let reply = json!({"id":h.request.id,"revision":h.revision,"status":h.status});
     if let Some(to) = recipient {
-        enqueue(
+        enqueue_message(
             state,
             local,
             operation,
             &actor.id,
             &to,
             &format!("Handoff {}: {status:?}", saved.request.id),
+            resumes,
         )?;
         let mail = local.inbox.last_mut().context("missing handoff mail")?;
         mail.handoff = Some(saved.request);
@@ -295,4 +431,22 @@ pub(super) fn dispatch(
         }
     }
     Ok(reply)
+}
+
+#[test]
+fn one_handoff_state_machine_gates_completion_on_routed_custody() {
+    use HandoffStatus::*;
+    for routed in [false, true] {
+        assert!(!handoff_transition(Pending, Completed, routed));
+        assert_eq!(handoff_transition(Assigned, Completed, routed), routed);
+        assert_eq!(handoff_transition(Blocked, Completed, routed), routed);
+        assert_eq!(handoff_transition(Blocked, Pending, routed), !routed);
+        assert!(handoff_transition(Pending, Assigned, routed));
+        assert!(handoff_transition(Assigned, Assigned, routed));
+        assert!(!handoff_transition(Blocked, Blocked, routed));
+        for to in [Pending, Assigned, Blocked, Completed, Canceled] {
+            assert!(!handoff_transition(Completed, to, routed));
+            assert!(!handoff_transition(Canceled, to, routed));
+        }
+    }
 }

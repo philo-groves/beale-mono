@@ -16,6 +16,11 @@ pub const WORKER_PATH: &str = "/v1/swarm-worker/dispatch";
 #[serde(deny_unknown_fields)]
 pub struct WorkerReviewResult {
     pub approved: bool,
+    /// Review could not reach a decision (for example the review model was
+    /// unavailable). The call did not run; the worker ends its round the same
+    /// way a local session does instead of failing the execution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unavailable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -43,9 +43,7 @@ async fn register_peer(
     Ok(Json(true))
 }
 fn store(state: &ConfigurationState, headers: &HeaderMap) -> Result<DockerStore, StatusCode> {
-    if headers.get("authorization").and_then(|v| v.to_str().ok())
-        != Some(format!("Bearer {}", state.token).as_str())
-    {
+    if !crate::http::fleet_authorized(headers, &state.token, &state.db) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     DockerStore::open(state.db.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)

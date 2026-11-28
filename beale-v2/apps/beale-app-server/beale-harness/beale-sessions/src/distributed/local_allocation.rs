@@ -52,7 +52,14 @@ fn request(
     let instance = store
         .environments()?
         .into_iter()
-        .find(|e| e.leader == leader && e.scan == saved.config.scan_id && e.agent == agent)
+        // A deleted environment is a tombstone left by retention; a reopened
+        // scan mints a fresh instance instead of being blocked by it.
+        .find(|e| {
+            e.deletion != DeletionStep::Deleted
+                && e.leader == leader
+                && e.scan == saved.config.scan_id
+                && e.agent == agent
+        })
         .map(|e| e.instance)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let release_parent = previous
@@ -129,6 +136,9 @@ pub(crate) fn admission(
         },
     )
 }
+/// Attempts, 50 ms apart, to take an instance lock held by maintenance.
+const INSTANCE_LOCK_ATTEMPTS: u32 = 40;
+
 pub(crate) async fn reserve(
     state: &SessionState,
     saved: &ScanState,
@@ -198,9 +208,23 @@ pub(crate) async fn reserve(
         )?;
         store.enqueue(r, &c, c.observed_at_ms)?
     };
-    let Some(owner) =
-        super::restart::lock_at(state.workspaces.root(), row.request.instance.parse()?)?
-    else {
+    // Maintenance (`reconcile`) briefly try-locks every native instance. A
+    // launch that meets that lock must wait for it rather than report "nothing
+    // to do": the scheduler would treat the agent as idle and could close
+    // with its work still queued. A lock held longer belongs to a live owner.
+    let instance = row.request.instance.parse()?;
+    let mut owner = None;
+    for _ in 0..INSTANCE_LOCK_ATTEMPTS {
+        if crate::engine::stop_requested(stop) {
+            return Ok(None);
+        }
+        owner = super::restart::lock_at(state.workspaces.root(), instance)?;
+        if owner.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let Some(owner) = owner else {
         return Ok(None);
     };
     let owned = OwnedAllocation {

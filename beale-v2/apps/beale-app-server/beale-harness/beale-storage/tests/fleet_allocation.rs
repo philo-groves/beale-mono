@@ -291,6 +291,54 @@ fn failed_parent_checkpoint_blocks_even_when_ram_has_become_free() {
 }
 
 #[test]
+fn child_runs_beside_active_parent_when_capacity_allows() {
+    let f = Fixture::new();
+    admitted(&f, "parent");
+    let mut child = request("child");
+    child.branch = "parent".into();
+    child.release_parent = Some("parent".into());
+    let mut c = capacity();
+    c.available_memory = RAM_FLOOR + DEFAULT_MEMORY * 3;
+    assert!(matches!(
+        f.store().feasibility(&child, &c, 1000).unwrap(),
+        Feasibility::Ready
+    ));
+    f.store().enqueue(child, &c, 1000).unwrap();
+    assert_eq!(
+        f.store().admit_next(&c, 1000).unwrap().unwrap().request.id,
+        "child"
+    );
+    assert_eq!(
+        f.store().allocation("parent").unwrap().phase,
+        AllocationPhase::Reserved
+    );
+}
+
+#[test]
+fn child_needing_parent_capacity_waits_for_release() {
+    let f = Fixture::new();
+    admitted(&f, "parent");
+    let mut child = request("child");
+    child.branch = "parent".into();
+    child.release_parent = Some("parent".into());
+    let mut c = capacity();
+    c.available_memory = RAM_FLOOR + 1;
+    c.measured_memory.insert("parent".into(), DEFAULT_MEMORY);
+    f.store().enqueue(child, &c, 1000).unwrap();
+    assert!(f.store().admit_next(&c, 1000).unwrap().is_none());
+    f.store().confirm_stopped("parent", true).unwrap();
+    assert_eq!(
+        f.store()
+            .admit_next(&capacity(), 1000)
+            .unwrap()
+            .unwrap()
+            .request
+            .id,
+        "child"
+    );
+}
+
+#[test]
 fn fair_scans_and_result_wakeups_progress_without_duplicate_admission() {
     let f = Fixture::new();
     let c = capacity();
@@ -378,6 +426,33 @@ fn lifecycle_reordering_cannot_reend_reopened_scan_or_revive_deleted_state() {
     reopen.revision = 4;
     assert!(f.store().scan_lifecycle(&reopen, 1000).is_err());
     assert_eq!(f.store().environment(&env.instance).unwrap(), claimed);
+    // Once deletion finishes, the tombstone no longer blocks reopening.
+    for step in [
+        DeletionStep::ContainerRemoved,
+        DeletionStep::VolumeRemoved,
+        DeletionStep::Deleted,
+    ] {
+        f.store()
+            .deletion_step(&env.instance, claimed.generation, step)
+            .unwrap();
+    }
+    let mut ended = end.clone();
+    ended.revision = 5;
+    f.store().scan_lifecycle(&ended, 1000).unwrap();
+    reopen.revision = 6;
+    f.store().scan_lifecycle(&reopen, 1000).unwrap();
+    assert_eq!(
+        f.store().environment(&env.instance).unwrap().deletion,
+        DeletionStep::Deleted
+    );
+    let c = capacity();
+    f.store()
+        .enqueue(request("after-reopen"), &c, 1000)
+        .unwrap();
+    assert_eq!(
+        f.store().admit_next(&c, 1000).unwrap().unwrap().request.id,
+        "after-reopen"
+    );
 }
 
 #[test]
@@ -783,4 +858,16 @@ fn transfer_renewal_cannot_revive_expired_or_started_reservations() {
     );
     f.store().started("transfer-example").unwrap();
     assert!(f.store().renew_transfer("transfer-example", 3000).is_err());
+}
+
+#[test]
+fn preparation_refreshes_the_launch_window() {
+    let f = Fixture::new();
+    let row = admitted(&f, "slow-pull");
+    assert_eq!(row.reservation_deadline_ms, 301_000);
+    // Preparation finished long after admission (a slow image pull).
+    f.store().prepared_at("slow-pull", 400_000).unwrap();
+    let prepared = f.store().allocation("slow-pull").unwrap();
+    assert!(prepared.prepared);
+    assert_eq!(prepared.reservation_deadline_ms, 700_000);
 }
