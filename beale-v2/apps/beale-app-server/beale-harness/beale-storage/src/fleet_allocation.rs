@@ -541,6 +541,39 @@ impl AllocationStore {
             save_retained(tx, &retained)
         })
     }
+    /// Retry resource admission after the owner proved that no execution was
+    /// bound. Native callers must also check their local attempt binding while
+    /// holding the instance lock. This does not grant capacity or launch rights.
+    pub fn requeue_unstarted(&self, id: &str, now: i64) -> Result<()> {
+        ensure!(now >= 0, "invalid allocation clock");
+        self.transaction(|tx| {
+            let mut row = read(tx, id)?;
+            ensure!(
+                row.phase == AllocationPhase::Retained && row.execution.is_none(),
+                "only an unbound stopped reservation can retry admission"
+            );
+            let canceled: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM fleet_allocation_cancellations WHERE id=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            let environment = retained(tx, &row.request.instance)?;
+            ensure!(
+                !canceled
+                    && environment.deletion == DeletionStep::Retained
+                    && environment.termination_confirmed
+                    && environment.checkpoint_confirmed
+                    && environment.references.is_empty()
+                    && environment.pending_outputs.is_empty(),
+                "reservation is canceled or its environment still requires recovery"
+            );
+            row.phase = AllocationPhase::Queued;
+            row.prepared = false;
+            row.reason = None;
+            row.reservation_deadline_ms = now.checked_add(300_000).context("clock overflow")?;
+            write(tx, &row)
+        })
+    }
     pub fn cancel_queued(&self, id: &str) -> Result<()> {
         self.transaction(|tx| {
             ensure!(

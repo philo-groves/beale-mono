@@ -10,6 +10,127 @@ use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 struct OneSlot;
+
+#[tokio::test]
+async fn native_claim_contention_reenters_admission_without_blocking_the_child() {
+    use beale_contracts::{swarm_local::*, swarms::*};
+    use beale_storage::swarm_state::{LocalModel, LocalSettings};
+    // Cover both normal release and a restart between release and requeue.
+    for interrupted in [false, true] {
+        let (root, state, request, server) = regression_session(Router::new()).await;
+        let store = SwarmStore::open(state.db.clone()).unwrap();
+        let saved = store
+            .create_scan(
+                ScanConfig {
+                    version: VERSION,
+                    scan_id: "scan-contention-example".into(),
+                    workspace_id: request.workspace_id.clone(),
+                    mode: ScanMode::Swarm {
+                        snapshot: Box::new(beale_swarms::BASIC_SWARM.snapshot.clone()),
+                    },
+                    authorized_scope: "Synthetic example.test fixture".into(),
+                    enabled_tools: vec![],
+                    provider_routes: vec![],
+                    destinations: vec![],
+                    pacing: vec![],
+                    retention: RetentionPolicy::default(),
+                },
+                true,
+                true,
+            )
+            .unwrap();
+        let scan = &saved.config.scan_id;
+        research_files::capture(&state, scan, &request.workspace_id).unwrap();
+        store
+            .local_initialize(
+                scan,
+                LocalSettings {
+                    models: vec![LocalModel {
+                        profile: "leader".into(),
+                        provider: request.provider,
+                        method: request.method,
+                        model: request.model.clone(),
+                    }],
+                    reasoning_effort: 0,
+                },
+                "Coordinate synthetic fixture",
+            )
+            .unwrap();
+        let leader = store
+            .local_claim(scan, &saved.agents[0].summary.id, 1, 64)
+            .unwrap()
+            .unwrap();
+        let child = store
+            .local_dispatch(
+                &leader,
+                "spawn-contention-example",
+                SwarmCommand::Spawn(Spawn {
+                    handoff_id: None,
+                    profile: ProfileRef {
+                        id: "research_deputy".into(),
+                        revision: 1,
+                    },
+                    task: Task {
+                        question: "Inspect synthetic fixture".into(),
+                        completion_criteria: vec!["Return evidence".into()],
+                        evidence_refs: vec![],
+                    },
+                    independent: false,
+                }),
+                Admission::Ready,
+            )
+            .unwrap()["child_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let saved = store.load(scan, true).unwrap();
+        let first = distributed::local_allocation::reserve(&state, &saved, &child, &None)
+            .await
+            .unwrap()
+            .unwrap();
+        // Scale the production gate down to one slot, already held by the leader.
+        assert!(store.local_claim(scan, &child, 2, 1).unwrap().is_none());
+        let ledger = AllocationStore::open(state.db.clone()).unwrap();
+        if interrupted {
+            ledger.confirm_stopped(&first.id, true).unwrap();
+        } else {
+            distributed::local_allocation::unclaimed(&state, &first).unwrap();
+        }
+        let id = first.id.clone();
+        drop(first);
+        let retry = distributed::local_allocation::reserve(&state, &saved, &child, &None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retry.id, id);
+        assert_eq!(
+            ledger.allocation(&id).unwrap().phase,
+            AllocationPhase::Reserved
+        );
+        let turn = store.local_claim(scan, &child, 3, 2).unwrap().unwrap();
+        distributed::local_allocation::bind(&state, &retry, &turn).unwrap();
+        assert_eq!(
+            ledger.allocation(&id).unwrap().phase,
+            AllocationPhase::Started
+        );
+        // Even a stale scheduler snapshot cannot requeue a bound native attempt.
+        ledger.confirm_stopped(&id, true).unwrap();
+        drop(retry);
+        assert!(
+            distributed::local_allocation::reserve(&state, &saved, &child, &None)
+                .await
+                .is_err()
+        );
+        server.abort();
+        let _ = server.await;
+        drop(ledger);
+        drop(store);
+        drop(state);
+        let path = root.canonicalize().unwrap();
+        assert!(path.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
 impl CapacitySource for OneSlot {
     fn measure<'a>(&'a self, _: &'a DockerEnvironments, _: &'a [Allocation]) -> CapacityFuture<'a> {
         Box::pin(async {

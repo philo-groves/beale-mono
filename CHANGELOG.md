@@ -487,6 +487,9 @@
 
 #### Fixed
 
+- V2 Swarms initialize replacement Docker instances from the saved scan snapshot after retention cleanup, while preserving existing and restored private workspaces.
+- V2 native subagents retry resource admission after losing an execution slot instead of becoming blocked on an unclaimed reservation; interrupted release recovery retains execution-binding checks.
+- V2 Fleet placement cancellation interrupts export, restore, and Busy waits, durably fences pending intents, and leaves uncertain remote cleanup to maintenance without releasing protected source state early.
 - V2 session and archive lists return the newest 1024 entries instead of failing once a host has more; sessions of removed workspaces and Swarm child sessions are filtered in one query before the limit, so the list no longer scans every Swarm document per row.
 - V2 a turn that cannot save a replayable OpenAI context retires the previous one, and saved contexts above 2 MiB are dropped, so the next turn rebuilds from the trimmed text history instead of silently reusing a stale context.
 - V2 model-readable turn files live in a per-session temporary directory capped at 256 MiB, removed when the session is archived and swept after 14 idle days; per-turn directories left by earlier builds are swept too. A restored archived session may find older result files gone; full outputs remain in tool details.

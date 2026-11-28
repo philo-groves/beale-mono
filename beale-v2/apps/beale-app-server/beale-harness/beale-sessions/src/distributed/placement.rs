@@ -234,6 +234,17 @@ pub(crate) async fn run_pending(
     let result = run_queued(state, saved, agent, processing_result, stop).await;
     match result {
         Ok(processed) => return Ok(processed),
+        Err(error) if error.is::<PlacementCanceled>() => {
+            // Fence all intents before any remote IO. A lost or slow cleanup
+            // reply cannot permit a later placement or delay scan cancellation.
+            fence_unstarted(state, &saved.config.scan_id, agent)?;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                cancel_unstarted(state, &saved.config.scan_id, agent),
+            )
+            .await;
+            return Ok(false);
+        }
         Err(error) => {
             beale_host_log::error!("Selected Swarm allocation/recovery remains pending: {error:#}");
             if let Err(error) = cancel_unstarted(state, &saved.config.scan_id, agent).await {
@@ -255,11 +266,7 @@ pub(crate) async fn run_pending(
 /// A failed handoff can release its source protection only after the destination
 /// confirms that this reservation never acquired execution ownership.
 async fn cancel_unstarted(state: &SessionState, scan: &str, agent: &str) -> Result<()> {
-    init_intents(&state.db)?;
-    let ids = state.db.with_connection(|db| {
-        let mut q = db.prepare("SELECT id FROM swarm_placement_intents WHERE json_extract(spec,'$.scan')=?1 AND json_extract(spec,'$.agent')=?2 ORDER BY rowid")?;
-        Ok(q.query_map(beale_storage::rusqlite::params![scan,agent], |r| r.get::<_,String>(0))?.collect::<beale_storage::rusqlite::Result<Vec<_>>>()?)
-    })?;
+    let ids = fence_unstarted(state, scan, agent)?;
     let mut failed = false;
     for id in ids {
         if let Err(error) = cancel_intent(state, &id).await {
@@ -269,6 +276,19 @@ async fn cancel_unstarted(state: &SessionState, scan: &str, agent: &str) -> Resu
     }
     ensure!(!failed, "some placement cancellations remain pending");
     Ok(())
+}
+fn fence_unstarted(state: &SessionState, scan: &str, agent: &str) -> Result<Vec<String>> {
+    init_intents(&state.db)?;
+    state.db.with_connection(|db| {
+        let tx = db.transaction()?;
+        tx.execute("UPDATE swarm_placement_intents SET canceled=1 WHERE json_extract(spec,'$.scan')=?1 AND json_extract(spec,'$.agent')=?2", beale_storage::rusqlite::params![scan, agent])?;
+        let ids = {
+            let mut q = tx.prepare("SELECT id FROM swarm_placement_intents WHERE json_extract(spec,'$.scan')=?1 AND json_extract(spec,'$.agent')=?2 ORDER BY rowid")?;
+            q.query_map(beale_storage::rusqlite::params![scan,agent], |r| r.get::<_,String>(0))?.collect::<beale_storage::rusqlite::Result<Vec<_>>>()?
+        };
+        tx.commit()?;
+        Ok(ids)
+    })
 }
 async fn cancel_intent(state: &SessionState, id: &str) -> Result<()> {
     // Fence destination selection before reading its current route. A source
@@ -395,9 +415,8 @@ async fn run_queued(
     saved: &ScanState,
     agent: &str,
     processing_result: bool,
-    mut stop: Option<watch::Receiver<bool>>,
+    stop: Option<watch::Receiver<bool>>,
 ) -> Result<bool> {
-    let store = SwarmStore::open(state.db.clone())?;
     let generation = saved
         .attempts
         .iter()
@@ -411,6 +430,163 @@ async fn run_queued(
         "allocation-{agent}-{generation}-{}",
         saved.agent(agent)?.summary.revision
     );
+    let prepared = while_placing(
+        state,
+        &saved.config.scan_id,
+        agent,
+        stop.clone(),
+        prepare_placement(state, saved, agent, processing_result, &id, stop.clone()),
+    )
+    .await?;
+    let Some(PreparedPlacement {
+        allocation,
+        central,
+        paired,
+        host,
+        specification,
+    }) = prepared
+    else {
+        return Ok(false);
+    };
+    let snapshot = initial_snapshot(
+        state,
+        saved,
+        agent,
+        &host,
+        &allocation,
+        specification.restore.is_some(),
+    )?;
+    let placement = PeerPlacement {
+        leader_id: allocation.request.leader,
+        host_id: host,
+        configuration_id: allocation.request.configuration,
+        configuration_revision: allocation.request.configuration_revision,
+        instance_id: allocation.request.instance,
+        shell: WorkerShell::Bash,
+    };
+    let coordinator = PeerWorkerCoordinator::new(
+        state.db.clone(),
+        state.workspaces.root().to_path_buf(),
+        &paired,
+        state
+            .fleet_origin
+            .clone()
+            .context("reachable leader origin unavailable")?,
+    )?;
+    let Some(mut owned) = coordinator.claim(&saved.config.scan_id, agent, 64, &placement)? else {
+        return Ok(true);
+    };
+    beale_storage::fleet_allocation::AllocationStore::open(state.db.clone())?
+        .bind_canonical_storage(&central.id, &owned.record().target)?;
+    // The durable execution record now protects publication storage. Before
+    // this point the placement owner covers queueing, Busy waits, and transfer.
+    drop(central);
+    let (sender, receiver) = watch::channel(false);
+    let receiver = stop.unwrap_or(receiver);
+    coordinator
+        .run(&mut owned, snapshot, receiver, |target, _| {
+            checkpoint(&state.db, state.workspaces.root(), target)
+        })
+        .await?;
+    drop(sender);
+    Ok(true)
+}
+
+struct PreparedPlacement {
+    allocation: Allocation,
+    central: super::canonical_allocation::OwnedReservation,
+    paired: FleetPeer,
+    host: String,
+    specification: AllocationSpec,
+}
+
+/// Only unstarted placement is cancelable by dropping its network future.
+/// Once claimed, the peer coordinator owns stop and termination evidence.
+#[derive(Debug)]
+struct PlacementCanceled;
+impl std::fmt::Display for PlacementCanceled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("queued allocation canceled")
+    }
+}
+impl std::error::Error for PlacementCanceled {}
+
+async fn while_placing<T>(
+    state: &SessionState,
+    scan: &str,
+    agent: &str,
+    mut stop: Option<watch::Receiver<bool>>,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    let canceled = async {
+        loop {
+            let branch_stopped = SwarmStore::open(state.db.clone())?
+                .local_state(scan)?
+                .controls
+                .iter()
+                .any(|c| c.agent_id == agent && c.stop_requested);
+            if crate::engine::stop_requested(&stop)
+                || stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.has_changed().is_err())
+                || branch_stopped
+            {
+                return Err(PlacementCanceled.into());
+            }
+            tokio::select! {
+                _ = async {
+                    match &mut stop {
+                        Some(stop) => { let _ = stop.changed().await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => (),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => (),
+            }
+        }
+    };
+    tokio::select! {
+        biased;
+        result = canceled => result,
+        result = future => result,
+    }
+}
+
+fn initial_snapshot(
+    state: &SessionState,
+    saved: &ScanState,
+    agent: &str,
+    host: &str,
+    allocation: &Allocation,
+    restored: bool,
+) -> Result<Option<String>> {
+    if restored {
+        return Ok(None);
+    }
+    if saved.instances.iter().any(|instance| {
+        instance.host_id == host
+            && instance.id == allocation.request.instance
+            && instance.agent_id == agent
+    }) {
+        return Ok(None);
+    }
+    // A newly allocated instance has no retained workspace, even when this
+    // logical agent has run before (for example before retention cleanup).
+    Ok(Some(
+        ResearchFiles::open(state.db.clone(), state.workspaces.root())?
+            .snapshot(&saved.config.scan_id)?
+            .0,
+    ))
+}
+
+async fn prepare_placement(
+    state: &SessionState,
+    saved: &ScanState,
+    agent: &str,
+    processing_result: bool,
+    id: &str,
+    mut stop: Option<watch::Receiver<bool>>,
+) -> Result<Option<PreparedPlacement>> {
+    let store = SwarmStore::open(state.db.clone())?;
     let parent = saved
         .agent(agent)?
         .summary
@@ -428,7 +604,7 @@ async fn run_queued(
         Ok(db
             .query_row(
                 "SELECT host,spec FROM swarm_placement_intents WHERE id=?1",
-                [&id],
+                [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
@@ -462,7 +638,7 @@ async fn run_queued(
                 saved,
                 &leader,
                 (agent, parent),
-                id.clone(),
+                id.to_owned(),
                 &d.configuration_id,
                 bytes,
                 processing_result,
@@ -475,7 +651,7 @@ async fn run_queued(
                     );
                     // Compatibility is checked with the actual bundle after
                     // the destination and export source are durable.
-                    chosen = Some((d.host_id.clone(), query));
+                    chosen = Some((d.host_id.to_owned(), query));
                     break;
                 }
                 if d.configuration_id != previous.target.configuration_id {
@@ -491,7 +667,7 @@ async fn run_queued(
                 Ok(HostAllocationReply::Feasibility {
                     decision: Feasibility::Ready | Feasibility::ReleaseParent { .. },
                 }) => {
-                    chosen = Some((d.host_id.clone(), query));
+                    chosen = Some((d.host_id.to_owned(), query));
                     break;
                 }
                 Ok(HostAllocationReply::Feasibility {
@@ -499,7 +675,7 @@ async fn run_queued(
                 }) if waiting.is_none() => {
                     // Work was already accepted. Capacity contention belongs
                     // in the owning host's bounded fair queue.
-                    waiting = Some((d.host_id.clone(), query));
+                    waiting = Some((d.host_id.to_owned(), query));
                 }
                 _ => (),
             }
@@ -514,13 +690,13 @@ async fn run_queued(
         save_intent(&state.db, &host, &query, source)?;
         (host, query)
     };
-    export_intent(state, &id, &mut specification).await?;
-    let (host, specification) = select_destination(state, saved, &id).await?;
+    export_intent(state, id, &mut specification).await?;
+    let (host, specification) = select_destination(state, saved, id).await?;
     let paired = peer(state, &host)?;
     let Some(central) =
-        super::canonical_allocation::reserve(state, saved, agent, &id, &stop).await?
+        super::canonical_allocation::reserve(state, saved, agent, id, &stop).await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let client = AllocationClient::new(&paired)?;
     sync_host(&state.db, saved, &client).await?;
@@ -537,7 +713,7 @@ async fn run_queued(
                 .any(|c| c.agent_id == agent && c.stop_requested)
         {
             let _ = client
-                .send(&HostAllocationRequest::Cancel { id: id.clone() })
+                .send(&HostAllocationRequest::Cancel { id: id.to_owned() })
                 .await;
             anyhow::bail!("queued allocation canceled");
         }
@@ -551,7 +727,7 @@ async fn run_queued(
                 if allocation.prepared && allocation.phase == AllocationPhase::Reserved =>
             {
                 if let Some(bundle) = &specification.restore {
-                    release_restore(state, bundle, &id).await?;
+                    release_restore(state, bundle, id).await?;
                 }
                 break allocation;
             }
@@ -562,7 +738,7 @@ async fn run_queued(
                 restore(
                     state,
                     &client,
-                    &id,
+                    id,
                     specification
                         .restore
                         .as_ref()
@@ -604,49 +780,13 @@ async fn run_queued(
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     };
-    let placement = PeerPlacement {
-        leader_id: leader,
-        host_id: host,
-        configuration_id: allocation.request.configuration,
-        configuration_revision: allocation.request.configuration_revision,
-        instance_id: allocation.request.instance,
-        shell: WorkerShell::Bash,
-    };
-    let coordinator = PeerWorkerCoordinator::new(
-        state.db.clone(),
-        state.workspaces.root().to_path_buf(),
-        &paired,
-        state
-            .fleet_origin
-            .clone()
-            .context("reachable leader origin unavailable")?,
-    )?;
-    let Some(mut owned) = coordinator.claim(&saved.config.scan_id, agent, 64, &placement)? else {
-        return Ok(true);
-    };
-    beale_storage::fleet_allocation::AllocationStore::open(state.db.clone())?
-        .bind_canonical_storage(&central.id, &owned.record().target)?;
-    // The durable execution record now protects publication storage. Before
-    // this point the placement owner covers queueing, Busy waits, and transfer.
-    drop(central);
-    let (sender, receiver) = watch::channel(false);
-    let receiver = stop.unwrap_or(receiver);
-    let snapshot = if generation == 1 {
-        Some(
-            ResearchFiles::open(state.db.clone(), state.workspaces.root())?
-                .snapshot(&saved.config.scan_id)?
-                .0,
-        )
-    } else {
-        None
-    };
-    coordinator
-        .run(&mut owned, snapshot, receiver, |target, _| {
-            checkpoint(&state.db, state.workspaces.root(), target)
-        })
-        .await?;
-    drop(sender);
-    Ok(true)
+    Ok(Some(PreparedPlacement {
+        allocation,
+        central,
+        paired,
+        host,
+        specification,
+    }))
 }
 
 pub(crate) async fn checkpoint(

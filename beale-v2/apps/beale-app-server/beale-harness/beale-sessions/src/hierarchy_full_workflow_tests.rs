@@ -318,23 +318,23 @@ impl Flow {
         });
         let text = body["messages"].to_string();
         if !actor.last_tool.is_empty() {
-            let tool = body["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .rev()
-                .find(|m| m["role"] == "tool")
-                .unwrap();
-            let output = tool["content"].as_str().unwrap();
+            let call_id = format!("flow-call-{}", actor.calls);
+            let output = tool_reply(&body, &call_id);
             assert!(
                 !output.contains("Swarm request rejected")
                     && !output.contains("Swarm request was not applied")
                     && !output.contains("Artifact operation rejected")
                     && !output.contains("Artifact operation was not acknowledged")
                     && !output.contains("Tool error:"),
-                "{}: {output}",
-                actor.last_tool
+                "{} ({id}, {}, {}): {output}",
+                actor.last_tool,
+                actor.role,
+                actor.stage
             );
+            if let Some(key) = actor.spawning.take() {
+                assert_eq!(actor.last_tool, "swarm_spawn_subagent");
+                actor.children.insert(key, spawn_child(&body, &call_id));
+            }
             if actor.last_tool == "findings_create" {
                 actor.finding = field(
                     &serde_json::from_str::<Value>(output)
@@ -355,16 +355,6 @@ impl Flow {
                 actor.check_output.push_str(output);
             }
             actor.last_tool.clear();
-        }
-        if let Some(key) = actor.spawning.take() {
-            actor.children.insert(
-                key,
-                field(&body["messages"], "child_id")
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .into(),
-            );
         }
         let mut mail = BTreeMap::new();
         mails(&body["messages"], &mut mail);
@@ -551,6 +541,61 @@ impl Flow {
     }
 }
 
+fn spawn_reply_fixture(reply: Value) -> (Flow, Value) {
+    let actor = FlowActor {
+        role: "deputy".into(),
+        stage: "reporter".into(),
+        started: true,
+        spawning: Some("next-example".into()),
+        last_tool: "swarm_spawn_subagent".into(),
+        calls: 2,
+        ..Default::default()
+    };
+    let flow = Flow {
+        actors: HashMap::from([("agent-example".into(), actor)]),
+        ..Default::default()
+    };
+    let previous = json!({"status":"queued","child_id":"old-child-example","assignment_id":"old-assignment-example","wait_reason":"Awaiting execution"});
+    let body = json!({"messages":[
+        {"role":"system","content":"Swarm agent identity: agent-example. Immediate parent identity: parent-example."},
+        {"role":"tool","tool_call_id":"flow-call-1","content":previous.to_string()},
+        {"role":"tool","tool_call_id":"flow-call-2","content":reply.to_string()},
+        // Later unrelated messages cannot replace this operation's reply.
+        {"role":"tool","tool_call_id":"unrelated-example","content":previous.to_string()}
+    ]});
+    (flow, body)
+}
+
+#[test]
+fn workflow_spawn_uses_matching_reply_instead_of_child_ids_in_history() {
+    let (mut flow, body) = spawn_reply_fixture(json!({
+        "status":"queued", "child_id":"new-child-example",
+        "assignment_id":"new-assignment-example", "wait_reason":"Awaiting execution"
+    }));
+    flow.reply("oai_948", body);
+    assert_eq!(
+        flow.actors["agent-example"].children["next-example"],
+        "new-child-example"
+    );
+}
+
+#[test]
+fn workflow_denied_spawn_fails_at_admission_without_reusing_an_old_child() {
+    let (mut flow, body) = spawn_reply_fixture(json!({
+        "status":"denied", "reason":"Synthetic capacity exhausted"
+    }));
+    let error =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flow.reply("oai_948", body)))
+            .expect_err("a denied spawn must not silently bind a previous child");
+    assert!(
+        error
+            .downcast_ref::<String>()
+            .unwrap()
+            .contains("spawn flow-call-2 denied: Synthetic capacity exhausted")
+    );
+    assert!(flow.actors["agent-example"].children.is_empty());
+}
+
 async fn run(definition: &str) {
     let flow = Arc::new(std::sync::Mutex::new(Flow::default()));
     let script = flow.clone();
@@ -605,7 +650,7 @@ async fn run(definition: &str) {
         saved
             .handoffs
             .iter()
-            .map(|h| (&h.request.id, h.status))
+            .map(|h| (label(&h.request), h.status, &h.assignment_context))
             .collect::<Vec<_>>()
     );
     assert!(

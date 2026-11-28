@@ -26,6 +26,13 @@ fn ledger(state: &SessionState) -> Result<AllocationStore> {
     AllocationStore::open(state.db.clone())
 }
 fn capacity(state: &SessionState) -> Result<Capacity> {
+    #[cfg(test)]
+    if let Some(capacity) = &state.test_native_capacity {
+        let mut capacity = capacity.clone();
+        capacity.observed_at_ms = beale_fleet::allocation::Allocator::now();
+        capacity.measured_storage = ledger(state)?.reflected_storage_keys()?;
+        return Ok(capacity);
+    }
     let (pool, free) = beale_fleet::allocation::capacity::host_storage(state.workspaces.root())?;
     Ok(Capacity {
         domain: "native".into(),
@@ -231,6 +238,9 @@ pub(crate) async fn reserve(
         id: id.clone(),
         _owner: owner,
     };
+    if store.allocation(&id)?.phase == AllocationPhase::Retained {
+        requeue_unclaimed(state, &owned)?;
+    }
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(300);
     loop {
         if crate::engine::stop_requested(stop)
@@ -299,7 +309,26 @@ pub(crate) fn bind(state: &SessionState, owned: &OwnedAllocation, turn: &LocalTu
     store.started(&owned.id)
 }
 pub(crate) fn unclaimed(state: &SessionState, owned: &OwnedAllocation) -> Result<()> {
+    ensure_unbound(state, owned)?;
+    // Leave it released until an eligible scheduler launch actually retries.
+    // A branch stopped between reservation and claim must not re-enter the
+    // host's resource queue on its own.
     ledger(state)?.confirm_stopped(&owned.id, true)
+}
+fn requeue_unclaimed(state: &SessionState, owned: &OwnedAllocation) -> Result<()> {
+    ensure_unbound(state, owned)?;
+    ledger(state)?.requeue_unstarted(&owned.id, beale_fleet::allocation::Allocator::now())
+}
+fn ensure_unbound(state: &SessionState, owned: &OwnedAllocation) -> Result<()> {
+    let bound: bool = state.db.with_connection(|db| {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM swarm_local_allocation_attempts WHERE allocation=?1)",
+            [&owned.id],
+            |r| r.get(0),
+        )?)
+    })?;
+    anyhow::ensure!(!bound, "bound native execution requires recovery");
+    Ok(())
 }
 pub(crate) fn reconcile(state: &SessionState) -> Result<()> {
     let store = ledger(state)?;

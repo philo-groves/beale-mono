@@ -637,6 +637,9 @@ struct SessionState {
     /// Running Swarm scans and their schedulers on this host.
     #[cfg(feature = "swarms")]
     swarm_scans: Arc<hierarchy::scheduler::Registry>,
+    /// Per-session measurement fixture; admission and reservations still use the ledger.
+    #[cfg(all(test, feature = "swarms"))]
+    test_native_capacity: Option<beale_contracts::swarm_allocation::Capacity>,
 }
 
 struct StoredSession {
@@ -779,6 +782,8 @@ fn build_state_with_runtime(
         fleet_origin: None,
         #[cfg(feature = "swarms")]
         swarm_scans: Arc::default(),
+        #[cfg(all(test, feature = "swarms"))]
+        test_native_capacity: None,
     })
 }
 

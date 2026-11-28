@@ -42,6 +42,26 @@ fn envelope(body: &Value, label: &str) -> Option<HandoffRequest> {
 fn call(id: &str, name: &str, args: Value) -> Value {
     json!({"tool_calls":[{"index":0,"id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}}]})
 }
+fn tool_reply<'a>(body: &'a Value, call_id: &str) -> &'a str {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool" && m["tool_call_id"] == call_id)
+        .unwrap_or_else(|| panic!("missing reply for {call_id}"))["content"]
+        .as_str()
+        .expect("text tool reply")
+}
+fn spawn_child(body: &Value, call_id: &str) -> String {
+    use beale_contracts::swarms::SpawnResult;
+    match serde_json::from_str(tool_reply(body, call_id)).expect("typed spawn reply") {
+        SpawnResult::Queued { child_id, .. }
+        | SpawnResult::Starting { child_id, .. }
+        | SpawnResult::Running { child_id, .. } => child_id,
+        SpawnResult::Denied { reason } => panic!("spawn {call_id} denied: {reason}"),
+    }
+}
 fn spawn(id: &str, profile: &str, question: String, independent: bool) -> Value {
     call(
         id,
@@ -126,11 +146,7 @@ impl Script {
                 false,
             )),
             ("leader", 1) => {
-                actor.child = field(&body["messages"], "child_id")
-                    .unwrap()
-                    .as_str()
-                    .unwrap()
-                    .into();
+                actor.child = spawn_child(&body, "source-deputy");
                 Some(spawn(
                     "destination-deputy",
                     destination,
@@ -140,11 +156,7 @@ impl Script {
             }
             ("leader", 2) => {
                 if actor.other.is_empty() {
-                    actor.other = field(&body["messages"], "child_id")
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .into();
+                    actor.other = spawn_child(&body, "destination-deputy");
                 }
                 envelope(&body,"worker-handoff").map(|h| {
                     self.observed.push("leader-received".into());
@@ -167,11 +179,7 @@ impl Script {
             )),
             ("source-deputy", 1) => {
                 if actor.child.is_empty() {
-                    actor.child = field(&body["messages"], "child_id")
-                        .unwrap()
-                        .as_str()
-                        .unwrap()
-                        .into();
+                    actor.child = spawn_child(&body, "source-worker");
                 }
                 envelope(&body, "worker-handoff").map(|h| {
                     assert!(!h.artifact_refs[0].starts_with("file:"));

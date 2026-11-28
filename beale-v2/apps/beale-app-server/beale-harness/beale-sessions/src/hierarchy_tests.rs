@@ -486,7 +486,21 @@ async fn regression_session(
         to_bytes(response.into_body(), 65536).await.unwrap(),
     )
     .unwrap();
-    let state = build_state("example-token".into(), workspaces).unwrap();
+    let mut state = build_state("example-token".into(), workspaces).unwrap();
+    // Scheduler fixtures use synthetic resources so concurrent suites and
+    // unrelated host processes cannot change their expected spawn outcomes.
+    // Admission, reservation accounting, and execution still use the real ledger.
+    state.test_native_capacity = Some(beale_contracts::swarm_allocation::Capacity {
+        domain: "native".into(),
+        observed_at_ms: 0,
+        available_memory: 64 * 1024 * 1024 * 1024,
+        storage: std::collections::BTreeMap::from([(
+            "disk-example".into(),
+            1024 * 1024 * 1024 * 1024,
+        )]),
+        measured_memory: Default::default(),
+        measured_storage: Default::default(),
+    });
     state.db.set_feature_enabled("swarms", true).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

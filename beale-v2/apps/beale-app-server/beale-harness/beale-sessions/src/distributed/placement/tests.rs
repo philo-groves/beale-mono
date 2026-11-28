@@ -107,6 +107,392 @@ fn scan(state: &SessionState, host: &str) -> ScanState {
         .unwrap();
     store.load(&saved.config.scan_id, true).unwrap()
 }
+
+fn queued_child(state: &SessionState, saved: &ScanState) -> (ScanState, String) {
+    use beale_contracts::swarm_local::{Spawn, SwarmCommand};
+    let store = SwarmStore::open(state.db.clone()).unwrap();
+    let turn = store
+        .local_claim(&saved.config.scan_id, &saved.agents[0].summary.id, 1, 64)
+        .unwrap()
+        .unwrap();
+    let child = store
+        .local_dispatch(
+            &turn,
+            "spawn-example",
+            SwarmCommand::Spawn(Spawn {
+                handoff_id: None,
+                profile: ProfileRef {
+                    id: "research_deputy".into(),
+                    revision: 1,
+                },
+                task: Task {
+                    question: "Inspect synthetic fixture".into(),
+                    completion_criteria: vec!["Return evidence".into()],
+                    evidence_refs: vec![],
+                },
+                independent: false,
+            }),
+            Admission::Ready,
+        )
+        .unwrap()["child_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (store.load(&saved.config.scan_id, true).unwrap(), child)
+}
+
+fn capture_input(state: &SessionState, saved: &ScanState, root: &Path) -> String {
+    let source = root.join("input");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("example.txt"), "Synthetic initial workspace").unwrap();
+    ResearchFiles::open(state.db.clone(), state.workspaces.root())
+        .unwrap()
+        .capture(
+            &saved.config.scan_id,
+            &[beale_storage::swarm_files::SnapshotInput {
+                source,
+                destination: String::new(),
+            }],
+        )
+        .unwrap()
+}
+
+#[tokio::test]
+async fn replacement_instance_after_retention_receives_snapshot_for_later_generation() {
+    let root = std::env::temp_dir().join(format!(
+        "beale-replacement-example-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let leader = state(&root.join("leader"));
+    let destination = allocator(&root.join("destination"));
+    let host = destination.environments.store.host();
+    let (saved, child) = queued_child(&leader, &scan(&leader, host));
+    let digest = capture_input(&leader, &saved, &root);
+    let mut spec = specification(&leader, &saved, "first-example");
+    spec.agent = child.clone();
+    let first = reserved(&destination, &spec).await;
+    assert_eq!(
+        initial_snapshot(&leader, &saved, &child, host, &first, false).unwrap(),
+        Some(digest.clone())
+    );
+    let store = SwarmStore::open(leader.db.clone()).unwrap();
+    let key = uuid::Uuid::new_v4();
+    let turn = store
+        .peer_claim_owned(
+            &saved.config.scan_id,
+            &child,
+            2,
+            64,
+            key,
+            &PeerPlacement {
+                leader_id: spec.leader.clone(),
+                host_id: host.into(),
+                configuration_id: spec.configuration.clone(),
+                configuration_revision: 1,
+                instance_id: first.request.instance.clone(),
+                shell: WorkerShell::Bash,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .abandon_unprepared_peer(&turn.attempt_id, key)
+        .unwrap();
+    let saved = store.load(&saved.config.scan_id, true).unwrap();
+    // Existing private state must never be overwritten, including on restore.
+    assert!(
+        initial_snapshot(&leader, &saved, &child, host, &first, false)
+            .unwrap()
+            .is_none()
+    );
+    destination.store.confirm_stopped(&spec.id, true).unwrap();
+    let environment = destination
+        .store
+        .environment(&first.request.instance)
+        .unwrap();
+    let claimed = destination
+        .store
+        .retention(
+            &environment.instance,
+            environment.generation,
+            RetentionAction::ClaimDelete { now: true },
+            Allocator::now(),
+        )
+        .unwrap();
+    for step in [
+        DeletionStep::ContainerRemoved,
+        DeletionStep::VolumeRemoved,
+        DeletionStep::Deleted,
+    ] {
+        destination
+            .store
+            .deletion_step(&environment.instance, claimed.generation, step)
+            .unwrap();
+    }
+    spec.id = "replacement-example".into();
+    let replacement = reserved(&destination, &spec).await;
+    assert_ne!(replacement.request.instance, first.request.instance);
+    assert_eq!(
+        saved
+            .attempts
+            .iter()
+            .filter(|a| a.agent_id == child)
+            .map(|a| a.generation)
+            .max(),
+        Some(1)
+    );
+    assert_eq!(
+        initial_snapshot(&leader, &saved, &child, host, &replacement, false).unwrap(),
+        Some(digest)
+    );
+    assert!(
+        initial_snapshot(&leader, &saved, &child, host, &replacement, true)
+            .unwrap()
+            .is_none()
+    );
+    drop(store);
+    drop(destination);
+    drop(leader);
+    let path = root.canonicalize().unwrap();
+    assert!(path.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptedTransfer {
+    Export,
+    Read,
+    Finish,
+    Busy,
+}
+
+#[tokio::test]
+async fn canceled_transfers_return_promptly_and_reconcile_without_releasing_uncertain_state() {
+    use std::time::Duration;
+    for stage in [
+        InterruptedTransfer::Export,
+        InterruptedTransfer::Read,
+        InterruptedTransfer::Finish,
+        InterruptedTransfer::Busy,
+    ] {
+        let root = std::env::temp_dir().join(format!(
+            "beale-transfer-stop-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let leader = state(&root.join("leader"));
+        let source = allocator(&root.join("source"));
+        let destination = allocator(&root.join("destination"));
+        let (saved, child) = queued_child(
+            &leader,
+            &scan(&leader, destination.environments.store.host()),
+        );
+        capture_input(&leader, &saved, &root);
+        let id = format!(
+            "allocation-{child}-1-{}",
+            saved.agent(&child).unwrap().summary.revision
+        );
+        let mut spec = specification(&leader, &saved, &id);
+        spec.agent = child.clone();
+        let bundle = retained_bundle(&spec, &source, uuid::Uuid::new_v4().to_string());
+        if stage != InterruptedTransfer::Export {
+            spec.restore = Some(bundle.clone());
+        }
+        save_intent(
+            &leader.db,
+            destination.environments.store.host(),
+            &spec,
+            Some(&bundle.target),
+        )
+        .unwrap();
+        if stage != InterruptedTransfer::Export {
+            leader
+                .db
+                .with_connection(|db| {
+                    db.execute(
+                        "UPDATE swarm_placement_intents SET selected=1 WHERE id=?1",
+                        [&id],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let row = reserved(&destination, &spec).await;
+        // Cleanup cannot infer stop while another host operation owns this lock.
+        let owner = destination
+            .environments
+            .lock(row.request.instance.parse().unwrap())
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let exports_released = Arc::new(AtomicUsize::new(0));
+        let (signal, gate, released, reply_bundle) = (
+            entered.clone(),
+            release.clone(),
+            exports_released.clone(),
+            bundle.clone(),
+        );
+        let source_router = Router::new().route(
+            PATH,
+            post(move |Json(request): Json<HostAllocationRequest>| {
+                let (signal, gate, released, bundle) = (
+                    signal.clone(),
+                    gate.clone(),
+                    released.clone(),
+                    reply_bundle.clone(),
+                );
+                async move {
+                    match request {
+                        HostAllocationRequest::Export { .. } => {
+                            if stage == InterruptedTransfer::Export {
+                                signal.notify_one();
+                                gate.notified().await;
+                            }
+                            Json(HostAllocationReply::Bundle { bundle })
+                        }
+                        HostAllocationRequest::ReadArchive { offset, .. } => {
+                            if stage == InterruptedTransfer::Read {
+                                signal.notify_one();
+                                gate.notified().await;
+                            }
+                            Json(HostAllocationReply::Archive {
+                                offset,
+                                bytes: vec![b'x'],
+                            })
+                        }
+                        HostAllocationRequest::CancelExport { .. } => {
+                            released.fetch_add(1, Ordering::SeqCst);
+                            Json(HostAllocationReply::Complete)
+                        }
+                        HostAllocationRequest::ScanLifecycle { .. } => {
+                            Json(HostAllocationReply::Complete)
+                        }
+                        _ => panic!("unexpected source request"),
+                    }
+                }
+            }),
+        );
+        let (_, source_task) =
+            serve(&leader, source.environments.store.host(), source_router).await;
+        let (a, signal, gate) = (destination.clone(), entered.clone(), release.clone());
+        let destination_router = Router::new().route(
+            PATH,
+            post(move |Json(request): Json<HostAllocationRequest>| {
+                let (a, signal, gate) = (a.clone(), signal.clone(), gate.clone());
+                async move {
+                    let reply = match request {
+                        HostAllocationRequest::BeginRestore { .. } => HostAllocationReply::Complete,
+                        HostAllocationRequest::WriteArchive { offset, bytes, .. } => {
+                            HostAllocationReply::Archive {
+                                offset: offset + bytes.len() as u64,
+                                bytes: vec![],
+                            }
+                        }
+                        HostAllocationRequest::FinishRestore { .. } => {
+                            signal.notify_one();
+                            if stage == InterruptedTransfer::Busy {
+                                HostAllocationReply::Busy {}
+                            } else {
+                                gate.notified().await;
+                                HostAllocationReply::Complete
+                            }
+                        }
+                        HostAllocationRequest::Cancel { id } => {
+                            let row = a.store.allocation(&id).unwrap();
+                            match a.environments.lock(row.request.instance.parse().unwrap()) {
+                                Ok(owner) => {
+                                    drop(owner);
+                                    http::handle(&a, HostAllocationRequest::Cancel { id })
+                                        .await
+                                        .unwrap()
+                                }
+                                Err(_) => HostAllocationReply::Busy {},
+                            }
+                        }
+                        request => match http::handle(&a, request).await {
+                            Ok(reply) => reply,
+                            Err(error) => panic!("unexpected destination error: {error:#}"),
+                        },
+                    };
+                    Json(reply)
+                }
+            }),
+        );
+        let (_, destination_task) = serve(
+            &leader,
+            destination.environments.store.host(),
+            destination_router,
+        )
+        .await;
+        let (stop, receiver) = watch::channel(false);
+        let mut pending = Box::pin(run_pending(&leader, &saved, &child, Some(receiver)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                result = &mut pending => panic!("placement ended before cancellation at {stage:?}: {result:?}"),
+                _ = entered.notified() => (),
+            }
+        }).await.unwrap();
+        if stage == InterruptedTransfer::Finish {
+            SwarmStore::open(leader.db.clone())
+                .unwrap()
+                .local_stop(&saved.config.scan_id, &child)
+                .unwrap();
+        } else if stage == InterruptedTransfer::Busy {
+            drop(stop);
+        } else {
+            stop.send(true).unwrap();
+        }
+        assert!(
+            !tokio::time::timeout(Duration::from_secs(2), &mut pending)
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        let canceled: bool = leader
+            .db
+            .with_connection(|db| {
+                Ok(db.query_row(
+                    "SELECT canceled FROM swarm_placement_intents WHERE id=?1",
+                    [&id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(canceled);
+        assert!(select_destination(&leader, &saved, &id).await.is_err());
+        assert_eq!(
+            destination.store.allocation(&id).unwrap().phase,
+            AllocationPhase::Reserved
+        );
+        if stage != InterruptedTransfer::Export {
+            assert_eq!(exports_released.load(Ordering::SeqCst), 0);
+        }
+        release.notify_one();
+        drop(owner);
+        SwarmStore::open(leader.db.clone())
+            .unwrap()
+            .local_stop(&saved.config.scan_id, &child)
+            .unwrap();
+        lifecycle_maintenance(&leader).await.unwrap();
+        if stage != InterruptedTransfer::Export {
+            assert_eq!(
+                destination.store.allocation(&id).unwrap().phase,
+                AllocationPhase::Canceled
+            );
+        }
+        assert!(exports_released.load(Ordering::SeqCst) > 0);
+        source_task.abort();
+        destination_task.abort();
+        let _ = source_task.await;
+        let _ = destination_task.await;
+        drop(pending);
+        drop(destination);
+        drop(source);
+        drop(leader);
+        let path = root.canonicalize().unwrap();
+        assert!(path.starts_with(std::env::temp_dir().canonicalize().unwrap()));
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
 async fn serve(
     state: &SessionState,
     host: &str,

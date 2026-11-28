@@ -80,6 +80,65 @@ fn cancellation_before_lost_enqueue_prevents_a_later_launch() {
 }
 
 #[test]
+fn requeued_unstarted_reservations_recheck_capacity_and_preserve_recovery_guards() {
+    let f = Fixture::new();
+    let row = admitted(&f, "retry-example");
+    assert!(f.store().requeue_unstarted(&row.request.id, 1000).is_err());
+    f.store().confirm_stopped(&row.request.id, true).unwrap();
+    let competitor = admitted(&f, "competitor-example");
+    f.store().requeue_unstarted(&row.request.id, 1000).unwrap();
+    assert!(f.store().admit_next(&capacity(), 1000).unwrap().is_none());
+    f.store()
+        .confirm_stopped(&competitor.request.id, true)
+        .unwrap();
+    assert_eq!(
+        f.store()
+            .admit_next(&capacity(), 1000)
+            .unwrap()
+            .unwrap()
+            .request
+            .id,
+        row.request.id
+    );
+    f.store().confirm_stopped(&row.request.id, false).unwrap();
+    let environment = f.store().environment(&row.request.instance).unwrap();
+    f.store()
+        .retention(
+            &environment.instance,
+            environment.generation,
+            RetentionAction::Pending {
+                operation: "pending-example".into(),
+            },
+            1000,
+        )
+        .unwrap();
+    assert!(f.store().requeue_unstarted(&row.request.id, 1000).is_err());
+}
+
+#[test]
+fn deleted_or_canceled_reservations_cannot_be_requeued() {
+    for canceled in [false, true] {
+        let f = Fixture::new();
+        let row = admitted(&f, "retired-example");
+        f.store().confirm_stopped(&row.request.id, true).unwrap();
+        if canceled {
+            f.store().cancel_queued(&row.request.id).unwrap();
+        } else {
+            let environment = f.store().environment(&row.request.instance).unwrap();
+            f.store()
+                .retention(
+                    &environment.instance,
+                    environment.generation,
+                    RetentionAction::ClaimDelete { now: true },
+                    1000,
+                )
+                .unwrap();
+        }
+        assert!(f.store().requeue_unstarted(&row.request.id, 1000).is_err());
+    }
+}
+
+#[test]
 fn concurrent_keep_or_resume_and_cleanup_have_one_winner() {
     for action in [
         RetentionAction::Keep { value: true },
