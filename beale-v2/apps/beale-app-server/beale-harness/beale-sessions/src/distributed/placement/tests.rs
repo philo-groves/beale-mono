@@ -53,6 +53,7 @@ fn allocator(root: &Path) -> Allocator {
             revision: 1,
             image: "alpine:3.22".into(),
             architecture: LinuxArchitecture::Amd64,
+            used_for: Default::default(),
             options: ContainerOptions::default(),
         })
         .unwrap();

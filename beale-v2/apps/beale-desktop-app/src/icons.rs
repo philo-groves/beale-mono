@@ -159,6 +159,12 @@ pub(crate) static FLEET: Icon = Icon {
     body: r#"<rect fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="20" height="8" x="2" y="14" rx="2" ry="2"/><line fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x1="6" x2="6.01" y1="6" y2="6"/><line fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" x1="6" x2="6.01" y1="18" y2="18"/>"#,
 };
 
+pub(crate) static HIVE: Icon = Icon {
+    name: "beale-hive",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="m12 2 4 2.4v4.8l-4 2.4-4-2.4V4.4L12 2Zm-4 8.4 4 2.4v4.8L8 20l-4-2.4v-4.8l4-2.4Zm8 0 4 2.4v4.8L16 20l-4-2.4v-4.8l4-2.4Z"/>"#,
+};
+
 pub(crate) static FLEET_BROWSER: Icon = Icon {
     name: "lucide-globe",
     view: 24.0,
@@ -205,18 +211,6 @@ pub(crate) static PLUGINS: Icon = Icon {
     name: "lucide-plug",
     view: 24.0,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 22v-5"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 8V2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 8V2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>"#,
-};
-
-pub(crate) static EXTENSIONS: Icon = Icon {
-    name: "beale-extensions",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 3h6a1 1 0 0 1 1 1v6h-2a2 2 0 0 0 0 4h2v6a1 1 0 0 1-1 1h-6v-2a2 2 0 0 0-4 0v2H4a1 1 0 0 1-1-1v-6h2a2 2 0 0 0 0-4H3V4a1 1 0 0 1 1-1h6v2a2 2 0 0 0 4 0V3Z"/>"#,
-};
-
-pub(crate) static EXTENSIONS_FILLED: Icon = Icon {
-    name: "beale-extensions-filled",
-    view: 24.0,
-    body: r#"<path fill="currentColor" d="M14 3h6a1 1 0 0 1 1 1v6h-2a2 2 0 0 0 0 4h2v6a1 1 0 0 1-1 1h-6v-2a2 2 0 0 0-4 0v2H4a1 1 0 0 1-1-1v-6h2a2 2 0 0 0 0-4H3V4a1 1 0 0 1 1-1h6v2a2 2 0 0 0 4 0V3Z"/>"#,
 };
 
 pub(crate) static FEATURES: Icon = Icon {
@@ -452,10 +446,10 @@ pub(crate) static DOCKER: Icon = Icon {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOMATION_ACTIVE, AUTOMATION_SCHEDULE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED,
-        EXTENSIONS_FILLED, FILTER, FINDINGS, FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HOME_FILLED,
-        PLUGIN_META, RUNBOOK, SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED,
-        TRACKING, WORKSPACE_SURFACES,
+        AUTOMATION_ACTIVE, AUTOMATION_SCHEDULE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED, FILTER,
+        FINDINGS, FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HIVE, HOME_FILLED, PLUGIN_META, RUNBOOK,
+        SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING,
+        WORKSPACE_SURFACES,
     };
 
     #[test]
@@ -472,12 +466,7 @@ mod tests {
 
     #[test]
     fn active_rail_icons_rasterize_in_rune() {
-        for mark in [
-            &HOME_FILLED,
-            &AUTOMATIONS_FILLED,
-            &EXTENSIONS_FILLED,
-            &SETTINGS_FILLED,
-        ] {
+        for mark in [&HOME_FILLED, &AUTOMATIONS_FILLED, &HIVE, &SETTINGS_FILLED] {
             let coverage = rune::text::icon_coverage(mark, 32);
             assert!(
                 coverage.iter().filter(|&&pixel| pixel > 0).count() > 40,

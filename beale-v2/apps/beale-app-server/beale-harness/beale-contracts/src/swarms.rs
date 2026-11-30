@@ -275,7 +275,7 @@ impl ScanConfig {
         match &self.mode {
             ScanMode::Local {} => require(
                 self.destinations.is_empty(),
-                "local scans cannot select Fleet destinations",
+                "local scans cannot select Hive destinations",
             )?,
             ScanMode::Swarm { snapshot } => {
                 snapshot.workflow()?;

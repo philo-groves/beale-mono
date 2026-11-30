@@ -255,21 +255,6 @@ pub(crate) fn eyebrow(label: impl Into<String>, theme: ThemeStyle<'_>) -> El {
         .color(theme.accent())
 }
 
-pub(crate) fn breadcrumb_title(parent: &str, title: El, theme: ThemeStyle<'_>) -> El {
-    row()
-        .w_full()
-        .min_w(0.0)
-        .center_y()
-        .gap(10.0)
-        .child(
-            text(parent)
-                .font(ui_font(13.0, 500.0))
-                .color(theme.color("#969696")),
-        )
-        .child(icon(&crate::icons::CHEVRON_RIGHT, 13.0).color(theme.color("#969696").alpha(0.65)))
-        .child(title.min_w(0.0).grow(1.0))
-}
-
 pub(crate) fn subtitle(label: impl Into<String>, theme: ThemeStyle<'_>) -> El {
     text(label.into())
         .w_full()

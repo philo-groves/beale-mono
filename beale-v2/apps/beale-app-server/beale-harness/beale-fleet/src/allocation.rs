@@ -85,12 +85,10 @@ impl Allocator {
     pub async fn prepare_next(&self) -> Result<Option<Allocation>> {
         // Docker is optional. Do not probe its daemon on an idle host; an
         // unavailable daemon matters only when a container is queued.
-        if !self
-            .store
-            .allocations()?
-            .iter()
-            .any(|row| row.phase == AllocationPhase::Queued && row.request.domain == "docker")
-        {
+        if !self.store.allocations()?.iter().any(|row| {
+            row.phase == AllocationPhase::Queued
+                && row.request.domain == self.environments.docker.engine().domain()
+        }) {
             return Ok(None);
         }
         let capacity = self.capacity().await?;
@@ -260,7 +258,7 @@ impl Allocator {
             loop {
                 let result = async {
                     for row in service.store.allocations()? {
-                        if row.request.domain != "docker" {
+                        if row.request.domain != service.environments.docker.engine().domain() {
                             continue;
                         }
                         if matches!(
@@ -276,7 +274,7 @@ impl Allocator {
                         let worker = service.clone();
                         tokio::spawn(async move {
                             if let Err(error) = worker.prepare_next().await {
-                                beale_host_log::error!("Fleet preparation failed: {error:#}");
+                                beale_host_log::error!("Hive preparation failed: {error:#}");
                             }
                             drop(permit);
                         });
@@ -285,7 +283,7 @@ impl Allocator {
                 }
                 .await;
                 if let Err(error) = result {
-                    beale_host_log::error!("Fleet allocation remains pending: {error:#}");
+                    beale_host_log::error!("Hive allocation remains pending: {error:#}");
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
@@ -294,10 +292,10 @@ impl Allocator {
     pub async fn cleanup(&self) -> Result<()> {
         let allocations = self.store.allocations()?;
         for mut environment in self.store.environments()? {
-            if !allocations
-                .iter()
-                .any(|a| a.request.instance == environment.instance && a.request.domain == "docker")
-            {
+            if !allocations.iter().any(|a| {
+                a.request.instance == environment.instance
+                    && a.request.domain == self.environments.docker.engine().domain()
+            }) {
                 continue;
             }
             if environment.deletion == DeletionStep::Deleted {

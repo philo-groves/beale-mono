@@ -1,4 +1,4 @@
-//! Fleet feature metadata and authenticated host descriptor.
+//! Hive feature metadata and authenticated host descriptor.
 
 pub mod allocation;
 mod browsers;
@@ -20,12 +20,12 @@ pub use http::router_with_backend;
 pub use research_tools::{allowed_tools, prompt_note, prompt_note_for_os};
 
 pub const FEATURE_ID: &str = "fleet";
-pub const FEATURE_NAME: &str = "Fleet";
+pub const FEATURE_NAME: &str = "Hive";
 pub const FEATURE_DESCRIPTION: &str = "Manage app-server connections over Tailscale.";
 pub const HAS_PROMPT_EXTENSION: bool = true;
 pub const TOOL_COUNT: u32 = 0;
 
-/// Harness descriptor for Fleet session guidance.
+/// Harness descriptor for Hive session guidance.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     id: FEATURE_ID,
     name: FEATURE_NAME,

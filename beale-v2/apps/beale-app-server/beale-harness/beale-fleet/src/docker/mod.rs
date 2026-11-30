@@ -11,7 +11,9 @@ pub use service::DockerEnvironments;
 pub(crate) use service::InstanceBusy;
 pub use store::{DockerStore, Instance, PreflightObservation};
 mod cli;
+#[cfg(windows)]
+pub(crate) use cli::PodmanInfo;
 pub use cli::{
-    ContainerHandle, ContainerOptions, ContainerStatus, Docker, HostAccess, ResolvedImage,
-    StartupMode,
+    ContainerEngine, ContainerHandle, ContainerOptions, ContainerStatus, Docker, HostAccess,
+    ResolvedImage, StartupMode,
 };

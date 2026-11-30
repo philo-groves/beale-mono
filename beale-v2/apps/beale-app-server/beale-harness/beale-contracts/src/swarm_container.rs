@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 pub const RUNTIME_VERSION: u32 = 1;
 pub const CONFIGURATIONS_PATH: &str = "/v1/fleet/container-configurations";
+pub const PODMAN_CONFIGURATIONS_PATH: &str = "/v1/fleet/podman-configurations";
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,11 +55,31 @@ pub struct ImageConfiguration {
     pub image: String,
     pub architecture: LinuxArchitecture,
     #[serde(default)]
+    pub used_for: ComputeUsage,
+    #[serde(default)]
     pub options: ContainerOptions,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputeUsage {
+    pub discovery: bool,
+    pub validation: bool,
+}
+
+impl Default for ComputeUsage {
+    fn default() -> Self {
+        Self {
+            discovery: true,
+            validation: true,
+        }
+    }
+}
+
 impl ImageConfiguration {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.version != 1
+            || !self.used_for.discovery && !self.used_for.validation
             || !crate::swarms::valid_id(&self.id)
             || !(1..=i64::MAX as u64).contains(&self.revision)
             || self.image.is_empty()
@@ -196,5 +217,44 @@ impl RuntimeProbe {
             return Err("container workspace is not writable");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_image_configurations_default_to_both_uses() {
+        let mut document = serde_json::json!({
+            "version": 1,
+            "id": "image-example",
+            "revision": 1,
+            "image": "example/image:latest",
+            "architecture": "amd64"
+        });
+        let mut configuration: ImageConfiguration =
+            serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(configuration.used_for, ComputeUsage::default());
+        configuration.validate().unwrap();
+
+        configuration.used_for = ComputeUsage {
+            discovery: false,
+            validation: true,
+        };
+        assert_eq!(
+            serde_json::from_value::<ImageConfiguration>(
+                serde_json::to_value(&configuration).unwrap()
+            )
+            .unwrap(),
+            configuration
+        );
+        document["used_for"] = serde_json::json!({"discovery": false, "validation": false});
+        assert!(
+            serde_json::from_value::<ImageConfiguration>(document)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
     }
 }

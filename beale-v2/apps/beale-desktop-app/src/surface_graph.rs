@@ -287,7 +287,7 @@ fn open_neighborhood(state: &mut State, index: usize) {
     if state.workspace_surface_explorer.neighborhood.is_none() {
         let explorer = &state.workspace_surface_explorer;
         state.workspace_surface_explorer.return_to = Some(atlas::ReturnTo {
-            view: explorer.view(state.workspace_surface_edits.len()),
+            view: explorer.view(),
             sort: explorer.sort,
             focus: state.workspace_surface_focus,
             show_out_of_scope: explorer.show_out_of_scope,
@@ -331,7 +331,7 @@ pub(super) fn back_to_surfaces(state: &mut State) {
         state.workspace_surface_focus = previous.focus;
         state.workspace_surface_explorer.show_out_of_scope = previous.show_out_of_scope;
     } else {
-        state.workspace_surface_explorer.view = Some(atlas::View::Inventory);
+        state.workspace_surface_explorer.view = Some(atlas::View::Graph);
         state.workspace_surface_focus = Focus::All;
         state.workspace_surface_query.clear();
         reset_page(state);
@@ -350,9 +350,7 @@ fn switch_view(state: &mut State, mode: atlas::View) {
 }
 
 pub(super) fn view_toggle(state: &State, labeled: bool, theme: ThemeStyle<'_>) -> El {
-    let selected = state
-        .workspace_surface_explorer
-        .view(state.workspace_surface_edits.len());
+    let selected = state.workspace_surface_explorer.view();
     let mut tabs = crate::design::segmented_control(theme)
         .key("workspace-surface-view-toggle")
         .label("Surface views")
@@ -600,11 +598,7 @@ pub(super) fn render(
     height: f32,
     header: El,
 ) -> El {
-    if state
-        .workspace_surface_explorer
-        .view(state.workspace_surface_edits.len())
-        == atlas::View::Graph
-    {
+    if state.workspace_surface_explorer.view() == atlas::View::Graph {
         return super::surface_web::render(state, theme, width, height, header);
     }
     let surfaces = &state.workspace_surface_edits;

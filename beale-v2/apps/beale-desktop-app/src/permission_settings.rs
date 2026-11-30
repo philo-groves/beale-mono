@@ -13,7 +13,7 @@ use std::net::SocketAddr;
 use crate::{
     AUTH_HANDLE, ConnectionStatus, State, ThemeStyle, connection, form_button,
     form_controls::{icon_action_button, toggle_button},
-    icons::{PEN, PLUS},
+    icons::PEN,
     modal_dialog, settings_form_card, ui_font,
     workspace_creation::{field, row_with_control},
 };
@@ -48,6 +48,12 @@ impl PermissionTab {
         match self {
             Self::AutoReview => "permission-add-auto-review",
             Self::Guardian => "permission-add-guardian",
+        }
+    }
+    fn add_label(self) -> &'static str {
+        match self {
+            Self::AutoReview => "Add Auto-Review Rule",
+            Self::Guardian => "Add Guardian Rule",
         }
     }
 }
@@ -470,6 +476,14 @@ pub(crate) fn edit_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     )
 }
 
+fn open_add_dialog(state: &mut State) {
+    state.permission_creating = true;
+    state.permission_edit_id = None;
+    state.permission_name_edit.clear();
+    state.permission_description_edit.clear();
+    state.permission_edit_error.clear();
+}
+
 pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     let mut tabs = crate::design::segmented_control(theme)
         .key("safety-view-tabs")
@@ -477,7 +491,28 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     for tab in PermissionTab::ALL {
         tabs = tabs.child(tab_button(tab, state.permissions_tab == tab, theme));
     }
-    let mut content = vec![crate::titled_view_tabs("Safety", tabs, theme)];
+    let tab = state.permissions_tab;
+    let add_label = tab.add_label();
+    let add = crate::workspace_view::header_add_button(
+        tab.add_key(),
+        add_label,
+        add_label,
+        crate::design::segmented_tab_width(add_label, true),
+        theme,
+        open_add_dialog,
+        state.permission_saving.is_none() && state.permission_rules.len() < 16,
+    );
+    let mut content = vec![
+        row()
+            .key("safety-header")
+            .w_full()
+            .center_y()
+            .flex_wrap()
+            .gap(12.0)
+            .child(crate::tab_view_title("Safety", theme))
+            .child(tabs)
+            .child(add),
+    ];
     if let Some(session) = &state.active_session {
         for rule in &session.scoped_review_rules {
             content.push(
@@ -492,69 +527,11 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
             );
         }
     }
-    let heading = match state.permissions_tab {
-        PermissionTab::AutoReview => "Auto-Review Rules",
-        PermissionTab::Guardian => "Guardian Rules",
-    };
-    let description = match state.permissions_tab {
-        PermissionTab::AutoReview => {
-            if cfg!(windows) {
-                "The configured small model reviews read, write, edit, and PowerShell calls before execution."
-            } else {
-                "The configured small model reviews read, write, edit, and Bash calls before execution."
-            }
-        }
-        PermissionTab::Guardian => {
-            "After an Auto-Review denial, the lead model can review the same call once."
-        }
-    };
-    let tab = state.permissions_tab;
-    let mut add = icon_action_button(
-        tab.add_key(),
-        format!("Add {} Rule", tab.label()),
-        &PLUS,
-        theme,
-    );
-    if state.permission_saving.is_none() && state.permission_rules.len() < 16 {
-        add = add.on_press(move |state: &mut State| {
-            state.permission_creating = true;
-            state.permission_edit_id = None;
-            state.permission_name_edit.clear();
-            state.permission_description_edit.clear();
-            state.permission_edit_error.clear();
-        });
-    }
     let mut form = col()
         .key("permission-rules-form")
         .w_full()
         .gap(12.0)
-        .mt(6.0)
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(
-                            text(heading)
-                                .key("permission-rules-heading")
-                                .grow(1.0)
-                                .font(ui_font(17.0, 600.0))
-                                .color(theme.color("#f2f2f2")),
-                        )
-                        .child(add),
-                )
-                .child(
-                    text(description)
-                        .key("permission-rules-description")
-                        .w_full()
-                        .wrap()
-                        .font(ui_font(14.0, 400.0))
-                        .color(theme.color("#969696")),
-                ),
-        );
+        .mt(6.0);
     if !state.permission_error.is_empty() {
         content.push(
             text(state.permission_error.clone())

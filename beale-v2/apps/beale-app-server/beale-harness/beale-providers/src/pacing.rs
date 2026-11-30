@@ -484,7 +484,7 @@ async fn admitted(
             .is_ok_and(|peers| peers.iter().any(|peer| peer.enabled))
         && let Err(error) = store.warn(
             &context.scan,
-            "This provider account is paced on this host only. Other Fleet hosts using the same account are not combined until they share an explicit accounting group.",
+            "This provider account is paced on this host only. Other Hive hosts using the same account are not combined until they share an explicit accounting group.",
         )
     {
         beale_host_log::error!("Shared-account pacing notice was not saved: {error:#}");

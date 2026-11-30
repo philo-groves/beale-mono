@@ -38,6 +38,9 @@ pub async fn measure(
     env: &DockerEnvironments,
     allocations: &[Allocation],
 ) -> Result<Capacity> {
+    if env.docker.engine() == crate::docker::ContainerEngine::Podman {
+        return measure_podman(root, env, allocations).await;
+    }
     let info: Info =
         serde_json::from_slice(&docker_json(env, &["info", "--format", "{{json .}}"]).await?)?;
     ensure!(
@@ -47,7 +50,7 @@ pub async fn measure(
     if let Ok(host) = std::env::var("DOCKER_HOST") {
         ensure!(
             host.starts_with("unix://") || host.starts_with("npipe://"),
-            "Measure capacity on the Docker daemon's owning Fleet host; remote daemon capacity is unknown"
+            "Measure capacity on the Docker daemon's owning Hive host; remote daemon capacity is unknown"
         );
     }
     let endpoint: String = serde_json::from_slice(
@@ -64,7 +67,7 @@ pub async fn measure(
     )?;
     ensure!(
         endpoint.starts_with("unix://") || endpoint.starts_with("npipe://"),
-        "Remote Docker context capacity is unknown; use the daemon's owning Fleet host"
+        "Remote Docker context capacity is unknown; use the daemon's owning Hive host"
     );
     let raw = docker_json(
         env,
@@ -146,6 +149,233 @@ pub async fn measure(
         measured_storage,
     })
 }
+
+#[cfg(any(target_os = "linux", windows))]
+async fn measure_podman(
+    root: &Path,
+    env: &DockerEnvironments,
+    allocations: &[Allocation],
+) -> Result<Capacity> {
+    let info = env.docker.podman_info().await?;
+    let raw = docker_json(
+        env,
+        &[
+            "stats",
+            "--all",
+            "--no-stream",
+            "--no-trunc",
+            "--format",
+            "json",
+        ],
+    )
+    .await?;
+    let mut owned = BTreeSet::new();
+    for allocation in allocations {
+        if let Some(instance) = env
+            .store
+            .instance_if_present(allocation.request.instance.parse()?)?
+            && let Some(handle) = instance.handle
+            && !instance.stopped
+        {
+            owned.insert(handle.id);
+        }
+    }
+    let usage = parse_podman_stats(&raw, &owned)?;
+    #[cfg(target_os = "linux")]
+    let (memory, graph_pool, graph_free) = {
+        let (pool, free) = host_storage(&info.store.graph_root)
+            .context("Podman graph storage is not accessible on this host")?;
+        (local_memory()?, pool, free)
+    };
+    #[cfg(windows)]
+    let (memory, graph_pool, graph_free) = windows_podman_resources(env, &info).await?;
+    let (host_pool, host_free) = host_storage(root)?;
+    let mut storage = BTreeMap::from([(graph_pool, graph_free)]);
+    storage
+        .entry(host_pool)
+        .and_modify(|free| *free = (*free).min(host_free))
+        .or_insert(host_free);
+    #[cfg(windows)]
+    for path in podman_backing_paths(
+        env.docker
+            .podman_machine()
+            .context("Podman machine missing")?,
+    )? {
+        let (pool, free) = host_storage(&path)?;
+        storage
+            .entry(pool)
+            .and_modify(|available| *available = (*available).min(free))
+            .or_insert(free);
+    }
+    let mut measured_memory = BTreeMap::new();
+    let mut measured_storage = BTreeSet::new();
+    for allocation in allocations {
+        if let Some(instance) = env
+            .store
+            .instance_if_present(allocation.request.instance.parse()?)?
+        {
+            if let Some(handle) = &instance.handle
+                && let Some(bytes) = usage.get(&handle.id)
+            {
+                measured_memory.insert(allocation.request.id.clone(), *bytes);
+            }
+            if instance.prepared {
+                measured_storage.extend(
+                    allocation
+                        .request
+                        .storage
+                        .iter()
+                        .filter(|d| {
+                            d.key.starts_with("image-")
+                                || instance.target.is_some()
+                                    && instance.stopped
+                                    && allocation.phase == AllocationPhase::Retained
+                        })
+                        .map(|d| d.key.clone()),
+                );
+            }
+        }
+    }
+    let allocated = usage
+        .values()
+        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
+    Ok(Capacity {
+        domain: "podman".into(),
+        observed_at_ms: Allocator::now(),
+        available_memory: memory.min(info.host.mem_total.saturating_sub(allocated)),
+        storage,
+        measured_memory,
+        measured_storage,
+    })
+}
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Deserialize)]
+struct PodmanStat {
+    id: String,
+    mem_usage: String,
+}
+#[cfg(any(target_os = "linux", windows, test))]
+fn parse_podman_stats(raw: &[u8], owned: &BTreeSet<String>) -> Result<BTreeMap<String, u64>> {
+    let rows: Vec<PodmanStat> = serde_json::from_slice(raw)?;
+    let mut usage = BTreeMap::new();
+    for row in rows {
+        match row
+            .mem_usage
+            .split('/')
+            .next()
+            .context("Podman memory measurement missing")
+            .and_then(parse_bytes)
+        {
+            Ok(bytes) => {
+                usage.insert(row.id, bytes);
+            }
+            Err(error) => {
+                if owned.contains(&row.id) {
+                    return Err(error.context("Beale container memory could not be measured"));
+                }
+            }
+        }
+    }
+    Ok(usage)
+}
+#[cfg(not(any(target_os = "linux", windows)))]
+async fn measure_podman(
+    _root: &Path,
+    _env: &DockerEnvironments,
+    _allocations: &[Allocation],
+) -> Result<Capacity> {
+    anyhow::bail!("Podman is supported only on Linux and Windows hosts")
+}
+#[cfg(windows)]
+async fn windows_podman_resources(
+    env: &DockerEnvironments,
+    info: &crate::docker::PodmanInfo,
+) -> Result<(u64, String, u64)> {
+    let machine = env
+        .docker
+        .podman_machine()
+        .context("Podman machine missing")?;
+    let memory = env
+        .docker
+        .run_machine(&["machine", "ssh", machine, "cat", "/proc/meminfo"])
+        .await?;
+    let memory = mem_available(std::str::from_utf8(&memory)?)?;
+    let graph = info
+        .store
+        .graph_root
+        .to_str()
+        .context("Podman graph path is invalid")?;
+    let output = env
+        .docker
+        .run_machine(&[
+            "machine", "ssh", machine, "stat", "-f", "-c", "%i,%a,%S", graph,
+        ])
+        .await?;
+    let (id, free) = parse_podman_graph_stat(std::str::from_utf8(&output)?)?;
+    Ok((memory, format!("podman-machine-{machine}-{id}"), free))
+}
+#[cfg(any(windows, test))]
+fn parse_podman_graph_stat(text: &str) -> Result<(String, u64)> {
+    let fields: Vec<_> = text.trim().split(',').collect();
+    ensure!(
+        fields.len() == 3
+            && !fields[0].is_empty()
+            && fields[0].bytes().all(|b| b.is_ascii_hexdigit()),
+        "Podman filesystem identity unavailable"
+    );
+    let free = fields[1]
+        .parse::<u64>()?
+        .checked_mul(fields[2].parse::<u64>()?)
+        .context("Podman free-space overflow")?;
+    Ok((fields[0].to_owned(), free))
+}
+#[cfg(windows)]
+fn podman_backing_paths(machine: &str) -> Result<Vec<PathBuf>> {
+    let override_path = std::env::var_os("BEALE_PODMAN_BACKING_STORAGE").map(PathBuf::from);
+    let root = override_path
+        .clone()
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|path| PathBuf::from(path).join(".local/share/containers/podman/machine"))
+        })
+        .context("Podman backing storage location is unknown")?;
+    let mut found = Vec::new();
+    let mut queue = vec![(root, 0)];
+    while let Some((path, depth)) = queue.pop() {
+        if !path.try_exists()? {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(&path)?;
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        if metadata.is_file() {
+            let selected = override_path.is_some()
+                || path
+                    .components()
+                    .any(|part| part.as_os_str().to_string_lossy().contains(machine));
+            if selected
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("vhdx"))
+            {
+                found.push(path);
+            }
+            continue;
+        }
+        if depth >= 5 {
+            continue;
+        }
+        for entry in std::fs::read_dir(path)?.take(128) {
+            queue.push((entry?.path(), depth + 1));
+        }
+    }
+    ensure!(
+        !found.is_empty(),
+        "Podman machine backing VHDX is unknown; set BEALE_PODMAN_BACKING_STORAGE to its VHDX or containing directory"
+    );
+    Ok(found)
+}
 /// Memory use per container from `docker stats --format {{json .}}` lines.
 /// Unreadable rows are skipped unless they belong to a Beale container.
 fn parse_stats(raw: &[u8], beale: &BTreeSet<String>) -> Result<BTreeMap<String, u64>> {
@@ -225,7 +455,7 @@ async fn domain_resources(info: &Info) -> Result<(u64, String, u64)> {
 async fn domain_resources(info: &Info) -> Result<(u64, String, u64)> {
     ensure!(
         info.operating_system.contains("Docker Desktop"),
-        "Remote Docker execution-domain capacity is unknown; use its owning Fleet host"
+        "Remote Docker execution-domain capacity is unknown; use its owning Hive host"
     );
     // Docker Desktop's Linux VM owns the actual RAM and ext4 capacity. Host
     // Windows free RAM alone cannot admit Linux guest research.
@@ -385,7 +615,7 @@ fn desktop_backing_paths() -> Result<Vec<PathBuf>> {
 #[cfg(not(any(windows, target_os = "linux")))]
 async fn domain_resources(_info: &Info) -> Result<(u64, String, u64)> {
     anyhow::bail!(
-        "Docker execution-domain capacity unavailable; connect a Fleet host that exposes its Linux memory and backing storage"
+        "Docker execution-domain capacity unavailable; connect a Hive host that exposes its Linux memory and backing storage"
     )
 }
 
@@ -465,5 +695,24 @@ mod tests {
         assert!(!usage.contains_key("other-example"));
         let beale = BTreeSet::from(["other-example".to_owned()]);
         assert!(parse_stats(raw.as_bytes(), &beale).is_err());
+    }
+    #[test]
+    fn podman_stats_use_json_array_and_fail_closed_for_active_owned_rows() {
+        let raw = br#"[{"id":"beale-example","mem_usage":"10MiB / 1GiB"},{"id":"other-example","mem_usage":"-- / --"}]"#;
+        let owned = BTreeSet::from(["beale-example".to_owned()]);
+        let usage = parse_podman_stats(raw, &owned).unwrap();
+        assert_eq!(usage.get("beale-example"), Some(&10_485_760));
+        assert!(!usage.contains_key("other-example"));
+        assert!(parse_podman_stats(raw, &BTreeSet::from(["other-example".to_owned()])).is_err());
+        assert!(parse_podman_stats(raw, &BTreeSet::new()).is_ok());
+    }
+    #[test]
+    fn podman_guest_filesystem_measurement_requires_known_identity() {
+        assert_eq!(
+            parse_podman_graph_stat("abcd,100,4096\n").unwrap(),
+            ("abcd".into(), 409600)
+        );
+        assert!(parse_podman_graph_stat("bad id,100,4096").is_err());
+        assert!(parse_podman_graph_stat("abcd,100").is_err());
     }
 }

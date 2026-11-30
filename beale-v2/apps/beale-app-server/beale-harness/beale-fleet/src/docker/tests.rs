@@ -18,8 +18,261 @@ fn config() -> ImageConfiguration {
         revision: 1,
         image: "example/image:latest".into(),
         architecture: LinuxArchitecture::Amd64,
+        used_for: Default::default(),
         options: ContainerOptions::default(),
     }
+}
+#[test]
+fn engine_binding_preserves_existing_state_and_allows_empty_host_change() {
+    let root = root();
+    let db = HostDatabase::open(&root).unwrap();
+    let store = DockerStore::open(db.clone()).unwrap();
+    assert_eq!(store.engine(), ContainerEngine::Docker);
+    drop(store);
+    let store = DockerStore::open_for_engine(db.clone(), ContainerEngine::Podman).unwrap();
+    assert_eq!(store.engine(), ContainerEngine::Podman);
+    assert_eq!(
+        DockerStore::open_current(db.clone()).unwrap().engine(),
+        ContainerEngine::Podman
+    );
+    store.save_configuration(config()).unwrap();
+    assert!(DockerStore::open_for_engine(db.clone(), ContainerEngine::Docker).is_err());
+    assert_eq!(
+        DockerStore::open_current(db)
+            .unwrap()
+            .configurations()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn existing_docker_configuration_blocks_engine_change() {
+    let root = root();
+    let db = HostDatabase::open(&root).unwrap();
+    DockerStore::open(db.clone())
+        .unwrap()
+        .save_configuration(config())
+        .unwrap();
+    assert!(DockerStore::open_for_engine(db, ContainerEngine::Podman).is_err());
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn podman_machine_binding_is_durable_and_blocks_switch_with_state() {
+    let root = root();
+    let db = HostDatabase::open(&root).unwrap();
+    let store = DockerStore::open_for_engine(db.clone(), ContainerEngine::Podman)
+        .unwrap()
+        .bind_podman_machine("example-machine")
+        .unwrap();
+    assert_eq!(store.podman_machine(), Some("example-machine"));
+    assert_eq!(
+        DockerStore::open_current(db.clone())
+            .unwrap()
+            .podman_machine(),
+        Some("example-machine")
+    );
+    store.save_configuration(config()).unwrap();
+    assert!(
+        DockerStore::open_current(db.clone())
+            .unwrap()
+            .bind_podman_machine("other-machine")
+            .is_err()
+    );
+    drop(store);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
+fn podman_info_requires_local_rootless_engine_and_graph_store() {
+    let info = serde_json::json!({"host":{"memTotal":8589934592_u64,"serviceIsRemote":false,"security":{"rootless":true}},"store":{"graphRoot":"/example/podman-storage"}});
+    let mut parsed: cli::PodmanInfo = serde_json::from_value(info).unwrap();
+    assert!(parsed.validate().is_ok());
+    parsed.host.security.rootless = false;
+    assert!(parsed.validate().is_err());
+    parsed.host.security.rootless = true;
+    parsed.host.service_is_remote = true;
+    #[cfg(not(windows))]
+    assert!(parsed.validate().is_err());
+    #[cfg(windows)]
+    assert!(parsed.validate().is_ok());
+}
+#[cfg(any(target_os = "linux", windows))]
+async fn podman_exec_bash(
+    environments: &DockerEnvironments,
+    handle: &ContainerHandle,
+    script: &str,
+) -> anyhow::Result<Vec<u8>> {
+    let shell = format!("{}/bash", handle.runtime_directory);
+    let args: Vec<std::ffi::OsString> = [
+        "container",
+        "exec",
+        "--",
+        &handle.id,
+        &shell,
+        "--noprofile",
+        "--norc",
+        "-c",
+        script,
+    ]
+    .into_iter()
+    .map(Into::into)
+    .collect();
+    environments
+        .docker
+        .run(&args, None, std::time::Duration::from_secs(20))
+        .await
+}
+#[cfg(any(target_os = "linux", windows))]
+#[tokio::test]
+#[ignore = "requires rootless Podman, BEALE_CONTAINER_RUNTIME, and BEALE_PODMAN_TEST_IMAGE"]
+async fn podman_acceptance_prepares_routes_stops_and_deletes() {
+    use tokio::io::AsyncWriteExt;
+    let root = root();
+    let bundle: PathBuf = std::env::var_os("BEALE_CONTAINER_RUNTIME").unwrap().into();
+    let image = std::env::var("BEALE_PODMAN_TEST_IMAGE").unwrap();
+    let program = std::env::var_os("BEALE_PODMAN_CLI")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "podman".into());
+    #[cfg(target_os = "linux")]
+    let docker = Docker::new_podman(program);
+    #[cfg(windows)]
+    let docker = Docker::new_podman_machine(
+        program,
+        std::env::var("BEALE_PODMAN_MACHINE").unwrap_or_else(|_| "podman-machine-default".into()),
+    )
+    .unwrap();
+    let access = docker.host_access().await.unwrap();
+    #[cfg(target_os = "linux")]
+    assert_eq!(access, HostAccess::PodmanRootless);
+    #[cfg(windows)]
+    assert!(matches!(access, HostAccess::Gateway(_)));
+    let db = HostDatabase::open(&root).unwrap();
+    let store = DockerStore::open_for_engine(db, ContainerEngine::Podman).unwrap();
+    #[cfg(windows)]
+    let store = store
+        .bind_podman_machine(docker.podman_machine().unwrap())
+        .unwrap();
+    let environments =
+        DockerEnvironments::new(docker, store, root.clone(), Some(bundle.clone())).unwrap();
+    let mut configuration = config();
+    configuration.image = image;
+    configuration.architecture = RuntimeBundle::open(&bundle)
+        .unwrap()
+        .manifest()
+        .architecture;
+    environments
+        .store
+        .save_configuration(configuration.clone())
+        .unwrap();
+    let capacity = crate::allocation::capacity::measure(&root, &environments, &[])
+        .await
+        .unwrap();
+    assert_eq!(capacity.domain, "podman");
+    assert!(capacity.available_memory > 0);
+    let instance = environments
+        .prepare(&configuration.id, uuid::Uuid::new_v4())
+        .await
+        .unwrap();
+    assert!(instance.prepared && instance.stopped);
+    let handle = instance.handle.unwrap();
+    environments.docker.start(&handle).await.unwrap();
+    let address = match access {
+        HostAccess::Gateway(gateway) => gateway,
+        _ => std::net::Ipv4Addr::LOCALHOST,
+    };
+    let requested_port = std::env::var("BEALE_PODMAN_TEST_PORT")
+        .ok()
+        .map(|value| value.parse::<u16>().unwrap())
+        .unwrap_or(0);
+    let listener = tokio::net::TcpListener::bind((address, requested_port))
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reply = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"connected").await.unwrap();
+    });
+    let script = format!(
+        "exec 3<>/dev/tcp/host.docker.internal/{port}; IFS= read -r response <&3; printf '%s' \"$response\""
+    );
+    let output = podman_exec_bash(&environments, &handle, &script)
+        .await
+        .unwrap();
+    assert_eq!(output, b"connected");
+    reply.await.unwrap();
+    assert!(environments.docker.stop(&handle).await.unwrap());
+    let workspace_archive = root.join("synthetic-workspace-checkpoint.tar");
+    environments
+        .docker
+        .checkpoint_archive(&handle, &workspace_archive, false)
+        .await
+        .unwrap();
+    environments
+        .docker
+        .restore_archive(&handle, &workspace_archive, false)
+        .await
+        .unwrap();
+    environments.docker.start(&handle).await.unwrap();
+    podman_exec_bash(
+        &environments,
+        &handle,
+        "printf 'before\\n' > /beale-workspace/checkpoint-example.txt",
+    )
+    .await
+    .unwrap();
+    assert!(environments.docker.stop(&handle).await.unwrap());
+    environments
+        .docker
+        .checkpoint_archive(&handle, &workspace_archive, false)
+        .await
+        .unwrap();
+    environments.docker.start(&handle).await.unwrap();
+    podman_exec_bash(
+        &environments,
+        &handle,
+        "printf 'after\\n' > /beale-workspace/checkpoint-example.txt",
+    )
+    .await
+    .unwrap();
+    assert!(environments.docker.stop(&handle).await.unwrap());
+    environments
+        .docker
+        .restore_archive(&handle, &workspace_archive, false)
+        .await
+        .unwrap();
+    environments.docker.start(&handle).await.unwrap();
+    let restored = podman_exec_bash(
+        &environments,
+        &handle,
+        "IFS= read -r value < /beale-workspace/checkpoint-example.txt; printf '%s' \"$value\"",
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored, b"before");
+    assert!(environments.docker.stop(&handle).await.unwrap());
+    let root_archive = root.join("synthetic-root-checkpoint.tar");
+    let tag = format!("beale-retained:{}", handle.instance);
+    let digest = environments
+        .docker
+        .save_root(&handle, &tag, &root_archive)
+        .await
+        .unwrap();
+    environments.docker.remove_image(&tag).await.unwrap();
+    assert_eq!(
+        environments
+            .docker
+            .load_root(&digest, &root_archive, configuration.architecture)
+            .await
+            .unwrap()
+            .digest,
+        digest
+    );
+    environments.docker.delete(&handle).await.unwrap();
+    drop(environments);
+    std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn configuration_validation_revision_and_host_readiness_are_durable() {
@@ -223,6 +476,17 @@ async fn configuration_http_requires_host_authority_and_strict_versioned_documen
             .status(),
         StatusCode::OK
     );
+    let wrong_engine = Request::builder()
+        .method("POST")
+        .uri(PODMAN_CONFIGURATIONS_PATH)
+        .header("authorization", "Bearer host-example")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&config()).unwrap()))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(wrong_engine).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
     let mut invalid = serde_json::to_value(config()).unwrap();
     invalid["version"] = serde_json::json!(2);
     assert_eq!(
@@ -237,6 +501,54 @@ async fn configuration_http_requires_host_authority_and_strict_versioned_documen
     );
     assert_eq!(
         DockerStore::open(db.clone())
+            .unwrap()
+            .configurations()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(app);
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[tokio::test]
+async fn podman_registration_route_rejects_docker_requests() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    let root = root();
+    let db = HostDatabase::open(&root).unwrap();
+    DockerStore::open_for_engine(db.clone(), ContainerEngine::Podman).unwrap();
+    let app = router("host-example".into(), db.clone());
+    let post = |path| {
+        Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("authorization", "Bearer host-example")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&config()).unwrap()))
+            .unwrap()
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(post(CONFIGURATIONS_PATH))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(post(PODMAN_CONFIGURATIONS_PATH))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        DockerStore::open_current(db.clone())
             .unwrap()
             .configurations()
             .unwrap()

@@ -116,10 +116,6 @@ fn ring_arc(percent_left: u32, inner: bool, color: Color) -> El {
         .color(color)
 }
 
-pub(crate) fn full_outer_ring(color: Color) -> El {
-    ring_arc(100, false, color)
-}
-
 fn ring_track(radius: f32, theme: ThemeStyle<'_>) -> El {
     let scale = RING_ICON_SIZE / RING_VIEW_SIZE;
     let diameter = 2.0 * radius * scale;

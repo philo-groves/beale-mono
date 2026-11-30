@@ -17,7 +17,9 @@ use std::{collections::HashSet, net::SocketAddr, path::Path, time::Duration};
 use crate::workspace_creation::WorkspaceDraft;
 
 const MAX_LIST_BYTES: usize = 2_097_152 + 4_096 * beale_contracts::workspace_logo::BYTE_LEN;
-const MAX_CREATE_BYTES: usize = 4_096;
+// A created summary can contain the full 64 × 64 logo, a 4 KiB directory,
+// and a 200-character name (up to 800 UTF-8 bytes).
+const MAX_CREATE_BYTES: usize = 8_192 + beale_contracts::workspace_logo::BYTE_LEN;
 const MAX_DETAILS_BYTES: usize = 8_000_000;
 pub(crate) const WORKSPACE_CONFLICT_MESSAGE: &str =
     "Workspace changed elsewhere. Reload it before saving.";
@@ -55,7 +57,7 @@ pub(crate) async fn import_stream(
     addr: SocketAddr,
     request: WorkspaceImportRequest,
     mut cancel: tokio::sync::oneshot::Receiver<()>,
-    mut progress: impl FnMut(String),
+    mut progress: impl FnMut(WorkspaceImportEventKind, String, (u64, u64)),
 ) -> Result<WorkspaceImportResult, String> {
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
     let mut response = tokio::select! {
@@ -110,10 +112,21 @@ pub(crate) async fn import_stream(
                 .map_err(|_| "Invalid import event".to_owned())?;
             pending.drain(..size + 4);
             match WorkspaceImportEventKind::try_from(event.kind) {
-                Ok(WorkspaceImportEventKind::Progress)
-                    if event.result.is_none() && event.text.len() <= 16_384 =>
+                Ok(
+                    kind @ (WorkspaceImportEventKind::Progress
+                    | WorkspaceImportEventKind::ReasoningDelta
+                    | WorkspaceImportEventKind::ReasoningSummary
+                    | WorkspaceImportEventKind::Commentary
+                    | WorkspaceImportEventKind::ToolCall),
+                ) if event.result.is_none()
+                    && !event.text.is_empty()
+                    && event.text.len() <= 16_384 =>
                 {
-                    progress(event.text)
+                    progress(
+                        kind,
+                        event.text,
+                        (event.reasoning_output_index, event.reasoning_summary_index),
+                    )
                 }
                 Ok(WorkspaceImportEventKind::Completed) if event.text.is_empty() => {
                     let result = event.result.ok_or("Missing import draft".to_owned())?;
@@ -174,7 +187,7 @@ pub(crate) fn request_from_draft(
         research_kit_id: if draft.import_source
             == crate::workspace_creation::ImportSource::ResearchKit
         {
-            "hackerone".to_owned()
+            draft.research_kit.id().to_owned()
         } else {
             String::new()
         },
@@ -192,6 +205,7 @@ pub(crate) fn request_from_draft(
         } else {
             String::new()
         },
+        logo_rgba: draft.logo_rgba.clone(),
     })
 }
 
@@ -493,6 +507,23 @@ mod tests {
     use rune::TextEdit;
 
     #[test]
+    fn creation_response_budget_accepts_a_full_logo_and_maximum_identity_text() {
+        let base = std::env::temp_dir().to_string_lossy().into_owned();
+        let directory = format!("{}{}", base, "a".repeat(4_096 - base.len()));
+        let summary = WorkspaceSummary {
+            id: "00000000-0000-4000-8000-000000000003".to_owned(),
+            name: "\u{10348}".repeat(200),
+            directory,
+            logo_rgba: vec![100; beale_contracts::workspace_logo::BYTE_LEN],
+        };
+        assert!(valid_summary(&summary));
+        let body = summary.encode_to_vec();
+        assert!(body.len() > 4_096);
+        assert!(body.len() <= MAX_CREATE_BYTES);
+        assert_eq!(WorkspaceSummary::decode(body.as_slice()).unwrap(), summary);
+    }
+
+    #[test]
     fn list_accepts_complete_logos_and_rejects_malformed_thumbnails() {
         let mut reply = ListWorkspacesResponse {
             workspaces: vec![WorkspaceSummary {
@@ -601,6 +632,7 @@ mod tests {
                 research_kit_id: "hackerone".to_owned(),
                 source_identifier: "example-program".to_owned(),
                 source_policy: policy.clone(),
+                logo_rgba: vec![42; beale_contracts::workspace_logo::BYTE_LEN],
             })
             .unwrap();
         draft.directory = TextEdit::new(
@@ -612,9 +644,41 @@ mod tests {
         assert_eq!(request.research_kit_id, "hackerone");
         assert_eq!(request.source_identifier, "example-program");
         assert_eq!(request.source_policy, policy);
+        assert_eq!(
+            request.logo_rgba,
+            vec![42; beale_contracts::workspace_logo::BYTE_LEN]
+        );
         assert!(request.guidance.len() < 20_000);
         let decoded = CreateWorkspaceRequest::decode(request.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded.source_policy, policy);
+        assert_eq!(decoded.logo_rgba, request.logo_rgba);
+    }
+
+    #[test]
+    fn bugcrowd_draft_carries_kit_identity_to_creation_request() {
+        let mut draft = WorkspaceDraft::default();
+        draft.import_source = crate::workspace_creation::ImportSource::ResearchKit;
+        draft.research_kit = crate::workspace_creation::ResearchKit::Bugcrowd;
+        draft
+            .apply_import(beale_contracts::v1::WorkspaceImportResult {
+                name: "Example Program".to_owned(),
+                guidance: "Read references/bugcrowd-policy.md.".to_owned(),
+                rules: vec!["Stay within authorized scope.".to_owned()],
+                research_kit_id: "bugcrowd".to_owned(),
+                source_identifier: "example-program".to_owned(),
+                source_policy: "Synthetic brief.".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        draft.directory = TextEdit::new(
+            std::env::temp_dir()
+                .join("example-bugcrowd-workspace")
+                .to_string_lossy(),
+        );
+        let request = request_from_draft(&draft).unwrap();
+        assert_eq!(request.research_kit_id, "bugcrowd");
+        assert_eq!(request.source_identifier, "example-program");
+        assert_eq!(request.source_policy, "Synthetic brief.");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use beale_storage::{
 use std::collections::HashSet;
 
 /// Ordered schema versions for this feature's tables.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 const V1: &str = "
 CREATE TABLE fleet_totp_secret (
@@ -63,6 +63,8 @@ const V2: &str = "ALTER TABLE fleet_vm_settings DROP COLUMN can_clone;";
 const V3: &str = "ALTER TABLE fleet_research_tool_settings DROP COLUMN allow_locally;
 ALTER TABLE fleet_research_tool_settings DROP COLUMN allow_in_vms;
 ALTER TABLE fleet_research_tool_settings ADD COLUMN preference INTEGER NOT NULL DEFAULT 0 CHECK(preference BETWEEN 0 AND 2);";
+const V4: &str = "ALTER TABLE fleet_vm_settings ADD COLUMN used_for_discovery INTEGER NOT NULL DEFAULT 1 CHECK(used_for_discovery IN (0, 1));
+ALTER TABLE fleet_vm_settings ADD COLUMN used_for_validation INTEGER NOT NULL DEFAULT 1 CHECK(used_for_validation IN (0, 1));";
 
 /// Creates or upgrades this feature's tables.
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -93,6 +95,7 @@ pub struct VirtualMachineSettings {
     pub all_workspaces: bool,
     pub workspace_ids: Vec<String>,
     pub can_run: bool,
+    pub used_for: beale_contracts::swarm_container::ComputeUsage,
 }
 
 impl Default for VirtualMachineSettings {
@@ -103,6 +106,7 @@ impl Default for VirtualMachineSettings {
             all_workspaces: true,
             workspace_ids: Vec::new(),
             can_run: false,
+            used_for: Default::default(),
         }
     }
 }
@@ -305,11 +309,11 @@ impl FleetStore for HostDatabase {
 
     fn virtual_machine_settings(&self, id: &str) -> Result<VirtualMachineSettings> {
         self.with_connection(|connection| {
-            let Some((enabled, all_workspaces, can_run)) = connection
+            let Some((enabled, all_workspaces, can_run, discovery, validation)) = connection
                 .query_row(
-                    "SELECT enabled, all_workspaces, can_run FROM fleet_vm_settings WHERE vm_id = ?1",
+                    "SELECT enabled, all_workspaces, can_run, used_for_discovery, used_for_validation FROM fleet_vm_settings WHERE vm_id = ?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
                 .optional()?
             else {
@@ -325,6 +329,10 @@ impl FleetStore for HostDatabase {
                 all_workspaces,
                 workspace_ids: ids.collect::<rusqlite::Result<Vec<_>>>()?,
                 can_run,
+                used_for: beale_contracts::swarm_container::ComputeUsage {
+                    discovery,
+                    validation,
+                },
             })
         })
     }
@@ -346,6 +354,10 @@ impl FleetStore for HostDatabase {
             !settings.all_workspaces || settings.workspace_ids.is_empty(),
             "all-workspaces scope cannot include workspace ids"
         );
+        ensure!(
+            settings.used_for.discovery || settings.used_for.validation,
+            "VM must be used for discovery or validation"
+        );
         let mut unique = HashSet::new();
         ensure!(
             settings.workspace_ids.iter().all(|workspace_id| {
@@ -356,16 +368,20 @@ impl FleetStore for HostDatabase {
         self.with_connection(|connection| {
             let transaction = connection.transaction()?;
             transaction.execute(
-                "INSERT INTO fleet_vm_settings(vm_id, enabled, all_workspaces, can_run)
-                 VALUES (?1, ?2, ?3, ?4)
+                "INSERT INTO fleet_vm_settings(vm_id, enabled, all_workspaces, can_run, used_for_discovery, used_for_validation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(vm_id) DO UPDATE SET enabled = excluded.enabled,
                      all_workspaces = excluded.all_workspaces,
-                     can_run = excluded.can_run",
+                     can_run = excluded.can_run,
+                     used_for_discovery = excluded.used_for_discovery,
+                     used_for_validation = excluded.used_for_validation",
                 params![
                     id,
                     settings.enabled,
                     settings.all_workspaces,
-                    settings.can_run
+                    settings.can_run,
+                    settings.used_for.discovery,
+                    settings.used_for.validation,
                 ],
             )?;
             transaction.execute(
@@ -397,7 +413,7 @@ impl FleetStore for HostDatabase {
     }
 
     fn get_or_create_fleet_totp_secret(&self, candidate: &[u8]) -> Result<Vec<u8>> {
-        ensure!(candidate.len() == 20, "invalid Fleet TOTP secret length");
+        ensure!(candidate.len() == 20, "invalid Hive TOTP secret length");
         self.with_connection(|connection| {
             let transaction = connection.transaction()?;
             transaction.execute(
@@ -410,13 +426,13 @@ impl FleetStore for HostDatabase {
                 |row| row.get(0),
             )?;
             transaction.commit()?;
-            ensure!(secret.len() == 20, "invalid stored Fleet TOTP secret");
+            ensure!(secret.len() == 20, "invalid stored Hive TOTP secret");
             Ok(secret)
         })
     }
 
     fn rotate_fleet_totp_secret(&self, secret: &[u8]) -> Result<()> {
-        ensure!(secret.len() == 20, "invalid Fleet TOTP secret length");
+        ensure!(secret.len() == 20, "invalid Hive TOTP secret length");
         self.with_connection(|connection| {
             connection.execute(
                 "INSERT INTO fleet_totp_secret(id, secret) VALUES (1, ?1)
@@ -466,6 +482,10 @@ mod tests {
             all_workspaces: false,
             workspace_ids: vec![uuid::Uuid::nil().to_string()],
             can_run: true,
+            used_for: beale_contracts::swarm_container::ComputeUsage {
+                discovery: false,
+                validation: true,
+            },
         };
         migrated
             .set_virtual_machine_settings(id, &selected)
@@ -498,9 +518,10 @@ mod tests {
         })
         .unwrap();
         migrate(&db).unwrap();
-        assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 3);
+        assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 4);
         let settings = db.virtual_machine_settings(id).unwrap();
         assert!(settings.enabled && settings.can_run);
+        assert_eq!(settings.used_for, Default::default());
         assert!(!settings.all_workspaces);
         assert_eq!(settings.workspace_ids, vec![workspace_id]);
         let clone_columns: i64 = db

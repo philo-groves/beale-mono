@@ -35,7 +35,7 @@ async fn dispatch(
             Ok(Json(HostAllocationReply::Busy {}))
         }
         Err(error) => {
-            beale_host_log::error!("Fleet allocation request failed: {error:#}");
+            beale_host_log::error!("Hive allocation request failed: {error:#}");
             Ok(Json(HostAllocationReply::Rejected{reason:"Destination allocation or retained storage unavailable; inspect host readiness and resource measurements. No local fallback was attempted.".into()}))
         }
     }
@@ -75,9 +75,10 @@ async fn specification(
                 && r.leader == spec.leader
                 && r.scan == spec.scan
                 && r.agent == spec.agent
-                && allocations
-                    .iter()
-                    .any(|a| a.request.domain == "docker" && a.request.instance == r.instance)
+                && allocations.iter().any(|a| {
+                    a.request.domain == allocator.environments.docker.engine().domain()
+                        && a.request.instance == r.instance
+                })
         })
         .collect::<Vec<_>>();
     let mut existing = None;
@@ -144,7 +145,7 @@ async fn specification(
         .map(|e| e.instance)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let parent = allocations.iter().rev().find(|a| {
-        a.request.domain == "docker"
+        a.request.domain == allocator.environments.docker.engine().domain()
             && a.request.leader == spec.leader
             && a.request.scan == spec.scan
             && a.request.agent == spec.parent
@@ -448,7 +449,7 @@ impl AllocationClient {
             .await?;
         ensure!(
             response.status().is_success(),
-            "Fleet allocation endpoint rejected the request"
+            "Hive allocation endpoint rejected the request"
         );
         let mut bytes = vec![];
         while let Some(chunk) = response.chunk().await? {

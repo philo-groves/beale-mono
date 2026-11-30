@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use beale_contracts::v1::{SurfaceRelationship, SurfaceScope, SurfaceScopeState, WorkspaceSurface};
 
-pub(crate) const GRAPH_DEFAULT_MAX: usize = 24;
 pub(crate) const INVENTORY_PAGE_SIZE: usize = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,12 +44,8 @@ pub(crate) struct ReturnTo {
 }
 
 impl Explorer {
-    pub fn view(&self, count: usize) -> View {
-        self.view.unwrap_or(if count > GRAPH_DEFAULT_MAX {
-            View::Inventory
-        } else {
-            View::Graph
-        })
+    pub fn view(&self) -> View {
+        self.view.unwrap_or(View::Graph)
     }
 }
 
@@ -319,7 +314,7 @@ mod tests {
             neighborhood: Some("S0".into()),
             ..Default::default()
         };
-        assert_eq!(explorer.view(surfaces.len()), View::Inventory);
+        assert_eq!(explorer.view(), View::Graph);
         let matches = analysis.matching(&surfaces, Focus::All, "", &explorer);
         assert_eq!(matches.len(), 10_000);
         let mut seen = HashSet::new();
@@ -331,6 +326,14 @@ mod tests {
         assert_eq!(seen.len(), surfaces.len());
         assert_eq!(page(&[], usize::MAX, INVENTORY_PAGE_SIZE), (0, &[][..]));
         assert_eq!(page(&matches[..3], usize::MAX, INVENTORY_PAGE_SIZE).0, 0);
+    }
+
+    #[test]
+    fn graph_is_default_and_explicit_list_selection_is_preserved() {
+        let mut explorer = Explorer::default();
+        assert_eq!(explorer.view(), View::Graph);
+        explorer.view = Some(View::Inventory);
+        assert_eq!(explorer.view(), View::Inventory);
     }
 
     #[test]

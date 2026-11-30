@@ -1226,8 +1226,8 @@ mod tests {
         let mut runtime = Runtime::new(state, crate::view, (1800.0, 900.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let tabs = [
-            "workspace-tab-surfaces",
             "workspace-tab-findings",
+            "workspace-tab-surfaces",
             "workspace-tab-guidance",
         ];
         let positions = tabs.map(|key| runtime.presented(key).unwrap().0[0]);
@@ -1292,7 +1292,7 @@ mod tests {
                 ),
                 (
                     "workspace-view-tabs",
-                    "workspace-tab-surfaces",
+                    "workspace-tab-findings",
                     "workspace-tab-identity",
                 ),
             ] {

@@ -47,8 +47,8 @@ pub(crate) enum WorkspaceTab {
 
 impl WorkspaceTab {
     const ALL: [Self; 4] = [
-        Self::Surfaces,
         Self::Findings,
+        Self::Surfaces,
         Self::Rules,
         Self::Foundation,
     ];
@@ -1624,7 +1624,7 @@ pub(crate) fn surface_delete_dialog(state: &State, theme: ThemeStyle<'_>) -> [El
     )
 }
 
-fn header_add_button(
+pub(crate) fn header_add_button(
     key: &'static str,
     label: &'static str,
     help: &'static str,

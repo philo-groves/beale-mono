@@ -39,7 +39,7 @@ A multi-layer permission model is enforced through Beale. A scope is maintained 
 
 Multi-provider support is central to the harness; default provider support includes OpenAI, Anthropic, xAI, and Open Router. Custom providers may also be imported. Each research session allows for configuration of main + subagent models and their roles.
 
-### Fleet
+### Hive
 
 Easily work across app servers, browsers, and virtual machines with a central configuration. One desktop or iOS app may connect to several app servers. All cross-device networking with an app server is protected with Tailscale + operator token enforcement.
 

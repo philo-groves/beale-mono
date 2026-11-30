@@ -61,6 +61,8 @@ fn parse_hyper_v(bytes: &[u8]) -> Result<Vec<FleetVirtualMachine>, ()> {
             workspace_ids: Vec::new(),
             can_run: false,
             registered: false,
+            used_for_discovery: true,
+            used_for_validation: true,
         });
     }
     machines.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));

@@ -18,7 +18,7 @@ use tokio::net::TcpListener;
 mod auth;
 #[cfg(all(feature = "swarms", target_os = "linux"))]
 mod container;
-#[cfg(all(feature = "swarms", target_os = "linux"))]
+#[cfg(all(feature = "swarms", any(target_os = "linux", windows)))]
 mod container_gateway;
 mod features;
 #[cfg(windows)]
@@ -191,20 +191,44 @@ async fn serve() -> Result<()> {
     let execution_db = db.clone();
     let execution_data_root = workspaces.root().to_path_buf();
     #[cfg(feature = "swarms")]
-    let docker = beale_fleet::docker::Docker::new(
-        std::env::var_os("BEALE_DOCKER_CLI")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| "docker".into()),
-    );
+    let docker = match std::env::var("BEALE_CONTAINER_ENGINE").as_deref() {
+        #[cfg(target_os = "linux")]
+        Ok("podman") => beale_fleet::docker::Docker::new_podman(
+            std::env::var_os("BEALE_PODMAN_CLI")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "podman".into()),
+        ),
+        #[cfg(windows)]
+        Ok("podman") => beale_fleet::docker::Docker::new_podman_machine(
+            std::env::var_os("BEALE_PODMAN_CLI")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "podman".into()),
+            std::env::var("BEALE_PODMAN_MACHINE")
+                .unwrap_or_else(|_| "podman-machine-default".into()),
+        )?,
+        Ok("docker") | Err(_) => beale_fleet::docker::Docker::new(
+            std::env::var_os("BEALE_DOCKER_CLI")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "docker".into()),
+        ),
+        _ => anyhow::bail!("BEALE_CONTAINER_ENGINE must be docker, or podman on Linux or Windows"),
+    };
     #[cfg(feature = "swarms")]
     let (execution_backend, docker_recovery, allocator): (
         std::sync::Arc<dyn beale_fleet::worker_host::HostExecutionBackend>,
         tokio::task::JoinHandle<()>,
         beale_fleet::allocation::Allocator,
     ) = {
+        let container_store =
+            beale_fleet::docker::DockerStore::open_for_engine(db.clone(), docker.engine())?;
+        let container_store = if let Some(machine) = docker.podman_machine() {
+            container_store.bind_podman_machine(machine)?
+        } else {
+            container_store
+        };
         let environments = beale_fleet::docker::DockerEnvironments::new(
             docker.clone(),
-            beale_fleet::docker::DockerStore::open(db.clone())?,
+            container_store,
             execution_data_root.clone(),
             std::env::var_os("BEALE_CONTAINER_RUNTIME").map(std::path::PathBuf::from),
         )?;
@@ -251,7 +275,7 @@ async fn serve() -> Result<()> {
     };
     // Local containers reach a loopback leader through the container host
     // alias; native Linux engines need the worker route on their bridge.
-    #[cfg(all(feature = "swarms", target_os = "linux"))]
+    #[cfg(all(feature = "swarms", any(target_os = "linux", windows)))]
     let container_gateway = tokio::spawn(container_gateway::serve(
         docker.clone(),
         listener.local_addr()?.port(),
@@ -326,7 +350,7 @@ async fn serve() -> Result<()> {
     execution_recovery.abort();
     #[cfg(feature = "swarms")]
     docker_recovery.abort();
-    #[cfg(all(feature = "swarms", target_os = "linux"))]
+    #[cfg(all(feature = "swarms", any(target_os = "linux", windows)))]
     container_gateway.abort();
     #[cfg(feature = "swarms")]
     allocation_maintenance.abort();

@@ -637,7 +637,7 @@ impl SwarmStore {
                 agent.summary.role == Role::Leader
                     || state.config.destinations.is_empty()
                     || !matches!(owner_key, Some(ClaimOwner::Local(_))),
-                "local subordinate cannot execute selected Fleet work"
+                "local subordinate cannot execute selected Hive work"
             );
             let mut pending: Vec<_> = local
                 .inbox

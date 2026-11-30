@@ -6,6 +6,8 @@
 
 #### Added
 
+- V2 adds a Bugcrowd Research Kit for public in-progress engagements. New Research imports the published brief, grouped scope, and logo for model review, then saves the brief snapshot in the workspace. Protocol 2.58 updates the Research Kit catalog; update Desktop and the app server together.
+
 - V2 Swarms and Fleet controls add multi-destination drafts, account-aware pacing, saved hierarchy and recovery status, Linux image registration, and retention/discard actions. Existing scans retain their saved configuration when Swarms is disabled for new scans.
 
 - V2 renames Graphs to Swarms, exposes leader/deputy/worker definitions in New Scan, and removes sequential-stage controls. Local hierarchy execution uses durable child identities and mailboxes; No Subagents remains ordinary local research.
@@ -14,14 +16,45 @@
 
 #### Changed
 
+- V2 New Research selects the active Research Kit from a dropdown beside its Import Source option; Import Details contains the selected program input.
+
+- V2 workspaces open Findings by default when it is enabled, and place Findings before Surfaces in the workspace view tabs.
+
+- V2 workspace Surfaces opens Graph by default regardless of record count; List remains available as an explicit view choice.
+
+- V2 New Workspace uses a New Research title with its view tabs and Cancel/Next or Create Workspace actions in one responsive header. The breadcrumb and introductory subtitle are removed.
+
+- V2 Settings shows one flat sidenav list, with Features, Plugins, and Research Kits between Providers and Archive. Extension headers use their section icons. Safety places its add-rule action beside the view tabs and removes the repeated rule-list heading and description.
+
+- V2 renames Fleet to Hive in the product UI and guidance while preserving existing feature IDs, protocol names, and saved connection files. The Hive comb icon moves above Settings and shows only a red local or orange enabled-remote app-server issue dot; remote status refreshes in the background.
+
+- V2 Fleet places Add App Server and Add Compute Resource beside their view tabs with the same action styling as workspace add buttons.
+
+- V2 Add Compute Resource places Compute Type before Runs On and adds a Discovery/Validation Used For selector. New Research lists each registered container resource only for its selected uses. Existing resources default to both uses. Protocol 2.55 and a VM settings migration preserve this metadata; update connected desktops and app servers together.
+
+- V2 Linux and Windows app servers can use rootless Podman as their container engine with `BEALE_CONTAINER_ENGINE=podman`. Windows pins a local Podman machine, measures guest and backing storage capacity, and serves the scoped worker route on the machine gateway. A host with retained container state cannot switch engines or Podman machines. Protocol 2.54 adds the engine to the Fleet app-server descriptor; update connected desktops and app servers together.
+- V2 Docker compute registration selects multiple app servers in one dropdown and chooses AMD64 or Arm64 separately from each host's reported CPU architecture. Hosts save the same resource ID and the Fleet view groups them; partial saves can be retried without changing that ID. Protocol 2.53 adds CPU architecture to the Fleet app-server descriptor, so update connected desktops and app servers together.
 - V2 Compute Resources no longer shows the manual environment refresh button or host storage summary; resource inventory still refreshes automatically.
-- V2 Fleet renames VMs / Containers to Compute Resources and moves resource creation into a settings-style modal. Docker images and discovered Hyper-V VMs can be registered there; Podman and Tart are listed as unavailable. Unregistered VMs no longer appear in the resource list. Existing saved VM settings count as registrations. Protocol 2.52 adds a VM inventory registration field; update connected desktops and app servers together.
+- V2 Fleet renames VMs / Containers to Compute Resources and moves resource creation into a settings-style modal with right-aligned Compute Type and Virtual Machine dropdowns, a content-sized Runs On dropdown, and a compact Image input. Docker images and discovered Hyper-V VMs can be registered there; Tart is listed as unavailable. Unregistered VMs no longer appear in the resource list. Existing saved VM settings count as registrations. Protocol 2.52 adds a VM inventory registration field; update connected desktops and app servers together.
 - V2 Desktop uses New Research and session terminology across navigation, empty states, archive, insights, Swarm controls, and session errors; internal scan IDs and protocol fields are unchanged.
 - V2 New Scan presents Leader, Deputies, and Workers model selectors for every Swarm, with deputies and workers grouped under Subagents.
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
 
+- V2 HackerOne Research Kit imports repeated assets with conflicting public scope records as one out-of-scope candidate with both record links and a manual authorization warning. Model review cannot replace the conflicting source instructions.
+
+- V2 workspace import progress separates status, reasoning summaries, commentary, and tool calls in the Quick Chat panel. Streaming reasoning keeps each provider summary distinct. Protocol 2.57 carries import transcript event types and summary identity; update Desktop and the app server together.
+
+- V2 HackerOne Research Kit coalesces matching structured-scope rows and reports source rows and distinct assets separately.
+
+- V2 Desktop accepts the full workspace creation response when a logo is present, avoiding a false error after the app server has created the workspace.
+
+- V2 New Workspace General offers a workspace logo picker for manual and Research Kit drafts. Returning to Import without changing its input keeps a completed import valid; changing the input requires importing again.
+
+- V2 HackerOne Research Kit imports the program profile picture as the workspace identity logo when available. Protocol 2.56 carries the 64×64 logo through workspace import and creation; update connected desktops and app servers together.
+
+- V2 Windows Podman app servers start the scoped worker-route listener on the machine gateway, allowing selected container workers to reach the leader when the host firewall permits the port.
 - V2 Swarm agent tabs read the host's agent states (running, waiting and suspended count as active; any active agent of a profile wins), so scans reopened without a stream no longer show active agents as Inactive. The status line shows queued, blocked and stopped agents.
 - V2 Swarm handoff lists show the newest handoffs, open ones first, and label a missing sender instead of rendering an empty name.
 - V2 background re-reads of a running scan happen only while the scan view is open, update the sidebar entry and refresh an open subagent canvas (and the runbook canvas when runbooks changed). Large Swarm overviews are decoded once per change instead of on every render, and session replies over the size limit are refused while being read.

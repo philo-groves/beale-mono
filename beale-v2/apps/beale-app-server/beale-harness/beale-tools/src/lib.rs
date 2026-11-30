@@ -24,7 +24,7 @@ pub const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 600;
 pub const MAX_COMMAND_BYTES: usize = 16_384;
 pub const COMMAND_TOOL_NAME: &str = if cfg!(windows) { "powershell" } else { "bash" };
 const COMMAND_DESCRIPTION: &str = if cfg!(windows) {
-    "Run a PowerShell command on this host, or on an approved Hyper-V guest when machine is set to its Fleet VM ID. Guest commands start in the SSH user's directory. Set timeout_seconds for long operations; default 120 seconds."
+    "Run a PowerShell command on this host, or on an approved Hyper-V guest when machine is set to its Hive VM ID. Guest commands start in the SSH user's directory. Set timeout_seconds for long operations; default 120 seconds."
 } else {
     "Run a Bash command in the workspace with the current user's host privileges. Set timeout_seconds for long operations; default 120 seconds."
 };
@@ -271,7 +271,7 @@ pub fn definitions() -> Vec<Value> {
         json!({"type":"function","name":"read","description":"Read a UTF-8 file. Use offset and limit to read a large file by line.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}},"required":["path"],"additionalProperties":false}}),
         json!({"type":"function","name":"write","description":"Write a UTF-8 file, creating parent directories if needed.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}),
         json!({"type":"function","name":"edit","description":"Replace exactly one occurrence of old_text in a UTF-8 file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}}),
-        json!({"type":"function","name":COMMAND_TOOL_NAME,"description":COMMAND_DESCRIPTION,"parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600},"machine":{"type":"string","description":"Optional approved Fleet VM ID on Windows. Omit to run on this host."}},"required":["command"],"additionalProperties":false}}),
+        json!({"type":"function","name":COMMAND_TOOL_NAME,"description":COMMAND_DESCRIPTION,"parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600},"machine":{"type":"string","description":"Optional approved Hive VM ID on Windows. Omit to run on this host."}},"required":["command"],"additionalProperties":false}}),
     ]
 }
 
@@ -507,7 +507,7 @@ async fn execute_inner(
         name if name == COMMAND_TOOL_NAME => {
             ensure!(
                 args.get("machine").is_none(),
-                "machine requires Fleet dispatch"
+                "machine requires Hive dispatch"
             );
             let command = required(args, "command")?;
             let timeout_seconds = args

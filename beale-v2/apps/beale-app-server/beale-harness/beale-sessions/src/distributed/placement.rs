@@ -72,7 +72,7 @@ fn save_intent(
 fn peer(state: &SessionState, host: &str) -> Result<FleetPeer> {
     FleetCoordinationStore::open(state.db.clone())?
         .peer(host)?
-        .context("selected Fleet host is not paired")
+        .context("selected Hive host is not paired")
 }
 pub(super) fn input_bytes(state: &SessionState, scan: &str) -> Result<u64> {
     let (_, manifest) =
@@ -164,9 +164,9 @@ pub(crate) async fn admission(state: &SessionState, turn: &LocalTurn) -> Admissi
                 None=>unknown=true,
             }
         }
-        Ok(if release && turn.role==Role::Deputy {Admission::YieldParent{reason:"Queued until your checkpoint and confirmed suspension release execution capacity".into()}}else if unknown {Admission::Denied{reason:"A selected destination did not report its capacity in time; check Fleet connectivity and Docker responsiveness, then retry. Local fallback is disabled.".into()}}else{Admission::Denied{reason:"No selected destination has sufficient measured RAM/storage. Stop lingering subagents using swarm_stop_subagent or add capacity; local fallback is disabled.".into()}})
+        Ok(if release && turn.role==Role::Deputy {Admission::YieldParent{reason:"Queued until your checkpoint and confirmed suspension release execution capacity".into()}}else if unknown {Admission::Denied{reason:"A selected destination did not report its capacity in time; check Hive connectivity and container engine responsiveness, then retry. Local fallback is disabled.".into()}}else{Admission::Denied{reason:"No selected destination has sufficient measured RAM/storage. Stop lingering subagents using swarm_stop_subagent or add capacity; local fallback is disabled.".into()}})
     }.await;
-    result.unwrap_or_else(|error:anyhow::Error|{beale_host_log::error!("Swarm feasibility unavailable: {error:#}");Admission::Denied{reason:"Selected destination capacity is unknown; check Fleet connectivity, runtime readiness, and RAM/storage measurements.".into()}})
+    result.unwrap_or_else(|error:anyhow::Error|{beale_host_log::error!("Swarm feasibility unavailable: {error:#}");Admission::Denied{reason:"Selected destination capacity is unknown; check Hive connectivity, runtime readiness, and RAM/storage measurements.".into()}})
 }
 
 /// True means a queued turn was processed, including a durable blocked result.
@@ -256,7 +256,7 @@ pub(crate) async fn run_pending(
                 .iter()
                 .any(|a| a.agent_id == agent && a.state != ExecutionState::Stopped)
             {
-                store.allocation_blocked(&saved.config.scan_id,agent,"Selected execution could not be allocated or recovered within its bounded wait. Retained files remain protected; check Fleet readiness and use swarm_stop_subagent for lingering work.")?;
+                store.allocation_blocked(&saved.config.scan_id,agent,"Selected execution could not be allocated or recovered within its bounded wait. Retained files remain protected; check Hive readiness and use swarm_stop_subagent for lingering work.")?;
             }
         }
     }

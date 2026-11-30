@@ -1,5 +1,5 @@
 //! Desktop controls consume host snapshots; they never open runtime storage.
-use crate::{AUTH_HANDLE, State, ThemeStyle, fleet_connection, ui_font};
+use crate::{AUTH_HANDLE, State, ThemeStyle, design::FadeText, fleet_connection, ui_font};
 use beale_contracts::{
     pacing::{self, AccountBinding, AccountingReply, AccountingRequest, AccountingSnapshot},
     swarm_allocation::{
@@ -8,7 +8,7 @@ use beale_contracts::{
     },
     swarm_container::{self, ConfigurationReadiness, ImageConfiguration, LinuxArchitecture},
     swarm_ui::ScanOverview,
-    v1::{SwarmDestination, SwarmPacingTarget},
+    v1::{FleetContainerEngine, FleetCpuArchitecture, SwarmDestination, SwarmPacingTarget},
 };
 use rune::{El, TextEdit, col, el, icon, row, text, text_input};
 use serde::{Serialize, de::DeserializeOwned};
@@ -17,6 +17,48 @@ use serde::{Serialize, de::DeserializeOwned};
 pub(crate) struct DestinationChoice {
     pub host_name: String,
     pub readiness: ConfigurationReadiness,
+    pub engine: FleetContainerEngine,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ComputeHost {
+    id: String,
+    name: String,
+    architecture: LinuxArchitecture,
+    engine: FleetContainerEngine,
+}
+
+impl ComputeHost {
+    fn architecture_label(&self) -> &'static str {
+        match self.architecture {
+            LinuxArchitecture::Amd64 => "AMD64",
+            LinuxArchitecture::Arm64 => "Arm64",
+        }
+    }
+}
+
+fn compute_host(server: &fleet_connection::FleetServer) -> Option<ComputeHost> {
+    if !server.enabled || server.condition != "Online" {
+        return None;
+    }
+    let architecture = match FleetCpuArchitecture::try_from(server.cpu_architecture).ok()? {
+        FleetCpuArchitecture::Amd64 => LinuxArchitecture::Amd64,
+        FleetCpuArchitecture::Arm64 => LinuxArchitecture::Arm64,
+        FleetCpuArchitecture::Unknown => return None,
+    };
+    let engine = FleetContainerEngine::try_from(server.container_engine).ok()?;
+    if engine == FleetContainerEngine::Unknown {
+        return None;
+    }
+    Some(ComputeHost {
+        id: server.id.clone(),
+        name: if server.display_name.is_empty() {
+            server.host_name.clone()
+        } else {
+            server.display_name.clone()
+        },
+        architecture,
+        engine,
+    })
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ComputeKind {
@@ -40,6 +82,12 @@ impl ComputeKind {
         match self {
             Self::Discovery => "discovery",
             Self::Validation => "validation",
+        }
+    }
+    fn allows(self, usage: swarm_container::ComputeUsage) -> bool {
+        match self {
+            Self::Discovery => usage.discovery,
+            Self::Validation => usage.validation,
         }
     }
 }
@@ -105,10 +153,16 @@ pub(crate) struct Controls {
     pub choices: Vec<DestinationChoice>,
     pub inventories: Vec<HostInventory>,
     pub hosts: Vec<(String, String)>,
+    pub compute_hosts: Vec<ComputeHost>,
     pub selector_open: Option<ComputeKind>,
     pub image: TextEdit,
-    pub container_host: String,
-    pub arm64: bool,
+    pub container_hosts: Vec<String>,
+    container_default_pending: bool,
+    pub container_host_menu_open: bool,
+    container_host_menu_cursor: usize,
+    container_draft_id: String,
+    pub(crate) container_edit_locked: bool,
+    container_save_pending: bool,
     pub loading: bool,
     refresh_pending: bool,
     inventory_epoch: u64,
@@ -140,10 +194,16 @@ impl Default for Controls {
             choices: vec![],
             inventories: vec![],
             hosts: vec![("local".into(), "Local app server".into())],
+            compute_hosts: vec![],
             selector_open: None,
             image: TextEdit::new(""),
-            container_host: "local".into(),
-            arm64: false,
+            container_hosts: vec!["local".into()],
+            container_default_pending: false,
+            container_host_menu_open: false,
+            container_host_menu_cursor: 0,
+            container_draft_id: uuid::Uuid::new_v4().to_string(),
+            container_edit_locked: false,
+            container_save_pending: false,
             loading: false,
             refresh_pending: false,
             inventory_epoch: 0,
@@ -209,6 +269,7 @@ fn body(value: &impl Serialize) -> Result<serde_json::Value, String> {
 
 struct InventorySnapshot {
     hosts: Vec<(String, String)>,
+    compute_hosts: Vec<ComputeHost>,
     choices: Vec<DestinationChoice>,
     inventories: Vec<HostInventory>,
     error: String,
@@ -250,6 +311,10 @@ async fn fetch_inventory() -> Result<InventorySnapshot, String> {
         snapshot: fleet,
         mut connections,
     } = fleet_connection::connect().await?;
+    let compute_hosts: Vec<ComputeHost> = std::iter::once(&fleet.local)
+        .chain(fleet.servers.iter())
+        .filter_map(compute_host)
+        .collect();
     let mut hosts = vec![("local".to_owned(), "Local app server".to_owned())];
     hosts.extend(fleet.servers.into_iter().filter(|s| s.enabled).map(|s| {
         (
@@ -304,10 +369,17 @@ async fn fetch_inventory() -> Result<InventorySnapshot, String> {
             }
         };
         match configurations {
-            Ok(configs) => choices.extend(configs.into_iter().map(|readiness| DestinationChoice {
-                host_name: name.clone(),
-                readiness,
-            })),
+            Ok(configs) => {
+                let engine = compute_hosts
+                    .iter()
+                    .find(|host| host.id == connection)
+                    .map_or(FleetContainerEngine::Unknown, |host| host.engine);
+                choices.extend(configs.into_iter().map(|readiness| DestinationChoice {
+                    host_name: name.clone(),
+                    readiness,
+                    engine,
+                }));
+            }
             Err(e) => errors.push(format!("{name}: {e}")),
         }
         match allocations {
@@ -326,6 +398,7 @@ async fn fetch_inventory() -> Result<InventorySnapshot, String> {
     }
     Ok(InventorySnapshot {
         hosts,
+        compute_hosts,
         choices,
         inventories,
         error: errors.join("\n"),
@@ -338,6 +411,27 @@ fn apply_inventory(state: &mut State, epoch: u64, result: Result<InventorySnapsh
     match result {
         Ok(snapshot) => {
             state.swarm_controls.hosts = snapshot.hosts;
+            state.swarm_controls.compute_hosts = snapshot.compute_hosts;
+            if state.fleet.add_resource_dialog_open
+                && state.swarm_controls.container_default_pending
+            {
+                let engine = if state.fleet.resource_type
+                    == crate::fleet_view::ComputeResourceType::Podman
+                {
+                    FleetContainerEngine::Podman
+                } else {
+                    FleetContainerEngine::Docker
+                };
+                if let Some(host) = state
+                    .swarm_controls
+                    .compute_hosts
+                    .iter()
+                    .find(|host| host.engine == engine)
+                {
+                    state.swarm_controls.container_hosts = vec![host.id.clone()];
+                    state.swarm_controls.container_default_pending = false;
+                }
+            }
             state.swarm_controls.choices = snapshot.choices;
             state.swarm_controls.inventories = snapshot.inventories;
             state.swarm_controls.refresh_error = snapshot.error;
@@ -376,7 +470,7 @@ fn start_inventory_load(state: &mut State) {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| "Could not start Fleet connection.".to_owned())
+            .map_err(|_| "Could not start Hive connection.".to_owned())
             .and_then(|rt| rt.block_on(fetch_inventory()));
         handle.update(move |state, _| {
             state.swarm_controls.loading = false;
@@ -523,7 +617,8 @@ fn compute_row(state: &State, kind: ComputeKind, enabled: bool, theme: ThemeStyl
                 .choices
                 .iter()
                 .find(|choice| {
-                    choice.readiness.host_id == destination.host_id
+                    kind.allows(choice.readiness.configuration.used_for)
+                        && choice.readiness.host_id == destination.host_id
                         && choice.readiness.configuration.id == destination.configuration_id
                 })
                 .map_or_else(
@@ -572,6 +667,9 @@ fn compute_row(state: &State, kind: ComputeKind, enabled: bool, theme: ThemeStyl
                 ),
             );
         for (index, choice) in controls.choices.iter().enumerate() {
+            if !kind.allows(choice.readiness.configuration.used_for) {
+                continue;
+            }
             let destination = SwarmDestination {
                 host_id: choice.readiness.host_id.clone(),
                 configuration_id: choice.readiness.configuration.id.clone(),
@@ -596,7 +694,7 @@ fn compute_row(state: &State, kind: ComputeKind, enabled: bool, theme: ThemeStyl
                 if controls.loading {
                     "Loading configurations…"
                 } else {
-                    "No saved container configurations. Register an image in Fleet to begin. VM execution will be supported later."
+                    "No saved container configurations. Register an image in Hive to begin. VM execution will be supported later."
                 },
                 theme,
             ));
@@ -690,118 +788,322 @@ pub(crate) fn new_scan(state: &State, theme: ThemeStyle<'_>) -> El {
     view
 }
 
-pub(crate) fn save_container(state: &mut State) {
+pub(crate) fn begin_container_draft(state: &mut State) {
+    let c = &mut state.swarm_controls;
+    c.container_draft_id = uuid::Uuid::new_v4().to_string();
+    c.container_hosts = c
+        .compute_hosts
+        .iter()
+        .find(|host| host.engine == FleetContainerEngine::Docker)
+        .map(|host| vec![host.id.clone()])
+        .unwrap_or_default();
+    c.container_default_pending = c.container_hosts.is_empty();
+    c.container_host_menu_open = false;
+    c.container_edit_locked = false;
+    c.container_save_pending = false;
+    c.error.clear();
+}
+pub(crate) fn select_container_engine(state: &mut State, podman: bool) {
+    let engine = if podman {
+        FleetContainerEngine::Podman
+    } else {
+        FleetContainerEngine::Docker
+    };
+    let c = &mut state.swarm_controls;
+    c.container_hosts = c
+        .compute_hosts
+        .iter()
+        .find(|host| host.engine == engine)
+        .map(|host| vec![host.id.clone()])
+        .unwrap_or_default();
+    c.container_default_pending = c.container_hosts.is_empty();
+    c.container_host_menu_open = false;
+    c.error.clear();
+}
+
+fn container_registration_plan(
+    c: &Controls,
+    engine: FleetContainerEngine,
+    used_for: swarm_container::ComputeUsage,
+) -> Result<Vec<(ComputeHost, ImageConfiguration)>, String> {
+    if c.container_hosts.is_empty() {
+        return Err("Choose at least one app server.".into());
+    }
+    let mut plan = Vec::with_capacity(c.container_hosts.len());
+    for host_id in &c.container_hosts {
+        let host = c
+            .compute_hosts
+            .iter()
+            .find(|host| host.id == *host_id && host.engine == engine)
+            .ok_or_else(|| {
+                "A selected app server is unavailable or has an unsupported CPU architecture."
+                    .to_owned()
+            })?;
+        let config = ImageConfiguration {
+            version: 1,
+            id: c.container_draft_id.clone(),
+            revision: 1,
+            image: c.image.text.trim().to_owned(),
+            architecture: host.architecture,
+            used_for,
+            options: Default::default(),
+        };
+        config.validate().map_err(str::to_owned)?;
+        plan.push((host.clone(), config));
+    }
+    Ok(plan)
+}
+
+async fn register_container_plan<F, Fut>(
+    plan: Vec<(ComputeHost, ImageConfiguration)>,
+    register: F,
+) -> Result<String, String>
+where
+    F: Fn(String, ImageConfiguration) -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let results = futures_util::future::join_all(plan.into_iter().map(|(host, config)| {
+        let operation = register(host.id, config);
+        async move { (host.name, operation.await) }
+    }))
+    .await;
+    let mut succeeded = 0;
+    let mut failed = Vec::new();
+    for (name, result) in results {
+        match result {
+            Ok(()) => succeeded += 1,
+            Err(error) => failed.push(format!("{name}: {error}")),
+        }
+    }
+    if failed.is_empty() {
+        Ok(format!(
+            "Compute resource saved on {succeeded} app server(s). Instances are allocated as research requires."
+        ))
+    } else {
+        Err(format!(
+            "Saved on {succeeded} app server(s); {} failed. Retry with the same resource or cancel. {}",
+            failed.len(),
+            failed.join("; ")
+        ))
+    }
+}
+
+pub(crate) fn save_docker_container(state: &mut State) {
+    save_container(state, FleetContainerEngine::Docker);
+}
+pub(crate) fn save_podman_container(state: &mut State) {
+    save_container(state, FleetContainerEngine::Podman);
+}
+fn save_container(state: &mut State, engine: FleetContainerEngine) {
     if state.swarm_controls.busy {
         return;
     }
-    let c = &state.swarm_controls;
-    let config = ImageConfiguration {
-        version: 1,
-        id: uuid::Uuid::new_v4().to_string(),
-        revision: 1,
-        image: c.image.text.trim().to_owned(),
-        architecture: if c.arm64 {
-            LinuxArchitecture::Arm64
-        } else {
-            LinuxArchitecture::Amd64
-        },
-        options: Default::default(),
+    let plan = match container_registration_plan(
+        &state.swarm_controls,
+        engine,
+        state.fleet.resource_usage,
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            state.swarm_controls.error = error;
+            return;
+        }
     };
-    if let Err(e) = config.validate() {
-        state.swarm_controls.error = e.into();
-        return;
-    }
-    let host = c.container_host.clone();
+    state.swarm_controls.error.clear();
+    let path = if engine == FleetContainerEngine::Podman {
+        swarm_container::PODMAN_CONFIGURATIONS_PATH
+    } else {
+        swarm_container::CONFIGURATIONS_PATH
+    };
     run(state, move || async move {
-        let _: ConfigurationReadiness = request(
-            &host,
-            swarm_container::CONFIGURATIONS_PATH,
-            Some(body(&config)?),
-        )
-        .await?;
-        Ok("Container configuration saved. Instances are allocated as research requires.".into())
+        register_container_plan(plan, |host_id, config| async move {
+            let readiness: ConfigurationReadiness =
+                request(&host_id, path, Some(body(&config)?)).await?;
+            if readiness.configuration != config {
+                return Err("App server returned a different image configuration.".to_owned());
+            }
+            Ok(())
+        })
+        .await
     });
     if state.swarm_controls.busy {
-        state.fleet.add_resource_dialog_open = false;
+        state.swarm_controls.container_save_pending = true;
+        state.swarm_controls.container_edit_locked = true;
+        state.swarm_controls.container_host_menu_open = false;
+        state.fleet.resource_type_open = false;
+        state.fleet.usage_menu_open = false;
+    } else {
+        state.swarm_controls.error = "Desktop is not ready.".into();
     }
 }
 pub(crate) fn container_fields(state: &State, podman: bool, theme: ThemeStyle<'_>) -> Vec<El> {
     let c = &state.swarm_controls;
-    let hosts = row()
-        .gaps(6.0, 6.0)
-        .children(c.hosts.iter().map(|(id, name)| {
-            let id = id.clone();
-            button(
-                format!("container-host-{id}"),
-                format!(
-                    "{}{}",
-                    if c.container_host == id {
-                        "Selected: "
-                    } else {
-                        ""
-                    },
-                    name
-                ),
-                theme,
+    let engine = if podman {
+        FleetContainerEngine::Podman
+    } else {
+        FleetContainerEngine::Docker
+    };
+    let compatible_hosts: Vec<_> = c
+        .compute_hosts
+        .iter()
+        .filter(|host| host.engine == engine)
+        .collect();
+    let host_label = match c.container_hosts.as_slice() {
+        [] => "Choose app servers".to_owned(),
+        [id] => c
+            .compute_hosts
+            .iter()
+            .find(|host| host.id == *id && host.engine == engine)
+            .map_or_else(
+                || "Selected server unavailable".to_owned(),
+                |host| host.name.clone(),
+            ),
+        selected => format!("{} app servers selected", selected.len()),
+    };
+    let host_width = (rune::text::measure(&host_label, &[], ui_font(14.0, 400.0), None).0 + 48.0)
+        .ceil()
+        .clamp(100.0, 260.0);
+    let mut hosts = row()
+        .key("container-host-select")
+        .role("button")
+        .label(format!("Runs On: {host_label}"))
+        .w(host_width)
+        .h(32.0)
+        .px(10.0)
+        .center_y()
+        .gap(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .fill(theme.color("#282828"))
+        .border(1.0, theme.color("#383838"))
+        .hover(theme.color("#414141"))
+        .child(
+            text(host_label)
+                .grow(1.0)
+                .fade_truncate()
+                .font(ui_font(14.0, 400.0))
+                .color(theme.color("#e2e2e2")),
+        )
+        .child(
+            icon(
+                if c.container_host_menu_open {
+                    &crate::icons::CHEVRON_UP
+                } else {
+                    &crate::icons::CHEVRON_DOWN
+                },
+                13.0,
             )
-            .on_press(move |s: &mut State| s.swarm_controls.container_host = id.clone())
-        }));
+            .color(theme.color("#b8b8b8")),
+        );
+    if !c.container_edit_locked && !compatible_hosts.is_empty() {
+        hosts = hosts.on_press(|state: &mut State| {
+            state.fleet.resource_type_open = false;
+            state.fleet.usage_menu_open = false;
+            state.swarm_controls.container_host_menu_open =
+                !state.swarm_controls.container_host_menu_open;
+        });
+    } else {
+        hosts = hosts.focusable(false).opacity(0.5);
+    }
     vec![
         crate::workspace_creation::row_with_control(
-            "App Server",
-            "Host that will run this image.",
+            "Runs On",
+            if compatible_hosts.is_empty() {
+                "No compatible app servers are connected."
+            } else {
+                "Select each app server that will offer this image."
+            },
             hosts,
             theme,
         ),
         crate::workspace_creation::row_with_control(
             "Image",
-            "Docker image name and tag.",
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    icon(
-                        if podman {
-                            &crate::icons::PACKAGE
-                        } else {
-                            &crate::icons::DOCKER
-                        },
-                        20.0,
-                    )
-                    .color(theme.color("#eeeeee")),
-                )
-                .child(
-                    input(
-                        "container-image",
-                        if podman {
-                            "Podman image"
-                        } else {
-                            "Docker image"
-                        },
-                        &c.image,
-                        |s| &mut s.swarm_controls.image,
-                        theme,
-                    )
-                    .min_w(220.0),
-                ),
-            theme,
-        ),
-        crate::workspace_creation::row_with_control(
-            "Architecture",
-            "Linux architecture for this image.",
-            button(
-                "container-architecture",
-                if c.arm64 {
-                    "Linux Arm64"
-                } else {
-                    "Linux AMD64"
-                },
+            if podman {
+                "Podman image name and tag."
+            } else {
+                "Docker image name and tag."
+            },
+            crate::workspace_creation::field(
+                &c.image,
+                "container-image",
+                "Image name and tag",
                 theme,
+                |s| &mut s.swarm_controls.image,
             )
-            .on_press(|s: &mut State| s.swarm_controls.arm64 = !s.swarm_controls.arm64),
+            .w(220.0)
+            .focusable(!c.container_edit_locked)
+            .opacity(if c.container_edit_locked { 0.5 } else { 1.0 }),
             theme,
         ),
     ]
+}
+
+pub(crate) fn container_host_menu(state: &State, theme: ThemeStyle<'_>) -> El {
+    let c = &state.swarm_controls;
+    let engine = if state.fleet.resource_type == crate::fleet_view::ComputeResourceType::Podman {
+        FleetContainerEngine::Podman
+    } else {
+        FleetContainerEngine::Docker
+    };
+    let hosts: Vec<_> = c
+        .compute_hosts
+        .iter()
+        .filter(|host| host.engine == engine)
+        .collect();
+    let menu_width = hosts
+        .iter()
+        .map(|host| rune::text::measure(&host.name, &[], ui_font(14.0, 400.0), None).0)
+        .fold(0.0_f32, f32::max);
+    crate::in_place_menu::panel(
+        "container-host-select".to_owned(),
+        crate::in_place_menu::MenuSpec {
+            title: "Runs On",
+            width: (menu_width + 52.0).ceil().clamp(160.0, 300.0),
+            item_help: None,
+        },
+        c.container_host_menu_cursor
+            .min(hosts.len().saturating_sub(1)),
+        hosts
+            .iter()
+            .map(|host| crate::in_place_menu::MenuItem {
+                value: host.id.clone(),
+                label: host.name.clone(),
+                detail: Some(host.architecture_label().to_owned()),
+                selected: c.container_hosts.contains(&host.id),
+            })
+            .collect(),
+        theme,
+        (
+            |state: &mut State, index| state.swarm_controls.container_host_menu_cursor = index,
+            |state: &mut State, value, _tx| {
+                let c = &mut state.swarm_controls;
+                let selected_engine = if state.fleet.resource_type
+                    == crate::fleet_view::ComputeResourceType::Podman
+                {
+                    FleetContainerEngine::Podman
+                } else {
+                    FleetContainerEngine::Docker
+                };
+                if !c
+                    .compute_hosts
+                    .iter()
+                    .any(|host| host.id == value && host.engine == selected_engine)
+                    || c.container_edit_locked
+                {
+                    return;
+                }
+                if let Some(index) = c.container_hosts.iter().position(|id| *id == value) {
+                    c.container_hosts.remove(index);
+                } else {
+                    c.container_hosts.push(value);
+                }
+                c.container_default_pending = false;
+            },
+        ),
+    )
+    .modal(true, |state: &mut State| {
+        state.swarm_controls.container_host_menu_open = false;
+    })
 }
 /// Reload even after a rejected action or a lost acknowledgement. The original
 /// action result is retained independently of inventory/transport health.
@@ -824,6 +1126,8 @@ fn finish_mutation(
     state.swarm_controls.busy = false;
     state.swarm_controls.inventory_mutating = false;
     state.swarm_controls.notice.clear();
+    let saved_container = std::mem::take(&mut state.swarm_controls.container_save_pending);
+    let succeeded = result.is_ok();
     match result {
         Ok(message) => {
             state.swarm_controls.error.clear();
@@ -832,6 +1136,10 @@ fn finish_mutation(
         Err(error) => state.swarm_controls.error = error,
     }
     apply_inventory(state, epoch, inventory);
+    if saved_container && succeeded {
+        state.fleet.add_resource_dialog_open = false;
+        state.swarm_controls.container_edit_locked = false;
+    }
     if std::mem::take(&mut state.swarm_controls.refresh_pending) {
         refresh(state);
     }
@@ -1213,6 +1521,21 @@ pub(crate) fn session(
     view
 }
 
+fn grouped_configurations(choices: &[DestinationChoice]) -> Vec<Vec<&DestinationChoice>> {
+    let mut groups: std::collections::BTreeMap<(&str, &str), Vec<&DestinationChoice>> =
+        std::collections::BTreeMap::new();
+    for choice in choices {
+        groups
+            .entry((
+                choice.readiness.configuration.id.as_str(),
+                choice.readiness.configuration.image.as_str(),
+            ))
+            .or_default()
+            .push(choice);
+    }
+    groups.into_values().collect()
+}
+
 pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     let c = &state.swarm_controls;
     let mut views = Vec::new();
@@ -1228,7 +1551,13 @@ pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     if state.fleet.tab == crate::fleet_view::FleetTab::Available {
         return views;
     }
-    for (i, choice) in c.choices.iter().enumerate() {
+    for (i, group) in grouped_configurations(&c.choices).into_iter().enumerate() {
+        let image = &group[0].readiness.configuration.image;
+        let engine = match group[0].engine {
+            FleetContainerEngine::Docker => "Docker",
+            FleetContainerEngine::Podman => "Podman",
+            FleetContainerEngine::Unknown => "Container",
+        };
         views.push(
             col()
                 .key(format!("fleet-container-config-{i}"))
@@ -1240,24 +1569,32 @@ pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                         .child(icon(&crate::icons::PACKAGE, 18.0).color(theme.color("#eeeeee")))
                         .child(label(
                             format!(
-                                "Saved configuration · {} · {}",
-                                choice.readiness.configuration.image, choice.host_name
+                                "{engine} configuration · {image} · {} app server(s)",
+                                group.len()
                             ),
                             theme,
                         )),
                 )
-                .child(label(
-                    format!(
-                        "{:?}{}",
-                        choice.readiness.state,
-                        choice
-                            .readiness
-                            .reason
-                            .as_ref()
-                            .map_or(String::new(), |r| format!(": {r}"))
-                    ),
-                    theme,
-                )),
+                .children(group.into_iter().map(|choice| {
+                    label(
+                        format!(
+                            "{} · {} · {:?}{}",
+                            choice.host_name,
+                            choice
+                                .readiness
+                                .configuration
+                                .architecture
+                                .docker_platform(),
+                            choice.readiness.state,
+                            choice
+                                .readiness
+                                .reason
+                                .as_ref()
+                                .map_or(String::new(), |reason| format!(": {reason}"))
+                        ),
+                        theme,
+                    )
+                })),
         );
     }
     for inventory in &c.inventories {
@@ -1265,7 +1602,7 @@ pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
         for a in inventory.allocations.iter().filter(|a| {
             a.phase != AllocationPhase::Canceled
                 && (state.fleet.tab != crate::fleet_view::FleetTab::Enabled
-                    || a.request.domain == "docker")
+                    || matches!(a.request.domain.as_str(), "docker" | "podman"))
         }) {
             views.push(label(
                 format!(
@@ -1475,7 +1812,13 @@ pub(crate) fn preview(state: &mut State, variant: &str) {
         return;
     }
     let c = &mut state.swarm_controls;
-    c.choices=vec![DestinationChoice{host_name:"Example Linux host".into(),readiness:ConfigurationReadiness{configuration:ImageConfiguration{version:1,id:"image-example".into(),revision:1,image:"example/research-environment-with-a-long-image-name:synthetic-review-build".into(),architecture:LinuxArchitecture::Amd64,options:Default::default()},host_id:"host-example".into(),state:swarm_container::Readiness::Unavailable,reason:Some("Preparation failed: shell unavailable. Choose a compatible image or retry preparation.".into()),image_digest:None}}];
+    c.compute_hosts = vec![ComputeHost {
+        id: "local".into(),
+        name: "Example Linux host".into(),
+        architecture: LinuxArchitecture::Amd64,
+        engine: FleetContainerEngine::Docker,
+    }];
+    c.choices=vec![DestinationChoice{host_name:"Example Linux host".into(),readiness:ConfigurationReadiness{configuration:ImageConfiguration{version:1,id:"image-example".into(),revision:1,image:"example/research-environment-with-a-long-image-name:synthetic-review-build".into(),architecture:LinuxArchitecture::Amd64,used_for:Default::default(),options:Default::default()},host_id:"host-example".into(),state:swarm_container::Readiness::Unavailable,reason:Some("Preparation failed: shell unavailable. Choose a compatible image or retry preparation.".into()),image_digest:None},engine:FleetContainerEngine::Docker}];
     c.selector_open = (variant == "stage9-destinations").then_some(ComputeKind::Discovery);
     state.fleet.add_resource_dialog_open = variant == "stage9-container-form";
     c.account_open = variant == "stage9-pacing";
@@ -1544,6 +1887,7 @@ mod tests {
         let mut s = crate::visual_preview::fixture("research");
         s.swarm_controls.choices = vec![DestinationChoice {
             host_name: "Example host".into(),
+            engine: FleetContainerEngine::Docker,
             readiness: ConfigurationReadiness {
                 configuration: ImageConfiguration {
                     version: 1,
@@ -1551,6 +1895,7 @@ mod tests {
                     revision: 1,
                     image: "example/research:latest".into(),
                     architecture: LinuxArchitecture::Amd64,
+                    used_for: Default::default(),
                     options: Default::default(),
                 },
                 host_id: "host-example".into(),
@@ -1648,11 +1993,20 @@ mod tests {
     #[test]
     fn compute_selectors_are_single_choice_and_independent() {
         let mut s = state();
+        s.swarm_controls.choices[0]
+            .readiness
+            .configuration
+            .used_for
+            .validation = false;
         let mut validation_choice = s.swarm_controls.choices[0].clone();
         validation_choice.host_name = "Second example host".into();
         validation_choice.readiness.host_id = "second-host".into();
         validation_choice.readiness.configuration.id = "second-image".into();
         validation_choice.readiness.configuration.image = "example/validation:latest".into();
+        validation_choice.readiness.configuration.used_for = swarm_container::ComputeUsage {
+            discovery: false,
+            validation: true,
+        };
         s.swarm_controls.choices.push(validation_choice);
         s.swarm_controls.selector_open = Some(ComputeKind::Discovery);
         let mut rt = Runtime::new(
@@ -1664,6 +2018,7 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.find("scan-add-container").is_none());
         assert!(rt.find("add-container-form").is_none());
+        assert!(rt.find("scan-discovery-destination-1").is_none());
         let (x, y) = rt.find("scan-discovery-destination-0").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -1677,6 +2032,7 @@ mod tests {
         rt.pointer_up(x, y);
         rt.frame(0.0);
         rt.frame(0.2);
+        assert!(rt.find("scan-validation-destination-0").is_none());
         let (x, y) = rt.find("scan-validation-destination-1").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -1822,6 +2178,246 @@ mod tests {
         rt.update(|s, _| s.fleet.tab = crate::fleet_view::FleetTab::Enabled);
         rt.frame(0.0);
         assert!(rt.find("fleet-container-config-0").is_some());
+    }
+
+    #[tokio::test]
+    async fn one_resource_uses_each_selected_hosts_architecture_and_retries_partial_saves() {
+        let mut state = state();
+        let c = &mut state.swarm_controls;
+        c.image = TextEdit::new("example/research:latest");
+        c.compute_hosts = vec![
+            ComputeHost {
+                id: "local".into(),
+                name: "Example Windows server".into(),
+                architecture: LinuxArchitecture::Amd64,
+                engine: FleetContainerEngine::Docker,
+            },
+            ComputeHost {
+                id: "remote-example".into(),
+                name: "Example macOS server".into(),
+                architecture: LinuxArchitecture::Arm64,
+                engine: FleetContainerEngine::Docker,
+            },
+        ];
+        c.container_hosts = vec!["local".into(), "remote-example".into()];
+        let plan = container_registration_plan(c, FleetContainerEngine::Docker, Default::default())
+            .unwrap();
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].1.id, plan[1].1.id);
+        assert_eq!(plan[0].1.image, plan[1].1.image);
+        assert_eq!(plan[0].1.architecture, LinuxArchitecture::Amd64);
+        assert_eq!(plan[1].1.architecture, LinuxArchitecture::Arm64);
+
+        let partial = register_container_plan(plan.clone(), |host_id, _| async move {
+            if host_id == "remote-example" {
+                Err("App server unavailable".into())
+            } else {
+                Ok(())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(partial.contains("Saved on 1 app server(s); 1 failed"));
+        assert!(partial.contains("Example macOS server"));
+        assert!(
+            register_container_plan(plan, |_, _| async { Ok(()) })
+                .await
+                .unwrap()
+                .contains("saved on 2 app server(s)")
+        );
+        c.container_hosts.push("missing-example".into());
+        assert!(
+            container_registration_plan(c, FleetContainerEngine::Docker, Default::default())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn compatible_app_servers_use_their_reported_architecture() {
+        let mut server = fleet_connection::local_placeholder();
+        server.condition = "Online".into();
+        server.cpu_architecture = FleetCpuArchitecture::Amd64 as i32;
+        server.container_engine = FleetContainerEngine::Docker as i32;
+        assert_eq!(
+            compute_host(&server).unwrap().architecture,
+            LinuxArchitecture::Amd64
+        );
+        server.cpu_architecture = FleetCpuArchitecture::Arm64 as i32;
+        assert_eq!(
+            compute_host(&server).unwrap().architecture,
+            LinuxArchitecture::Arm64
+        );
+        server.cpu_architecture = FleetCpuArchitecture::Unknown as i32;
+        assert!(compute_host(&server).is_none());
+        server.cpu_architecture = FleetCpuArchitecture::Arm64 as i32;
+        server.condition = "Offline".into();
+        assert!(compute_host(&server).is_none());
+    }
+
+    #[test]
+    fn podman_registration_selects_only_podman_hosts() {
+        let mut state = state();
+        let c = &mut state.swarm_controls;
+        c.image = TextEdit::new("example/research:latest");
+        c.compute_hosts = vec![
+            ComputeHost {
+                id: "local".into(),
+                name: "Example Docker host".into(),
+                architecture: LinuxArchitecture::Amd64,
+                engine: FleetContainerEngine::Docker,
+            },
+            ComputeHost {
+                id: "podman-example".into(),
+                name: "Example Podman host".into(),
+                architecture: LinuxArchitecture::Arm64,
+                engine: FleetContainerEngine::Podman,
+            },
+        ];
+        select_container_engine(&mut state, true);
+        assert_eq!(state.swarm_controls.container_hosts, ["podman-example"]);
+        let plan = container_registration_plan(
+            &state.swarm_controls,
+            FleetContainerEngine::Podman,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(plan[0].1.architecture, LinuxArchitecture::Arm64);
+        assert!(
+            container_registration_plan(
+                &state.swarm_controls,
+                FleetContainerEngine::Docker,
+                Default::default(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn podman_host_is_selected_when_inventory_arrives_after_opening_form() {
+        let mut state = state();
+        state.fleet.add_resource_dialog_open = true;
+        state.fleet.resource_type = crate::fleet_view::ComputeResourceType::Podman;
+        select_container_engine(&mut state, true);
+        assert!(state.swarm_controls.container_hosts.is_empty());
+        let mut inventory = inventory_fixture(vec![], vec![]);
+        inventory.compute_hosts = vec![ComputeHost {
+            id: "podman-example".into(),
+            name: "Example Podman host".into(),
+            architecture: LinuxArchitecture::Amd64,
+            engine: FleetContainerEngine::Podman,
+        }];
+        apply_inventory(&mut state, 0, Ok(inventory));
+        assert_eq!(state.swarm_controls.container_hosts, ["podman-example"]);
+    }
+
+    #[test]
+    fn app_server_dropdown_keeps_multiple_checked_hosts() {
+        let mut state = state();
+        state.primary_view = crate::PrimaryView::Fleet;
+        state.fleet_section = crate::fleet_view::FleetSection::VirtualMachines;
+        state.fleet.add_resource_dialog_open = true;
+        state.swarm_controls.compute_hosts = vec![
+            ComputeHost {
+                id: "local".into(),
+                name: "Example A".into(),
+                architecture: LinuxArchitecture::Amd64,
+                engine: FleetContainerEngine::Docker,
+            },
+            ComputeHost {
+                id: "remote-example".into(),
+                name: "Example macOS server".into(),
+                architecture: LinuxArchitecture::Arm64,
+                engine: FleetContainerEngine::Docker,
+            },
+        ];
+        let mut runtime = Runtime::new(state, crate::view, (840.0, 600.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (initial_selector, _) = runtime.presented("container-host-select").unwrap();
+        let (image, _) = runtime.presented("container-image").unwrap();
+        assert!(initial_selector[2] < image[2]);
+        assert!((initial_selector[0] + initial_selector[2] - image[0] - image[2]).abs() < 2.0);
+        let (x, y) = runtime.find("container-host-select").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert!(runtime.state.swarm_controls.container_host_menu_open);
+        let (menu, _) = runtime.presented("selection-menu").unwrap();
+        assert!(menu[2] < 300.0);
+        let (x, y) = runtime.find("selection-menu-item-1").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert_eq!(
+            runtime.state.swarm_controls.container_hosts,
+            ["local", "remote-example"]
+        );
+        assert!(runtime.state.swarm_controls.container_host_menu_open);
+        runtime.frame(1.0);
+        let (selected_selector, _) = runtime.presented("container-host-select").unwrap();
+        assert!(
+            selected_selector[2] > initial_selector[2],
+            "initial width {} selected width {}",
+            initial_selector[2],
+            selected_selector[2]
+        );
+        assert!(selected_selector[2] < 260.0);
+    }
+
+    #[test]
+    fn fleet_groups_mixed_architectures_under_one_resource() {
+        let mut state = state();
+        let mut second = state.swarm_controls.choices[0].clone();
+        second.host_name = "Example macOS server".into();
+        second.readiness.host_id = "remote-example".into();
+        second.readiness.configuration.architecture = LinuxArchitecture::Arm64;
+        state.swarm_controls.choices.push(second);
+        let groups = grouped_configurations(&state.swarm_controls.choices);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].len(), 2);
+        state.fleet.tab = crate::fleet_view::FleetTab::All;
+        let mut runtime = Runtime::new(
+            state,
+            |state, _| col().children(fleet(state, state.appearance.style())),
+            (700.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        assert!(runtime.find("fleet-container-config-0").is_some());
+        assert!(runtime.find("fleet-container-config-1").is_none());
+    }
+
+    #[test]
+    fn partial_registration_keeps_draft_for_retry_and_success_closes_it() {
+        let mut state = state();
+        state.fleet.add_resource_dialog_open = true;
+        state.swarm_controls.container_save_pending = true;
+        state.swarm_controls.container_edit_locked = true;
+        let draft_id = state.swarm_controls.container_draft_id.clone();
+        finish_mutation(
+            &mut state,
+            0,
+            Err("Example server unavailable".into()),
+            Ok(inventory_fixture(vec![], vec![])),
+        );
+        assert!(state.fleet.add_resource_dialog_open);
+        assert!(state.swarm_controls.container_edit_locked);
+        assert_eq!(state.swarm_controls.container_draft_id, draft_id);
+        assert_eq!(state.swarm_controls.error, "Example server unavailable");
+
+        state.swarm_controls.container_save_pending = true;
+        finish_mutation(
+            &mut state,
+            0,
+            Ok("Registered on selected servers".into()),
+            Ok(inventory_fixture(vec![], vec![])),
+        );
+        assert!(!state.fleet.add_resource_dialog_open);
+        assert!(!state.swarm_controls.container_edit_locked);
+        assert_eq!(state.swarm_controls.container_draft_id, draft_id);
     }
     #[test]
     fn reconnect_status_keeps_uncertain_work_and_saved_rule_distinct_from_completion() {
@@ -2142,6 +2738,7 @@ mod tests {
     ) -> InventorySnapshot {
         InventorySnapshot {
             hosts: vec![],
+            compute_hosts: vec![],
             choices: vec![],
             inventories: vec![HostInventory {
                 connection: "local".into(),

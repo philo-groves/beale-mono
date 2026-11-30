@@ -1,7 +1,7 @@
 use crate::design::FadeText;
 use beale_contracts::{
     PROTOBUF_CONTENT_TYPE, QUICK_CHAT_TURNS_PATH,
-    v1::{QuickChatDetail, QuickChatTurnRequest, SessionRole},
+    v1::{QuickChatDetail, QuickChatTurnRequest, SessionRole, WorkspaceImportEventKind},
 };
 use prost::Message;
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
@@ -10,9 +10,9 @@ use std::{net::SocketAddr, time::Duration};
 
 use crate::{
     AUTH_HANDLE, ConnectionStatus, SelectionMenu, State, ThemeStyle,
-    icons::{ARROW_UP, CHEVRON_DOWN, CHEVRON_UP, CLOSE},
+    icons::{ARROW_UP, CHEVRON_DOWN, CHEVRON_UP, CLOSE, WRENCH},
     input_history,
-    new_research::{transcript_message, transcript_message_compact},
+    new_research::{transcript_message_compact, transcript_reasoning},
     provider_auth, toggle_selection_menu, ui_font,
 };
 
@@ -313,24 +313,20 @@ pub(crate) fn render_import(state: &State, theme: ThemeStyle<'_>, cx: &mut Cx<St
     let header = panel_header(theme, title, Some(close), "workspace-import-chat-ribbon");
     let window_height = cx.layout_size("app-surface").map_or(720.0, |size| size[1]);
     let body_height = (window_height - 155.0).clamp(150.0, 350.0);
-    let progress = if state.workspace_draft.import_log.trim().is_empty() {
-        "Connecting to the model…".to_owned()
-    } else {
-        state.workspace_draft.import_log.clone()
-    };
-    let content = col()
+    let mut content = col()
         .key("workspace-import-chat-content-list")
         .w_full()
-        .gap(12.0)
+        .gap(16.0)
         .px(14.0)
         .py(14.0)
-        .child(transcript_message(
+        .child(transcript_message_compact(
             "workspace-import-chat-request".to_owned(),
             if state.workspace_draft.import_source
                 == crate::workspace_creation::ImportSource::ResearchKit
             {
                 format!(
-                    "Import HackerOne program: {}",
+                    "Import {} program: {}",
+                    state.workspace_draft.research_kit.name(),
                     state.workspace_draft.import_identifier.text.trim()
                 )
             } else {
@@ -339,19 +335,51 @@ pub(crate) fn render_import(state: &State, theme: ThemeStyle<'_>, cx: &mut Cx<St
             true,
             false,
             theme,
-        ))
-        .child(transcript_message(
-            "workspace-import-chat-progress".to_owned(),
-            progress,
-            false,
-            false,
+        ));
+    if state.workspace_draft.import_transcript.is_empty() {
+        content = content.child(import_status(
+            "Connecting to the model…",
+            "workspace-import-chat-connecting",
             theme,
-        ))
-        .child(
-            text("Working…")
-                .font(ui_font(12.5, 400.0))
-                .color(rune::color::hex(theme.palette().muted).unwrap_or(rune::Color::BLACK)),
-        );
+        ));
+    }
+    for (index, entry) in state.workspace_draft.import_transcript.iter().enumerate() {
+        let key = format!("workspace-import-entry-{index}");
+        let body = entry.text.trim();
+        if body.is_empty() {
+            continue;
+        }
+        content = content.child(match entry.kind {
+            WorkspaceImportEventKind::ReasoningDelta
+            | WorkspaceImportEventKind::ReasoningSummary => transcript_reasoning(
+                body.to_owned(),
+                key,
+                entry.kind == WorkspaceImportEventKind::ReasoningDelta,
+                theme,
+            ),
+            WorkspaceImportEventKind::Commentary => {
+                transcript_message_compact(key, body.to_owned(), false, false, theme)
+            }
+            WorkspaceImportEventKind::ToolCall => row()
+                .key(key)
+                .w_full()
+                .gap(10.0)
+                .py(3.0)
+                .child(icon(&WRENCH, 16.0).color(theme.color("#969696")))
+                .child(
+                    text(body.to_owned())
+                        .font(ui_font(13.0, 400.0))
+                        .color(theme.color("#969696"))
+                        .wrap(),
+                ),
+            _ => import_status(body, key, theme),
+        });
+    }
+    content = content.child(
+        text("Working…")
+            .font(ui_font(12.5, 400.0))
+            .color(rune::color::hex(theme.palette().muted).unwrap_or(rune::Color::BLACK)),
+    );
     panel_base(
         theme,
         "workspace-import-chat",
@@ -371,6 +399,14 @@ pub(crate) fn render_import(state: &State, theme: ThemeStyle<'_>, cx: &mut Cx<St
                 .color(rune::color::hex(theme.palette().muted).unwrap_or(rune::Color::BLACK)),
         ),
     )
+}
+
+fn import_status(content: &str, key: impl Into<String>, theme: ThemeStyle<'_>) -> El {
+    text(content.to_owned())
+        .key(key.into())
+        .font(ui_font(12.5, 400.0))
+        .color(rune::color::hex(theme.palette().muted).unwrap_or(rune::Color::BLACK))
+        .wrap()
 }
 
 pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, cx: &mut Cx<State>) -> El {
@@ -463,7 +499,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, cx: &mut Cx<State>) -
         let mut content = col()
             .key("quick-chat-content-list")
             .w_full()
-            .gap(12.0)
+            .gap(16.0)
             .px(14.0)
             .py(14.0);
         for (index, message) in state.quick_chat_messages.iter().enumerate() {

@@ -18,8 +18,8 @@ use serde::Deserialize;
 use std::{collections::HashSet, net::SocketAddr};
 
 use crate::{
-    AUTH_HANDLE, ConnectionStatus, SelectionMenu, State, ThemeStyle, ViewLocation, connection,
-    form_button,
+    AUTH_HANDLE, ConnectionStatus, PrimaryView, SelectionMenu, State, ThemeStyle, ViewLocation,
+    connection, form_button,
     form_controls::toggle_button,
     icons::{
         CHEVRON_DOWN, CHEVRON_UP, EXTENSION_DEVICE, EXTENSION_FLAG, FEATURES, FLEET_APPLE,
@@ -57,7 +57,7 @@ impl ExtensionSection {
         }
     }
 
-    fn glyph(self) -> &'static rune::Icon {
+    pub(crate) fn glyph(self) -> &'static rune::Icon {
         match self {
             Self::Plugins => &PLUGINS,
             Self::Features => &FEATURES,
@@ -899,7 +899,7 @@ pub(crate) fn start_load(state: &mut State) {
     });
 }
 
-async fn load_research_kit(client: &Client, addr: SocketAddr) -> Result<bool, String> {
+async fn load_research_kit(client: &Client, addr: SocketAddr) -> Result<(bool, bool), String> {
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
     let response: ListResearchKitsResponse = decode(
         client
@@ -910,10 +910,13 @@ async fn load_research_kit(client: &Client, addr: SocketAddr) -> Result<bool, St
             .map_err(|_| "Could not load Research Kits".to_owned())?,
     )
     .await?;
-    if response.kits.len() != 1 || response.kits[0].id != "hackerone" {
+    if response.kits.len() != 2
+        || response.kits[0].id != "hackerone"
+        || response.kits[1].id != "bugcrowd"
+    {
         return Err("Invalid Research Kit catalog".to_owned());
     }
-    Ok(response.kits[0].enabled)
+    Ok((response.kits[0].enabled, response.kits[1].enabled))
 }
 
 pub(crate) fn start_research_kit_load(state: &mut State) {
@@ -944,15 +947,24 @@ pub(crate) fn start_research_kit_load(state: &mut State) {
             }
             state.research_kit_busy = false;
             match result {
-                Ok(enabled) => {
-                    state.research_kit_enabled = enabled;
+                Ok((hackerone, bugcrowd)) => {
+                    state.research_kit_enabled = hackerone;
+                    state.bugcrowd_kit_enabled = bugcrowd;
                     state.research_kit_error.clear();
-                    if !enabled
+                    if !state.workspace_draft.research_kit.enabled(state)
                         && state.workspace_draft.import_source
                             == crate::workspace_creation::ImportSource::ResearchKit
                     {
-                        state.workspace_draft.import_source =
-                            crate::workspace_creation::ImportSource::None;
+                        if let Some(available) = crate::workspace_creation::ResearchKit::ALL
+                            .into_iter()
+                            .find(|kit| kit.enabled(state))
+                        {
+                            state.workspace_draft.research_kit = available;
+                            state.workspace_draft.import_completed = false;
+                        } else {
+                            state.workspace_draft.import_source =
+                                crate::workspace_creation::ImportSource::None;
+                        }
                     }
                 }
                 Err(error) => state.research_kit_error = error,
@@ -961,14 +973,14 @@ pub(crate) fn start_research_kit_load(state: &mut State) {
     });
 }
 
-fn start_research_kit_toggle(state: &mut State) {
+fn start_research_kit_toggle(state: &mut State, kit: crate::workspace_creation::ResearchKit) {
     if state.research_kit_busy || !matches!(state.connection, ConnectionStatus::Connected { .. }) {
         return;
     }
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
         return;
     };
-    let enabled = !state.research_kit_enabled;
+    let enabled = !kit.enabled(state);
     state.research_kit_busy = true;
     state.research_kit_error.clear();
     state.research_kit_generation = state.research_kit_generation.wrapping_add(1);
@@ -992,7 +1004,7 @@ fn start_research_kit_toggle(state: &mut State) {
                         .header("content-type", PROTOBUF_CONTENT_TYPE)
                         .body(
                             SetResearchKitEnabledRequest {
-                                id: "hackerone".to_owned(),
+                                id: kit.id().to_owned(),
                                 enabled,
                             }
                             .encode_to_vec(),
@@ -1002,7 +1014,7 @@ fn start_research_kit_toggle(state: &mut State) {
                         .map_err(|_| "Could not update Research Kit".to_owned())?,
                 )
                 .await?;
-                if response.id != "hackerone" || response.enabled != enabled {
+                if response.id != kit.id() || response.enabled != enabled {
                     return Err("Invalid Research Kit update".to_owned());
                 }
                 Ok(enabled)
@@ -1014,7 +1026,28 @@ fn start_research_kit_toggle(state: &mut State) {
             }
             state.research_kit_busy = false;
             match result {
-                Ok(enabled) => state.research_kit_enabled = enabled,
+                Ok(enabled) => {
+                    match kit {
+                        crate::workspace_creation::ResearchKit::HackerOne => {
+                            state.research_kit_enabled = enabled
+                        }
+                        crate::workspace_creation::ResearchKit::Bugcrowd => {
+                            state.bugcrowd_kit_enabled = enabled
+                        }
+                    }
+                    if !enabled && state.workspace_draft.research_kit == kit {
+                        state.workspace_draft.import_completed = false;
+                        if let Some(available) = crate::workspace_creation::ResearchKit::ALL
+                            .into_iter()
+                            .find(|choice| choice.enabled(state))
+                        {
+                            state.workspace_draft.research_kit = available;
+                        } else {
+                            state.workspace_draft.import_source =
+                                crate::workspace_creation::ImportSource::None;
+                        }
+                    }
+                }
                 Err(error) => state.research_kit_error = error,
             }
         });
@@ -1326,10 +1359,11 @@ fn start_uninstall(state: &mut State, name: String) {
     });
 }
 
-pub(crate) fn sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
+pub(crate) fn sidenav_items(state: &State, theme: ThemeStyle<'_>) -> El {
     let mut items = col().w_full().gap(2.0);
     for section in ExtensionSection::ALL {
-        let active = state.extensions_section == section;
+        let active =
+            state.primary_view == PrimaryView::Extensions && state.extensions_section == section;
         items = items.child(
             row()
                 .key(section.key())
@@ -1342,7 +1376,7 @@ pub(crate) fn sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                 .gap(12.0)
                 .radius(8.0)
                 .fill(if active {
-                    theme.color("#282828")
+                    theme.subtle_accent()
                 } else {
                     Color::TRANSPARENT
                 })
@@ -1370,14 +1404,7 @@ pub(crate) fn sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                 ),
         );
     }
-    col()
-        .key("extensions-sidenav")
-        .role("navigation")
-        .label("Extensions sections")
-        .w(width)
-        .px(8.0)
-        .pt(10.0)
-        .child(items)
+    items
 }
 
 fn tab_button(tab: PluginTab, selected: bool, compact: bool, theme: ThemeStyle<'_>) -> El {
@@ -2098,35 +2125,86 @@ fn features(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> Vec<El> {
 }
 
 fn research_kits(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> Vec<El> {
-    let mut toggle = toggle_button(
-        "research-kit-toggle-hackerone".to_owned(),
-        "HackerOne Research Kit".to_owned(),
-        state.research_kit_enabled,
-        matches!(state.connection, ConnectionStatus::Connected { .. }) && !state.research_kit_busy,
-        theme,
-    );
-    if matches!(state.connection, ConnectionStatus::Connected { .. }) && !state.research_kit_busy {
-        toggle = toggle.on_press(start_research_kit_toggle);
+    let mut cards = row()
+        .key("research-kit-cards")
+        .w_full()
+        .mt(6.0)
+        .gaps(16.0, 16.0)
+        .equal_columns(plugin_columns(page_width));
+    for kit in crate::workspace_creation::ResearchKit::ALL {
+        let enabled = kit.enabled(state);
+        let mut toggle = toggle_button(
+            format!("research-kit-toggle-{}", kit.id()),
+            format!("{} Research Kit", kit.name()),
+            enabled,
+            matches!(state.connection, ConnectionStatus::Connected { .. })
+                && !state.research_kit_busy,
+            theme,
+        );
+        if matches!(state.connection, ConnectionStatus::Connected { .. })
+            && !state.research_kit_busy
+        {
+            toggle =
+                toggle.on_press(move |state: &mut State| start_research_kit_toggle(state, kit));
+        }
+        let description = match kit {
+            crate::workspace_creation::ResearchKit::HackerOne => {
+                "Import a public HackerOne program's complete structured scope, policy, and rules into a new workspace draft."
+            }
+            crate::workspace_creation::ResearchKit::Bugcrowd => {
+                "Import a public Bugcrowd engagement's published brief, grouped scope, and rules into a new workspace draft."
+            }
+        };
+        let card = col()
+            .key(format!("research-kit-item-{}", kit.id()))
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .pt(16.0)
+            .pb(14.0)
+            .radius(crate::design::CARD_RADIUS)
+            .continuous_corners()
+            .fill(theme.color("#191919"))
+            .border(1.0, theme.color("#2a2a2a"))
+            .child(
+                row()
+                    .w_full()
+                    .h(40.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(feature_mark(kit.id(), theme))
+                    .child(
+                        text(kit.name())
+                            .font(ui_font(16.0, 600.0))
+                            .color(theme.color("#f2f2f2")),
+                    ),
+            )
+            .child(
+                crate::design::faded_lines(
+                    description,
+                    ui_font(13.0, 400.0),
+                    theme.color("#969696"),
+                    3,
+                    card_text_width(page_width),
+                )
+                .mt(10.0),
+            )
+            .child(el().grow(1.0))
+            .child(stat_block(
+                [
+                    stat_row("Source", "Public program", theme),
+                    stat_row("Model Review", "Yes", theme),
+                    stat_row(
+                        "Availability",
+                        if enabled { "Enabled" } else { "Disabled" },
+                        theme,
+                    ),
+                ],
+                theme,
+            ))
+            .child(row().w_full().pt(12.0).center_y().child(toggle));
+        cards = cards.child(card);
     }
-    let card = col()
-        .key("research-kit-item-hackerone")
-        .w_full().min_w(0.0).px(12.0).pt(16.0).pb(14.0)
-        .radius(crate::design::CARD_RADIUS).continuous_corners()
-        .fill(theme.color("#191919")).border(1.0, theme.color("#2a2a2a"))
-        .child(row().w_full().h(40.0).gap(10.0).center_y()
-            .child(feature_mark("hackerone", theme))
-            .child(text("HackerOne").font(ui_font(16.0, 600.0)).color(theme.color("#f2f2f2"))))
-        .child(crate::design::faded_lines(
-            "Import a public HackerOne program's complete structured scope, policy, and rules into a new workspace draft.",
-            ui_font(13.0, 400.0), theme.color("#969696"), 3, card_text_width(page_width),
-        ).mt(10.0))
-        .child(el().grow(1.0))
-        .child(stat_block([
-            stat_row("Source", "Public program", theme),
-            stat_row("Model Review", "Yes", theme),
-            stat_row("Availability", if state.research_kit_enabled { "Enabled" } else { "Disabled" }, theme),
-        ], theme))
-        .child(row().w_full().pt(12.0).center_y().child(toggle));
     let mut content = vec![crate::tab_view_title("Research Kits", theme)];
     if !state.research_kit_error.is_empty() {
         content.push(
@@ -2135,15 +2213,7 @@ fn research_kits(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> Vec<E
                 .color(theme.color("#e07676")),
         );
     }
-    content.push(
-        row()
-            .key("research-kit-cards")
-            .w_full()
-            .mt(6.0)
-            .gaps(16.0, 16.0)
-            .equal_columns(plugin_columns(page_width))
-            .child(card),
-    );
+    content.push(cards);
     content
 }
 

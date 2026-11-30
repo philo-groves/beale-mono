@@ -17,12 +17,11 @@ const MAX_ENCODED_COMMAND_CHARS: usize = 7_000;
 fn ssh_alias(machine: &str) -> Result<String> {
     let id = machine
         .strip_prefix("hyper-v:")
-        .ok_or_else(|| anyhow::anyhow!("invalid Fleet machine ID"))?;
-    let uuid =
-        uuid::Uuid::parse_str(id).map_err(|_| anyhow::anyhow!("invalid Fleet machine ID"))?;
+        .ok_or_else(|| anyhow::anyhow!("invalid Hive machine ID"))?;
+    let uuid = uuid::Uuid::parse_str(id).map_err(|_| anyhow::anyhow!("invalid Hive machine ID"))?;
     ensure!(
         machine == format!("hyper-v:{uuid}"),
-        "invalid Fleet machine ID"
+        "invalid Hive machine ID"
     );
     Ok(format!("beale-hyper-v-{uuid}"))
 }
@@ -99,17 +98,17 @@ pub async fn run_machine_command(
     );
     let inventory = virtual_machines::inventory()
         .await
-        .map_err(|_| anyhow::anyhow!("Fleet VM inventory unavailable"))?;
+        .map_err(|_| anyhow::anyhow!("Hive VM inventory unavailable"))?;
     let machine = inventory
         .iter()
         .find(|machine| machine.id == machine_id)
-        .ok_or_else(|| anyhow::anyhow!("Fleet machine is not available"))?;
+        .ok_or_else(|| anyhow::anyhow!("Hive machine is not available"))?;
     let settings = db
         .virtual_machine_settings(machine_id)
-        .map_err(|_| anyhow::anyhow!("Fleet VM settings unavailable"))?;
+        .map_err(|_| anyhow::anyhow!("Hive VM settings unavailable"))?;
     ensure!(
         permitted(machine, &settings, workspace_id),
-        "Fleet machine is not running or allowed in this workspace"
+        "Hive machine is not running or allowed in this workspace"
     );
 
     let system_root = std::env::var_os("SystemRoot")
@@ -119,7 +118,7 @@ pub async fn run_machine_command(
     let encoded = encoded_powershell_command(command);
     ensure!(
         encoded.len() <= MAX_ENCODED_COMMAND_CHARS,
-        "Fleet guest command is too long"
+        "Hive guest command is too long"
     );
     let mut process = contained_command(ssh);
     process.args([
@@ -148,7 +147,7 @@ pub async fn run_machine_command(
     let result = beale_tools::run_contained_process(process, workspace, timeout_seconds).await?;
     // SSH transport errors can include private host configuration paths or endpoints.
     if result.exit_code == Some(255) {
-        bail!("Fleet machine SSH connection unavailable");
+        bail!("Hive machine SSH connection unavailable");
     }
     Ok(result)
 }
@@ -197,6 +196,8 @@ mod tests {
             workspace_ids: Vec::new(),
             can_run: false,
             registered: false,
+            used_for_discovery: true,
+            used_for_validation: true,
         };
         let workspace_id = uuid::Uuid::nil().to_string();
         let mut settings = VirtualMachineSettings::default();

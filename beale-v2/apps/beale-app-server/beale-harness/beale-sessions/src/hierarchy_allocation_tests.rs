@@ -250,6 +250,7 @@ async fn one_slot(contention: bool) {
             revision: 1,
             image: "alpine:3.22".into(),
             architecture: LinuxArchitecture::Amd64,
+            used_for: Default::default(),
             options: ContainerOptions {
                 startup: StartupMode::ImageDefault,
                 command: vec![

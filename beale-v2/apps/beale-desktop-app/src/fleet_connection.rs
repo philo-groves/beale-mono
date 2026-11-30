@@ -1,4 +1,4 @@
-//! Desktop-owned app-server connections. Fleet control pairings may be registered
+//! Desktop-owned app-server connections. Hive control pairings may be registered
 //! with the trusted leader for host-owned execution; provider credentials stay local.
 
 use beale_contracts::{
@@ -8,9 +8,10 @@ use beale_contracts::{
     PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
     research_tools::CATALOG,
     v1::{
-        FleetAllowedResearchTool, FleetAppServerDescriptor, FleetPairingAdminAction,
-        FleetPairingAdminRequest, FleetPairingRequest, FleetPairingResponse, FleetPairingStatus,
-        FleetResearchTool, FleetResearchToolsResponse, FleetSetResearchToolSettingsRequest,
+        FleetAllowedResearchTool, FleetAppServerDescriptor, FleetContainerEngine,
+        FleetCpuArchitecture, FleetPairingAdminAction, FleetPairingAdminRequest,
+        FleetPairingRequest, FleetPairingResponse, FleetPairingStatus, FleetResearchTool,
+        FleetResearchToolsResponse, FleetSetResearchToolSettingsRequest,
         FleetSetVirtualMachineSettingsRequest, FleetSystemResources, FleetTotpProvisioningResponse,
         FleetVirtualMachine, FleetVirtualMachinesResponse,
     },
@@ -39,6 +40,10 @@ pub(crate) struct FleetServer {
     pub(crate) display_name: String,
     pub(crate) os_name: String,
     pub(crate) os_vendor: String,
+    #[serde(skip)]
+    pub(crate) cpu_architecture: i32,
+    #[serde(skip)]
+    pub(crate) container_engine: i32,
     pub(crate) protocol_major: u32,
     pub(crate) protocol_minor: u32,
     pub(crate) enabled: bool,
@@ -105,6 +110,8 @@ pub(crate) struct VirtualMachineMutation {
     pub(crate) all_workspaces: bool,
     pub(crate) workspace_ids: Vec<String>,
     pub(crate) can_run: bool,
+    pub(crate) used_for_discovery: bool,
+    pub(crate) used_for_validation: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -204,9 +211,9 @@ fn valid_server(server: &FleetServer) -> bool {
 fn read_at(path: &Path) -> Result<SavedConnections, String> {
     let bytes = match std::fs::metadata(path) {
         Ok(metadata) if metadata.len() <= 65_536 => {
-            std::fs::read(path).map_err(|_| "Could not read saved Fleet connections.".to_owned())?
+            std::fs::read(path).map_err(|_| "Could not read saved Hive connections.".to_owned())?
         }
-        Ok(_) => return Err("Saved Fleet connections are too large.".to_owned()),
+        Ok(_) => return Err("Saved Hive connections are too large.".to_owned()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(SavedConnections {
                 version: 1,
@@ -214,10 +221,10 @@ fn read_at(path: &Path) -> Result<SavedConnections, String> {
                 servers: Vec::new(),
             });
         }
-        Err(_) => return Err("Could not read saved Fleet connections.".to_owned()),
+        Err(_) => return Err("Could not read saved Hive connections.".to_owned()),
     };
     let saved: SavedConnections = serde_json::from_slice(&bytes)
-        .map_err(|_| "Saved Fleet connections are invalid.".to_owned())?;
+        .map_err(|_| "Saved Hive connections are invalid.".to_owned())?;
     if saved.version != 1
         || (!saved.local_display_name.is_empty() && !valid_text(&saved.local_display_name, 80))
         || saved.servers.len() > MAX_CONNECTIONS
@@ -237,7 +244,7 @@ fn read_at(path: &Path) -> Result<SavedConnections, String> {
             .len()
             != saved.servers.len()
     {
-        return Err("Saved Fleet connections are invalid.".to_owned());
+        return Err("Saved Hive connections are invalid.".to_owned());
     }
     Ok(SavedConnections {
         version: 1,
@@ -265,25 +272,24 @@ fn read_at(path: &Path) -> Result<SavedConnections, String> {
 }
 
 fn write_at(path: &Path, saved: &SavedConnections) -> Result<(), String> {
-    let parent = path.parent().ok_or("Fleet preferences path is invalid.")?;
+    let parent = path.parent().ok_or("Hive preferences path is invalid.")?;
     std::fs::create_dir_all(parent)
-        .map_err(|_| "Could not create Fleet preferences directory.".to_owned())?;
+        .map_err(|_| "Could not create Hive preferences directory.".to_owned())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-            .map_err(|_| "Could not protect Fleet preferences directory.".to_owned())?;
+            .map_err(|_| "Could not protect Hive preferences directory.".to_owned())?;
     }
     let bytes =
-        serde_json::to_vec(saved).map_err(|_| "Could not encode Fleet preferences.".to_owned())?;
+        serde_json::to_vec(saved).map_err(|_| "Could not encode Hive preferences.".to_owned())?;
     let temporary = parent.join(format!("desktop-fleet-{}.tmp", uuid::Uuid::new_v4()));
-    std::fs::write(&temporary, bytes)
-        .map_err(|_| "Could not save Fleet preferences.".to_owned())?;
+    std::fs::write(&temporary, bytes).map_err(|_| "Could not save Hive preferences.".to_owned())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| "Could not protect Fleet preferences.".to_owned())?;
+            .map_err(|_| "Could not protect Hive preferences.".to_owned())?;
     }
     #[cfg(windows)]
     {
@@ -297,12 +303,12 @@ fn write_at(path: &Path, saved: &SavedConnections) -> Result<(), String> {
             .arg("/grant:r")
             .arg(format!("{domain}\\{user}:F"))
             .output()
-            .map_err(|_| "Could not protect Fleet preferences.".to_owned())?;
+            .map_err(|_| "Could not protect Hive preferences.".to_owned())?;
         if !status.status.success() {
-            return Err("Could not protect Fleet preferences.".to_owned());
+            return Err("Could not protect Hive preferences.".to_owned());
         }
     }
-    std::fs::rename(&temporary, path).map_err(|_| "Could not replace Fleet preferences.".to_owned())
+    std::fs::rename(&temporary, path).map_err(|_| "Could not replace Hive preferences.".to_owned())
 }
 
 fn read_saved() -> Result<SavedConnections, String> {
@@ -500,7 +506,7 @@ pub(crate) async fn read_bounded(response: reqwest::Response) -> Result<Vec<u8>,
     read_limited(response, 8_192).await
 }
 
-/// Swarm/Fleet control replies carry inventories (allocations, retained
+/// Swarm/Hive control replies carry inventories (allocations, retained
 /// environments, accounting snapshots) that grow with use; they need a larger
 /// bound than pairing and descriptor messages.
 pub(crate) const CONTROL_REPLY_LIMIT: usize = 4 * 1024 * 1024;
@@ -574,7 +580,7 @@ async fn exchange_authenticator_code(
             );
         }
         reqwest::StatusCode::FORBIDDEN => {
-            return Err("Fleet is disabled on the remote app server.".to_owned());
+            return Err("Hive is disabled on the remote app server.".to_owned());
         }
         reqwest::StatusCode::OK => {}
         _ => return Err("App-server pairing failed.".to_owned()),
@@ -708,7 +714,7 @@ async fn probe_with(server: &mut FleetServer, client: &Client) -> Result<(), Str
     }
     if response.status() == reqwest::StatusCode::FORBIDDEN {
         server.condition = "Issue".to_owned();
-        return Err("Fleet is disabled on the remote app server.".to_owned());
+        return Err("Hive is disabled on the remote app server.".to_owned());
     }
     if response.status() != reqwest::StatusCode::OK
         || response
@@ -737,6 +743,8 @@ fn valid_descriptor(descriptor: &FleetAppServerDescriptor) -> bool {
         && valid_text(&descriptor.host_name, 100)
         && valid_text(&descriptor.os_name, 40)
         && valid_text(&descriptor.os_vendor, 40)
+        && FleetCpuArchitecture::try_from(descriptor.cpu_architecture).is_ok()
+        && FleetContainerEngine::try_from(descriptor.container_engine).is_ok()
         && descriptor.resources.as_ref().is_none_or(valid_resources)
         && descriptor.allowed_research_tools.len() <= CATALOG.len()
         && descriptor.allowed_research_tools.iter().all(|tool| {
@@ -757,6 +765,8 @@ fn apply_descriptor(server: &mut FleetServer, descriptor: FleetAppServerDescript
     server.host_name = descriptor.host_name;
     server.os_name = descriptor.os_name;
     server.os_vendor = descriptor.os_vendor;
+    server.cpu_architecture = descriptor.cpu_architecture;
+    server.container_engine = descriptor.container_engine;
     server.protocol_major = descriptor.protocol_major;
     server.protocol_minor = descriptor.protocol_minor;
     server.resources = descriptor.resources;
@@ -800,6 +810,8 @@ pub(crate) fn local_placeholder() -> FleetServer {
         display_name: String::new(),
         os_name: os_name.to_owned(),
         os_vendor: os_vendor.to_owned(),
+        cpu_architecture: FleetCpuArchitecture::Unknown as i32,
+        container_engine: FleetContainerEngine::Unknown as i32,
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
         enabled: true,
@@ -1047,6 +1059,7 @@ async fn fetch_virtual_machines(
                 || machine.provider != "Hyper-V"
                 || !valid_text(&machine.state, 40)
                 || !matches!(machine.generation, 1 | 2)
+                || !machine.used_for_discovery && !machine.used_for_validation
                 || machine.workspace_ids.len() > 128
                 || (machine.all_workspaces && !machine.workspace_ids.is_empty())
                 || machine
@@ -1272,7 +1285,7 @@ pub(crate) async fn mutate_research_tool(action: ResearchToolMutation) -> Result
         reqwest::StatusCode::NO_CONTENT => Ok(()),
         reqwest::StatusCode::BAD_REQUEST => Err("Research tool is unavailable.".to_owned()),
         reqwest::StatusCode::FORBIDDEN => {
-            Err("Fleet is disabled on the selected app server.".to_owned())
+            Err("Hive is disabled on the selected app server.".to_owned())
         }
         _ => Err("Could not update research tool settings.".to_owned()),
     }
@@ -1286,6 +1299,8 @@ pub(crate) async fn mutate_virtual_machine(action: VirtualMachineMutation) -> Re
         all_workspaces: action.all_workspaces,
         workspace_ids: action.workspace_ids,
         can_run: action.can_run,
+        used_for_discovery: action.used_for_discovery,
+        used_for_validation: action.used_for_validation,
     };
     let response = client
         .post(format!("{base}{FLEET_VIRTUAL_MACHINE_SETTINGS_PATH}"))
@@ -1301,7 +1316,7 @@ pub(crate) async fn mutate_virtual_machine(action: VirtualMachineMutation) -> Re
         reqwest::StatusCode::BAD_REQUEST => Err("Invalid VM workspace selection.".to_owned()),
         reqwest::StatusCode::NOT_FOUND => Err("Virtual machine is no longer available.".to_owned()),
         reqwest::StatusCode::FORBIDDEN => {
-            Err("Fleet is disabled on the selected app server.".to_owned())
+            Err("Hive is disabled on the selected app server.".to_owned())
         }
         _ => Err("Could not update app-server VM settings.".to_owned()),
     }
@@ -1331,7 +1346,7 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                     .iter()
                     .any(|server| server.endpoint == endpoint)
             {
-                return Err("Fleet app-server limit reached.".to_owned());
+                return Err("Hive app-server limit reached.".to_owned());
             }
             let status = tailnet_status().await?;
             let token = exchange_authenticator_code(&endpoint, &code, &status).await?;
@@ -1350,6 +1365,8 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                 display_name,
                 os_name: "Other".to_owned(),
                 os_vendor: "Other".to_owned(),
+                cpu_architecture: FleetCpuArchitecture::Unknown as i32,
+                container_engine: FleetContainerEngine::Unknown as i32,
                 protocol_major: PROTOCOL_MAJOR,
                 protocol_minor: PROTOCOL_MINOR,
                 enabled: true,
@@ -1474,8 +1491,8 @@ pub(crate) async fn sync_account_authority(
         crate::swarm_controls::request("local", HOST_EXECUTION_PATH, None).await?;
     let peer = if local.host_id == authority {
         let endpoint = local_endpoint(&tailnet_status().await?)
-            .ok_or("The local accounting authority needs a reachable Fleet endpoint.")?;
-        // The participant receives a revocable token scoped to Fleet control
+            .ok_or("The local accounting authority needs a reachable Hive endpoint.")?;
+        // The participant receives a revocable token scoped to Hive control
         // routes, issued for its host id; never this host's master token.
         let issued =
             pairing_admin(FleetPairingAdminAction::IssueToken, &participant.host_id).await?;
@@ -1513,7 +1530,7 @@ pub(crate) async fn sync_account_authority(
             }
         }
         peer.ok_or(
-            "Connect the selected accounting authority in Fleet before saving this grouping.",
+            "Connect the selected accounting authority in Hive before saving this grouping.",
         )?
     };
     let _: bool = crate::swarm_controls::request(
@@ -1593,6 +1610,8 @@ mod tests {
             display_name: String::new(),
             os_name: "Linux".to_owned(),
             os_vendor: "Linux".to_owned(),
+            cpu_architecture: FleetCpuArchitecture::Amd64 as i32,
+            container_engine: FleetContainerEngine::Docker as i32,
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
             enabled: true,
@@ -1628,6 +1647,14 @@ mod tests {
         assert_eq!(saved.servers[1].display_name, "Lab server");
         assert_eq!(saved.servers[0].condition, "Checking");
         assert!(saved.servers[0].resources.is_none());
+        assert_eq!(
+            saved.servers[0].cpu_architecture,
+            FleetCpuArchitecture::Unknown as i32
+        );
+        assert_eq!(
+            saved.servers[0].container_engine,
+            FleetContainerEngine::Unknown as i32
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1676,6 +1703,8 @@ mod tests {
             host_name: "example-server".to_owned(),
             os_name: "Linux".to_owned(),
             os_vendor: "Linux".to_owned(),
+            cpu_architecture: FleetCpuArchitecture::Amd64 as i32,
+            container_engine: FleetContainerEngine::Docker as i32,
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
             resources: Some(FleetSystemResources {
@@ -1687,6 +1716,14 @@ mod tests {
             }),
             allowed_research_tools: Vec::new(),
         };
+        assert!(valid_descriptor(&descriptor));
+        descriptor.cpu_architecture = 99;
+        assert!(!valid_descriptor(&descriptor));
+        descriptor.cpu_architecture = FleetCpuArchitecture::Arm64 as i32;
+        assert!(valid_descriptor(&descriptor));
+        descriptor.container_engine = 99;
+        assert!(!valid_descriptor(&descriptor));
+        descriptor.container_engine = FleetContainerEngine::Podman as i32;
         assert!(valid_descriptor(&descriptor));
         descriptor.protocol_minor -= 1;
         assert!(!valid_descriptor(&descriptor));

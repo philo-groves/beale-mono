@@ -10,7 +10,9 @@ pub fn valid(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::UpdateWorkspaceFoundationRequest;
+    use crate::v1::{
+        CreateWorkspaceRequest, UpdateWorkspaceFoundationRequest, WorkspaceImportResult,
+    };
     use prost::Message;
 
     #[test]
@@ -33,5 +35,30 @@ mod tests {
                     .unwrap();
             assert_eq!(decoded.logo_rgba, request.logo_rgba);
         }
+    }
+
+    #[test]
+    fn import_and_creation_carry_the_same_thumbnail() {
+        let logo = vec![100; BYTE_LEN];
+        let imported = WorkspaceImportResult {
+            logo_rgba: logo.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            WorkspaceImportResult::decode(imported.encode_to_vec().as_slice())
+                .unwrap()
+                .logo_rgba,
+            logo
+        );
+        let create = CreateWorkspaceRequest {
+            logo_rgba: logo.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            CreateWorkspaceRequest::decode(create.encode_to_vec().as_slice())
+                .unwrap()
+                .logo_rgba,
+            logo
+        );
     }
 }

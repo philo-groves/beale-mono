@@ -271,6 +271,8 @@ message CreateWorkspaceRequest {
   string research_kit_id = 6;
   string source_identifier = 7;
   string source_policy = 8;
+  // Empty or 64 x 64 straight-alpha sRGB RGBA bytes.
+  bytes logo_rgba = 9;
 }
 
 message WorkspaceImportRequest {
@@ -306,6 +308,8 @@ message WorkspaceImportResult {
   string research_kit_id = 5;
   string source_identifier = 6;
   string source_policy = 7;
+  // Empty or 64 x 64 straight-alpha sRGB RGBA bytes.
+  bytes logo_rgba = 8;
 }
 
 enum WorkspaceImportEventKind {
@@ -313,12 +317,18 @@ enum WorkspaceImportEventKind {
   WORKSPACE_IMPORT_EVENT_KIND_PROGRESS = 1;
   WORKSPACE_IMPORT_EVENT_KIND_COMPLETED = 2;
   WORKSPACE_IMPORT_EVENT_KIND_FAILED = 3;
+  WORKSPACE_IMPORT_EVENT_KIND_REASONING_DELTA = 4;
+  WORKSPACE_IMPORT_EVENT_KIND_REASONING_SUMMARY = 5;
+  WORKSPACE_IMPORT_EVENT_KIND_COMMENTARY = 6;
+  WORKSPACE_IMPORT_EVENT_KIND_TOOL_CALL = 7;
 }
 
 message WorkspaceImportEvent {
   WorkspaceImportEventKind kind = 1;
   string text = 2;
   WorkspaceImportResult result = 3;
+  uint64 reasoning_output_index = 4;
+  uint64 reasoning_summary_index = 5;
 }
 
 message WorkspaceSummary {
@@ -923,6 +933,20 @@ message FleetAppServerDescriptor {
   uint32 protocol_minor = 6;
   FleetSystemResources resources = 7;
   repeated FleetAllowedResearchTool allowed_research_tools = 8;
+  FleetCpuArchitecture cpu_architecture = 9;
+  FleetContainerEngine container_engine = 10;
+}
+
+enum FleetCpuArchitecture {
+  FLEET_CPU_ARCHITECTURE_UNKNOWN = 0;
+  FLEET_CPU_ARCHITECTURE_AMD64 = 1;
+  FLEET_CPU_ARCHITECTURE_ARM64 = 2;
+}
+
+enum FleetContainerEngine {
+  FLEET_CONTAINER_ENGINE_UNKNOWN = 0;
+  FLEET_CONTAINER_ENGINE_DOCKER = 1;
+  FLEET_CONTAINER_ENGINE_PODMAN = 2;
 }
 
 message FleetAllowedResearchTool {
@@ -1031,6 +1055,8 @@ message FleetVirtualMachine {
   bool can_run = 9;
   reserved 10;
   bool registered = 11;
+  bool used_for_discovery = 12;
+  bool used_for_validation = 13;
 }
 
 message FleetVirtualMachinesResponse {
@@ -1044,6 +1070,8 @@ message FleetSetVirtualMachineSettingsRequest {
   repeated string workspace_ids = 4;
   bool can_run = 5;
   reserved 6;
+  bool used_for_discovery = 7;
+  bool used_for_validation = 8;
 }
 
 message FleetResearchTool {

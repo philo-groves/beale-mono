@@ -12,15 +12,23 @@ use beale_contracts::v1::{
     ListResearchKitsResponse, ResearchKitSummary, SetResearchKitEnabledRequest, SurfaceDefinition,
     SurfaceLocator, SurfaceScope, SurfaceScopeState, WorkspaceImportResult, WorkspaceSurfaceInput,
 };
+use beale_contracts::workspace_logo::SIDE;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
-use std::{collections::HashSet, future::Future, time::Duration};
+use std::io::Cursor;
+use std::{collections::HashMap, future::Future, time::Duration};
 
 pub(super) const HACKERONE_ID: &str = "hackerone";
+pub(super) const BUGCROWD_ID: &str = "bugcrowd";
 const DESCRIPTION: &str =
     "Import a public HackerOne program's policy and complete structured scope for review.";
+pub(super) const CONFLICTING_SCOPE_REASON: &str = "HackerOne has conflicting scope records for this asset. Verify current authorization before testing.";
+pub(super) fn is_conflict_reason(value: &str) -> bool {
+    value == CONFLICTING_SCOPE_REASON || value == super::bugcrowd::CONFLICT_REASON
+}
 const SCOPE_QUERY: &str = r#"query BealeScope($handle: String!, $after: String) {
   team(handle: $handle) {
-    handle name policy submission_state
+    handle name policy submission_state profile_picture(size: large)
     structured_scopes(first: 100, after: $after) {
       total_count
       pageInfo { endCursor hasNextPage }
@@ -32,19 +40,49 @@ const SCOPE_QUERY: &str = r#"query BealeScope($handle: String!, $after: String) 
   }
 }"#;
 
-pub(super) fn enabled(state: &WorkspaceState) -> Result<bool, StatusCode> {
+pub(super) fn valid_id(id: &str) -> bool {
+    matches!(id, HACKERONE_ID | BUGCROWD_ID)
+}
+
+pub(super) fn valid_identifier(id: &str, value: &str) -> bool {
+    match id {
+        HACKERONE_ID => normalize_identifier(value).is_ok(),
+        BUGCROWD_ID => super::bugcrowd::normalize_identifier(value).is_ok(),
+        _ => false,
+    }
+}
+
+pub(super) fn canonical_identifier(id: &str, value: &str) -> Option<String> {
+    match id {
+        HACKERONE_ID => normalize_identifier(value).ok(),
+        BUGCROWD_ID => super::bugcrowd::normalize_identifier(value).ok(),
+        _ => None,
+    }
+}
+
+pub(super) fn enabled(state: &WorkspaceState, id: &str) -> Result<bool, StatusCode> {
     state
         .store
         .db
-        .research_kit_enabled(HACKERONE_ID)
+        .research_kit_enabled(id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-fn summary(enabled: bool) -> ResearchKitSummary {
+fn summary(id: &str, enabled: bool) -> ResearchKitSummary {
     ResearchKitSummary {
-        id: HACKERONE_ID.to_owned(),
-        name: "HackerOne".to_owned(),
-        description: DESCRIPTION.to_owned(),
+        id: id.to_owned(),
+        name: if id == HACKERONE_ID {
+            "HackerOne"
+        } else {
+            "Bugcrowd"
+        }
+        .to_owned(),
+        description: if id == HACKERONE_ID {
+            DESCRIPTION
+        } else {
+            "Import a public Bugcrowd engagement's published brief and grouped scope for review."
+        }
+        .to_owned(),
         enabled,
     }
 }
@@ -57,7 +95,10 @@ pub(super) async fn list(
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(response(ListResearchKitsResponse {
-        kits: vec![summary(enabled(&state)?)],
+        kits: [HACKERONE_ID, BUGCROWD_ID]
+            .into_iter()
+            .map(|id| Ok(summary(id, enabled(&state, id)?)))
+            .collect::<Result<Vec<_>, StatusCode>>()?,
     }))
 }
 
@@ -70,15 +111,15 @@ pub(super) async fn set_enabled(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let request: SetResearchKitEnabledRequest = checked_body(&headers, &body)?;
-    if request.id != HACKERONE_ID {
+    if !valid_id(&request.id) {
         return Err(StatusCode::NOT_FOUND);
     }
     state
         .store
         .db
-        .set_research_kit_enabled(HACKERONE_ID, request.enabled)
+        .set_research_kit_enabled(&request.id, request.enabled)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(response(summary(request.enabled)))
+    Ok(response(summary(&request.id, request.enabled)))
 }
 
 pub(super) fn normalize_identifier(value: &str) -> Result<String, String> {
@@ -100,10 +141,11 @@ pub(super) fn normalize_identifier(value: &str) -> Result<String, String> {
     Ok(handle.to_owned())
 }
 
-pub(super) struct HackerOneImport {
+pub(super) struct ResearchKitImport {
     pub(super) result: WorkspaceImportResult,
     pub(super) facts: Value,
     pub(super) scope_count: usize,
+    pub(super) logo_url: String,
 }
 
 pub(super) fn bounded_text(value: &str, max_bytes: usize) -> String {
@@ -116,7 +158,7 @@ pub(super) fn bounded_text(value: &str, max_bytes: usize) -> String {
     value[..end].to_owned()
 }
 
-fn clean_public_text(value: &str) -> String {
+pub(super) fn clean_public_text(value: &str) -> String {
     value
         .replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -127,13 +169,14 @@ fn clean_public_text(value: &str) -> String {
         .to_owned()
 }
 
-pub(super) async fn fetch(identifier: &str) -> Result<HackerOneImport, String> {
+pub(super) async fn fetch(identifier: &str) -> Result<ResearchKitImport, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| "Could not initialize HackerOne lookup.".to_owned())?;
-    fetch_with(identifier, move |handle, after| {
+    let client_for_logo = client.clone();
+    let mut imported = fetch_with(identifier, move |handle, after| {
         let client = client.clone();
         async move {
             let body =
@@ -163,10 +206,88 @@ pub(super) async fn fetch(identifier: &str) -> Result<HackerOneImport, String> {
                 .map_err(|_| "HackerOne returned an invalid scope response.".to_owned())
         }
     })
-    .await
+    .await?;
+    if let Some(url) = allowed_logo_url(&imported.logo_url) {
+        imported.result.logo_rgba = download_logo(&client_for_logo, url)
+            .await
+            .unwrap_or_default();
+    }
+    Ok(imported)
 }
 
-async fn fetch_with<F, Fut>(identifier: &str, mut page: F) -> Result<HackerOneImport, String>
+fn allowed_logo_url(value: &str) -> Option<reqwest::Url> {
+    let url = if value.starts_with('/') && !value.starts_with("//") {
+        reqwest::Url::parse("https://hackerone.com")
+            .ok()?
+            .join(value)
+            .ok()?
+    } else {
+        reqwest::Url::parse(value).ok()?
+    };
+    (url.scheme() == "https"
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(
+            url.host_str(),
+            Some("hackerone.com" | "profile-photos.hackerone-user-content.com")
+        ))
+    .then_some(url)
+}
+
+pub(super) async fn download_logo(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+) -> Result<Vec<u8>, ()> {
+    const MAX_BYTES: usize = 8 * 1024 * 1024;
+    let reply = client.get(url).send().await.map_err(|_| ())?;
+    if !reply.status().is_success()
+        || reply
+            .content_length()
+            .is_some_and(|len| len > MAX_BYTES as u64)
+    {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    let mut stream = reply.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| ())?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+            return Err(());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    decode_logo(&bytes)
+}
+
+fn decode_logo(bytes: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| ())?;
+    if !matches!(
+        reader.format(),
+        Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+    ) {
+        return Err(());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| ())?;
+    let thumbnail = image.thumbnail(SIDE, SIDE).to_rgba8();
+    let mut square = image::RgbaImage::new(SIDE, SIDE);
+    image::imageops::overlay(
+        &mut square,
+        &thumbnail,
+        i64::from((SIDE - thumbnail.width()) / 2),
+        i64::from((SIDE - thumbnail.height()) / 2),
+    );
+    Ok(square.into_raw())
+}
+
+async fn fetch_with<F, Fut>(identifier: &str, mut page: F) -> Result<ResearchKitImport, String>
 where
     F: FnMut(String, Option<String>) -> Fut,
     Fut: Future<Output = Result<Value, String>>,
@@ -177,6 +298,7 @@ where
     let mut name = String::new();
     let mut policy = String::new();
     let mut submission_state = String::new();
+    let mut logo_url = String::new();
     let mut expected = None;
     for _ in 0..16 {
         let data = page(handle.clone(), after.clone()).await?;
@@ -219,6 +341,10 @@ where
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
+        let page_logo_url = team
+            .get("profile_picture")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if page_submission_state.len() > 100 {
             return Err("HackerOne returned an invalid submission state.".to_owned());
         }
@@ -229,6 +355,12 @@ where
         }
         policy = page_policy;
         submission_state = page_submission_state;
+        if expected.is_none()
+            && page_logo_url.len() <= 2_000
+            && !page_logo_url.chars().any(char::is_control)
+        {
+            logo_url = page_logo_url.to_owned();
+        }
         let scopes = team
             .get("structured_scopes")
             .ok_or_else(|| "HackerOne returned no structured scope.".to_owned())?;
@@ -274,9 +406,9 @@ where
         return Err("HackerOne scope was incomplete; no draft was imported.".to_owned());
     }
     let source = format!("https://hackerone.com/{handle}");
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     let mut surfaces = Vec::with_capacity(nodes.len());
-    for node in &nodes {
+    for (index, node) in nodes.iter().enumerate() {
         let identifier = node
             .get("asset_identifier")
             .and_then(Value::as_str)
@@ -289,13 +421,9 @@ where
         if identifier.is_empty()
             || identifier.len() > 2_000
             || identifier.chars().any(char::is_control)
-            || !seen.insert((
-                asset_type.to_ascii_lowercase(),
-                identifier.to_ascii_lowercase(),
-            ))
         {
             return Err(
-                "HackerOne scope contained an empty or duplicate asset; no draft was imported."
+                "HackerOne scope contained an empty or invalid asset identifier; no draft was imported."
                     .to_owned(),
             );
         }
@@ -323,6 +451,20 @@ where
                     .to_owned(),
             );
         }
+        let key = (type_id.to_owned(), identifier.to_lowercase());
+        if let Some(&(first, surface_index)) = seen.get(&key) {
+            if !same_scope_asset(&nodes[first], node, &handle) {
+                reconcile_conflicting_scope(
+                    &mut surfaces[surface_index],
+                    &nodes[first],
+                    node,
+                    &handle,
+                    &description,
+                )?;
+            }
+            continue;
+        }
+        seen.insert(key, (index, surfaces.len()));
         surfaces.push(WorkspaceSurfaceInput {
             id: String::new(),
             definition: Some(SurfaceDefinition {
@@ -361,13 +503,14 @@ where
     let guidance = format!(
         "# HackerOne program: {name}\n\nSource: {source}\nSubmission state: {submission_state}\n\nReview the full imported policy snapshot at references/hackerone-policy.md and verify current terms on HackerOne before testing."
     );
+    let scope_count = nodes.len();
     let facts = json!({"handle":handle,"name":name,"source_url":source,"policy":policy,
         "submission_state":submission_state,"scope_count":nodes.len(),"structured_scopes":nodes});
     validate_surface_update_with_counter(surfaces.clone(), &[], 1).map_err(|_| {
         "HackerOne scope contained invalid or conflicting assets; no draft was imported.".to_owned()
     })?;
-    Ok(HackerOneImport {
-        scope_count: surfaces.len(),
+    Ok(ResearchKitImport {
+        scope_count,
         result: WorkspaceImportResult {
             name,
             guidance,
@@ -376,9 +519,109 @@ where
             research_kit_id: HACKERONE_ID.to_owned(),
             source_identifier: handle,
             source_policy: policy,
+            logo_rgba: Vec::new(),
         },
         facts,
+        logo_url,
     })
+}
+
+fn same_scope_asset(first: &Value, second: &Value, handle: &str) -> bool {
+    let same_fields = [
+        "asset_type",
+        "asset_identifier",
+        "instruction",
+        "eligible_for_bounty",
+        "eligible_for_submission",
+        "max_severity",
+    ]
+    .into_iter()
+    .all(|field| first.get(field) == second.get(field));
+    let first_url = first.get("url").and_then(Value::as_str);
+    let second_url = second.get("url").and_then(Value::as_str);
+    same_fields
+        && (first_url == second_url
+            || first_url.is_some_and(|url| scope_record_url(url, handle))
+                && second_url.is_some_and(|url| scope_record_url(url, handle)))
+}
+
+fn reconcile_conflicting_scope(
+    surface: &mut WorkspaceSurfaceInput,
+    first: &Value,
+    second: &Value,
+    handle: &str,
+    description: &str,
+) -> Result<(), String> {
+    let conflict = || {
+        "HackerOne scope contained conflicting entries for one asset; no draft was imported."
+            .to_owned()
+    };
+    let first_url = first
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(conflict)?;
+    let second_url = second
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(conflict)?;
+    if first_url == second_url
+        || !scope_record_url(first_url, handle)
+        || !scope_record_url(second_url, handle)
+        || first_url.len() > 2_048
+        || second_url.len() > 2_048
+    {
+        return Err(conflict());
+    }
+    let definition = surface.definition.as_mut().ok_or_else(conflict)?;
+    definition.scope = SurfaceScope::OutOfScope as i32;
+    definition.out_of_scope_reason = CONFLICTING_SCOPE_REASON.to_owned();
+    for url in [first_url, second_url] {
+        if !definition
+            .evidence_refs
+            .iter()
+            .any(|evidence| evidence.reference == url)
+        {
+            if definition.evidence_refs.len() == 16 {
+                return Err(
+                    "HackerOne has too many conflicting records for one asset; import it manually."
+                        .to_owned(),
+                );
+            }
+            definition
+                .evidence_refs
+                .push(beale_contracts::v1::SurfaceEvidence {
+                    kind: "url".to_owned(),
+                    reference: url.to_owned(),
+                    note: "Conflicting public HackerOne scope record".to_owned(),
+                });
+        }
+    }
+    if !description.is_empty() && description != definition.description {
+        let addition = format!(
+            "\n\nAdditional HackerOne scope instruction (verify against the linked record):\n{description}"
+        );
+        if definition.description.len() + addition.len() <= 10_000 {
+            definition.description.push_str(&addition);
+        }
+    }
+    Ok(())
+}
+
+fn scope_record_url(value: &str, handle: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(value) else {
+        return false;
+    };
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments = segments.collect::<Vec<_>>();
+    url.scheme() == "https"
+        && url.host_str() == Some("hackerone.com")
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(segments.as_slice(), [program, "scopes", id, "edit"]
+            if *program == handle && id.parse::<u64>().is_ok())
 }
 
 #[cfg(test)]
@@ -391,6 +634,38 @@ mod tests {
     use prost::Message;
     use tower::ServiceExt;
     use uuid::Uuid;
+
+    #[test]
+    fn program_logo_url_is_limited_to_hackerone_hosts() {
+        assert_eq!(
+            allowed_logo_url("/assets/example-logo.png")
+                .unwrap()
+                .as_str(),
+            "https://hackerone.com/assets/example-logo.png"
+        );
+        assert!(
+            allowed_logo_url("https://profile-photos.hackerone-user-content.com/variants/example")
+                .is_some()
+        );
+        assert!(allowed_logo_url("https://example.test/logo.png").is_none());
+        assert!(allowed_logo_url("http://hackerone.com/logo.png").is_none());
+        assert!(allowed_logo_url("//example.test/logo.png").is_none());
+        assert!(allowed_logo_url("https://hackerone.com.evil.example.test/logo.png").is_none());
+    }
+
+    #[test]
+    fn program_logo_is_normalized_to_workspace_thumbnail() {
+        let source = image::RgbaImage::from_pixel(128, 64, image::Rgba([20, 100, 200, 255]));
+        let mut encoded = Cursor::new(Vec::new());
+        source
+            .write_to(&mut encoded, image::ImageFormat::Png)
+            .unwrap();
+        let logo = decode_logo(encoded.get_ref()).unwrap();
+        assert_eq!(logo.len(), beale_contracts::workspace_logo::BYTE_LEN);
+        assert_eq!(&logo[..4], &[0, 0, 0, 0]);
+        assert_eq!(&logo[32 * 64 * 4..32 * 64 * 4 + 4], &[20, 100, 200, 255]);
+        assert!(decode_logo(b"not an image").is_err());
+    }
     #[test]
     fn identifier_accepts_only_a_program_handle_or_hackerone_url() {
         assert_eq!(
@@ -417,6 +692,7 @@ mod tests {
                     "eligible_for_submission":true})).collect()
             };
             Ok(json!({"data":{"team":{"handle":"example","name":"Example Program",
+                "profile_picture":"https://profile-photos.hackerone-user-content.com/variants/example",
                 "policy":"Stay in scope.","submission_state":"open",
                 "structured_scopes":{"total_count":101,"nodes":nodes,
                     "pageInfo":{"hasNextPage":after.is_none(),"endCursor":if after.is_none() { "next" } else { "" }}}}}}))
@@ -432,6 +708,144 @@ mod tests {
             SurfaceScope::OutOfScope as i32
         );
         assert_eq!(result.facts["scope_count"], 101);
+        assert_eq!(
+            result.logo_url,
+            "https://profile-photos.hackerone-user-content.com/variants/example"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_scope_rows_with_distinct_record_urls_share_one_asset() {
+        let result = fetch_with("example", |_handle, _after| async {
+            let mut nodes = (0..50)
+                .map(|index| {
+                    json!({"asset_type":"DOMAIN","asset_identifier":"example.test",
+                        "instruction":"Synthetic scope.","eligible_for_bounty":true,
+                        "eligible_for_submission":true,"max_severity":"critical",
+                        "url":format!("https://hackerone.com/example/scopes/{index}/edit")})
+                })
+                .collect::<Vec<_>>();
+            nodes.push(
+                json!({"asset_type":"DOMAIN","asset_identifier":"excluded.example.test",
+                "instruction":"Excluded synthetic host.","eligible_for_submission":false,
+                "url":"https://hackerone.com/example/scopes/99/edit"}),
+            );
+            Ok(
+                json!({"data":{"team":{"handle":"example","name":"Example Program",
+                "policy":"Synthetic policy.","submission_state":"open",
+                "structured_scopes":{"total_count":nodes.len(),"nodes":nodes,
+                    "pageInfo":{"hasNextPage":false,"endCursor":""}}}}}),
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.scope_count, 51);
+        assert_eq!(result.result.surfaces.len(), 2);
+        assert_eq!(result.facts["scope_count"], 51);
+        assert_eq!(
+            result.facts["structured_scopes"].as_array().unwrap().len(),
+            51
+        );
+        assert_eq!(
+            result.result.surfaces[1].definition.as_ref().unwrap().scope,
+            SurfaceScope::OutOfScope as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn conflicting_scope_records_remain_one_out_of_scope_candidate() {
+        let result = fetch_with("example", |_handle, _after| async {
+            Ok(json!({"data":{"team":{"handle":"example","name":"Example Program",
+                "policy":"Synthetic policy.","submission_state":"open",
+                "structured_scopes":{"total_count":2,"nodes":[
+                    {"asset_type":"DOMAIN","asset_identifier":"example.test",
+                        "instruction":"Eligible record instruction.","eligible_for_submission":true,
+                        "url":"https://hackerone.com/example/scopes/1/edit"},
+                    {"asset_type":"DOMAIN","asset_identifier":"example.test",
+                        "instruction":"Ineligible record instruction.","eligible_for_submission":false,
+                        "url":"https://hackerone.com/example/scopes/2/edit"}],
+                    "pageInfo":{"hasNextPage":false,"endCursor":""}}}}}))
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.scope_count, 2);
+        assert_eq!(result.result.surfaces.len(), 1);
+        let definition = result.result.surfaces[0].definition.as_ref().unwrap();
+        assert_eq!(definition.scope, SurfaceScope::OutOfScope as i32);
+        assert_eq!(definition.out_of_scope_reason, CONFLICTING_SCOPE_REASON);
+        assert!(
+            definition
+                .description
+                .contains("Eligible record instruction.")
+        );
+        assert!(
+            definition
+                .description
+                .contains("Ineligible record instruction.")
+        );
+        assert_eq!(definition.evidence_refs.len(), 3);
+        assert!(
+            definition
+                .evidence_refs
+                .iter()
+                .any(|item| item.reference.ends_with("/scopes/1/edit"))
+        );
+        assert!(
+            definition
+                .evidence_refs
+                .iter()
+                .any(|item| item.reference.ends_with("/scopes/2/edit"))
+        );
+    }
+
+    #[test]
+    fn conflicting_rows_require_distinct_hackerone_scope_records() {
+        let first = json!({"asset_type":"URL","asset_identifier":"example.test",
+            "instruction":"First instruction.","eligible_for_submission":true,
+            "url":"https://hackerone.com/example/scopes/1/edit"});
+        let mut surface = WorkspaceSurfaceInput {
+            definition: Some(SurfaceDefinition {
+                description: "First instruction.".to_owned(),
+                evidence_refs: vec![],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let same_record = json!({"asset_type":"URL","asset_identifier":"example.test",
+            "instruction":"Changed instruction.","eligible_for_submission":false,
+            "url":"https://hackerone.com/example/scopes/1/edit"});
+        assert!(
+            reconcile_conflicting_scope(
+                &mut surface,
+                &first,
+                &same_record,
+                "example",
+                "Changed instruction."
+            )
+            .is_err()
+        );
+        let external = json!({"asset_type":"URL","asset_identifier":"example.test",
+            "instruction":"Changed instruction.","eligible_for_submission":false,
+            "url":"https://other.example.test/scope"});
+        assert!(
+            reconcile_conflicting_scope(
+                &mut surface,
+                &first,
+                &external,
+                "example",
+                "Changed instruction."
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn different_asset_urls_are_not_treated_as_scope_record_duplicates() {
+        let first = json!({"asset_type":"URL","asset_identifier":"example.test",
+            "eligible_for_submission":true,"url":"https://one.example.test/"});
+        let second = json!({"asset_type":"URL","asset_identifier":"example.test",
+            "eligible_for_submission":true,"url":"https://two.example.test/"});
+        assert!(!same_scope_asset(&first, &second, "example"));
     }
 
     #[tokio::test]
@@ -470,7 +884,11 @@ mod tests {
         let bytes = axum::body::to_bytes(reply.into_body(), 8_192)
             .await
             .unwrap();
-        assert!(ListResearchKitsResponse::decode(bytes).unwrap().kits[0].enabled);
+        let kits = ListResearchKitsResponse::decode(bytes).unwrap().kits;
+        assert_eq!(kits.len(), 2);
+        assert_eq!(kits[0].id, HACKERONE_ID);
+        assert_eq!(kits[1].id, BUGCROWD_ID);
+        assert!(kits.iter().all(|kit| kit.enabled));
         let request = Request::builder()
             .method("POST")
             .uri(beale_contracts::RESEARCH_KIT_SET_ENABLED_PATH)
@@ -489,11 +907,31 @@ mod tests {
             StatusCode::OK
         );
         assert!(!store.db.research_kit_enabled(HACKERONE_ID).unwrap());
-        let reply = app.oneshot(get()).await.unwrap();
+        let reply = app.clone().oneshot(get()).await.unwrap();
         let bytes = axum::body::to_bytes(reply.into_body(), 8_192)
             .await
             .unwrap();
-        assert!(!ListResearchKitsResponse::decode(bytes).unwrap().kits[0].enabled);
+        let kits = ListResearchKitsResponse::decode(bytes).unwrap().kits;
+        assert!(!kits[0].enabled);
+        assert!(kits[1].enabled);
+        let request = Request::builder()
+            .method("POST")
+            .uri(beale_contracts::RESEARCH_KIT_SET_ENABLED_PATH)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, beale_contracts::PROTOBUF_CONTENT_TYPE)
+            .body(Body::from(
+                SetResearchKitEnabledRequest {
+                    id: BUGCROWD_ID.to_owned(),
+                    enabled: false,
+                }
+                .encode_to_vec(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(!store.db.research_kit_enabled(BUGCROWD_ID).unwrap());
         let _ = std::fs::remove_dir_all(root);
     }
 }

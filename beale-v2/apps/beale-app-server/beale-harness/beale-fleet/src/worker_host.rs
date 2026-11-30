@@ -116,7 +116,7 @@ pub fn start_recovery(
         let mut cursor = None;
         loop {
             if let Err(error) = recover_page(&db, &root, backend.clone(), &mut cursor).await {
-                beale_host_log::error!("Fleet execution recovery remains pending: {error:#}");
+                beale_host_log::error!("Hive execution recovery remains pending: {error:#}");
             }
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
@@ -146,7 +146,7 @@ pub async fn recover_page(
         let report = match store.pending(key) {
             Ok(report) => report,
             Err(error) => {
-                beale_host_log::error!("Fleet execution record cannot be recovered: {error:#}");
+                beale_host_log::error!("Hive execution record cannot be recovered: {error:#}");
                 continue;
             }
         };
@@ -154,7 +154,7 @@ pub async fn recover_page(
             Ok(Some(owner)) => owner,
             Ok(None) => continue,
             Err(error) => {
-                beale_host_log::error!("Fleet execution ownership unavailable: {error:#}");
+                beale_host_log::error!("Hive execution ownership unavailable: {error:#}");
                 continue;
             }
         };
@@ -171,7 +171,7 @@ pub async fn recover_page(
             _ => BackendObservation::TerminationUnconfirmed,
         };
         if let Err(error) = store.observe(&report.target, report.revision, observation) {
-            beale_host_log::error!("Fleet execution observation remains pending: {error:#}");
+            beale_host_log::error!("Hive execution observation remains pending: {error:#}");
         }
     }
     if pending.len() < 64 {

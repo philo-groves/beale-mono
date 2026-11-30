@@ -65,6 +65,38 @@ pub(crate) enum ImportSource {
     CustomInstructions,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ResearchKit {
+    #[default]
+    HackerOne,
+    Bugcrowd,
+}
+
+impl ResearchKit {
+    pub(crate) const ALL: [Self; 2] = [Self::HackerOne, Self::Bugcrowd];
+
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::HackerOne => "hackerone",
+            Self::Bugcrowd => "bugcrowd",
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::HackerOne => "HackerOne",
+            Self::Bugcrowd => "Bugcrowd",
+        }
+    }
+
+    pub(crate) fn enabled(self, state: &State) -> bool {
+        match self {
+            Self::HackerOne => state.research_kit_enabled,
+            Self::Bugcrowd => state.bugcrowd_kit_enabled,
+        }
+    }
+}
+
 impl ImportSource {
     const ALL: [Self; 3] = [Self::None, Self::ResearchKit, Self::CustomInstructions];
 
@@ -258,17 +290,28 @@ pub(crate) struct Surface {
     pub(crate) relationships: Vec<beale_contracts::v1::SurfaceRelationship>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ImportTranscriptEntry {
+    pub(crate) kind: beale_contracts::v1::WorkspaceImportEventKind,
+    pub(crate) text: String,
+    pub(crate) reasoning_item: (u64, u64),
+}
+
 pub(crate) struct WorkspaceDraft {
     pub(crate) tab: CreationTab,
     unlocked: usize,
     pub(crate) import_source: ImportSource,
+    pub(crate) research_kit: ResearchKit,
     pub(crate) import_instructions: TextEdit,
     pub(crate) import_identifier: TextEdit,
     pub(crate) import_policy: String,
+    pub(crate) logo_rgba: Vec<u8>,
     pub(crate) import_completed: bool,
+    imported_kit: Option<ResearchKit>,
+    imported_input: String,
     pub(crate) import_pending_id: Option<uuid::Uuid>,
     pub(crate) import_cancel: Option<tokio::sync::oneshot::Sender<()>>,
-    pub(crate) import_log: String,
+    pub(crate) import_transcript: Vec<ImportTranscriptEntry>,
     pub(crate) name: TextEdit,
     pub(crate) directory: TextEdit,
     pub(crate) basic_dialog: Option<BasicEdit>,
@@ -298,13 +341,17 @@ impl Default for WorkspaceDraft {
             tab: CreationTab::Import,
             unlocked: 0,
             import_source: ImportSource::None,
+            research_kit: ResearchKit::default(),
             import_instructions: TextEdit::new(""),
             import_identifier: TextEdit::new(""),
             import_policy: String::new(),
+            logo_rgba: Vec::new(),
             import_completed: false,
+            imported_kit: None,
+            imported_input: String::new(),
             import_pending_id: None,
             import_cancel: None,
-            import_log: String::new(),
+            import_transcript: Vec::new(),
             name: TextEdit::new(""),
             directory: TextEdit::new(""),
             basic_dialog: None,
@@ -331,6 +378,54 @@ impl Default for WorkspaceDraft {
 }
 
 impl WorkspaceDraft {
+    pub(crate) fn select_research_kit(&mut self, kit: ResearchKit) {
+        if self.import_pending_id.is_some() || self.research_kit == kit {
+            return;
+        }
+        self.research_kit = kit;
+        self.import_identifier.clear();
+        self.import_policy.clear();
+        self.import_completed = false;
+        self.imported_input.clear();
+        self.error = None;
+    }
+
+    pub(crate) fn append_import_event(
+        &mut self,
+        kind: beale_contracts::v1::WorkspaceImportEventKind,
+        text: String,
+        reasoning_item: (u64, u64),
+    ) {
+        use beale_contracts::v1::WorkspaceImportEventKind;
+        if kind == WorkspaceImportEventKind::ReasoningDelta
+            && let Some(last) = self.import_transcript.last_mut()
+            && last.kind == kind
+            && last.reasoning_item == reasoning_item
+        {
+            last.text.push_str(&text);
+        } else {
+            self.import_transcript.push(ImportTranscriptEntry {
+                kind,
+                reasoning_item,
+                text: if kind == WorkspaceImportEventKind::ReasoningDelta {
+                    text
+                } else {
+                    text.trim().to_owned()
+                },
+            });
+        }
+        while self.import_transcript.len() > 128
+            || self
+                .import_transcript
+                .iter()
+                .map(|entry| entry.text.len())
+                .sum::<usize>()
+                > 24_000
+        {
+            self.import_transcript.remove(0);
+        }
+    }
+
     pub(crate) fn apply_import(
         &mut self,
         result: beale_contracts::v1::WorkspaceImportResult,
@@ -343,12 +438,15 @@ impl WorkspaceDraft {
             || result.surfaces.len() > 256
             || result.rules.len() > 128
             || result.source_policy.len() > 256_000
+            || !beale_contracts::workspace_logo::valid(&result.logo_rgba)
             || (self.import_source == ImportSource::ResearchKit
-                && (result.research_kit_id != "hackerone" || result.source_identifier.is_empty()))
+                && (result.research_kit_id != self.research_kit.id()
+                    || result.source_identifier.is_empty()))
             || (self.import_source != ImportSource::ResearchKit
                 && (!result.research_kit_id.is_empty()
                     || !result.source_identifier.is_empty()
                     || !result.source_policy.is_empty()))
+            || (self.import_source != ImportSource::ResearchKit && !result.logo_rgba.is_empty())
             || result
                 .rules
                 .iter()
@@ -403,8 +501,17 @@ impl WorkspaceDraft {
         if self.import_source == ImportSource::ResearchKit {
             self.import_identifier = TextEdit::new(result.source_identifier);
             self.import_policy = result.source_policy;
+            self.logo_rgba = result.logo_rgba;
         }
+        self.imported_input = match self.import_source {
+            ImportSource::ResearchKit => self.import_identifier.text.trim(),
+            ImportSource::CustomInstructions => self.import_instructions.text.trim(),
+            ImportSource::None => "",
+        }
+        .to_owned();
         self.import_completed = true;
+        self.imported_kit =
+            (self.import_source == ImportSource::ResearchKit).then_some(self.research_kit);
         self.surfaces = surfaces;
         self.rules = result.rules;
         self.unlocked = self.unlocked.max(CreationTab::Foundation.index());
@@ -490,13 +597,13 @@ impl WorkspaceDraft {
                 if self.import_source == ImportSource::ResearchKit
                     && self.import_identifier.text.trim().is_empty() =>
             {
-                Some("Enter a HackerOne program identifier.")
+                Some("Enter a program identifier.")
             }
             CreationTab::Import
                 if self.import_source == ImportSource::ResearchKit
                     && self.import_identifier.text.len() > 200 =>
             {
-                Some("HackerOne identifiers must be at most 200 characters.")
+                Some("Program identifiers must be at most 200 characters.")
             }
             CreationTab::Import
                 if self.import_source == ImportSource::CustomInstructions
@@ -542,10 +649,27 @@ impl WorkspaceDraft {
     }
 
     pub(crate) fn validate_submission(&self) -> Option<&'static str> {
-        (self.import_source == ImportSource::ResearchKit && !self.import_completed)
-            .then_some("Import the HackerOne program before creating this workspace.")
+        (self.import_source == ImportSource::ResearchKit && !self.has_completed_import())
+            .then_some("Import the selected program before creating this workspace.")
+            .or_else(|| {
+                (self.import_source == ImportSource::CustomInstructions
+                    && !self.has_completed_import())
+                .then_some("Import the custom instructions before creating this workspace.")
+            })
             .or_else(|| self.validate_tab(CreationTab::Foundation))
             .or_else(|| self.validate_tab(CreationTab::Rules))
+    }
+
+    fn has_completed_import(&self) -> bool {
+        self.import_completed
+            && (self.import_source != ImportSource::ResearchKit
+                || self.imported_kit == Some(self.research_kit))
+            && self.imported_input
+                == match self.import_source {
+                    ImportSource::ResearchKit => self.import_identifier.text.trim(),
+                    ImportSource::CustomInstructions => self.import_instructions.text.trim(),
+                    ImportSource::None => "",
+                }
     }
 
     fn add_surface(&mut self) {
@@ -651,6 +775,7 @@ pub(crate) fn advance(state: &mut State, tx: &mut Tx) {
             state.workspace_draft.import_source,
             ImportSource::CustomInstructions | ImportSource::ResearchKit
         )
+        && !state.workspace_draft.has_completed_import()
     {
         crate::start_workspace_import(state);
         return;
@@ -670,52 +795,95 @@ pub(crate) fn advance(state: &mut State, tx: &mut Tx) {
 fn import_source_option(state: &State, source: ImportSource, theme: ThemeStyle<'_>) -> El {
     let selected = state.workspace_draft.import_source == source;
     let description = source.description();
-    form_item_row()
-        .key(format!("workspace-import-source-{}", source.label()))
-        .role("radio")
-        .label(source.label())
-        .help(description)
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(4.0)
-                .child(
-                    text(source.label())
-                        .font(form_label_font())
-                        .color(theme.color("#e2e2e2")),
+    let kit_selected = source == ImportSource::ResearchKit && selected;
+    let option = form_item_row().key(format!("workspace-import-source-{}", source.label()));
+    let option = if kit_selected {
+        option
+    } else {
+        option.role("radio").label(source.label()).help(description)
+    };
+    let title = text(source.label())
+        .font(form_label_font())
+        .color(theme.color("#e2e2e2"));
+    let description_text = text(description)
+        .wrap()
+        .font(ui_font(14.0, 400.0))
+        .color(theme.color("#969696"));
+    let label = col()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(if kit_selected {
+            title.max_w(300.0)
+        } else {
+            title
+        })
+        .child(if kit_selected {
+            description_text.max_w(300.0)
+        } else {
+            description_text
+        });
+    let mut option = option.child(if kit_selected {
+        label.w(300.0).max_w(300.0).shrink()
+    } else {
+        label.grow(1.0)
+    });
+    if kit_selected {
+        option = option.child(
+            row().grow(1.0).justify_end().child(
+                selection_button(
+                    state.workspace_draft.research_kit.name(),
+                    state.selection_menu == Some(SelectionMenu::ResearchKit),
+                    |s| {
+                        if s.workspace_draft.import_pending_id.is_none() {
+                            toggle_selection_menu(s, SelectionMenu::ResearchKit);
+                        }
+                    },
+                    theme,
                 )
-                .child(
-                    text(description)
-                        .wrap()
-                        .font(ui_font(14.0, 400.0))
-                        .color(theme.color("#969696")),
-                ),
-        )
-        .child(
-            el().size(18.0, 18.0)
-                .radius(9.0)
-                .center()
-                .border(
-                    1.0,
-                    theme.color(if selected { "#c8c8c8" } else { "#555555" }),
-                )
-                .child(if selected {
-                    el().size(8.0, 8.0).radius(4.0).fill(theme.color("#e2e2e2"))
-                } else {
-                    el()
-                }),
-        )
-        .on_press(move |s: &mut State| {
+                .key("workspace-research-kit-control"),
+            ),
+        );
+    }
+    let option = option.child(
+        el().size(18.0, 18.0)
+            .key(format!("workspace-import-source-radio-{}", source.label()))
+            .role("radio")
+            .label(source.label())
+            .help(description)
+            .radius(9.0)
+            .center()
+            .border(
+                1.0,
+                theme.color(if selected { "#c8c8c8" } else { "#555555" }),
+            )
+            .child(if selected {
+                el().size(8.0, 8.0).radius(4.0).fill(theme.color("#e2e2e2"))
+            } else {
+                el()
+            }),
+    );
+    if kit_selected {
+        option
+    } else {
+        option.on_press(move |s: &mut State| {
             if s.workspace_draft.import_pending_id.is_none() {
                 if s.workspace_draft.import_source != source {
                     s.workspace_draft.import_completed = false;
                     s.workspace_draft.import_policy.clear();
+                    s.workspace_draft.imported_input.clear();
                 }
                 s.workspace_draft.import_source = source;
+                if source == ImportSource::ResearchKit && !s.workspace_draft.research_kit.enabled(s)
+                {
+                    s.workspace_draft.research_kit = ResearchKit::ALL
+                        .into_iter()
+                        .find(|kit| kit.enabled(s))
+                        .unwrap_or_default();
+                }
                 s.workspace_draft.error = None;
             }
         })
+    }
 }
 
 fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
@@ -726,13 +894,17 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
         },
         ImportSource::ALL
             .into_iter()
-            .filter(|source| *source != ImportSource::ResearchKit || state.research_kit_enabled)
+            .filter(|source| {
+                *source != ImportSource::ResearchKit
+                    || ResearchKit::ALL.into_iter().any(|kit| kit.enabled(state))
+            })
             .map(|source| import_source_option(state, source, theme)),
         theme,
     )];
     match state.workspace_draft.import_source {
         ImportSource::None => {}
         ImportSource::ResearchKit => {
+            let selected = state.workspace_draft.research_kit;
             forms.push(settings_form(
                 FormSpec {
                     key: "workspace-import-details-form",
@@ -743,23 +915,21 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                     .py(12.0)
                     .gap(8.0)
                     .child(
-                        text("HackerOne Program")
+                        text(format!("{} Program", selected.name()))
                             .font(form_label_font())
                             .color(theme.color("#e2e2e2")),
                     )
                     .child(
-                        text("Enter the public program identifier or HackerOne URL. Beale imports the full structured scope, then reviews the draft with the default large model.")
+                        text(format!("Enter the public program identifier or {} URL. Beale imports the published scope and brief, then reviews the draft with the default large model.", selected.name()))
                             .font(ui_font(14.0, 400.0))
                             .color(theme.color("#969696")).wrap(),
                     )
                     .child(text_input(&state.workspace_draft.import_identifier, ui_font(14.0, 400.0))
-                        .key("workspace-hackerone-identifier")
+                        .key("workspace-research-kit-identifier")
                         .single_line().w_full().h(36.0).padding(9.0).radius(8.0)
                         .fill(theme.color("#282828")).color(theme.color("#e2e2e2"))
                         .placeholder("example-program", theme.color("#888888"))
                         .on_edit(|s: &mut State| {
-                            s.workspace_draft.import_completed = false;
-                            s.workspace_draft.import_policy.clear();
                             &mut s.workspace_draft.import_identifier
                         }))],
                 theme,
@@ -784,7 +954,7 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     forms
 }
 
-fn tab_button(spec: &TabSpec, state: &State, theme: ThemeStyle<'_>) -> El {
+fn tab_button(spec: &TabSpec, state: &State, theme: ThemeStyle<'_>, compact: bool) -> El {
     let selected = state.workspace_draft.tab == spec.tab;
     let unlocked = spec.tab.index() <= state.workspace_draft.unlocked;
     let glyph = match spec.tab {
@@ -793,8 +963,12 @@ fn tab_button(spec: &TabSpec, state: &State, theme: ThemeStyle<'_>) -> El {
         CreationTab::Surfaces => &crate::icons::WORKSPACE_SURFACES,
         CreationTab::Rules => &crate::icons::SESSION_SIDENAV,
     };
-    let button = crate::design::segmented_tab(spec.label, Some(glyph), selected, unlocked, theme)
-        .key(spec.key);
+    let button = if compact {
+        crate::design::segmented_icon_tab(spec.label, glyph, selected, theme).disabled(!unlocked)
+    } else {
+        crate::design::segmented_tab(spec.label, Some(glyph), selected, unlocked, theme)
+    }
+    .key(spec.key);
     if unlocked {
         let tab = spec.tab;
         button.on_press_tx(move |s: &mut State, tx| {
@@ -890,6 +1064,43 @@ fn foundation(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                     ],
                     theme,
                 ),
+                theme,
+            ),
+            row_with_control(
+                "Workspace Logo",
+                "Optional PNG, JPEG, or WebP image for this workspace.",
+                row()
+                    .gap(10.0)
+                    .center_y()
+                    .child(
+                        crate::workspace_logo::preview(
+                            &state.workspace_draft.logo_rgba,
+                            36.0,
+                            theme.color("#9d9d9d"),
+                        )
+                        .key("workspace-creation-logo-preview"),
+                    )
+                    .child(
+                        form_button(
+                            if state.workspace_draft.logo_rgba.is_empty() {
+                                "Upload Logo"
+                            } else {
+                                "Replace Logo"
+                            },
+                            theme,
+                        )
+                        .key("workspace-creation-logo-upload")
+                        .on_press_tx(crate::workspace_logo::choose_for_creation),
+                    )
+                    .child(
+                        form_button("Remove", theme)
+                            .key("workspace-creation-logo-remove")
+                            .disabled(state.workspace_draft.logo_rgba.is_empty())
+                            .on_press(|s: &mut State| {
+                                s.workspace_draft.logo_rgba.clear();
+                                s.workspace_draft.error = None;
+                            }),
+                    ),
                 theme,
             ),
             row_with_control(
@@ -1440,85 +1651,8 @@ fn rules(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     ]
 }
 
-pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
-    let color = |value| theme.color(value);
-    let mut page = col()
-        .key("workspace-creation-page")
-        .w_full()
-        .max_w(960.0)
-        .self_center()
-        .gap(crate::design::PAGE_GAP)
-        .child(crate::design::breadcrumb_title(
-            "Home",
-            text("New Workspace")
-                .key("workspace-creation-title")
-                .role("heading")
-                .fade_truncate()
-                .font(view_title_font())
-                .color(color("#f2f2f2")),
-            theme,
-        ))
-        .child(crate::design::subtitle(
-            match state.workspace_draft.tab {
-                CreationTab::Import => {
-                    "Start from existing context or define your research workspace manually."
-                }
-                CreationTab::Foundation => {
-                    "Give the research a name, a directory, and working guidance."
-                }
-                CreationTab::Surfaces => {
-                    "Record what is in scope and explicitly exclude what is not."
-                }
-                CreationTab::Rules => {
-                    "Set the authorization boundary and operating constraints for this workspace."
-                }
-            },
-            theme,
-        ))
-        .child({
-            let mut tabs = crate::design::segmented_control(theme)
-                .key("workspace-creation-tabs")
-                .label("New Workspace views");
-            for spec in &TABS {
-                if spec.tab == CreationTab::Surfaces
-                    && !crate::extensions_view::surfaces_enabled_for_creation(state)
-                {
-                    continue;
-                }
-                tabs = tabs.child(tab_button(spec, state, theme));
-            }
-            tabs
-        });
-    let forms = match state.workspace_draft.tab {
-        CreationTab::Import => import(state, theme),
-        CreationTab::Foundation => foundation(state, theme),
-        CreationTab::Surfaces => surfaces(state, theme),
-        CreationTab::Rules => rules(state, theme),
-    };
-    for form in forms {
-        page = page.child(form);
-    }
-    if let Some(error) = state.workspace_draft.error {
-        page = page.child(
-            text(error)
-                .key("workspace-creation-error")
-                .font(ui_font(14.0, 400.0))
-                .color(color("#e07676")),
-        );
-    }
-    if !state.workspace_create_error.is_empty() {
-        page = page.child(
-            text(state.workspace_create_error.clone())
-                .key("workspace-create-error")
-                .font(ui_font(14.0, 400.0))
-                .color(color("#e07676")),
-        );
-    }
-    let mut actions = row()
-        .key("workspace-creation-actions")
-        .w_full()
-        .gap(8.0)
-        .child(el().grow(1.0));
+fn creation_actions(state: &State, theme: ThemeStyle<'_>) -> El {
+    let mut actions = row().key("workspace-creation-actions").gap(8.0);
     let cancel = form_button("Cancel", theme).key("workspace-cancel");
     actions = actions.child(
         if state.workspace_create_busy || state.workspace_draft.import_pending_id.is_some() {
@@ -1564,7 +1698,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                 .center()
                 .radius(8.0)
                 .continuous_corners()
-                .fill(color("#282828"))
+                .fill(theme.color("#282828"))
                 .child(
                     text(if state.workspace_create_busy {
                         "Creating…"
@@ -1572,11 +1706,79 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                         "Create Workspace"
                     })
                     .font(ui_font(14.0, 550.0))
-                    .color(color("#777777")),
+                    .color(theme.color("#777777")),
                 )
         });
     }
-    page = page.child(actions);
+    actions
+}
+
+pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> El {
+    let color = |value| theme.color(value);
+    let mut page = col()
+        .key("workspace-creation-page")
+        .w_full()
+        .max_w(960.0)
+        .self_center()
+        .gap(crate::design::PAGE_GAP)
+        .child({
+            let compact_tabs = page_width < 800.0;
+            let mut tabs = crate::design::segmented_control(theme)
+                .key("workspace-creation-tabs")
+                .label("New Research views");
+            for spec in &TABS {
+                if spec.tab == CreationTab::Surfaces
+                    && !crate::extensions_view::surfaces_enabled_for_creation(state)
+                {
+                    continue;
+                }
+                tabs = tabs.child(tab_button(spec, state, theme, compact_tabs));
+            }
+            row()
+                .key("workspace-creation-header")
+                .w_full()
+                .center_y()
+                .flex_wrap()
+                .gap(12.0)
+                .child(
+                    row().h(40.0).pr(10.0).center_y().child(
+                        text("New Research")
+                            .key("workspace-creation-title")
+                            .role("heading")
+                            .fade_truncate()
+                            .font(view_title_font())
+                            .color(color("#f2f2f2")),
+                    ),
+                )
+                .child(tabs)
+                .child(el().grow(1.0).min_w(8.0))
+                .child(creation_actions(state, theme))
+        });
+    let forms = match state.workspace_draft.tab {
+        CreationTab::Import => import(state, theme),
+        CreationTab::Foundation => foundation(state, theme),
+        CreationTab::Surfaces => surfaces(state, theme),
+        CreationTab::Rules => rules(state, theme),
+    };
+    for form in forms {
+        page = page.child(form);
+    }
+    if let Some(error) = state.workspace_draft.error {
+        page = page.child(
+            text(error)
+                .key("workspace-creation-error")
+                .font(ui_font(14.0, 400.0))
+                .color(color("#e07676")),
+        );
+    }
+    if !state.workspace_create_error.is_empty() {
+        page = page.child(
+            text(state.workspace_create_error.clone())
+                .key("workspace-create-error")
+                .font(ui_font(14.0, 400.0))
+                .color(color("#e07676")),
+        );
+    }
     if state.workspace_draft.tab == CreationTab::Rules
         && !matches!(state.connection, crate::ConnectionStatus::Connected { .. })
     {
@@ -1593,6 +1795,190 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_transcript_keeps_reasoning_items_and_activity_separate() {
+        use beale_contracts::v1::WorkspaceImportEventKind as Kind;
+        let mut draft = WorkspaceDraft::default();
+        draft.append_import_event(Kind::Progress, "Fetching example scope…\n".into(), (0, 0));
+        draft.append_import_event(Kind::ReasoningDelta, "First ".into(), (0, 0));
+        draft.append_import_event(Kind::ReasoningDelta, "summary".into(), (0, 0));
+        draft.append_import_event(Kind::ReasoningDelta, "Second summary".into(), (0, 1));
+        draft.append_import_event(Kind::ToolCall, "Read example file".into(), (0, 0));
+        draft.append_import_event(Kind::Commentary, "Checking the draft.".into(), (0, 0));
+        assert_eq!(draft.import_transcript.len(), 5);
+        assert_eq!(draft.import_transcript[1].text, "First summary");
+        assert_eq!(draft.import_transcript[2].text, "Second summary");
+        assert_eq!(draft.import_transcript[3].kind, Kind::ToolCall);
+        assert_eq!(draft.import_transcript[4].kind, Kind::Commentary);
+    }
+
+    #[test]
+    fn completed_hackerone_import_survives_tab_revisit_and_detects_identifier_changes() {
+        use rune::{Env, Runtime};
+        let mut runtime = Runtime::new(
+            State::default(),
+            crate::view,
+            (1040.0, 720.0),
+            Env::new(true, 1.0),
+        );
+        runtime.state.start_workspace_creation();
+        runtime.state.research_kit_enabled = true;
+        runtime.update(|state, _| state.workspace_draft.import_source = ImportSource::ResearchKit);
+        runtime.state.workspace_draft.import_identifier = TextEdit::new("example-program");
+        runtime
+            .state
+            .workspace_draft
+            .apply_import(beale_contracts::v1::WorkspaceImportResult {
+                name: "Example Program".to_owned(),
+                guidance: "Use only synthetic scope.".to_owned(),
+                rules: vec!["Test only example.test.".to_owned()],
+                research_kit_id: "hackerone".to_owned(),
+                source_identifier: "example-program".to_owned(),
+                source_policy: "Synthetic program policy.".to_owned(),
+                logo_rgba: vec![42; beale_contracts::workspace_logo::BYTE_LEN],
+                ..Default::default()
+            })
+            .unwrap();
+        runtime.state.workspace_draft.directory = TextEdit::new(
+            std::env::temp_dir()
+                .join("example-workspace")
+                .to_string_lossy(),
+        );
+        let click = |runtime: &mut Runtime<State>, key: &str| {
+            runtime.update(|_, tx| {
+                tx.instant();
+                tx.scroll_into_view(key);
+            });
+            runtime.frame(0.0);
+            let (x, y) = runtime.find(key).unwrap();
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0);
+        };
+        runtime.frame(0.0);
+        click(&mut runtime, "workspace-next");
+        assert_eq!(runtime.state.workspace_draft.tab, CreationTab::Foundation);
+        click(&mut runtime, "workspace-tab-import");
+        assert_eq!(runtime.state.workspace_draft.tab, CreationTab::Import);
+        click(&mut runtime, "workspace-next");
+        assert_eq!(runtime.state.workspace_draft.tab, CreationTab::Foundation);
+        assert!(runtime.state.workspace_draft.import_pending_id.is_none());
+        assert!(crate::workspaces::request_from_draft(&runtime.state.workspace_draft).is_ok());
+        runtime.state.workspace_draft.import_identifier = TextEdit::new("different-program");
+        assert_eq!(
+            runtime.state.workspace_draft.validate_submission(),
+            Some("Import the selected program before creating this workspace.")
+        );
+        runtime.state.workspace_draft.import_identifier = TextEdit::new("example-program");
+        assert!(
+            runtime
+                .state
+                .workspace_draft
+                .validate_submission()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn research_kit_selection_routes_bugcrowd_and_invalidates_old_imports() {
+        use rune::{Env, Runtime};
+        let mut state = State::default();
+        state.start_workspace_creation();
+        let mut runtime = Runtime::new(state, crate::view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("workspace-research-kit-control").is_none());
+        let (x, y) = runtime
+            .find("workspace-import-source-Research Kit")
+            .unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(
+            runtime.state.workspace_draft.import_source,
+            ImportSource::ResearchKit
+        );
+        let (control, _) = runtime.presented("workspace-research-kit-control").unwrap();
+        let (radio, _) = runtime
+            .presented("workspace-import-source-radio-Research Kit")
+            .unwrap();
+        assert!(control[0] + control[2] < radio[0]);
+        assert!((control[1] + control[3] / 2.0 - radio[1] - radio[3] / 2.0).abs() < 1.0);
+        let (x, y) = runtime.find("workspace-research-kit-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(
+            runtime.state.selection_menu,
+            Some(SelectionMenu::ResearchKit)
+        );
+        let (x, y) = runtime.find("selection-menu-item-1").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert_eq!(
+            runtime.state.workspace_draft.research_kit,
+            ResearchKit::Bugcrowd
+        );
+        assert!(runtime.find("workspace-research-kit-identifier").is_some());
+        runtime
+            .state
+            .workspace_draft
+            .apply_import(beale_contracts::v1::WorkspaceImportResult {
+                name: "Example Program".to_owned(),
+                rules: vec!["Test only example.test.".to_owned()],
+                research_kit_id: "bugcrowd".to_owned(),
+                source_identifier: "example-program".to_owned(),
+                source_policy: "Synthetic brief.".to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(runtime.state.workspace_draft.has_completed_import());
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("workspace-research-kit-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("selection-menu-item-0").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert!(!runtime.state.workspace_draft.has_completed_import());
+        assert!(
+            runtime
+                .state
+                .workspace_draft
+                .import_identifier
+                .text
+                .is_empty()
+        );
+        let (x, y) = runtime.find("workspace-import-source-None").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.find("workspace-research-kit-control").is_none());
+
+        let mut narrow_state = State::default();
+        narrow_state.start_workspace_creation();
+        narrow_state.workspace_draft.import_source = ImportSource::ResearchKit;
+        let mut narrow = Runtime::new(
+            narrow_state,
+            crate::view,
+            (800.0, 640.0),
+            Env::new(true, 1.0),
+        );
+        narrow.frame(0.0);
+        let (row, _) = narrow
+            .presented("workspace-import-source-Research Kit")
+            .unwrap();
+        let (control, _) = narrow.presented("workspace-research-kit-control").unwrap();
+        let (radio, _) = narrow
+            .presented("workspace-import-source-radio-Research Kit")
+            .unwrap();
+        assert!(control[0] >= row[0]);
+        assert!(control[0] + control[2] < radio[0]);
+        assert!(radio[0] + radio[2] <= row[0] + row[2]);
+    }
 
     #[test]
     fn manual_surfaces_keep_short_draft_ids_and_required_definitions() {
@@ -1657,6 +2043,7 @@ mod tests {
                 research_kit_id: String::new(),
                 source_identifier: String::new(),
                 source_policy: String::new(),
+                logo_rgba: Vec::new(),
             })
             .unwrap();
         assert_eq!(draft.name.text, "Example Workspace");

@@ -23,7 +23,7 @@ Dark uses a neutral black and charcoal palette with silver accents. Its surfaces
 
 Breadcrumbs and view titles now occupy one row, with muted parent context, a chevron separator, and a 24px current-view title. This removes the separate eyebrow row and its gap. New Research keeps its workspace picker in the final crumb, with a dropdown chevron. Titles remain single-line in constrained layouts.
 
-Text-based view tabs now share an inset segmented control with raised selection, a restrained border and shadow, stable label widths, and consistent hover feedback. Contextual icons use a shared size, spacing, foreground color, and disabled state. Provider tabs reflow into balanced groups based on measured label widths, available space, and text size. Settings, extension filters, Fleet filters, Archive, workspace setup, and Tracking use the same treatment across all four themes.
+Text-based view tabs now share an inset segmented control with raised selection, a restrained border and shadow, stable label widths, and consistent hover feedback. Contextual icons use a shared size, spacing, foreground color, and disabled state. Provider tabs reflow into balanced groups based on measured label widths, available space, and text size. Settings, extension filters, Hive filters, Archive, workspace setup, and Tracking use the same treatment across all four themes.
 
 Token Tracking now has a dedicated sidenav, four summary cards, selectable daily input/output bars, a token-mix ring, and ranked model sources. Input includes cached tokens; cache hit rate uses only input from calls with cache telemetry. Missing telemetry renders as unavailable. Screenshot review aligned the empty-state action with its content and fixed the Tracking header overlapping Canvas with extra-large text and a wide sidenav. The cards reflow from four to two to one column; charts stack at narrow widths. The current Token Tracking review is 8.5/10 in each default theme and 8/10 in the most constrained extra-large-text fixture.
 
@@ -57,8 +57,8 @@ Each row identifies a screenshot scene; all four themes were visually reviewed. 
 | New workspace / Rules | `create-rules` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Features | `features` | 8.5 | 8.5 | 8.5 | 8.5 |
 | Plugins | `plugins` | 8.0 | 8.0 | 8.0 | 8.0 |
-| Fleet / App Servers | `fleet` | 8.0 | 8.0 | 8.0 | 8.0 |
-| Fleet / Virtual Machines | `vms` | 8.0 | 8.0 | 8.0 | 8.0 |
+| Hive / App Servers | `fleet` | 8.0 | 8.0 | 8.0 | 8.0 |
+| Hive / Virtual Machines | `vms` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Automation job | `automations` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Session Insights | `session-insights` | 8.5 | 8.5 | 8.5 | 8.5 |
 | Tracking / Token Tracking | `tracking` | 8.5 | 8.5 | 8.5 | 8.5 |

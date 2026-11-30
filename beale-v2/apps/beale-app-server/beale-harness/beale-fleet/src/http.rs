@@ -313,6 +313,8 @@ async fn list_virtual_machines(
         machine.workspace_ids = settings.workspace_ids;
         machine.can_run = settings.can_run;
         machine.registered = settings.registered;
+        machine.used_for_discovery = settings.used_for.discovery;
+        machine.used_for_validation = settings.used_for.validation;
     }
     let response = FleetVirtualMachinesResponse { virtual_machines };
     Ok((
@@ -354,6 +356,7 @@ fn valid_virtual_machine_settings_request(request: &FleetSetVirtualMachineSettin
             .iter()
             .all(|id| uuid::Uuid::parse_str(id).is_ok())
         && request.workspace_ids.iter().collect::<HashSet<_>>().len() == request.workspace_ids.len()
+        && (request.used_for_discovery || request.used_for_validation)
 }
 
 fn save_virtual_machine_settings(
@@ -372,6 +375,10 @@ fn save_virtual_machine_settings(
             all_workspaces: request.all_workspaces,
             workspace_ids: request.workspace_ids,
             can_run: request.can_run,
+            used_for: beale_contracts::swarm_container::ComputeUsage {
+                discovery: request.used_for_discovery,
+                validation: request.used_for_validation,
+            },
         },
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -740,6 +747,22 @@ async fn descriptor(
         host_name: host_name().await,
         os_name: os_name.to_owned(),
         os_vendor: os_vendor.to_owned(),
+        cpu_architecture: match std::env::consts::ARCH {
+            "x86_64" => beale_contracts::v1::FleetCpuArchitecture::Amd64 as i32,
+            "aarch64" => beale_contracts::v1::FleetCpuArchitecture::Arm64 as i32,
+            _ => beale_contracts::v1::FleetCpuArchitecture::Unknown as i32,
+        },
+        container_engine: match crate::docker::DockerStore::open_current(state.db.clone())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .engine()
+        {
+            crate::docker::ContainerEngine::Docker => {
+                beale_contracts::v1::FleetContainerEngine::Docker as i32
+            }
+            crate::docker::ContainerEngine::Podman => {
+                beale_contracts::v1::FleetContainerEngine::Podman as i32
+            }
+        },
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
         allowed_research_tools: crate::research_tools::allowed_tools(&state.db)
@@ -955,6 +978,8 @@ mod tests {
             workspace_ids: Vec::new(),
             can_run: false,
             registered: false,
+            used_for_discovery: true,
+            used_for_validation: true,
         }];
         assert_eq!(
             db.virtual_machine_settings(&id).unwrap(),
@@ -966,6 +991,8 @@ mod tests {
             all_workspaces: false,
             workspace_ids: vec![uuid::Uuid::nil().to_string()],
             can_run: true,
+            used_for_discovery: true,
+            used_for_validation: false,
         };
         assert!(valid_virtual_machine_settings_request(&request));
         assert_eq!(
@@ -979,6 +1006,9 @@ mod tests {
         let mut invalid = request.clone();
         invalid.workspace_ids.push(uuid::Uuid::nil().to_string());
         assert!(!valid_virtual_machine_settings_request(&invalid));
+        let mut invalid_usage = request.clone();
+        invalid_usage.used_for_discovery = false;
+        assert!(!valid_virtual_machine_settings_request(&invalid_usage));
         drop(db);
         let reopened = HostDatabase::open(&root).unwrap();
         crate::migrate(&reopened).unwrap();
@@ -987,6 +1017,8 @@ mod tests {
         assert!(saved.enabled && saved.can_run);
         assert!(!saved.all_workspaces);
         assert_eq!(saved.workspace_ids, request.workspace_ids);
+        assert!(saved.used_for.discovery);
+        assert!(!saved.used_for.validation);
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1467,7 +1499,19 @@ mod tests {
         assert!(!descriptor.host_name.is_empty());
         assert!(!descriptor.os_name.is_empty());
         assert!(!descriptor.os_vendor.is_empty());
+        assert_eq!(
+            descriptor.cpu_architecture,
+            match std::env::consts::ARCH {
+                "x86_64" => beale_contracts::v1::FleetCpuArchitecture::Amd64 as i32,
+                "aarch64" => beale_contracts::v1::FleetCpuArchitecture::Arm64 as i32,
+                _ => beale_contracts::v1::FleetCpuArchitecture::Unknown as i32,
+            }
+        );
         assert_eq!(descriptor.protocol_minor, PROTOCOL_MINOR);
+        assert_eq!(
+            descriptor.container_engine,
+            beale_contracts::v1::FleetContainerEngine::Docker as i32
+        );
         assert_eq!(
             descriptor.allowed_research_tools.len(),
             beale_contracts::research_tools::CATALOG.len()

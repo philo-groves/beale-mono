@@ -31,6 +31,7 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
+mod bugcrowd;
 mod http;
 mod import;
 mod research_kits;
@@ -83,6 +84,8 @@ struct WorkspaceManifest {
     research_kit_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     research_kit_source_identifier: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    logo_rgba: Vec<u8>,
     directories: &'static [&'static str],
     surfaces: Vec<StoredSurface>,
     retired_surfaces: Vec<StoredSurface>,
@@ -241,6 +244,7 @@ struct ValidatedWorkspace {
     research_kit_id: String,
     research_kit_source_identifier: String,
     source_policy: String,
+    logo_rgba: Vec<u8>,
     surfaces: Vec<StoredSurface>,
     next_surface_number: u64,
     rules: Vec<String>,
@@ -895,6 +899,7 @@ impl WorkspaceStore {
             name: input.name.clone(),
             research_kit_id: input.research_kit_id,
             research_kit_source_identifier: input.research_kit_source_identifier.clone(),
+            logo_rgba: input.logo_rgba.clone(),
             directories: &DIRECTORIES,
             surfaces: input.surfaces,
             retired_surfaces: Vec::new(),
@@ -910,20 +915,33 @@ impl WorkspaceStore {
         }
         fs::create_dir(input.directory.join(".beale"))
             .map_err(|_| WorkspaceError::Internal("create workspace metadata directory"))?;
-        if manifest.research_kit_id == research_kits::HACKERONE_ID {
-            let source = format!(
-                "https://hackerone.com/{}",
-                manifest.research_kit_source_identifier
-            );
+        if research_kits::valid_id(&manifest.research_kit_id) {
+            let (name, source, filename) =
+                if manifest.research_kit_id == research_kits::HACKERONE_ID {
+                    (
+                        "HackerOne",
+                        format!(
+                            "https://hackerone.com/{}",
+                            manifest.research_kit_source_identifier
+                        ),
+                        "hackerone-policy.md",
+                    )
+                } else {
+                    (
+                        "Bugcrowd",
+                        format!(
+                            "https://bugcrowd.com/engagements/{}",
+                            manifest.research_kit_source_identifier
+                        ),
+                        "bugcrowd-policy.md",
+                    )
+                };
             let snapshot = format!(
-                "# HackerOne program policy snapshot\n\nSource: {source}\n\n{}\n",
+                "# {name} program policy snapshot\n\nSource: {source}\n\n{}\n",
                 input.source_policy
             );
             write_new(
-                &input
-                    .directory
-                    .join("references")
-                    .join("hackerone-policy.md"),
+                &input.directory.join("references").join(filename),
                 snapshot.as_bytes(),
             )?;
         }
@@ -942,7 +960,7 @@ impl WorkspaceStore {
         manifest_bytes.push(b'\n');
         write_new(&input.directory.join("workspace.json"), &manifest_bytes)?;
         let summary = WorkspaceSummary {
-            logo_rgba: Vec::new(),
+            logo_rgba: input.logo_rgba,
             id: id.clone(),
             name: input.name.clone(),
             directory: directory.clone(),
@@ -1916,6 +1934,7 @@ fn validate(request: CreateWorkspaceRequest) -> Result<ValidatedWorkspace, Works
             .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
         || request.surfaces.len() > 256
         || request.rules.len() > 128
+        || !beale_contracts::workspace_logo::valid(&request.logo_rgba)
     {
         return Err(WorkspaceError::Invalid);
     }
@@ -1923,9 +1942,8 @@ fn validate(request: CreateWorkspaceRequest) -> Result<ValidatedWorkspace, Works
         if !request.source_identifier.is_empty() || !request.source_policy.is_empty() {
             return Err(WorkspaceError::Invalid);
         }
-    } else if request.research_kit_id != research_kits::HACKERONE_ID
-        || research_kits::normalize_identifier(&request.source_identifier)
-            .ok()
+    } else if !research_kits::valid_id(&request.research_kit_id)
+        || research_kits::canonical_identifier(&request.research_kit_id, &request.source_identifier)
             .as_deref()
             != Some(request.source_identifier.as_str())
         || request.source_policy.len() > 256_000
@@ -1970,6 +1988,7 @@ fn validate(request: CreateWorkspaceRequest) -> Result<ValidatedWorkspace, Works
         research_kit_id: request.research_kit_id,
         research_kit_source_identifier: request.source_identifier,
         source_policy: request.source_policy,
+        logo_rgba: request.logo_rgba,
         surfaces,
         next_surface_number,
         rules,
@@ -2290,6 +2309,7 @@ mod tests {
             research_kit_id: String::new(),
             source_identifier: String::new(),
             source_policy: String::new(),
+            logo_rgba: Vec::new(),
         }
     }
 
@@ -2301,11 +2321,23 @@ mod tests {
         let directory = base.join("workspace");
         let store = WorkspaceStore::at(base.join("host")).unwrap();
         let mut request = example_request(&directory);
+        let mut invalid_logo = example_request(&directory);
+        invalid_logo.logo_rgba = vec![1];
+        assert!(matches!(
+            store.create(invalid_logo),
+            Err(WorkspaceError::Invalid)
+        ));
         request.research_kit_id = "hackerone".to_owned();
         request.source_identifier = "example-program".to_owned();
         request.source_policy = "Synthetic program policy.\n".repeat(3_000);
+        request.logo_rgba = vec![42; beale_contracts::workspace_logo::BYTE_LEN];
         let original_policy = request.source_policy.clone();
         let summary = store.create(request).unwrap();
+        assert_eq!(
+            summary.logo_rgba,
+            vec![42; beale_contracts::workspace_logo::BYTE_LEN]
+        );
+        assert_eq!(store.list().unwrap()[0].logo_rgba, summary.logo_rgba);
         let snapshot =
             fs::read_to_string(directory.join("references/hackerone-policy.md")).unwrap();
         assert!(snapshot.contains("https://hackerone.com/example-program"));
@@ -2315,6 +2347,35 @@ mod tests {
             serde_json::from_slice(&fs::read(directory.join("workspace.json")).unwrap()).unwrap();
         assert_eq!(manifest["researchKitId"], "hackerone");
         assert_eq!(manifest["researchKitSourceIdentifier"], "example-program");
+        assert_eq!(
+            manifest["logoRgba"].as_array().unwrap().len(),
+            beale_contracts::workspace_logo::BYTE_LEN
+        );
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn bugcrowd_workspace_saves_published_brief_snapshot() {
+        let base = std::env::temp_dir().join(format!("beale-bugcrowd-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let directory = base.join("workspace");
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let mut request = example_request(&directory);
+        request.research_kit_id = "bugcrowd".to_owned();
+        request.source_identifier = "example-program".to_owned();
+        request.source_policy = "## Description\n\nSynthetic policy.\n".to_owned();
+        let created = store.create(request).unwrap();
+        let snapshot = fs::read_to_string(directory.join("references/bugcrowd-policy.md")).unwrap();
+        assert!(snapshot.contains("https://bugcrowd.com/engagements/example-program"));
+        assert!(snapshot.contains("Synthetic policy."));
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(directory.join("workspace.json")).unwrap()).unwrap();
+        assert_eq!(manifest["researchKitId"], "bugcrowd");
+        assert_eq!(
+            store.details_for_host(&created.id).unwrap().guidance,
+            "Stay within recorded scope.\n"
+        );
         drop(store);
         fs::remove_dir_all(base).unwrap();
     }

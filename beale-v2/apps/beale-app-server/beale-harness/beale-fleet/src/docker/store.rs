@@ -1,5 +1,5 @@
 //! Host-owned Docker preparation records. No worker credentials are persisted.
-use super::{ContainerHandle, ResolvedImage};
+use super::{ContainerEngine, ContainerHandle, ResolvedImage};
 use anyhow::{Context, Result, ensure};
 use beale_contracts::{swarm_container::*, swarm_host::ExecutionTarget};
 use beale_storage::{
@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub struct DockerStore {
     db: HostDatabase,
     host: String,
+    engine: ContainerEngine,
+    podman_machine: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -34,6 +36,9 @@ pub struct PreflightObservation {
 }
 impl DockerStore {
     pub fn open(db: HostDatabase) -> Result<Self> {
+        Self::open_for_engine(db, ContainerEngine::Docker)
+    }
+    pub fn open_for_engine(db: HostDatabase, engine: ContainerEngine) -> Result<Self> {
         let host =
             beale_storage::fleet_executions::FleetExecutionStore::open(db.clone())?.host_id()?;
         db.migrate_schema("fleet-docker", &[
@@ -41,7 +46,96 @@ impl DockerStore {
             "ALTER TABLE fleet_docker_configurations ADD COLUMN preparation TEXT; CREATE TABLE fleet_docker_preparations(id TEXT PRIMARY KEY, document TEXT NOT NULL);",
             "ALTER TABLE fleet_docker_configurations ADD COLUMN readiness_revision INTEGER NOT NULL DEFAULT 0;",
         ])?;
-        Ok(Self { db, host })
+        db.migrate_schema(
+            "fleet-container-engine",
+            &[
+                "CREATE TABLE fleet_container_engine(engine TEXT NOT NULL)",
+                "ALTER TABLE fleet_container_engine ADD COLUMN machine TEXT",
+            ],
+        )?;
+        db.with_connection(|connection| {
+            let tx = connection.transaction_with_behavior(beale_storage::rusqlite::TransactionBehavior::Immediate)?;
+            let saved: Option<String> = tx.query_row("SELECT engine FROM fleet_container_engine LIMIT 1", [], |row| row.get(0)).optional()?;
+            let existing: i64 = tx.query_row("SELECT (SELECT COUNT(*) FROM fleet_docker_configurations) + (SELECT COUNT(*) FROM fleet_docker_instances) + (SELECT COUNT(*) FROM fleet_docker_preparations)", [], |row| row.get(0))?;
+            let saved = if let Some(saved) = saved {
+                if saved != engine.domain() && existing == 0 {
+                    tx.execute("UPDATE fleet_container_engine SET engine=?1,machine=NULL", [engine.domain()])?;
+                    engine.domain().to_owned()
+                } else {
+                    saved
+                }
+            } else {
+                let initial = if existing > 0 { "docker" } else { engine.domain() };
+                tx.execute("INSERT INTO fleet_container_engine(engine) VALUES(?1)", [initial])?;
+                initial.to_owned()
+            };
+            ensure!(saved == engine.domain(), "This app server has retained container state for {saved}; changing the container engine requires a separate host data store");
+            tx.commit()?;
+            Ok(())
+        })?;
+        let podman_machine = db.with_connection(|connection| {
+            Ok(connection.query_row(
+                "SELECT machine FROM fleet_container_engine LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        Ok(Self {
+            db,
+            host,
+            engine,
+            podman_machine,
+        })
+    }
+    pub fn open_current(db: HostDatabase) -> Result<Self> {
+        db.migrate_schema(
+            "fleet-container-engine",
+            &[
+                "CREATE TABLE fleet_container_engine(engine TEXT NOT NULL)",
+                "ALTER TABLE fleet_container_engine ADD COLUMN machine TEXT",
+            ],
+        )?;
+        let saved: Option<String> = db.with_connection(|connection| {
+            Ok(connection
+                .query_row(
+                    "SELECT engine FROM fleet_container_engine LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })?;
+        let engine = match saved.as_deref() {
+            Some("podman") => ContainerEngine::Podman,
+            Some("docker") | None => ContainerEngine::Docker,
+            Some(_) => anyhow::bail!("unsupported saved container engine"),
+        };
+        Self::open_for_engine(db, engine)
+    }
+    pub fn engine(&self) -> ContainerEngine {
+        self.engine
+    }
+    pub fn podman_machine(&self) -> Option<&str> {
+        self.podman_machine.as_deref()
+    }
+    pub fn bind_podman_machine(mut self, machine: &str) -> Result<Self> {
+        ensure!(
+            self.engine == ContainerEngine::Podman,
+            "Podman engine required"
+        );
+        self.db.with_connection(|connection| {
+            let tx = connection.transaction_with_behavior(beale_storage::rusqlite::TransactionBehavior::Immediate)?;
+            let saved: Option<String> = tx.query_row("SELECT machine FROM fleet_container_engine LIMIT 1", [], |row| row.get(0))?;
+            let existing: i64 = tx.query_row("SELECT (SELECT COUNT(*) FROM fleet_docker_configurations) + (SELECT COUNT(*) FROM fleet_docker_instances) + (SELECT COUNT(*) FROM fleet_docker_preparations)", [], |row| row.get(0))?;
+            ensure!(saved.as_deref() == Some(machine) || existing == 0,
+                "This app server has retained container state for another Podman machine; use a separate host data store");
+            if saved.as_deref() != Some(machine) {
+                tx.execute("UPDATE fleet_container_engine SET machine=?1", [machine])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.podman_machine = Some(machine.to_owned());
+        Ok(self)
     }
     pub fn host(&self) -> &str {
         &self.host

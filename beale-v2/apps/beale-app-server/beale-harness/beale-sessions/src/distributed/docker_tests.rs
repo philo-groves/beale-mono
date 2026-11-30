@@ -300,6 +300,7 @@ async fn round_trip_with_retry(
                 .as_ref()
                 .map_or_else(|| image.into(), |image| image.requested.clone()),
             architecture: LinuxArchitecture::Amd64,
+            used_for: Default::default(),
             options,
         })
         .unwrap();
@@ -950,6 +951,7 @@ async fn docker_default_idle_reaps_orphans_and_preserves_live_children() {
         revision: 1,
         image: "alpine:3.22".into(),
         architecture: LinuxArchitecture::Amd64,
+        used_for: Default::default(),
         options: ContainerOptions::default(),
     };
     env.store.save_configuration(config.clone()).unwrap();
@@ -1010,6 +1012,7 @@ async fn docker_default_idle_minimal_image_and_actionable_incompatibility() {
         revision: 1,
         image: "alpine:3.22".into(),
         architecture: LinuxArchitecture::Amd64,
+        used_for: Default::default(),
         options: ContainerOptions::default(),
     };
     env.store.save_configuration(config.clone()).unwrap();

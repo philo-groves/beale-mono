@@ -503,8 +503,8 @@ impl ToolRuntime<'_> {
                 .await
                 {
                     Some(Ok(value)) => ToolResult::new(value.transcript(), !value.success),
-                    Some(Err(error)) => ToolResult::error(format!("Fleet command error: {error}")),
-                    None => ToolResult::error("Fleet command stopped by user.".to_owned()),
+                    Some(Err(error)) => ToolResult::error(format!("Hive command error: {error}")),
+                    None => ToolResult::error("Hive command stopped by user.".to_owned()),
                 };
             }
             return match until_stopped(

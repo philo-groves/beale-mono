@@ -1,4 +1,4 @@
-use super::DockerStore;
+use super::{ContainerEngine, DockerStore};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
@@ -16,6 +16,7 @@ struct ConfigurationState {
 pub fn router(token: String, db: HostDatabase) -> Router {
     Router::new()
         .route(CONFIGURATIONS_PATH, get(list).post(save))
+        .route(PODMAN_CONFIGURATIONS_PATH, axum::routing::post(save_podman))
         .route(
             beale_contracts::swarm_ui::PEER_REGISTRATION_PATH,
             axum::routing::post(register_peer),
@@ -46,7 +47,7 @@ fn store(state: &ConfigurationState, headers: &HeaderMap) -> Result<DockerStore,
     if !crate::http::fleet_authorized(headers, &state.token, &state.db) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    DockerStore::open(state.db.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    DockerStore::open_current(state.db.clone()).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn list(
     State(state): State<ConfigurationState>,
@@ -64,6 +65,26 @@ async fn save(
     Json(config): Json<ImageConfiguration>,
 ) -> Result<Json<ConfigurationReadiness>, StatusCode> {
     let store = store(&state, &headers)?;
+    if store.engine() != ContainerEngine::Docker {
+        return Err(StatusCode::CONFLICT);
+    }
+    save_on_engine(store, config)
+}
+async fn save_podman(
+    State(state): State<ConfigurationState>,
+    headers: HeaderMap,
+    Json(config): Json<ImageConfiguration>,
+) -> Result<Json<ConfigurationReadiness>, StatusCode> {
+    let store = store(&state, &headers)?;
+    if store.engine() != ContainerEngine::Podman {
+        return Err(StatusCode::CONFLICT);
+    }
+    save_on_engine(store, config)
+}
+fn save_on_engine(
+    store: DockerStore,
+    config: ImageConfiguration,
+) -> Result<Json<ConfigurationReadiness>, StatusCode> {
     config.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(Json(
         store

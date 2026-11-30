@@ -26,6 +26,27 @@ impl std::error::Error for ProbeFailure {}
 #[derive(Clone)]
 pub struct Docker {
     program: PathBuf,
+    engine: ContainerEngine,
+    podman_machine: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerEngine {
+    Docker,
+    Podman,
+}
+impl ContainerEngine {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Docker => "Docker",
+            Self::Podman => "Podman",
+        }
+    }
+    pub fn domain(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Podman => "podman",
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,16 +65,127 @@ pub struct ContainerHandle {
     pub runtime_directory: String,
     pub image: ResolvedImage,
 }
-/// How a container on this Docker engine reaches its owning host, addressed
+/// How a container on this engine reaches its owning host, addressed
 /// as [`beale_contracts::swarm_host::CONTAINER_HOST_ALIAS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostAccess {
     /// Docker Desktop resolves the alias itself and forwards it to the host's
     /// loopback services.
     Desktop,
-    /// A native engine. The alias is mapped to this bridge gateway address,
-    /// where the owning host serves only the scoped worker route.
-    Bridge(std::net::Ipv4Addr),
+    /// The alias maps to this host gateway, where the owning host serves only
+    /// the scoped worker route.
+    Gateway(std::net::Ipv4Addr),
+    /// Rootless Podman maps host.docker.internal to the slirp host gateway.
+    PodmanRootless,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PodmanInfo {
+    pub host: PodmanHost,
+    pub store: PodmanStoreInfo,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PodmanHost {
+    pub mem_total: u64,
+    pub service_is_remote: bool,
+    pub security: PodmanSecurity,
+}
+#[derive(Deserialize)]
+pub(crate) struct PodmanSecurity {
+    pub rootless: bool,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PodmanStoreInfo {
+    pub graph_root: PathBuf,
+}
+impl PodmanInfo {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(
+            self.host.security.rootless && (cfg!(windows) || !self.host.service_is_remote),
+            "Podman must run rootless in the selected local execution domain"
+        );
+        ensure!(
+            self.host.mem_total > 0
+                && self.store.graph_root.to_str().is_some_and(|path| {
+                    path.starts_with('/')
+                        && path.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-')
+                        })
+                        && !path.split('/').any(|part| part == "..")
+                }),
+            "Podman execution-domain resources are unknown"
+        );
+        Ok(())
+    }
+}
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PodmanMachine {
+    name: String,
+    state: String,
+    rootful: bool,
+}
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct PodmanConnection {
+    name: String,
+    #[serde(rename = "URI")]
+    uri: String,
+    is_machine: bool,
+}
+#[cfg(windows)]
+#[derive(Deserialize)]
+struct PodmanRoute {
+    dst: String,
+    gateway: Option<String>,
+}
+#[cfg(windows)]
+fn podman_machine_gateway(raw: &[u8]) -> Result<std::net::Ipv4Addr> {
+    let routes: Vec<PodmanRoute> = serde_json::from_slice(raw)?;
+    let gateways = routes
+        .iter()
+        .filter(|route| route.dst == "default")
+        .filter_map(|route| route.gateway.as_deref())
+        .collect::<Vec<_>>();
+    ensure!(gateways.len() == 1, "Podman machine host route is unknown");
+    let gateway: std::net::Ipv4Addr = gateways[0].parse()?;
+    ensure!(
+        !gateway.is_unspecified() && !gateway.is_loopback() && !gateway.is_multicast(),
+        "Podman machine host route is invalid"
+    );
+    Ok(gateway)
+}
+#[cfg(windows)]
+fn validate_podman_machine(
+    name: &str,
+    machines: &[PodmanMachine],
+    connections: &[PodmanConnection],
+) -> Result<()> {
+    ensure!(
+        machines.len() == 1
+            && machines[0].name == name
+            && machines[0].state.eq_ignore_ascii_case("running")
+            && !machines[0].rootful,
+        "Selected Podman machine must be running in rootless mode"
+    );
+    ensure!(
+        connections.iter().any(|connection| {
+            connection.name == name
+                && connection.is_machine
+                && url::Url::parse(&connection.uri).is_ok_and(|uri| {
+                    uri.scheme() == "ssh"
+                        && matches!(uri.host_str(), Some("127.0.0.1" | "localhost"))
+                        && !matches!(uri.username(), "" | "root")
+                        && uri.path().starts_with("/run/user/")
+                })
+        }),
+        "Selected Podman connection must target this local rootless machine"
+    );
+    Ok(())
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -113,7 +245,7 @@ struct VolumeInfo {
 }
 impl Docker {
     /// Stream guest archives into a private host file; never extract guest paths
-    /// through the host Docker CLI. A failed write leaves the old checkpoint intact.
+    /// through the host container CLI. A failed write leaves the old checkpoint intact.
     pub(crate) async fn archive_to(&self, args: &[OsString], path: &Path) -> Result<()> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -121,7 +253,7 @@ impl Docker {
             .write(true)
             .open(path)?;
         let mut child = self
-            .command()
+            .archive_command()
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::from(file.try_clone()?))
@@ -131,19 +263,19 @@ impl Docker {
         let stderr = child
             .stderr
             .take()
-            .context("Docker archive stderr missing")?;
+            .context("Container archive stderr missing")?;
         let result = tokio::time::timeout(Duration::from_secs(600), async {
             let (status, _) =
                 tokio::try_join!(async { anyhow::Ok(child.wait().await?) }, bounded(stderr))?;
             ensure!(
                 status.success(),
-                "Docker retained archive failed; original environment remains protected"
+                "Container retained archive failed; original environment remains protected"
             );
             file.sync_all()?;
             anyhow::Ok(())
         })
         .await
-        .context("Docker archive timed out")?;
+        .context("Container archive timed out")?;
         drop(tree);
         result
     }
@@ -194,6 +326,7 @@ impl Docker {
         )?
         .trim()
         .to_owned();
+        let digest = canonical_image_id(&digest, self.engine)?;
         valid_digest(&digest)?;
         self.archive_to(&args(&["image", "save", "--", &digest]), path)
             .await?;
@@ -237,7 +370,7 @@ impl Docker {
         let rows: Vec<ImageInfo> = serde_json::from_slice(&bytes)?;
         ensure!(
             rows.len() == 1
-                && rows[0].id == digest
+                && canonical_image_id(&rows[0].id, self.engine)? == digest
                 && rows[0].os == "linux"
                 && rows[0].architecture
                     == match architecture {
@@ -262,6 +395,14 @@ impl Docker {
             self.inspect(handle).await? == ContainerStatus::Stopped,
             "restore execution is active"
         );
+        // `podman cp` exports an empty directory as the two zero blocks of a
+        // valid tar archive, but refuses that same empty archive on import.
+        if self.engine == ContainerEngine::Podman
+            && std::fs::metadata(path)?.len() == 1024
+            && std::fs::read(path)?.iter().all(|byte| *byte == 0)
+        {
+            return Ok(());
+        }
         let destination = if state {
             format!("{}:{}", handle.id, handle.runtime_directory)
         } else {
@@ -276,10 +417,53 @@ impl Docker {
         Ok(())
     }
     pub fn new(program: PathBuf) -> Self {
-        Self { program }
+        Self {
+            program,
+            engine: ContainerEngine::Docker,
+            podman_machine: None,
+        }
+    }
+    pub fn new_podman(program: PathBuf) -> Self {
+        Self {
+            program,
+            engine: ContainerEngine::Podman,
+            podman_machine: None,
+        }
+    }
+    #[cfg(windows)]
+    pub fn new_podman_machine(program: PathBuf, machine: String) -> Result<Self> {
+        ensure!(
+            !machine.is_empty()
+                && machine.len() <= 128
+                && !machine.starts_with('-')
+                && machine
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "invalid Podman machine name"
+        );
+        Ok(Self {
+            program,
+            engine: ContainerEngine::Podman,
+            podman_machine: Some(machine),
+        })
+    }
+    pub fn engine(&self) -> ContainerEngine {
+        self.engine
+    }
+    pub fn podman_machine(&self) -> Option<&str> {
+        self.podman_machine.as_deref()
     }
     pub fn command(&self) -> tokio::process::Command {
         let mut command = beale_tools::process::contained_command(&self.program);
+        if self.engine == ContainerEngine::Podman {
+            if let Some(machine) = &self.podman_machine {
+                command.args(["--connection", machine]);
+            } else {
+                // Linux uses only this user's local rootless store.
+                command.arg("--remote=false");
+            }
+            return command;
+        }
         // Registry credentials and daemon selection stay on this host. These
         // values configure the CLI and are never injected into the container.
         for key in [
@@ -297,6 +481,21 @@ impl Docker {
         }
         command
     }
+    /// Windows Podman's remote `container cp` resolves `-` inside the VM as
+    /// `/dev/stdout` or `/dev/stdin`, so archive streams must run on the bound
+    /// machine itself. The SSH transport still carries bytes directly between
+    /// the guest CLI and Beale's private host file.
+    fn archive_command(&self) -> tokio::process::Command {
+        #[cfg(windows)]
+        if self.engine == ContainerEngine::Podman
+            && let Some(machine) = &self.podman_machine
+        {
+            let mut command = beale_tools::process::contained_command(&self.program);
+            command.args(["machine", "ssh", machine, "--", "podman"]);
+            return command;
+        }
+        self.command()
+    }
     pub(crate) async fn run(
         &self,
         args: &[OsString],
@@ -312,7 +511,11 @@ impl Docker {
         bytes: Option<&[u8]>,
         timeout: Duration,
     ) -> Result<Vec<u8>> {
-        let mut command = self.command();
+        let mut command = if input.is_some() {
+            self.archive_command()
+        } else {
+            self.command()
+        };
         let mut child = command
             .args(args)
             .stdin(if input.is_some() || bytes.is_some() {
@@ -323,7 +526,7 @@ impl Docker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context("Docker CLI could not start")?;
+            .with_context(|| format!("{} CLI could not start", self.engine.label()))?;
         let tree = beale_tools::process::ProcessTree::attach_required(&child)?;
         let stdout = child.stdout.take().context("Docker stdout unavailable")?;
         let stderr = child.stderr.take().context("Docker stderr unavailable")?;
@@ -341,9 +544,9 @@ impl Docker {
             };
             let read_out=bounded(stdout);let read_err=bounded(stderr);
             let (_,out,_,status)=tokio::try_join!(write,read_out,read_err,async {Ok(child.wait().await?)})?;
-            ensure!(status.success(),"Docker operation failed; check daemon availability, registry access, and the selected image");
+            ensure!(status.success(),"Container engine operation failed; check engine availability, registry access, and the selected image");
             Ok(out)
-        }).await.context("Docker operation timed out; its outcome requires inspection")?;
+        }).await.with_context(|| format!("{} operation timed out; its outcome requires inspection", self.engine.label()))?;
         // Stop only CLI helpers, never infer container termination from CLI exit.
         drop(tree);
         result
@@ -351,6 +554,19 @@ impl Docker {
     /// Detects how containers reach this host. Containers use the default
     /// bridge network, so a native engine maps the alias to its gateway.
     pub async fn host_access(&self) -> Result<HostAccess> {
+        if self.engine == ContainerEngine::Podman {
+            self.podman_info().await?;
+            #[cfg(windows)]
+            if let Some(machine) = self.podman_machine() {
+                let route = self
+                    .run_machine(&[
+                        "machine", "ssh", machine, "ip", "-j", "-4", "route", "show", "default",
+                    ])
+                    .await?;
+                return Ok(HostAccess::Gateway(podman_machine_gateway(&route)?));
+            }
+            return Ok(HostAccess::PodmanRootless);
+        }
         let system: String = serde_json::from_slice(
             &self
                 .run(
@@ -381,7 +597,53 @@ impl Docker {
                 .await?,
         )
         .context("Docker bridge network configuration is unavailable")?;
-        bridge_gateway(&configs).map(HostAccess::Bridge)
+        bridge_gateway(&configs).map(HostAccess::Gateway)
+    }
+    pub(crate) async fn podman_info(&self) -> Result<PodmanInfo> {
+        ensure!(
+            self.engine == ContainerEngine::Podman,
+            "Podman engine required"
+        );
+        ensure!(
+            cfg!(any(target_os = "linux", windows)),
+            "Podman is supported only on Linux and Windows hosts"
+        );
+        #[cfg(windows)]
+        self.validate_podman_machine().await?;
+        let info: PodmanInfo = serde_json::from_slice(
+            &self
+                .run(
+                    &args(&["info", "--format", "json"]),
+                    None,
+                    Duration::from_secs(15),
+                )
+                .await?,
+        )?;
+        info.validate()?;
+        Ok(info)
+    }
+    #[cfg(windows)]
+    async fn validate_podman_machine(&self) -> Result<()> {
+        let name = self
+            .podman_machine()
+            .context("Windows Podman machine is not selected")?;
+        let raw = self.run_machine(&["machine", "inspect", name]).await?;
+        let machines: Vec<PodmanMachine> = serde_json::from_slice(&raw)?;
+        let raw = self
+            .run_machine(&["system", "connection", "list", "--format", "json"])
+            .await?;
+        let connections: Vec<PodmanConnection> = serde_json::from_slice(&raw)?;
+        validate_podman_machine(name, &machines, &connections)
+    }
+    #[cfg(windows)]
+    pub(crate) async fn run_machine(&self, args: &[&str]) -> Result<Vec<u8>> {
+        Docker::new(self.program.clone())
+            .run(
+                &args.iter().map(OsString::from).collect::<Vec<_>>(),
+                None,
+                Duration::from_secs(20),
+            )
+            .await
     }
     pub async fn resolve_image(
         &self,
@@ -393,7 +655,7 @@ impl Docker {
                 && image.len() <= 1024
                 && !image.starts_with('-')
                 && !image.chars().any(|c| c.is_whitespace() || c.is_control()),
-            "invalid Docker image name"
+            "invalid container image name"
         );
         self.run(
             &args(&[
@@ -416,7 +678,7 @@ impl Docker {
             )
             .await?;
         let mut images: Vec<ImageInfo> = serde_json::from_slice(&bytes)?;
-        ensure!(images.len() == 1, "ambiguous Docker image");
+        ensure!(images.len() == 1, "ambiguous container image");
         let image_info = images.remove(0);
         ensure!(
             image_info.os == "linux"
@@ -425,12 +687,12 @@ impl Docker {
                         LinuxArchitecture::Amd64 => "amd64",
                         LinuxArchitecture::Arm64 => "arm64",
                     },
-            "Docker image platform is incompatible"
+            "container image platform is incompatible"
         );
-        valid_digest(&image_info.id)?;
+        let digest = canonical_image_id(&image_info.id, self.engine)?;
         Ok(ResolvedImage {
             requested: image.into(),
-            digest: image_info.id,
+            digest,
             architecture,
         })
     }
@@ -447,7 +709,7 @@ impl Docker {
     ) -> Result<ContainerHandle> {
         ensure!(
             beale_contracts::swarms::valid_id(host),
-            "invalid Docker owner"
+            "invalid container owner"
         );
         valid_digest(&image.digest)?;
         ensure!(
@@ -476,6 +738,13 @@ impl Docker {
         self.run(&create_volume, None, Duration::from_secs(30))
             .await?;
         self.check_volume(&volume, host, instance).await?;
+        let mount = if self.engine == ContainerEngine::Podman {
+            // Podman 4.9 lacks `nocreate`. The named volume is created and
+            // owner-checked above, then checked again during container inspect.
+            format!("{volume}:{WORKSPACE}:nocopy")
+        } else {
+            format!("type=volume,source={volume},target={WORKSPACE},volume-nocopy")
+        };
         let mut create = args(&[
             "container",
             "create",
@@ -485,16 +754,30 @@ impl Docker {
             "no",
             "--platform",
             image.architecture.docker_platform(),
-            "--mount",
-            &format!("type=volume,source={volume},target={WORKSPACE},volume-nocopy"),
+            if self.engine == ContainerEngine::Podman {
+                "--volume"
+            } else {
+                "--mount"
+            },
+            &mount,
         ]);
         for label in &labels {
             create.extend(args(&["--label", label]));
         }
+        if self.engine == ContainerEngine::Podman && self.podman_machine.is_none() {
+            // The default Podman host alias may not reach loopback, notably on
+            // WSL. Pin the slirp gateway and explicitly allow that route.
+            create.extend(args(&[
+                "--network",
+                "slirp4netns:allow_host_loopback=true",
+                "--add-host",
+                "host.docker.internal:10.0.2.2",
+            ]));
+        }
         // Give the worker a stable name for its owning host. Docker Desktop
         // provides the alias; a native engine maps it to the bridge gateway,
         // where the host serves the scoped worker route.
-        if let HostAccess::Bridge(gateway) = self.host_access().await? {
+        if let HostAccess::Gateway(gateway) = self.host_access().await? {
             create.extend(args(&[
                 "--add-host",
                 &format!(
@@ -583,7 +866,7 @@ impl Docker {
         ensure!(
             handle.volume == format!("beale-swarm-workspace-{}", handle.instance)
                 && handle.runtime_directory == format!("/beale-runtime-{}", handle.instance),
-            "invalid retained Docker identity"
+            "invalid retained container identity"
         );
         let bytes = self
             .run(
@@ -596,7 +879,7 @@ impl Docker {
         ensure!(containers.len() == 1, "container identity unavailable");
         let c = &containers[0];
         ensure!(
-            c.id == handle.id && c.image == handle.image.digest,
+            c.id == handle.id && canonical_image_id(&c.image, self.engine)? == handle.image.digest,
             "retained container changed"
         );
         labels(&c.config.labels, &handle.host, handle.instance)?;
@@ -612,7 +895,10 @@ impl Docker {
             ContainerStatus::Unconfirmed
         } else if c.state.running {
             ContainerStatus::Running
-        } else if matches!(c.state.status.as_str(), "exited" | "created") {
+        } else if matches!(
+            c.state.status.as_str(),
+            "exited" | "created" | "stopped" | "configured"
+        ) {
             ContainerStatus::Stopped
         } else {
             ContainerStatus::Unconfirmed
@@ -916,7 +1202,7 @@ async fn bounded(reader: impl tokio::io::AsyncRead + Unpin) -> Result<Vec<u8>> {
     reader.take(MAX_OUTPUT + 1).read_to_end(&mut bytes).await?;
     ensure!(
         bytes.len() as u64 <= MAX_OUTPUT,
-        "Docker output exceeded its bound"
+        "container engine output exceeded its bound"
     );
     Ok(bytes)
 }
@@ -946,9 +1232,67 @@ fn valid_digest(value: &str) -> Result<()> {
         value
             .strip_prefix("sha256:")
             .is_some_and(beale_contracts::swarm_files::digest),
-        "Docker image digest unavailable"
+        "container image digest unavailable"
     );
     Ok(())
+}
+fn canonical_image_id(value: &str, engine: ContainerEngine) -> Result<String> {
+    let canonical = if engine == ContainerEngine::Podman
+        && value.len() == 64
+        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        format!("sha256:{value}")
+    } else {
+        value.to_owned()
+    };
+    valid_digest(&canonical)?;
+    Ok(canonical)
+}
+#[cfg(test)]
+mod podman_identity_tests {
+    use super::*;
+    #[test]
+    fn accepts_podman_raw_image_ids_without_weakening_docker_identity() {
+        let raw = "a".repeat(64);
+        assert_eq!(
+            canonical_image_id(&raw, ContainerEngine::Podman).unwrap(),
+            format!("sha256:{raw}")
+        );
+        assert!(canonical_image_id(&raw, ContainerEngine::Docker).is_err());
+        assert!(canonical_image_id("not-an-image", ContainerEngine::Podman).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_machine_must_be_running_rootless_and_locally_connected() {
+        let mut machines = vec![PodmanMachine {
+            name: "example-machine".into(),
+            state: "running".into(),
+            rootful: false,
+        }];
+        let mut connections = vec![PodmanConnection {
+            name: "example-machine".into(),
+            uri: "ssh://user@127.0.0.1:1234/run/user/1000/podman/podman.sock".into(),
+            is_machine: true,
+        }];
+        assert!(validate_podman_machine("example-machine", &machines, &connections).is_ok());
+        machines[0].rootful = true;
+        assert!(validate_podman_machine("example-machine", &machines, &connections).is_err());
+        machines[0].rootful = false;
+        connections[0].uri = "ssh://root@127.0.0.1:1234/run/podman/podman.sock".into();
+        assert!(validate_podman_machine("example-machine", &machines, &connections).is_err());
+        connections[0].uri = "ssh://user@example.test/run/user/1000/podman/podman.sock".into();
+        assert!(validate_podman_machine("example-machine", &machines, &connections).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_machine_gateway_requires_one_valid_default_route() {
+        assert_eq!(
+            podman_machine_gateway(br#"[{"dst":"default","gateway":"192.0.2.1"}]"#).unwrap(),
+            "192.0.2.1".parse::<std::net::Ipv4Addr>().unwrap()
+        );
+        assert!(podman_machine_gateway(br#"[{"dst":"default"}]"#).is_err());
+        assert!(podman_machine_gateway(br#"[{"dst":"default","gateway":"127.0.0.1"}]"#).is_err());
+    }
 }
 fn labels(values: &BTreeMap<String, String>, host: &str, instance: uuid::Uuid) -> Result<()> {
     ensure!(
@@ -957,7 +1301,7 @@ fn labels(values: &BTreeMap<String, String>, host: &str, instance: uuid::Uuid) -
             && values
                 .get(INSTANCE)
                 .is_some_and(|v| v == &instance.to_string()),
-        "Docker resource belongs to another owner"
+        "container resource belongs to another owner"
     );
     Ok(())
 }

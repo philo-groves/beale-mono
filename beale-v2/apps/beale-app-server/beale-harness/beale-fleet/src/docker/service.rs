@@ -29,6 +29,17 @@ impl DockerEnvironments {
         root: PathBuf,
         bundle: Option<PathBuf>,
     ) -> Result<Self> {
+        ensure!(
+            docker.engine() == store.engine(),
+            "container engine and store differ"
+        );
+        if cfg!(windows) && docker.engine() == super::ContainerEngine::Podman {
+            ensure!(
+                docker.podman_machine().is_some()
+                    && docker.podman_machine() == store.podman_machine(),
+                "Podman machine and store differ"
+            );
+        }
         std::fs::create_dir_all(root.join("docker-instances"))?;
         Ok(Self {
             docker,
@@ -134,14 +145,14 @@ impl DockerEnvironments {
         config: &ImageConfiguration,
         instance: uuid::Uuid,
     ) -> Result<Instance> {
-        let bundle=RuntimeBundle::open(self.bundle.as_deref().context("Install a portable worker runtime bundle on this Fleet host")?)
+        let bundle=RuntimeBundle::open(self.bundle.as_deref().context("Install a portable worker runtime bundle on this Hive host")?)
             .context("Portable worker runtime is invalid; install a matching versioned static runtime bundle")?;
         ensure!(
             bundle.manifest().architecture == config.architecture,
             "Selected architecture has no matching worker runtime on this host"
         );
         let image=self.docker.resolve_image(&config.image,config.architecture).await
-            .context("Image pull or platform inspection failed; check this host's Docker daemon, registry login, image name, and Linux architecture")?;
+            .context("Image pull or platform inspection failed; check this host's container engine, registry login, image name, and Linux architecture")?;
         let mut row = Instance {
             id: instance,
             configuration: config.clone(),

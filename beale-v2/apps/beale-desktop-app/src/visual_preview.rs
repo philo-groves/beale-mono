@@ -1087,6 +1087,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         "surfaces-search" => s.workspace_surface_query = TextEdit::new("archive"),
         "surfaces-large" => s.appearance.text_size = TextSize::ExtraLarge,
         "surfaces-dense" => {
+            s.workspace_surface_explorer.view = Some(workspace_surface_layout::View::Inventory);
             let originals = s.workspace_surface_edits.clone();
             for group in 1..5 {
                 for surface in &originals {

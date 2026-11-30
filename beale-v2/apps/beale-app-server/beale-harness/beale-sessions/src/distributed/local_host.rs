@@ -52,7 +52,7 @@ impl LocalWorkerHost {
         let saved = store.load(&turn.scan_id, true)?;
         ensure!(
             saved.config.destinations.is_empty(),
-            "selected Fleet destinations cannot fall back to local execution"
+            "selected Hive destinations cannot fall back to local execution"
         );
         ensure!(
             turn.role != Role::Leader,

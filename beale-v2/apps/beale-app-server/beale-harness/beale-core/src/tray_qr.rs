@@ -272,7 +272,7 @@ fn paint(window: HWND) {
             } else if state.error {
                 draw_text(
                     dc,
-                    "The QR code is unavailable. Enable Fleet in Beale or try again.",
+                    "The QR code is unavailable. Enable Hive in Beale or try again.",
                     190,
                     240,
                     client.right,

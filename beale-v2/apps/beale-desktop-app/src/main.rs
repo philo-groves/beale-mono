@@ -254,6 +254,7 @@ enum SelectionMenu {
     HomeCollection,
     AutomationList,
     FleetAdd,
+    ResearchKit,
     SurfaceFilter,
     SurfaceKind,
     WorkspaceSurfaceKind,
@@ -574,6 +575,7 @@ impl PrimaryView {
     fn sidenav(self) -> Self {
         match self {
             Self::NewResearch | Self::WorkspaceCreation | Self::Workspace => Self::Home,
+            Self::Extensions => Self::Settings,
             view => view,
         }
     }
@@ -795,6 +797,7 @@ struct State {
     plugin_generation: u64,
     features: Vec<extensions_view::FeatureEntry>,
     research_kit_enabled: bool,
+    bugcrowd_kit_enabled: bool,
     research_kit_busy: bool,
     research_kit_error: String,
     research_kit_generation: u64,
@@ -891,7 +894,6 @@ struct State {
 struct SidenavScrolls {
     home: SettingsScroll,
     settings: SettingsScroll,
-    extensions: SettingsScroll,
     fleet: SettingsScroll,
     automations: SettingsScroll,
     tracking: SettingsScroll,
@@ -902,7 +904,6 @@ impl Default for SidenavScrolls {
         Self {
             home: SettingsScroll::for_key("home-collection"),
             settings: SettingsScroll::for_key("settings-sidenav-scroll"),
-            extensions: SettingsScroll::for_key("extensions-sidenav-scroll"),
             fleet: SettingsScroll::for_key("fleet-sidenav-scroll"),
             automations: SettingsScroll::for_key("automations-runs-scroll"),
             tracking: SettingsScroll::for_key("tracking-sidenav-scroll"),
@@ -913,8 +914,7 @@ impl Default for SidenavScrolls {
 impl SidenavScrolls {
     fn current(&self, view: PrimaryView) -> &SettingsScroll {
         match view {
-            PrimaryView::Settings => &self.settings,
-            PrimaryView::Extensions => &self.extensions,
+            PrimaryView::Settings | PrimaryView::Extensions => &self.settings,
             PrimaryView::Fleet => &self.fleet,
             PrimaryView::Automations => &self.automations,
             PrimaryView::Tracking => &self.tracking,
@@ -1094,6 +1094,7 @@ impl Default for State {
             plugin_generation: 0,
             features: extensions_view::bundled_features(),
             research_kit_enabled: true,
+            bugcrowd_kit_enabled: true,
             research_kit_busy: false,
             research_kit_error: String::new(),
             research_kit_generation: 0,
@@ -2066,7 +2067,9 @@ impl State {
     fn open_workspace(&mut self, id: uuid::Uuid) {
         self.navigate_to(ViewLocation::Workspace(
             id,
-            if extensions_view::surfaces_enabled(self, &id.to_string()) {
+            if extensions_view::findings_enabled(self, &id.to_string()) {
+                workspace_view::WorkspaceTab::Findings
+            } else if extensions_view::surfaces_enabled(self, &id.to_string()) {
                 workspace_view::WorkspaceTab::Surfaces
             } else {
                 workspace_view::WorkspaceTab::Rules
@@ -2086,7 +2089,7 @@ impl State {
             let _ = cancel.send(());
         }
         self.workspace_draft.import_pending_id = None;
-        self.workspace_draft.import_log.clear();
+        self.workspace_draft.import_transcript.clear();
     }
 
     fn leave_workspace_creation(&mut self) {
@@ -2159,7 +2162,7 @@ impl State {
         }
         self.workspace_draft.import_pending_id = None;
         self.workspace_draft.import_cancel = None;
-        self.workspace_draft.import_log.clear();
+        self.workspace_draft.import_transcript.clear();
         match result {
             Ok(result) => match self.workspace_draft.apply_import(result) {
                 Ok(()) => {
@@ -3511,7 +3514,7 @@ fn start_workspace_import(state: &mut State) {
         research_kit_id: if state.workspace_draft.import_source
             == workspace_creation::ImportSource::ResearchKit
         {
-            "hackerone".to_owned()
+            state.workspace_draft.research_kit.id().to_owned()
         } else {
             String::new()
         },
@@ -3531,7 +3534,7 @@ fn start_workspace_import(state: &mut State) {
     state.workspace_draft.import_pending_id = Some(id);
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
     state.workspace_draft.import_cancel = Some(cancel_tx);
-    state.workspace_draft.import_log.clear();
+    state.workspace_draft.import_transcript.clear();
     state.workspace_draft.error = None;
     state.workspace_create_error.clear();
     std::thread::spawn(move || {
@@ -3548,22 +3551,15 @@ fn start_workspace_import(state: &mut State) {
                 addr,
                 request,
                 cancel_rx,
-                |message| {
+                |kind, message, reasoning_item| {
                     let handle = handle.clone();
                     handle.update(move |state, _| {
                         if state.workspace_draft.import_pending_id == Some(id) {
-                            if state.workspace_draft.import_log.len() + message.len() > 12_000 {
-                                let keep =
-                                    state.workspace_draft.import_log.len().saturating_sub(8_000);
-                                let boundary = state
-                                    .workspace_draft
-                                    .import_log
-                                    .char_indices()
-                                    .find(|(index, _)| *index >= keep)
-                                    .map_or(0, |(index, _)| index);
-                                state.workspace_draft.import_log.drain(..boundary);
-                            }
-                            state.workspace_draft.import_log.push_str(&message);
+                            state.workspace_draft.append_import_event(
+                                kind,
+                                message,
+                                reasoning_item,
+                            );
                         }
                     });
                 },
@@ -3986,6 +3982,16 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
             selected: false,
         })
         .collect(),
+        SelectionMenu::ResearchKit => workspace_creation::ResearchKit::ALL
+            .into_iter()
+            .filter(|kit| kit.enabled(state))
+            .map(|kit| in_place_menu::MenuItem {
+                value: kit.id().to_owned(),
+                label: kit.name().to_owned(),
+                detail: None,
+                selected: state.workspace_draft.research_kit == kit,
+            })
+            .collect(),
         SelectionMenu::SurfaceFilter => workspace_view::surface_filter_items(state),
         SelectionMenu::Repeat => new_research::RepeatPreset::ALL
             .into_iter()
@@ -4187,6 +4193,7 @@ fn selection_menu_anchor(menu: SelectionMenu) -> String {
         SelectionMenu::HomeCollection => "home-collection-control",
         SelectionMenu::AutomationList => "automations-list-control",
         SelectionMenu::FleetAdd => "fleet-add-server",
+        SelectionMenu::ResearchKit => "workspace-research-kit-control",
         SelectionMenu::SurfaceFilter => "workspace-surface-filter-control",
         SelectionMenu::Repeat => "new-research-repeat-control",
         SelectionMenu::GoalMode => "new-research-goal-control",
@@ -4289,6 +4296,14 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
             "tailscale" => fleet_view::start_import(state),
             _ => {}
         },
+        SelectionMenu::ResearchKit => {
+            if let Some(kit) = workspace_creation::ResearchKit::ALL
+                .into_iter()
+                .find(|kit| kit.id() == value && kit.enabled(state))
+            {
+                state.workspace_draft.select_research_kit(kit);
+            }
+        }
         SelectionMenu::SurfaceFilter => workspace_view::select_surface_filter(state, &value),
         SelectionMenu::Repeat => {
             if let Some(preset) = new_research::RepeatPreset::ALL
@@ -4726,8 +4741,8 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
     if show_sidenav_header {
         let sidenav_title = match state.primary_view {
             PrimaryView::Settings => "Settings",
-            PrimaryView::Extensions => "Extensions",
-            PrimaryView::Fleet => "Fleet",
+            PrimaryView::Extensions => "Settings",
+            PrimaryView::Fleet => "Hive",
             PrimaryView::Automations => "Automations",
             PrimaryView::Tracking => "Tracking",
             _ => "Beale",
@@ -4790,9 +4805,16 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
             );
     } else if state.primary_view == PrimaryView::Extensions {
         title = title
-            .child(icon(&EXTENSIONS, 16.0).color(color("#c8c8c8")))
             .child(
-                text("Extensions")
+                icon(state.extensions_section.glyph(), 16.0)
+                    .key(format!(
+                        "header-extension-icon-{}",
+                        state.extensions_section.glyph().name
+                    ))
+                    .color(color("#c8c8c8")),
+            )
+            .child(
+                text("Settings")
                     .font(ui_font(13.0, 500.0))
                     .color(color("#e2e2e2")),
             )
@@ -4803,9 +4825,9 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
             );
     } else if state.primary_view == PrimaryView::Fleet {
         title = title
-            .child(icon(&FLEET, 16.0).color(color("#c8c8c8")))
+            .child(icon(&HIVE, 16.0).color(color("#c8c8c8")))
             .child(
-                text("Fleet")
+                text("Hive")
                     .font(ui_font(13.0, 500.0))
                     .color(color("#e2e2e2")),
             )
@@ -4842,9 +4864,9 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
             );
     } else if state.primary_view == PrimaryView::WorkspaceCreation {
         title = title
-            .child(icon(&HOME, 16.0).color(color("#c8c8c8")))
+            .child(icon(&NEW_RESEARCH, 16.0).color(color("#c8c8c8")))
             .child(
-                text("New Workspace")
+                text("New Research")
                     .font(ui_font(13.0, 500.0))
                     .color(color("#e2e2e2")),
             )
@@ -5008,7 +5030,6 @@ fn nav_button(
         match view {
             PrimaryView::Home => &HOME_FILLED,
             PrimaryView::Automations => &AUTOMATIONS_FILLED,
-            PrimaryView::Extensions => &EXTENSIONS_FILLED,
             PrimaryView::Settings => &SETTINGS_FILLED,
             PrimaryView::Tracking => &TRACKING_FILLED,
             _ => glyph,
@@ -5044,11 +5065,7 @@ fn nav_button(
         match view {
             PrimaryView::Home => s.navigate_to(ViewLocation::Home),
             PrimaryView::Settings => s.show_section(s.settings_section),
-            PrimaryView::Extensions => s.navigate_to(ViewLocation::Extensions(
-                s.extensions_section,
-                s.plugin_tab,
-                s.feature_tab,
-            )),
+            PrimaryView::Fleet => s.navigate_to(ViewLocation::Fleet(s.fleet_section, s.fleet.tab)),
             PrimaryView::Automations => s.navigate_to(ViewLocation::Automations),
             PrimaryView::Tracking => s.navigate_to(ViewLocation::Tracking),
             _ => {}
@@ -5056,47 +5073,49 @@ fn nav_button(
     })
 }
 
-fn fleet_ring_status(status: &ConnectionStatus) -> (&'static str, &'static str) {
-    match status {
-        ConnectionStatus::Connected { .. } => ("Healthy", HEALTHY_RING_COLOR),
-        ConnectionStatus::Offline => ("Offline", PROVIDER_ERROR_COLOR),
-        ConnectionStatus::Connecting => ("Connecting", PROVIDER_WARNING_COLOR),
-        ConnectionStatus::Incompatible => ("Incompatible protocol", PROVIDER_WARNING_COLOR),
-        ConnectionStatus::InvalidAddress => ("Invalid address", PROVIDER_WARNING_COLOR),
+fn hive_issue(
+    connection: &ConnectionStatus,
+    local_issue: bool,
+    remote_issue: bool,
+) -> Option<(&'static str, &'static str)> {
+    if local_issue
+        || matches!(
+            connection,
+            ConnectionStatus::Offline
+                | ConnectionStatus::Incompatible
+                | ConnectionStatus::InvalidAddress
+        )
+    {
+        Some(("Local app server issue", PROVIDER_ERROR_COLOR))
+    } else if remote_issue {
+        Some(("Remote app server issue", PROVIDER_WARNING_COLOR))
+    } else {
+        None
     }
 }
 
-fn fleet_indicator(state: &State, theme: ThemeStyle<'_>) -> El {
-    let (status, ring_color) = fleet_ring_status(&state.connection);
-    let glyph_size = 12.0;
-    let glyph_inset = (provider_usage::INDICATOR_SIZE - glyph_size) / 2.0;
-    with_sidenav_hover(
-        el().key("fleet-status")
-            .role("button")
-            .label(format!("Fleet · {status}"))
-            .size(
-                provider_usage::INDICATOR_SIZE,
-                provider_usage::INDICATOR_SIZE,
-            )
-            .radius(provider_usage::INDICATOR_SIZE / 2.0)
-            .hover(theme.color("#292929")),
-        state,
-        PrimaryView::Fleet,
-        "fleet-status",
-        "Fleet",
-    )
-    .on_press(|state: &mut State| {
-        state.rail_tooltip = None;
-        state.navigate_to(ViewLocation::Fleet(state.fleet_section, state.fleet.tab));
-    })
-    .child(provider_usage::outer_ring_track(theme).key("fleet-status-track"))
-    .child(provider_usage::full_outer_ring(theme.color(ring_color)).key("fleet-status-ring"))
-    .child(
-        icon(&FLEET, glyph_size)
-            .key("fleet-status-icon")
-            .absolute(glyph_inset, glyph_inset)
-            .color(theme.color("#bdbdbd")),
-    )
+fn hive_button(state: &State, theme: ThemeStyle<'_>) -> El {
+    let issue = hive_issue(
+        &state.connection,
+        state.fleet.has_local_issue(),
+        state.fleet.has_remote_issue(),
+    );
+    let label = issue.map_or_else(
+        || "Hive".to_owned(),
+        |(detail, _)| format!("Hive · {detail}"),
+    );
+    let mut button =
+        nav_button(state, PrimaryView::Fleet, "nav-hive", "Hive", &HIVE, theme).label(label);
+    if let Some((_, color)) = issue {
+        button = button.child(
+            el().key("hive-issue-dot")
+                .absolute(28.0, 3.0)
+                .size(8.0, 8.0)
+                .radius(4.0)
+                .fill(theme.color(color)),
+        );
+    }
+    button
 }
 
 fn rail(state: &State, theme: ThemeStyle<'_>) -> El {
@@ -5133,14 +5152,7 @@ fn rail(state: &State, theme: ThemeStyle<'_>) -> El {
             &TRACKING,
             theme,
         ))
-        .child(nav_button(
-            state,
-            PrimaryView::Extensions,
-            "nav-extensions",
-            "Extensions",
-            &EXTENSIONS,
-            theme,
-        ))
+        .child(hive_button(state, theme))
         .child(nav_button(
             state,
             PrimaryView::Settings,
@@ -5150,24 +5162,13 @@ fn rail(state: &State, theme: ThemeStyle<'_>) -> El {
             theme,
         ));
     rail = rail.child(el().grow(1.0));
-    let mut has_usage = false;
     for provider in [Provider::OpenAi, Provider::Xai] {
         if let Some(usage) = &state.provider_usage[provider.index()]
             && !usage.windows.is_empty()
         {
             rail = rail.child(provider_usage::indicator(provider, usage, theme));
-            has_usage = true;
         }
     }
-    if has_usage {
-        rail = rail.child(
-            el().key("fleet-usage-divider")
-                .w(26.0)
-                .h(1.0)
-                .fill(theme.color(NAVIGATION_DIVIDER_COLOR)),
-        );
-    }
-    rail = rail.child(fleet_indicator(state, theme));
     rail.pb(10.0)
 }
 
@@ -5231,17 +5232,26 @@ fn settings_nav_button(spec: &SettingsSectionSpec, active: bool, theme: ThemeSty
         )
 }
 
-fn settings_sidenav(
-    active: SettingsSection,
-    connection: &ConnectionStatus,
-    width: f32,
-    theme: ThemeStyle<'_>,
-) -> El {
-    let color = |value| theme.color(value);
+fn settings_sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
     let mut sections = col().w_full().gap(2.0);
-    for spec in &SETTINGS_SECTIONS {
-        sections = sections.child(settings_nav_button(spec, spec.section == active, theme));
+    for spec in SETTINGS_SECTIONS
+        .iter()
+        .filter(|spec| spec.section != SettingsSection::Archive)
+    {
+        sections = sections.child(settings_nav_button(
+            spec,
+            state.primary_view == PrimaryView::Settings && spec.section == state.settings_section,
+            theme,
+        ));
     }
+    sections = sections.child(extensions_view::sidenav_items(state, theme));
+    let archive = SettingsSection::Archive.spec();
+    sections = sections.child(settings_nav_button(
+        archive,
+        state.primary_view == PrimaryView::Settings
+            && state.settings_section == SettingsSection::Archive,
+        theme,
+    ));
     col()
         .key("settings-sidenav")
         .role("navigation")
@@ -5250,47 +5260,14 @@ fn settings_sidenav(
         .h_full()
         .px(8.0)
         .pt(10.0)
+        .gap(2.0)
         .child(sections)
-        .child(el().grow(1.0))
-        .child(
-            col()
-                .w_full()
-                .px(12.0)
-                .pb(16.0)
-                .gap(7.0)
-                .child(
-                    text("APP-SERVER")
-                        .font(ui_font(10.5, 600.0))
-                        .color(color("#777777")),
-                )
-                .child(
-                    row()
-                        .center_y()
-                        .gap(7.0)
-                        .child(el().size(7.0, 7.0).radius(3.5).fill(match connection {
-                            ConnectionStatus::Connected { .. } => color("#72b783"),
-                            ConnectionStatus::Connecting => color("#b9a15e"),
-                            ConnectionStatus::Offline => color("#777777"),
-                            ConnectionStatus::Incompatible | ConnectionStatus::InvalidAddress => {
-                                color("#cf7777")
-                            }
-                        }))
-                        .child(
-                            text(connection.label())
-                                .font(ui_font(12.0, 400.0))
-                                .color(color("#aaaaaa")),
-                        ),
-                ),
-        )
 }
 
 fn per_view_sidenav(state: &State, view: PrimaryView, theme: ThemeStyle<'_>) -> El {
     let width = state.sidenav_width;
     let sidenav = match view {
-        PrimaryView::Settings => {
-            settings_sidenav(state.settings_section, &state.connection, width, theme)
-        }
-        PrimaryView::Extensions => extensions_view::sidenav(state, width, theme),
+        PrimaryView::Settings | PrimaryView::Extensions => settings_sidenav(state, width, theme),
         PrimaryView::Fleet => fleet_view::sidenav(state, width, theme),
         PrimaryView::Automations => return automations_view::sidenav(state, width, theme),
         PrimaryView::Tracking => tracking_view::sidenav(state, width, theme),
@@ -6772,7 +6749,10 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             content = content.child(item);
         }
     } else if state.primary_view == PrimaryView::WorkspaceCreation {
-        content = content.child(workspace_creation::render(state, theme));
+        let page_width = cx
+            .layout_size("content-surface")
+            .map_or(960.0, |size| (size[0] - 48.0).min(960.0));
+        content = content.child(workspace_creation::render(state, theme, page_width));
     } else if state.primary_view == PrimaryView::Workspace && !workspace_view::graph_open(state) {
         let resource_height = cx.layout_size("content-surface").map_or(600.0, |size| {
             if state.workspace_tab == workspace_view::WorkspaceTab::Findings {
@@ -7335,6 +7315,31 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             window = window.child(layer);
         }
     }
+    if state.primary_view == PrimaryView::Fleet
+        && state.fleet.add_resource_dialog_open
+        && state.fleet.resource_type_open
+    {
+        window = window.child(fleet_view::compute_type_menu(state, theme));
+    }
+    if state.primary_view == PrimaryView::Fleet
+        && state.fleet.add_resource_dialog_open
+        && state.fleet.usage_menu_open
+    {
+        window = window.child(fleet_view::compute_usage_menu(state, theme));
+    }
+    if state.primary_view == PrimaryView::Fleet
+        && state.fleet.add_resource_dialog_open
+        && state.fleet.resource_type == fleet_view::ComputeResourceType::HyperV
+        && state.fleet.vm_menu_open
+    {
+        window = window.child(fleet_view::virtual_machine_menu(state, theme));
+    }
+    if state.primary_view == PrimaryView::Fleet
+        && state.fleet.add_resource_dialog_open
+        && state.swarm_controls.container_host_menu_open
+    {
+        window = window.child(swarm_controls::container_host_menu(state, theme));
+    }
     if state.primary_view == PrimaryView::WorkspaceCreation
         && state.workspace_draft.import_pending_id.is_some()
     {
@@ -7342,6 +7347,13 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(menu) = state.selection_menu
         && match menu {
+            SelectionMenu::ResearchKit => {
+                state.primary_view == PrimaryView::WorkspaceCreation
+                    && state.workspace_draft.tab == workspace_creation::CreationTab::Import
+                    && state.workspace_draft.import_source
+                        == workspace_creation::ImportSource::ResearchKit
+                    && state.workspace_draft.import_pending_id.is_none()
+            }
             SelectionMenu::SurfaceKind => {
                 state.primary_view == PrimaryView::WorkspaceCreation
                     && state.workspace_draft.tab == workspace_creation::CreationTab::Surfaces
@@ -7430,6 +7442,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::HomeCollection => ("Sidebar collection", 170.0),
                     SelectionMenu::AutomationList => ("Automation list", 170.0),
                     SelectionMenu::FleetAdd => ("Add App Server", 240.0),
+                    SelectionMenu::ResearchKit => ("Research Kit", 170.0),
                     SelectionMenu::Repeat => ("Repeat schedule", 190.0),
                     SelectionMenu::GoalMode => ("Goal Mode", 150.0),
                     SelectionMenu::SessionSwarm => ("Swarm", 190.0),
@@ -7967,6 +7980,7 @@ fn main() -> std::process::ExitCode {
                     refresh_running_swarm(state);
                     extensions_view::start_feature_load(state);
                     extensions_view::start_research_kit_load(state);
+                    fleet_view::poll_status(state);
                     if state.primary_view == PrimaryView::Settings
                         && state.settings_section == SettingsSection::Archive
                     {
@@ -8532,11 +8546,14 @@ mod tests {
         };
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let heading = runtime.presented("permission-rules-heading").unwrap().0;
-        let description = runtime.presented("permission-rules-description").unwrap().0;
+        let tabs = runtime.presented("safety-view-tabs").unwrap().0;
+        let add = runtime.presented("permission-add-auto-review").unwrap().0;
         let card = runtime.presented("permission-rules-card").unwrap().0;
-        assert!(heading[1] + heading[3] <= description[1]);
-        assert!(description[1] + description[3] <= card[1]);
+        assert!(runtime.find("permission-rules-heading").is_none());
+        assert!(runtime.find("permission-rules-description").is_none());
+        assert!(tabs[0] + tabs[2] <= add[0]);
+        assert!((tabs[1] + tabs[3] * 0.5 - add[1] - add[3] * 0.5).abs() < 2.0);
+        assert!(add[1] + add[3] <= card[1]);
         assert!(runtime.find("permission-add-auto-review").is_some());
         assert!(runtime.find("permission-add-guardian").is_none());
         assert!(runtime.presented("permission-toggle-auto-scope").is_some());
@@ -8549,14 +8566,12 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0);
-        let heading = runtime.presented("permission-rules-heading").unwrap().0;
-        let description = runtime.presented("permission-rules-description").unwrap().0;
+        let tabs = runtime.presented("safety-view-tabs").unwrap().0;
         let card = runtime.presented("permission-rules-card").unwrap().0;
-        assert!(heading[1] + heading[3] <= description[1]);
-        assert!(description[1] + description[3] <= card[1]);
-        let (form, _) = runtime.presented("permission-rules-form").unwrap();
         let (add, _) = runtime.presented("permission-add-guardian").unwrap();
-        assert!((form[0] + form[2] - add[0] - add[2]).abs() < 1.0);
+        assert!(tabs[0] + tabs[2] <= add[0]);
+        assert!((tabs[1] + tabs[3] * 0.5 - add[1] - add[3] * 0.5).abs() < 2.0);
+        assert!(add[1] + add[3] <= card[1]);
         assert!(
             runtime
                 .presented("permission-toggle-guardian-risk")
@@ -12803,6 +12818,25 @@ active_runbook_count: 0,
     }
 
     #[test]
+    fn dense_workspace_opens_graph_and_can_switch_to_list() {
+        let mut state = visual_preview::fixture("surfaces-dense");
+        state.workspace_surface_explorer.view = None;
+        let mut runtime = Runtime::new(state, view, (1440.0, 960.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("workspace-surface-network").is_some());
+        assert!(runtime.find("workspace-surface-inventory").is_none());
+        let (x, y) = runtime.find("workspace-surface-view-Inventory").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(
+            runtime.state.workspace_surface_explorer.view,
+            Some(workspace_surface_layout::View::Inventory)
+        );
+        assert!(runtime.find("workspace-surface-inventory").is_some());
+    }
+
+    #[test]
     fn surface_web_titles_links_and_drills_through_children() {
         let mut state = visual_preview::fixture("surfaces-web");
         let mut nested = state.workspace_surface_edits[7].clone();
@@ -13056,7 +13090,7 @@ active_runbook_count: 0,
     }
 
     #[test]
-    fn saved_workspace_opens_surface_swarm_and_shows_recorded_forms() {
+    fn saved_workspace_opens_findings_first_and_shows_recorded_forms() {
         use beale_contracts::v1::{
             SurfaceDefinition, SurfaceLocator, SurfaceRevision, SurfaceScope, WorkspaceSurface,
         };
@@ -13093,10 +13127,12 @@ active_runbook_count: 0,
         assert_eq!(runtime.state.workspace_id, Some(id));
         assert_eq!(
             runtime.state.workspace_tab,
-            workspace_view::WorkspaceTab::Surfaces
+            workspace_view::WorkspaceTab::Findings
         );
+        assert!(runtime.find("workspace-findings-view").is_some());
         assert!(runtime.find("workspace-campaign-empty").is_none());
         for key in [
+            "workspace-tab-findings",
             "workspace-tab-surfaces",
             "workspace-tab-identity",
             "workspace-tab-guidance",
@@ -13107,6 +13143,7 @@ active_runbook_count: 0,
             assert!(button[2] > 32.0, "{key} shows its label on a wide page");
         }
         let tab_positions = [
+            "workspace-tab-findings",
             "workspace-tab-surfaces",
             "workspace-tab-guidance",
             "workspace-tab-identity",
@@ -13155,6 +13192,11 @@ active_runbook_count: 0,
         );
         let mut loaded = Runtime::new(runtime.state, view, (2200.0, 900.0), Env::new(true, 1.0));
         loaded.frame(0.0);
+        assert!(loaded.find("workspace-findings-view").is_some());
+        let (x, y) = loaded.find("workspace-tab-surfaces").unwrap();
+        loaded.pointer_down(x, y);
+        loaded.pointer_up(x, y);
+        loaded.frame(1.0 / 60.0);
         let (content_rect, _) = loaded.presented("content-surface").unwrap();
         assert!(content_rect[2] > 1300.0);
         assert!(loaded.find("workspace-surface-network").is_some());
@@ -13678,6 +13720,15 @@ active_runbook_count: 0,
             workspace_view::WorkspaceTab::Findings,
         ));
         assert_eq!(state.workspace_tab, workspace_view::WorkspaceTab::Rules);
+        let surfaces = state
+            .features
+            .iter_mut()
+            .find(|feature| feature.id == beale_surfaces::FEATURE_ID)
+            .unwrap();
+        surfaces.enabled = true;
+        surfaces.all_workspaces = true;
+        state.open_workspace(id);
+        assert_eq!(state.workspace_tab, workspace_view::WorkspaceTab::Surfaces);
         assert_eq!(
             workspace_creation::CreationTab::Foundation.next(false),
             Some(workspace_creation::CreationTab::Rules)
@@ -14174,7 +14225,7 @@ active_runbook_count: 0,
         assert_eq!(editor[3], 130.0);
         assert!(input[3] > editor[3]);
         assert!(editor[1] + editor[3] <= card[1] + card[3]);
-        assert!(card[1] + card[3] < actions[1]);
+        assert!(actions[1] + actions[3] < card[1]);
 
         runtime.wheel(editor[0] + 20.0, editor[1] + 40.0, -120.0);
         runtime.frame(0.0);
@@ -14211,8 +14262,23 @@ active_runbook_count: 0,
         assert_eq!(runtime.state.primary_view, PrimaryView::WorkspaceCreation);
         assert!(runtime.find("workspace-creation-title").is_some());
         let (creation_title, _) = runtime.presented("workspace-creation-title").unwrap();
+        let (header, _) = runtime.presented("workspace-creation-header").unwrap();
+        let (tabs, _) = runtime.presented("workspace-creation-tabs").unwrap();
+        let (actions, _) = runtime.presented("workspace-creation-actions").unwrap();
         assert!(creation_title[1] >= 60.0);
         assert!(creation_title[3] > 20.0);
+        assert!(creation_title[0] + creation_title[2] <= tabs[0]);
+        assert!(tabs[0] + tabs[2] <= actions[0], "{tabs:?} {actions:?}");
+        assert!((tabs[1] - actions[1]).abs() < 8.0, "{tabs:?} {actions:?}");
+        assert!((header[0] + header[2] - actions[0] - actions[2]).abs() < 2.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|item| item.text.as_deref() == Some("New Research"))
+        );
+        assert!(!runtime.elements().iter().any(|item| item.text.as_deref()
+            == Some("Start from existing context or define your research workspace manually.")));
         assert_eq!(
             runtime.state.workspace_draft.tab,
             workspace_creation::CreationTab::Import
@@ -14220,6 +14286,27 @@ active_runbook_count: 0,
         assert!(runtime.find("workspace-import-source-form").is_some());
         assert!(runtime.find("workspace-import-source-None").is_some());
         runtime.state.workspace_draft.import_pending_id = Some(uuid::Uuid::new_v4());
+        use beale_contracts::v1::WorkspaceImportEventKind as ImportKind;
+        runtime.state.workspace_draft.append_import_event(
+            ImportKind::Progress,
+            "Fetching example scope…".into(),
+            (0, 0),
+        );
+        runtime.state.workspace_draft.append_import_event(
+            ImportKind::ReasoningDelta,
+            "Checking the example scope.".into(),
+            (0, 0),
+        );
+        runtime.state.workspace_draft.append_import_event(
+            ImportKind::ToolCall,
+            "Read example file".into(),
+            (0, 0),
+        );
+        runtime.state.workspace_draft.append_import_event(
+            ImportKind::Commentary,
+            "Preparing a draft.".into(),
+            (0, 0),
+        );
         runtime.frame(2.0);
         let (panel, _) = runtime.presented("workspace-import-chat").unwrap();
         let (ribbon, _) = runtime.presented("workspace-import-chat-ribbon").unwrap();
@@ -14239,6 +14326,19 @@ active_runbook_count: 0,
                 .is_some()
         );
         assert!(runtime.presented("workspace-import-chat-request").is_some());
+        let entries: Vec<_> = (0..4)
+            .map(|index| {
+                runtime
+                    .presented(&format!("workspace-import-entry-{index}"))
+                    .unwrap()
+                    .0
+            })
+            .collect();
+        assert!(
+            entries
+                .windows(2)
+                .all(|pair| pair[0][1] + pair[0][3] < pair[1][1])
+        );
         click(&mut runtime, "workspace-import-chat-close");
         assert!(runtime.state.workspace_draft.import_pending_id.is_none());
         click(&mut runtime, "workspace-import-source-Research Kit");
@@ -14438,6 +14538,29 @@ active_runbook_count: 0,
         assert_eq!(runtime.state.primary_view, PrimaryView::Home);
         assert!(runtime.find("workspace-creation-page").is_none());
         assert!(runtime.state.workspace_draft.name.text.is_empty());
+    }
+
+    #[test]
+    fn new_workspace_header_keeps_tabs_and_actions_inside_narrow_pages() {
+        for width in [840.0, 650.0] {
+            let mut state = with_surface_feature(State::default());
+            state.primary_view = PrimaryView::WorkspaceCreation;
+            let mut runtime = Runtime::new(state, view, (width, 720.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let (page, _) = runtime.presented("workspace-creation-page").unwrap();
+            for key in [
+                "workspace-creation-title",
+                "workspace-creation-tabs",
+                "workspace-creation-actions",
+            ] {
+                let (rect, _) = runtime.presented(key).unwrap();
+                assert!(rect[0] >= page[0] - 1.0, "{width} {key}: {rect:?} {page:?}");
+                assert!(
+                    rect[0] + rect[2] <= page[0] + page[2] + 1.0,
+                    "{width} {key}: {rect:?} {page:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -15525,7 +15648,8 @@ active_runbook_count: 0,
         click(&mut runtime, "nav-home");
         assert_eq!(runtime.state.primary_view, PrimaryView::Home);
         assert!(runtime.find("canvas").is_some());
-        click(&mut runtime, "nav-extensions");
+        click(&mut runtime, "nav-settings");
+        click(&mut runtime, "extensions-features");
         assert_eq!(runtime.state.primary_view, PrimaryView::Extensions);
         assert!(runtime.find("canvas").is_some());
         click(&mut runtime, "header-canvas-toggle");
@@ -15670,7 +15794,7 @@ active_runbook_count: 0,
             assert_eq!(actual, label);
             assert!(tip[1] >= button[1] + button[3]);
         }
-        for key in ["nav-home", "fleet-status"] {
+        for key in ["nav-home", "nav-hive"] {
             let (x, y) = runtime.find(key).unwrap();
             runtime.pointer_move(x, y);
             runtime.frame(0.4);
@@ -15698,10 +15822,10 @@ active_runbook_count: 0,
         for (icon, row) in [
             ("nav-home", "home-new-research"),
             ("nav-automations", "automations-schedule-job"),
-            ("nav-extensions", "extensions-features"),
             ("nav-tracking", "tracking-tokens-nav"),
-            ("fleet-status", "fleet-app-servers"),
+            ("nav-hive", "fleet-app-servers"),
             ("nav-settings", "settings-appearance"),
+            ("nav-settings", "extensions-features"),
         ] {
             let (x, y) = runtime.find(icon).unwrap();
             runtime.pointer_move(x, y);
@@ -15771,7 +15895,7 @@ active_runbook_count: 0,
         };
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let (icon_x, icon_y) = runtime.find("fleet-status").unwrap();
+        let (icon_x, icon_y) = runtime.find("nav-hive").unwrap();
         runtime.pointer_move(icon_x, icon_y);
         runtime.frame(1.0 / 60.0);
         let (x, y) = runtime.find("fleet-virtual-machines").unwrap();
@@ -16359,13 +16483,13 @@ active_runbook_count: 0,
             ),
             (
                 PrimaryView::Extensions,
-                "Extensions",
-                "extensions-sidenav",
-                "extensions-features",
+                "Settings",
+                "settings-sidenav",
+                "settings-safety",
             ),
             (
                 PrimaryView::Fleet,
-                "Fleet",
+                "Hive",
                 "fleet-sidenav",
                 "fleet-app-servers",
             ),
@@ -16403,6 +16527,8 @@ active_runbook_count: 0,
             assert!(title.rect[0] >= sidenav[0]);
             assert!(title.rect[1] + title.rect[3] <= sidenav[1]);
             assert_eq!(first_row[1], sidenav[1] + 10.0);
+            assert!(runtime.find("settings-general-heading").is_none());
+            assert!(runtime.find("settings-extensions-heading").is_none());
             assert_eq!(first_row[3], 32.0);
         }
     }
@@ -16461,183 +16587,91 @@ active_runbook_count: 0,
     }
 
     #[test]
-    fn fleet_circle_opens_from_icon_rail() {
-        let mut state = State {
+    fn hive_icon_opens_from_upper_rail() {
+        let state = State {
             primary_view: PrimaryView::Home,
             connection: ConnectionStatus::Connected { major: 2, minor: 0 },
             ..State::default()
         };
-        let mut standard = Runtime::new(
-            State {
-                primary_view: PrimaryView::Home,
-                ..State::default()
-            },
-            view,
-            (1040.0, 720.0),
-            Env::new(true, 1.0),
-        );
-        standard.frame(0.0);
-        assert!(standard.find("fleet-status").is_some());
-        assert!(standard.find("fleet-usage-divider").is_none());
-        assert!(standard.find("navigation-conditional-divider").is_none());
-        let no_usage_state = State {
-            primary_view: PrimaryView::Home,
-            ..State::default()
-        };
-        let mut no_usage = Runtime::new(no_usage_state, view, (1040.0, 720.0), Env::new(true, 1.0));
-        no_usage.frame(0.0);
-        let (fleet_without_usage, _) = no_usage.presented("fleet-status").unwrap();
-        let (rail_without_usage, _) = no_usage.presented("navigation").unwrap();
-        assert_eq!(fleet_without_usage[2], provider_usage::INDICATOR_SIZE);
-        assert!(fleet_without_usage[1] > rail_without_usage[1] + 200.0);
-        assert!(no_usage.find("fleet-usage-divider").is_none());
-        state.provider_usage[0] = Some(beale_contracts::v1::ProviderUsageSnapshot {
-            provider: ProviderId::Openai as i32,
-            windows: vec![beale_contracts::v1::ProviderUsageWindow {
-                label: "Weekly Limit".to_owned(),
-                used_percent: 25,
-                ..Default::default()
-            }],
-            ..Default::default()
-        });
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let (usage, _) = runtime.presented("usage-openai").unwrap();
-        let (rail, _) = runtime.presented("navigation").unwrap();
-        let (divider, _) = runtime.presented("fleet-usage-divider").unwrap();
-        let (sidenav, _) = runtime.presented("home-sidenav").unwrap();
-        let (title, _) = runtime.presented("header-sidenav-title").unwrap();
-        let (fleet, _) = runtime.presented("fleet-status").unwrap();
-        assert!(title[0] >= sidenav[0]);
-        assert!(title[1] + title[3] <= sidenav[1]);
-        assert!(fleet[0] + fleet[2] <= sidenav[0]);
-        assert_eq!(fleet[0] + fleet[2] * 0.5, rail[0] + rail[2] * 0.5);
-        assert_eq!([fleet[2], fleet[3]], [usage[2], usage[3]]);
-        assert!(divider[1] >= usage[1] + usage[3]);
-        assert!(fleet[1] >= divider[1] + divider[3]);
-        assert!(fleet[1] + fleet[3] <= rail[1] + rail[3]);
-        assert_eq!(divider[2], 26.0);
-        let (ring, _) = runtime.presented("fleet-status-ring").unwrap();
-        let (glyph, _) = runtime.presented("fleet-status-icon").unwrap();
-        assert_eq!([ring[2], ring[3]], [32.0, 32.0]);
-        assert_eq!([glyph[2], glyph[3]], [12.0, 12.0]);
-        assert_eq!([glyph[0] - ring[0], glyph[1] - ring[1]], [10.0, 10.0]);
-        assert!(runtime.find("nav-fleet").is_none());
-        assert!(runtime.find("fleet-usage-divider").is_some());
-        assert!(runtime.find("navigation-conditional-divider").is_none());
-        assert!(runtime.find("fleet-status-ring").is_some());
-        assert!(runtime.find("fleet-status-icon").is_some());
-
-        let (x, y) = runtime.find("fleet-status").unwrap();
+        let (hive, _) = runtime.presented("nav-hive").unwrap();
+        let (settings, _) = runtime.presented("nav-settings").unwrap();
+        assert!(hive[1] + hive[3] <= settings[1]);
+        assert!(runtime.find("hive-issue-dot").is_none());
+        assert!(runtime.find("fleet-status-ring").is_none());
+        let (x, y) = runtime.find("nav-hive").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
         assert_eq!(runtime.state.primary_view, PrimaryView::Fleet);
-        assert!(runtime.find("fleet-status").is_some());
-        assert!(runtime.find("header-sidenav-title").is_some());
-        assert!(runtime.find("fleet-view-tabs").is_some());
-        assert_eq!(
-            runtime.state.fleet_section,
-            fleet_view::FleetSection::AppServers
-        );
         assert!(runtime.find("fleet-app-servers").is_some());
-        assert!(runtime.find("fleet-browsers").is_none());
-        assert!(runtime.find("fleet-virtual-machines").is_some());
-        assert!(runtime.find("fleet-server-card-local").is_some());
-        assert!(runtime.find("fleet-local-qr").is_some());
-        assert!(runtime.find("fleet-tab-all").is_some());
-        assert!(runtime.find("fleet-tab-available").is_some());
-        assert!(runtime.find("fleet-tab-enabled").is_some());
-        let (x, y) = runtime.find("fleet-tab-available").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(runtime.state.fleet.tab, fleet_view::FleetTab::Available);
-        assert!(runtime.find("home-no-workspace").is_none());
-
-        let (x, y) = runtime.find("fleet-virtual-machines").unwrap();
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(
-            runtime.state.fleet_section,
-            fleet_view::FleetSection::VirtualMachines
-        );
-        assert_eq!(runtime.state.fleet.tab, fleet_view::FleetTab::All);
-        assert!(runtime.find("fleet-tab-all").is_some());
-        assert!(runtime.find("fleet-tab-available").is_some());
-        assert!(runtime.find("fleet-tab-enabled").is_some());
-
+        assert!(runtime.find("fleet-view-tabs").is_some());
         runtime.state.go_back();
-        runtime.frame(0.0);
-        assert_eq!(
-            runtime.state.fleet_section,
-            fleet_view::FleetSection::AppServers
-        );
-        runtime.state.go_back();
-        runtime.frame(0.0);
-        assert_eq!(runtime.state.fleet.tab, fleet_view::FleetTab::All);
-        runtime.state.go_back();
-        runtime.frame(0.0);
         assert_eq!(runtime.state.primary_view, PrimaryView::Home);
-
-        runtime.update(|state, _| {
-            state.navigate_to(ViewLocation::Fleet(state.fleet_section, state.fleet.tab));
-            state.navigate_to(ViewLocation::Home);
-        });
-        runtime.frame(0.0);
-        assert!(runtime.find("fleet-status").is_some());
-        runtime.state.go_back();
-        assert_eq!(runtime.state.primary_view, PrimaryView::Fleet);
     }
 
     #[test]
-    fn fleet_ring_colors_follow_local_app_server_status() {
-        for (status, expected) in [
-            (
-                ConnectionStatus::Connected { major: 2, minor: 0 },
-                ("Healthy", "#72b783"),
-            ),
-            (ConnectionStatus::Offline, ("Offline", PROVIDER_ERROR_COLOR)),
-            (
-                ConnectionStatus::Incompatible,
-                ("Incompatible protocol", PROVIDER_WARNING_COLOR),
-            ),
-            (
-                ConnectionStatus::InvalidAddress,
-                ("Invalid address", PROVIDER_WARNING_COLOR),
-            ),
-            (
-                ConnectionStatus::Connecting,
-                ("Connecting", PROVIDER_WARNING_COLOR),
-            ),
+    fn hive_status_dot_marks_local_issues() {
+        for (connection, expected) in [
+            (ConnectionStatus::Connected { major: 2, minor: 0 }, None),
+            (ConnectionStatus::Connecting, None),
+            (ConnectionStatus::Offline, Some(PROVIDER_ERROR_COLOR)),
+            (ConnectionStatus::Incompatible, Some(PROVIDER_ERROR_COLOR)),
+            (ConnectionStatus::InvalidAddress, Some(PROVIDER_ERROR_COLOR)),
         ] {
-            assert_eq!(fleet_ring_status(&status), expected);
             let state = State {
-                primary_view: PrimaryView::Home,
-                connection: status,
+                connection,
                 ..State::default()
             };
-            let expected_color = state.appearance.style().color(expected.1);
+            assert_eq!(
+                hive_issue(&state.connection, false, false).map(|(_, color)| color),
+                expected
+            );
             let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
             runtime.frame(0.0);
-            let elements = runtime.elements();
-            let circle = elements
-                .iter()
-                .find(|item| item.key.as_deref() == Some("fleet-status"))
+            assert_eq!(runtime.find("hive-issue-dot").is_some(), expected.is_some());
+            assert!(runtime.find("fleet-status-ring").is_none());
+            if expected.is_some() {
+                let (button, _) = runtime.presented("nav-hive").unwrap();
+                let (dot, _) = runtime.presented("hive-issue-dot").unwrap();
+                assert!(dot[0] > button[0] + button[2] / 2.0);
+                assert!(dot[1] < button[1] + button[3] / 2.0);
+            }
+            let hive = runtime
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("nav-hive"))
                 .unwrap();
             assert_eq!(
-                circle.label.as_deref(),
-                Some(format!("Fleet · {}", expected.0).as_str())
+                hive.label.as_deref(),
+                Some(if expected.is_some() {
+                    "Hive · Local app server issue"
+                } else {
+                    "Hive"
+                })
             );
-            let ring = elements
-                .iter()
-                .find(|item| item.key.as_deref() == Some("fleet-status-ring"))
-                .unwrap();
-            assert_eq!(ring.text_color, Some(expected_color));
         }
+        assert_eq!(
+            hive_issue(
+                &ConnectionStatus::Connected { major: 2, minor: 0 },
+                false,
+                true
+            ),
+            Some(("Remote app server issue", PROVIDER_WARNING_COLOR))
+        );
+        assert_eq!(
+            hive_issue(&ConnectionStatus::Offline, false, true),
+            Some(("Local app server issue", PROVIDER_ERROR_COLOR))
+        );
+        assert_eq!(
+            hive_issue(
+                &ConnectionStatus::Connected { major: 2, minor: 0 },
+                true,
+                true
+            ),
+            Some(("Local app server issue", PROVIDER_ERROR_COLOR))
+        );
     }
 
     #[test]
@@ -16773,11 +16807,76 @@ active_runbook_count: 0,
     }
 
     #[test]
+    fn settings_sidebar_places_extensions_between_providers_and_archive() {
+        let mut runtime =
+            Runtime::new(State::default(), view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (safety, _) = runtime.presented("settings-safety").unwrap();
+        let (providers, _) = runtime.presented("settings-providers").unwrap();
+        let (features, _) = runtime.presented("extensions-features").unwrap();
+        let (kits, _) = runtime.presented("extensions-research-kits").unwrap();
+        let (archive, _) = runtime.presented("settings-archive").unwrap();
+        assert!(safety[1] < providers[1] && providers[1] < features[1]);
+        assert!(features[1] < kits[1] && kits[1] < archive[1]);
+        assert!(runtime.find("settings-general-heading").is_none());
+        assert!(runtime.find("settings-extensions-heading").is_none());
+        assert!(runtime.find("nav-extensions").is_none());
+
+        let (x, y) = runtime.find("extensions-features").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.primary_view, PrimaryView::Extensions);
+        assert_eq!(runtime.state.primary_view.sidenav(), PrimaryView::Settings);
+        assert!(runtime.find("settings-safety").is_some());
+        let (x, y) = runtime.find("settings-providers").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert_eq!(runtime.state.primary_view, PrimaryView::Settings);
+        assert_eq!(runtime.state.settings_section, SettingsSection::Providers);
+        assert!(runtime.find("extensions-features").is_some());
+    }
+
+    #[test]
+    fn extension_header_uses_the_active_sidenav_icon() {
+        for (section, icon_name) in [
+            (
+                extensions_view::ExtensionSection::Features,
+                "beale-features",
+            ),
+            (extensions_view::ExtensionSection::Plugins, "lucide-plug"),
+            (
+                extensions_view::ExtensionSection::ResearchKits,
+                "beale-research-kits",
+            ),
+        ] {
+            let mut runtime = Runtime::new(
+                State {
+                    primary_view: PrimaryView::Extensions,
+                    extensions_section: section,
+                    ..State::default()
+                },
+                view,
+                (1040.0, 720.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            assert_eq!(section.glyph().name, icon_name);
+            assert!(
+                runtime
+                    .find(&format!("header-extension-icon-{icon_name}"))
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn extensions_navigation_opens_features_first_and_keeps_plugin_views() {
         let mut runtime =
             Runtime::new(State::default(), view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        let (x, y) = runtime.find("nav-extensions").unwrap();
+        let (x, y) = runtime.find("extensions-features").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0);
@@ -16914,6 +17013,8 @@ active_runbook_count: 0,
         runtime.frame(0.0);
         assert!(runtime.find("research-kit-item-hackerone").is_some());
         assert!(runtime.find("research-kit-toggle-hackerone").is_some());
+        assert!(runtime.find("research-kit-item-bugcrowd").is_some());
+        assert!(runtime.find("research-kit-toggle-bugcrowd").is_some());
         runtime.update(|state, _| {
             state.navigate_to(ViewLocation::WorkspaceCreation(
                 workspace_creation::CreationTab::Import,
@@ -16925,7 +17026,10 @@ active_runbook_count: 0,
                 .find("workspace-import-source-Research Kit")
                 .is_some()
         );
-        runtime.update(|state, _| state.research_kit_enabled = false);
+        runtime.update(|state, _| {
+            state.research_kit_enabled = false;
+            state.bugcrowd_kit_enabled = false;
+        });
         runtime.frame(0.0);
         assert!(
             runtime

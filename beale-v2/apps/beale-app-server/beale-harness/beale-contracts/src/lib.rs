@@ -459,6 +459,8 @@ pub mod v1 {
         pub source_identifier: String,
         #[prost(string, tag = "8")]
         pub source_policy: String,
+        #[prost(bytes = "vec", tag = "9")]
+        pub logo_rgba: Vec<u8>,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -519,6 +521,8 @@ pub mod v1 {
         pub source_identifier: String,
         #[prost(string, tag = "7")]
         pub source_policy: String,
+        #[prost(bytes = "vec", tag = "8")]
+        pub logo_rgba: Vec<u8>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
@@ -528,6 +532,10 @@ pub mod v1 {
         Progress = 1,
         Completed = 2,
         Failed = 3,
+        ReasoningDelta = 4,
+        ReasoningSummary = 5,
+        Commentary = 6,
+        ToolCall = 7,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -538,6 +546,10 @@ pub mod v1 {
         pub text: String,
         #[prost(message, optional, tag = "3")]
         pub result: Option<WorkspaceImportResult>,
+        #[prost(uint64, tag = "4")]
+        pub reasoning_output_index: u64,
+        #[prost(uint64, tag = "5")]
+        pub reasoning_summary_index: u64,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1563,6 +1575,26 @@ pub mod v1 {
         pub resources: Option<FleetSystemResources>,
         #[prost(message, repeated, tag = "8")]
         pub allowed_research_tools: Vec<FleetAllowedResearchTool>,
+        #[prost(enumeration = "FleetCpuArchitecture", tag = "9")]
+        pub cpu_architecture: i32,
+        #[prost(enumeration = "FleetContainerEngine", tag = "10")]
+        pub container_engine: i32,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum FleetCpuArchitecture {
+        Unknown = 0,
+        Amd64 = 1,
+        Arm64 = 2,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
+    #[repr(i32)]
+    pub enum FleetContainerEngine {
+        Unknown = 0,
+        Docker = 1,
+        Podman = 2,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1735,6 +1767,10 @@ pub mod v1 {
         pub can_run: bool,
         #[prost(bool, tag = "11")]
         pub registered: bool,
+        #[prost(bool, tag = "12")]
+        pub used_for_discovery: bool,
+        #[prost(bool, tag = "13")]
+        pub used_for_validation: bool,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1755,6 +1791,10 @@ pub mod v1 {
         pub workspace_ids: Vec<String>,
         #[prost(bool, tag = "5")]
         pub can_run: bool,
+        #[prost(bool, tag = "7")]
+        pub used_for_discovery: bool,
+        #[prost(bool, tag = "8")]
+        pub used_for_validation: bool,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
@@ -1821,6 +1861,30 @@ mod fleet_allowed_tools_tests {
 }
 
 #[cfg(test)]
+mod fleet_descriptor_tests {
+    use super::v1::{FleetAppServerDescriptor, FleetContainerEngine, FleetCpuArchitecture};
+    use prost::Message;
+
+    #[test]
+    fn cpu_architecture_round_trips_without_changing_older_descriptors() {
+        let older = FleetAppServerDescriptor::decode([].as_slice()).unwrap();
+        assert_eq!(older.cpu_architecture, FleetCpuArchitecture::Unknown as i32);
+        let descriptor = FleetAppServerDescriptor {
+            cpu_architecture: FleetCpuArchitecture::Arm64 as i32,
+            container_engine: FleetContainerEngine::Podman as i32,
+            ..Default::default()
+        };
+        let decoded =
+            FleetAppServerDescriptor::decode(descriptor.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.cpu_architecture, FleetCpuArchitecture::Arm64 as i32);
+        assert_eq!(
+            decoded.container_engine,
+            FleetContainerEngine::Podman as i32
+        );
+    }
+}
+
+#[cfg(test)]
 mod fleet_virtual_machine_tests {
     use super::v1::{FleetSetVirtualMachineSettingsRequest, FleetVirtualMachine};
     use prost::Message;
@@ -1871,7 +1935,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 2;
-pub const PROTOCOL_MINOR: u32 = 52;
+pub const PROTOCOL_MINOR: u32 = 58;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";

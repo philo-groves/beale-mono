@@ -120,9 +120,99 @@ pub(crate) fn choose(state: &mut State, tx: &mut Tx) {
     );
 }
 
+pub(crate) fn choose_for_creation(state: &mut State, tx: &mut Tx) {
+    if state.workspace_create_busy || state.workspace_draft.import_pending_id.is_some() {
+        return;
+    }
+    tx.open_file(
+        FileDialogOptions {
+            title: "Choose Workspace Logo".to_owned(),
+            ..Default::default()
+        }
+        .filter("Images", &["png", "jpg", "jpeg", "webp"]),
+        |state: &mut State, result, _| {
+            if state.primary_view != crate::PrimaryView::WorkspaceCreation
+                || state.workspace_create_busy
+            {
+                return;
+            }
+            match result {
+                Ok(Some(path)) => match load(&path) {
+                    Ok(bytes) => {
+                        state.workspace_draft.logo_rgba = bytes;
+                        state.workspace_draft.error = None;
+                    }
+                    Err(message) => state.workspace_draft.error = Some(message),
+                },
+                Ok(None) => {}
+                Err(_) => state.workspace_draft.error = Some("Could not open the logo picker."),
+            }
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creation_logo_picker_previews_and_sends_the_selected_logo() {
+        use rune::{Env, Runtime, TextEdit};
+        let mut runtime = Runtime::new(
+            State::default(),
+            crate::view,
+            (1040.0, 720.0),
+            Env::new(true, 1.0),
+        );
+        runtime.state.start_workspace_creation();
+        runtime.state.workspace_draft.tab = crate::workspace_creation::CreationTab::Foundation;
+        runtime.state.workspace_draft.name = TextEdit::new("Example Workspace");
+        runtime.state.workspace_draft.directory = TextEdit::new(
+            std::env::temp_dir()
+                .join("example-workspace")
+                .to_string_lossy(),
+        );
+        runtime.state.workspace_draft.rules = vec!["Test only example.test.".to_owned()];
+        let click = |runtime: &mut Runtime<State>, key: &str| {
+            runtime.update(|_, tx| {
+                tx.instant();
+                tx.scroll_into_view(key);
+            });
+            runtime.frame(0.0);
+            let (x, y) = runtime.find(key).unwrap();
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0);
+        };
+        runtime.frame(0.0);
+        assert!(runtime.find("workspace-creation-logo-preview").is_some());
+        click(&mut runtime, "workspace-creation-logo-upload");
+        assert_eq!(runtime.file_dialog().unwrap().0, rune::FileDialogKind::Open);
+        runtime.resolve_file_dialog(None).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "beale-example-new-logo-{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        image::RgbaImage::from_pixel(128, 64, image::Rgba([20, 100, 200, 255]))
+            .save(&path)
+            .unwrap();
+        click(&mut runtime, "workspace-creation-logo-upload");
+        runtime.resolve_file_dialog(Some(path.clone())).unwrap();
+        runtime.frame(1.0);
+        let request =
+            crate::workspaces::request_from_draft(&runtime.state.workspace_draft).unwrap();
+        assert_eq!(request.logo_rgba.len(), BYTE_LEN);
+        assert_eq!(runtime.state.workspace_draft.logo_rgba, request.logo_rgba);
+        click(&mut runtime, "workspace-creation-logo-remove");
+        assert!(runtime.state.workspace_draft.logo_rgba.is_empty());
+        assert!(
+            crate::workspaces::request_from_draft(&runtime.state.workspace_draft)
+                .unwrap()
+                .logo_rgba
+                .is_empty()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn identity_picker_supports_cancel_upload_and_removal() {
