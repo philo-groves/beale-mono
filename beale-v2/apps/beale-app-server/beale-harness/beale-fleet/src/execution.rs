@@ -196,6 +196,7 @@ mod tests {
             all_workspaces: true,
             workspace_ids: Vec::new(),
             can_run: false,
+            registered: false,
         };
         let workspace_id = uuid::Uuid::nil().to_string();
         let mut settings = VirtualMachineSettings::default();

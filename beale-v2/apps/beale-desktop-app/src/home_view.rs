@@ -184,7 +184,10 @@ fn workspace_card(
         .map(|session| session.last_message_at_ms)
         .max()
         .unwrap_or(0);
-    let mut activity = format!("{count} {}", if count == 1 { "scan" } else { "scans" });
+    let mut activity = format!(
+        "{count} {}",
+        if count == 1 { "session" } else { "sessions" }
+    );
     if let Some(when) = relative_time(last, now) {
         activity.push_str(&format!(" · Active {}", when.to_lowercase()));
     }
@@ -265,7 +268,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> E
         .key("overview-header")
         .gap(10.0)
         .child(
-            design::primary_button("New Scan", theme)
+            design::primary_button("New Research", theme)
                 .key("overview-new-research")
                 .on_press(State::start_new_research),
         )
@@ -285,7 +288,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> E
         page = page.child(design::empty_state(
             &FOLDER_OPEN,
             "Set the boundary for your research",
-            "Create a workspace to keep authorized scope, scans, surfaces, and findings together. Start with a directory and a scope rule.",
+            "Create a workspace to keep authorized scope, sessions, surfaces, and findings together. Start with a directory and a scope rule.",
             theme,
         ));
         return scroll(page, state, theme);
@@ -307,7 +310,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> E
                 .continuous_corners()
                 .border(1.0, theme.color("#2a2a2a"))
                 .child(design::subtitle(
-                    "No scans yet. Start New Scan to open the first one.",
+                    "No sessions yet. Start New Research to open the first one.",
                     theme,
                 )),
         );

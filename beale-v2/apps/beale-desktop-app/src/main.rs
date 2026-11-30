@@ -2689,7 +2689,7 @@ fn start_session_turn(state: &mut State) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             let progress_handle = handle.clone();
             let stop_handle = handle.clone();
             runtime.block_on(sessions::submit_stream(
@@ -2745,7 +2745,7 @@ fn stop_session_turn(state: &mut State) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             runtime.block_on(sessions::stop_turn(&client, addr, &turn_id))
         })();
         handle.update(move |state, _| {
@@ -2813,7 +2813,7 @@ fn start_session_load(state: &mut State, id: String) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             runtime.block_on(sessions::load(&client, addr, &id))
         })();
         handle.update(move |state, _| state.finish_session_load(generation, result));
@@ -2943,7 +2943,7 @@ fn reload_swarm_detail(state: &mut State, id: String) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             runtime.block_on(sessions::load(&client, addr, &id))
         })();
         handle.update(move |state, _| state.apply_swarm_refresh(generation, &id, result));
@@ -3027,7 +3027,7 @@ pub(crate) fn end_swarm_scan(state: &mut State) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             runtime.block_on(sessions::stop_swarm(&client, addr, &id))
         })();
         handle.update(move |state, _| {
@@ -3076,7 +3076,7 @@ fn start_session_archive(state: &mut State) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             runtime.block_on(sessions::archive(&client, addr, &id))
         })();
         handle.update(move |state, _| {
@@ -3299,7 +3299,7 @@ fn load_tool_detail_page(state: &mut State, id: String, offset: u64) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             runtime.block_on(sessions::load_tool_page(
                 &client,
                 addr,
@@ -4631,9 +4631,9 @@ fn in_session(state: &State) -> bool {
 
 fn session_sidenav_toggle(open: bool, theme: ThemeStyle<'_>) -> El {
     let label = if open {
-        "Close Scan Sidebar"
+        "Close Session Sidebar"
     } else {
-        "Open Scan Sidebar"
+        "Open Session Sidebar"
     };
     el().key("header-session-sidenav-toggle")
         .role("button")
@@ -4857,7 +4857,7 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         title = title
             .child(icon(&NEW_RESEARCH, 16.0).color(color("#c8c8c8")))
             .child(
-                text("New Scan")
+                text("New Research")
                     .font(ui_font(13.0, 500.0))
                     .color(color("#e2e2e2")),
             );
@@ -7315,6 +7315,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             window = window.child(layer);
         }
     }
+    if state.primary_view == PrimaryView::Fleet && state.fleet.add_resource_dialog_open {
+        for layer in fleet_view::add_compute_resource_dialog(state, theme) {
+            window = window.child(layer);
+        }
+    }
     if state.primary_view == PrimaryView::Fleet && state.fleet.import_dialog_open {
         for layer in fleet_view::import_dialog(state, theme) {
             window = window.child(layer);
@@ -7427,7 +7432,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::FleetAdd => ("Add App Server", 240.0),
                     SelectionMenu::Repeat => ("Repeat schedule", 190.0),
                     SelectionMenu::GoalMode => ("Goal Mode", 150.0),
-                    SelectionMenu::SessionSwarm => ("Scan Swarm", 190.0),
+                    SelectionMenu::SessionSwarm => ("Swarm", 190.0),
                     SelectionMenu::ResearchWorkspace => ("Workspace", 280.0),
                     SelectionMenu::ResearchWorkspaceHeading => ("Workspace", 280.0),
                     SelectionMenu::QuickChatWorkspace => ("Quick Chat workspace", 280.0),
@@ -8365,7 +8370,7 @@ mod tests {
             ("providers", "providers-view-title", "provider-tab-group"),
             ("archive", "archive-view-title", "archive-view-tabs"),
             ("fleet", "app-servers-view-title", "fleet-view-tabs"),
-            ("vms", "vms-/-containers-view-title", "fleet-view-tabs"),
+            ("vms", "compute-resources-view-title", "fleet-view-tabs"),
             (
                 "research-tools",
                 "research-tools-view-title",
@@ -8379,6 +8384,11 @@ mod tests {
             let mut runtime = Runtime::new(state, view, (840.0, 900.0), Env::new(true, 1.0));
             runtime.frame(0.0);
             let (page, _) = runtime.presented("settings-page").unwrap();
+            if scene == "vms" {
+                let (button, _) = runtime.presented("fleet-add-compute-resource").unwrap();
+                assert!(button[0] >= page[0] - 1.0);
+                assert!(button[0] + button[2] <= page[0] + page[2] + 1.0);
+            }
             for key in [title_key, tabs_key] {
                 let (rect, _) = runtime.presented(key).unwrap();
                 assert!(
@@ -9805,6 +9815,10 @@ mod tests {
         ] {
             assert!(runtime.find(key).is_some(), "{key} is visible");
         }
+        assert!(runtime.elements().iter().any(|item| {
+            item.key.as_deref() == Some("home-new-research")
+                && item.label.as_deref() == Some("New Research")
+        }));
         for key in [
             "settings-sidenav",
             "settings-page",
@@ -10411,7 +10425,12 @@ mod tests {
         runtime.on_key = Some(selection_menu_key);
         runtime.frame(0.0);
         let workspace_key = format!("home-workspace-{workspace_id}");
+        let empty_key = format!("home-session-empty-label-{workspace_id}");
         assert!(runtime.find(&workspace_key).is_some());
+        assert!(runtime.elements().iter().any(|item| {
+            item.key.as_deref() == Some(empty_key.as_str())
+                && item.text.as_deref() == Some("No Sessions")
+        }));
         let (x, y) = runtime.find("home-collection-control").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -10657,7 +10676,7 @@ mod tests {
                 .any(|item| item.text.as_deref() == Some("Example Lead"))
         );
         assert!(runtime.elements().iter().any(|item| {
-            item.text.as_deref() == Some("Leads the scan and coordinates specialist tasks.")
+            item.text.as_deref() == Some("Leads the session and coordinates specialist tasks.")
         }));
         let (x, y) = runtime.find("swarm-editor-model-control-leader").unwrap();
         runtime.pointer_down(x, y);
@@ -10800,7 +10819,7 @@ mod tests {
             .into_iter()
             .find(|item| item.key.as_deref() == Some("selection-menu"))
             .unwrap();
-        assert_eq!(menu.label.as_deref(), Some("Scan Swarm"));
+        assert_eq!(menu.label.as_deref(), Some("Swarm"));
         for (index, description) in [
             beale_swarms::BASIC_DESCRIPTION,
             "Research with one main agent.",
@@ -11142,7 +11161,7 @@ mod tests {
         // the turn the scan is still running.
         state.session_pending_prompt = Some("Synthetic first objective".into());
         state.session_queued_prompt = Some("Synthetic follow-up".into());
-        state.finish_session_turn(1, Err("Scan request failed (409 Conflict)".into()));
+        state.finish_session_turn(1, Err("Session request failed (409 Conflict)".into()));
         assert_eq!(state.new_research_prompt.text, "Synthetic follow-up");
         assert!(state.session_queued_prompt.is_none());
     }
@@ -16073,7 +16092,7 @@ active_runbook_count: 0,
             let label = runtime
                 .elements()
                 .into_iter()
-                .find(|item| item.text.as_deref() == Some("New Scan"))
+                .find(|item| item.text.as_deref() == Some("New Research"))
                 .unwrap();
             assert_eq!(title[0], label.rect[0]);
         } else {

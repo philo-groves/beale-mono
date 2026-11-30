@@ -282,7 +282,7 @@ pub fn create_scan(
     config.mode = if selection.is_empty() {
         ScanMode::Local {}
     } else {
-        anyhow::ensure!(enabled, "Swarms is disabled for new scans");
+        anyhow::ensure!(enabled, "Swarms is disabled for new sessions");
         let definition = swarm_definition(selection)
             .ok_or_else(|| anyhow::anyhow!("unknown Swarm definition"))?;
         ScanMode::Swarm {

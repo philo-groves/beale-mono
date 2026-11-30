@@ -68,7 +68,7 @@ async fn scan_replies_are_read_within_the_reply_limit() {
     for path in ["/declared", "/endless"] {
         assert_eq!(
             fetch(path).await,
-            Err("Scan response is too large".to_owned()),
+            Err("Session response is too large".to_owned()),
             "{path}"
         );
     }

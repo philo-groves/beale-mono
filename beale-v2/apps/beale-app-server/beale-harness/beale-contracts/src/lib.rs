@@ -1733,6 +1733,8 @@ pub mod v1 {
         pub workspace_ids: Vec<String>,
         #[prost(bool, tag = "9")]
         pub can_run: bool,
+        #[prost(bool, tag = "11")]
+        pub registered: bool,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1831,6 +1833,15 @@ mod fleet_virtual_machine_tests {
             FleetSetVirtualMachineSettingsRequest::decode([0x30, 0x01].as_slice()).unwrap();
         assert!(request.encode_to_vec().is_empty());
     }
+
+    #[test]
+    fn registration_uses_a_new_vm_inventory_tag() {
+        let machine = FleetVirtualMachine::decode([].as_slice()).unwrap();
+        assert!(!machine.registered);
+        let machine = FleetVirtualMachine::decode([0x58, 0x01].as_slice()).unwrap();
+        assert!(machine.registered);
+        assert_eq!(machine.encode_to_vec(), [0x58, 0x01]);
+    }
 }
 
 #[cfg(test)]
@@ -1860,7 +1871,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 2;
-pub const PROTOCOL_MINOR: u32 = 51;
+pub const PROTOCOL_MINOR: u32 = 52;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";

@@ -312,6 +312,7 @@ async fn list_virtual_machines(
         machine.all_workspaces = settings.all_workspaces;
         machine.workspace_ids = settings.workspace_ids;
         machine.can_run = settings.can_run;
+        machine.registered = settings.registered;
     }
     let response = FleetVirtualMachinesResponse { virtual_machines };
     Ok((
@@ -366,6 +367,7 @@ fn save_virtual_machine_settings(
     db.set_virtual_machine_settings(
         &request.id,
         &VirtualMachineSettings {
+            registered: true,
             enabled: request.enabled,
             all_workspaces: request.all_workspaces,
             workspace_ids: request.workspace_ids,
@@ -952,6 +954,7 @@ mod tests {
             all_workspaces: true,
             workspace_ids: Vec::new(),
             can_run: false,
+            registered: false,
         }];
         assert_eq!(
             db.virtual_machine_settings(&id).unwrap(),
@@ -980,6 +983,7 @@ mod tests {
         let reopened = HostDatabase::open(&root).unwrap();
         crate::migrate(&reopened).unwrap();
         let saved = reopened.virtual_machine_settings(&id).unwrap();
+        assert!(saved.registered);
         assert!(saved.enabled && saved.can_run);
         assert!(!saved.all_workspaces);
         assert_eq!(saved.workspace_ids, request.workspace_ids);

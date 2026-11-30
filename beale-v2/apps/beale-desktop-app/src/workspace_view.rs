@@ -1192,7 +1192,7 @@ pub(crate) fn rule_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let form = settings_form_card(
         [row_with_control(
             "Rule",
-            "Operating constraint for security scans.",
+            "Operating constraint for research sessions.",
             field(
                 &state.workspace_rule_input,
                 "saved-workspace-rule-input",
@@ -1819,7 +1819,7 @@ pub(crate) fn render(
                 .min_h(resource_height)
                 .center()
                 .child(
-                    crate::design::empty_state(&TARGET, "Keep your research connected", "Open Surfaces or Findings above, or a scan runbook in Canvas, to review this workspace's research. Enable additional capabilities in Extensions.", theme),
+                    crate::design::empty_state(&TARGET, "Keep your research connected", "Open Surfaces or Findings above, or a session runbook in Canvas, to review this workspace's research. Enable additional capabilities in Extensions.", theme),
                 ),
         );
     }

@@ -106,7 +106,7 @@ fn load_page(state: &mut State, offset: u64) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize scan connection".to_owned())?;
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
             runtime.block_on(crate::sessions::load_subagent(
                 &client,
                 addr,

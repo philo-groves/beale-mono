@@ -31,21 +31,21 @@ impl StreamDecoder {
             let length = u32::from_be_bytes(
                 self.pending[..4]
                     .try_into()
-                    .map_err(|_| "Invalid scan stream frame")?,
+                    .map_err(|_| "Invalid session stream frame")?,
             ) as usize;
             if length == 0 || length > SESSION_STREAM_MAX_FRAME_BYTES {
-                return Err("Invalid scan stream frame".to_owned());
+                return Err("Invalid session stream frame".to_owned());
             }
             if self.pending.len() < length + 4 {
                 break;
             }
             let event = SessionStreamEvent::decode(&self.pending[4..length + 4])
-                .map_err(|_| "Invalid scan stream event".to_owned())?;
+                .map_err(|_| "Invalid session stream event".to_owned())?;
             self.pending.drain(..length + 4);
             events.push(event);
         }
         if self.pending.len() > SESSION_STREAM_MAX_FRAME_BYTES + 4 {
-            return Err("Scan stream frame is too large".to_owned());
+            return Err("Session stream frame is too large".to_owned());
         }
         Ok(events)
     }
@@ -58,7 +58,7 @@ pub(crate) fn client() -> Result<Client, String> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| "Could not initialize scan connection".to_owned())
+        .map_err(|_| "Could not initialize session connection".to_owned())
 }
 
 pub(crate) fn stream_client() -> Result<Client, String> {
@@ -67,7 +67,7 @@ pub(crate) fn stream_client() -> Result<Client, String> {
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| "Could not initialize scan connection".to_owned())
+        .map_err(|_| "Could not initialize session connection".to_owned())
 }
 
 fn url(addr: SocketAddr, path: &str) -> String {
@@ -77,12 +77,12 @@ fn url(addr: SocketAddr, path: &str) -> String {
 async fn decode<T: Message + Default>(response: reqwest::Response) -> Result<T, String> {
     if response.status() != StatusCode::OK {
         return Err(match response.status() {
-            StatusCode::NOT_FOUND => "Workspace or scan is unavailable.".to_owned(),
-            StatusCode::NOT_IMPLEMENTED => "This app-server build does not support the saved Swarm configuration. It cannot run as an ordinary local scan.".to_owned(),
-            StatusCode::CONFLICT => "Scan changed or reached its turn limit.".to_owned(),
-            StatusCode::BAD_REQUEST => "The scan request is invalid.".to_owned(),
+            StatusCode::NOT_FOUND => "Workspace or session is unavailable.".to_owned(),
+            StatusCode::NOT_IMPLEMENTED => "This app-server build does not support the saved Swarm configuration. It cannot run as an ordinary local session.".to_owned(),
+            StatusCode::CONFLICT => "Session changed or reached its turn limit.".to_owned(),
+            StatusCode::BAD_REQUEST => "The session request is invalid.".to_owned(),
             StatusCode::BAD_GATEWAY => "The provider could not complete this turn.".to_owned(),
-            _ => format!("Scan request failed ({})", response.status()),
+            _ => format!("Session request failed ({})", response.status()),
         });
     }
     if response
@@ -91,16 +91,16 @@ async fn decode<T: Message + Default>(response: reqwest::Response) -> Result<T, 
         .and_then(|value| value.to_str().ok())
         != Some(PROTOBUF_CONTENT_TYPE)
     {
-        return Err("Invalid app-server scan response".to_owned());
+        return Err("Invalid app-server session response".to_owned());
     }
     let bytes = read_bounded(response, MAX_REPLY_BYTES).await?;
-    T::decode(bytes.as_slice()).map_err(|_| "Invalid app-server scan response".to_owned())
+    T::decode(bytes.as_slice()).map_err(|_| "Invalid app-server session response".to_owned())
 }
 
 /// Reads a reply body chunk by chunk and stops once it exceeds `limit`, so an
 /// oversized reply is never buffered whole.
 async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
-    const TOO_LARGE: &str = "Scan response is too large";
+    const TOO_LARGE: &str = "Session response is too large";
     if response
         .content_length()
         .is_some_and(|length| length > limit as u64)
@@ -111,7 +111,7 @@ async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<V
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "Could not read scan response".to_owned())?
+        .map_err(|_| "Could not read session response".to_owned())?
     {
         if bytes.len().saturating_add(chunk.len()) > limit {
             return Err(TOO_LARGE.to_owned());
@@ -889,7 +889,7 @@ pub(crate) async fn list(client: &Client, addr: SocketAddr) -> Result<Vec<Sessio
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|_| "Could not list scans".to_owned())?,
+            .map_err(|_| "Could not list sessions".to_owned())?,
     )
     .await?;
     if reply.sessions.len() > 1_024
@@ -901,14 +901,14 @@ pub(crate) async fn list(client: &Client, addr: SocketAddr) -> Result<Vec<Sessio
                 || session.last_message_at_ms == 0
         })
     {
-        return Err("Invalid app-server scan list".to_owned());
+        return Err("Invalid app-server session list".to_owned());
     }
     Ok(reply.sessions)
 }
 
 pub(crate) async fn archive(client: &Client, addr: SocketAddr, id: &str) -> Result<(), String> {
     if uuid::Uuid::parse_str(id).is_err() {
-        return Err("Invalid scan ID".to_owned());
+        return Err("Invalid session ID".to_owned());
     }
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
     let path = SESSION_ARCHIVE_PATH.replace("{id}", id);
@@ -917,11 +917,11 @@ pub(crate) async fn archive(client: &Client, addr: SocketAddr, id: &str) -> Resu
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|_| "Could not archive scan".to_owned())?;
+        .map_err(|_| "Could not archive session".to_owned())?;
     match response.status() {
         StatusCode::NO_CONTENT => Ok(()),
-        StatusCode::NOT_FOUND => Err("Scan is no longer available".to_owned()),
-        _ => Err(format!("Could not archive scan ({})", response.status())),
+        StatusCode::NOT_FOUND => Err("Session is no longer available".to_owned()),
+        _ => Err(format!("Could not archive session ({})", response.status())),
     }
 }
 
@@ -938,7 +938,7 @@ pub(crate) async fn load(
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|_| "Could not load scan".to_owned())?,
+            .map_err(|_| "Could not load session".to_owned())?,
     )
     .await?;
     if !valid_detail(&reply)
@@ -947,7 +947,7 @@ pub(crate) async fn load(
             .as_ref()
             .is_none_or(|summary| summary.id != id)
     {
-        return Err("Invalid app-server scan detail".to_owned());
+        return Err("Invalid app-server session detail".to_owned());
     }
     Ok(reply)
 }
@@ -969,7 +969,7 @@ impl Default for SubmissionControl {
     }
 }
 /// Error text for a stream that was detached in favor of a newer one.
-pub(crate) const DETACHED: &str = "Scan stream detached.";
+pub(crate) const DETACHED: &str = "Session stream detached.";
 impl SubmissionControl {
     pub(crate) fn cancel(&self) -> bool {
         self.canceled.send_replace(true);
@@ -996,10 +996,10 @@ impl SubmissionControl {
     ) -> Result<T, String> {
         let mut canceled = self.canceled.subscribe();
         if *canceled.borrow() {
-            return Err("Scan canceled before submission.".into());
+            return Err("Session canceled before submission.".into());
         }
         tokio::select! { biased;
-            _ = canceled.changed() => Err("Scan canceled before submission.".into()),
+            _ = canceled.changed() => Err("Session canceled before submission.".into()),
             result = future => result,
         }
     }
@@ -1052,7 +1052,7 @@ async fn submit_authenticated_stream(
     mut on_stop_error: impl FnMut(String),
 ) -> Result<SessionDetail, String> {
     if *control.canceled.borrow() {
-        return Err("Scan canceled before submission.".into());
+        return Err("Session canceled before submission.".into());
     }
     let mut response = client
         .post(url(addr, SESSION_TURN_STREAM_PATH))
@@ -1062,9 +1062,9 @@ async fn submit_authenticated_stream(
         .body(request.encode_to_vec())
         .send()
         .await
-        .map_err(|_| "Could not send scan turn".to_owned())?;
+        .map_err(|_| "Could not send session turn".to_owned())?;
     if response.status() != StatusCode::OK {
-        return Err(format!("Scan request failed ({})", response.status()));
+        return Err(format!("Session request failed ({})", response.status()));
     }
     // Replay cancellation alongside response consumption. A completed response
     // wins even if Stop is late, slow, or temporarily unavailable.
@@ -1089,7 +1089,7 @@ async fn submit_authenticated_stream(
         .and_then(|value| value.to_str().ok())
         != Some(PROTOBUF_STREAM_CONTENT_TYPE)
     {
-        return Err("Invalid app-server scan stream".to_owned());
+        return Err("Invalid app-server session stream".to_owned());
     }
     let mut decoder = StreamDecoder::default();
     // The request is accepted; a detach now ends only this stream.
@@ -1103,10 +1103,10 @@ async fn submit_authenticated_stream(
             _ = detached.changed() => return Err(DETACHED.into()),
             result = &mut replay, if replay_active => {
                 replay_active = false;
-                if let Err(error) = result { on_stop_error(format!("{error}. Stop can be retried; the scan stream is still connected.")); }
+                if let Err(error) = result { on_stop_error(format!("{error}. Stop can be retried; the session stream is still connected.")); }
                 continue;
             }
-            chunk = response.chunk() => chunk.map_err(|_| "Scan stream was interrupted".to_owned())?,
+            chunk = response.chunk() => chunk.map_err(|_| "Session stream was interrupted".to_owned())?,
         };
         let Some(chunk) = chunk else {
             break;
@@ -1118,7 +1118,7 @@ async fn submit_authenticated_stream(
                 continue;
             }
             if !valid_stream_event(&event) {
-                return Err("Invalid app-server scan stream event".to_owned());
+                return Err("Invalid app-server session stream event".to_owned());
             }
             match SessionStreamKind::try_from(event.kind) {
                 Ok(SessionStreamKind::TurnCompleted | SessionStreamKind::SwarmUpdated) => {
@@ -1129,17 +1129,17 @@ async fn submit_authenticated_stream(
                                     && summary.id != request.session_id)
                         })
                     }) {
-                        return Err("Invalid app-server scan detail".to_owned());
+                        return Err("Invalid app-server session detail".to_owned());
                     }
                     on_progress(event);
                 }
                 Ok(SessionStreamKind::Completed) => {
-                    let detail = event.detail.ok_or("Missing scan detail".to_owned())?;
+                    let detail = event.detail.ok_or("Missing session detail".to_owned())?;
                     if detail.summary.as_ref().is_none_or(|summary| {
                         summary.workspace_id != request.workspace_id
                             || (!request.session_id.is_empty() && summary.id != request.session_id)
                     }) {
-                        return Err("Invalid app-server scan detail".to_owned());
+                        return Err("Invalid app-server session detail".to_owned());
                     }
                     return Ok(detail);
                 }
@@ -1148,13 +1148,13 @@ async fn submit_authenticated_stream(
             }
         }
     }
-    Err("Scan stream ended before completion".to_owned())
+    Err("Session stream ended before completion".to_owned())
 }
 
 /// Ends a Swarm scan by session ID, whether or not a stream is attached.
 pub(crate) async fn stop_swarm(client: &Client, addr: SocketAddr, id: &str) -> Result<(), String> {
     if uuid::Uuid::parse_str(id).is_err() {
-        return Err("Invalid scan ID".to_owned());
+        return Err("Invalid session ID".to_owned());
     }
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
     let path = beale_contracts::SESSION_SWARM_STOP_PATH.replace("{id}", id);
@@ -1164,13 +1164,13 @@ pub(crate) async fn stop_swarm(client: &Client, addr: SocketAddr, id: &str) -> R
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|_| "Could not end the scan; the app server is unavailable.".to_owned())?;
+        .map_err(|_| "Could not end the session; the app server is unavailable.".to_owned())?;
     match response.status() {
         StatusCode::NO_CONTENT => Ok(()),
         StatusCode::CONFLICT => {
-            Err("The scan is busy with another request; try ending it again.".to_owned())
+            Err("The session is busy with another request; try ending it again.".to_owned())
         }
-        status => Err(format!("Could not end the scan ({status}).")),
+        status => Err(format!("Could not end the session ({status}).")),
     }
 }
 
@@ -1198,10 +1198,13 @@ async fn stop_authenticated(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|_| "Could not stop scan turn".to_owned())?;
+        .map_err(|_| "Could not stop session turn".to_owned())?;
     match response.status() {
         StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
-        _ => Err(format!("Could not stop scan turn ({})", response.status())),
+        _ => Err(format!(
+            "Could not stop session turn ({})",
+            response.status()
+        )),
     }
 }
 

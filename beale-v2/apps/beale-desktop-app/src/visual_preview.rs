@@ -250,7 +250,7 @@ pub(crate) fn fixture(variant: &str) -> State {
             9,
         ),
         (
-            "Scan service",
+            "Example service",
             "service",
             "url",
             "https://auth.example.test",
@@ -367,7 +367,7 @@ pub(crate) fn fixture(variant: &str) -> State {
     }
     for (source, target, label, type_id) in [
         (0, 1, "Parses input", "calls"),
-        (0, 2, "Checks scan", "authenticates"),
+        (0, 2, "Checks session", "authenticates"),
         (1, 3, "Persists data", "writes"),
         (1, 5, "Queues import", "dispatches"),
         (2, 4, "Federates login", "depends_on"),
@@ -496,7 +496,7 @@ pub(crate) fn fixture(variant: &str) -> State {
             None,
         ),
         (
-            "Example scan boundary",
+            "Example session boundary",
             FindingStatus::Validated,
             Some(52),
             None,

@@ -1378,7 +1378,7 @@ fn rules(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
         },
         [row_with_control(
             "New Rule",
-            "Operating constraint for security scans.",
+            "Operating constraint for research sessions.",
             field(
                 &state.workspace_draft.rule_value,
                 "workspace-rule-input",

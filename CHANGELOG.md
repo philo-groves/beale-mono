@@ -14,6 +14,9 @@
 
 #### Changed
 
+- V2 Compute Resources no longer shows the manual environment refresh button or host storage summary; resource inventory still refreshes automatically.
+- V2 Fleet renames VMs / Containers to Compute Resources and moves resource creation into a settings-style modal. Docker images and discovered Hyper-V VMs can be registered there; Podman and Tart are listed as unavailable. Unregistered VMs no longer appear in the resource list. Existing saved VM settings count as registrations. Protocol 2.52 adds a VM inventory registration field; update connected desktops and app servers together.
+- V2 Desktop uses New Research and session terminology across navigation, empty states, archive, insights, Swarm controls, and session errors; internal scan IDs and protocol fields are unchanged.
 - V2 New Scan presents Leader, Deputies, and Workers model selectors for every Swarm, with deputies and workers grouped under Subagents.
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 

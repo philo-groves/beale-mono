@@ -1933,7 +1933,7 @@ fn feature_card(
     let mut action = toggle_button(
         format!("feature-toggle-{}", feature.id),
         if feature.id == beale_swarms::FEATURE_ID {
-            "Swarms for new scans".to_owned()
+            "Swarms for new sessions".to_owned()
         } else {
             format!("{} feature", feature.name)
         },
@@ -1967,7 +1967,7 @@ fn feature_card(
                 .child(
                     crate::design::faded_lines(
                         if feature.id == beale_swarms::FEATURE_ID {
-                            "Swarms (new scans)".into()
+                            "Swarms (new sessions)".into()
                         } else {
                             feature.name.clone()
                         },

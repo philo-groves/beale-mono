@@ -35,6 +35,28 @@ pub(crate) enum FleetTab {
     Enabled,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ComputeResourceType {
+    #[default]
+    Docker,
+    Podman,
+    HyperV,
+    Tart,
+}
+
+impl ComputeResourceType {
+    const ALL: [Self; 4] = [Self::Docker, Self::Podman, Self::HyperV, Self::Tart];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Docker => "Docker",
+            Self::Podman => "Podman",
+            Self::HyperV => "Hyper-V",
+            Self::Tart => "Tart",
+        }
+    }
+}
+
 impl FleetTab {
     const ALL: [Self; 3] = [Self::All, Self::Available, Self::Enabled];
 
@@ -42,7 +64,7 @@ impl FleetTab {
         match self {
             Self::All => match section {
                 FleetSection::AppServers => "All App Servers",
-                FleetSection::VirtualMachines => "All VMs / Containers",
+                FleetSection::VirtualMachines => "All Compute Resources",
                 FleetSection::ResearchTools => "All Research Tools",
             },
             Self::Available if section == FleetSection::ResearchTools => "Recommended",
@@ -69,6 +91,9 @@ pub(crate) struct FleetState {
     local: FleetServer,
     servers: Vec<FleetServer>,
     virtual_machines: Vec<VirtualMachineItem>,
+    pub(crate) add_resource_dialog_open: bool,
+    resource_type: ComputeResourceType,
+    selected_vm: Option<(String, String)>,
     vm_loading: bool,
     vm_busy: bool,
     vm_error: String,
@@ -117,6 +142,9 @@ impl Default for FleetState {
             local: fleet_connection::local_placeholder(),
             servers: Vec::new(),
             virtual_machines: Vec::new(),
+            add_resource_dialog_open: false,
+            resource_type: ComputeResourceType::Docker,
+            selected_vm: None,
             vm_loading: false,
             vm_busy: false,
             vm_error: String::new(),
@@ -173,7 +201,7 @@ impl FleetSection {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::AppServers => "App Servers",
-            Self::VirtualMachines => "VMs / Containers",
+            Self::VirtualMachines => "Compute Resources",
             Self::ResearchTools => "Research Tools",
         }
     }
@@ -213,6 +241,7 @@ impl FleetState {
                 generation: 2,
                 enabled: true,
                 all_workspaces: true,
+                registered: true,
                 ..Default::default()
             },
         });
@@ -1339,6 +1368,164 @@ fn virtual_machine_card(
         .child(footer)
 }
 
+fn close_add_compute_resource(state: &mut State) {
+    if !state.swarm_controls.busy && !state.fleet.vm_busy {
+        state.fleet.add_resource_dialog_open = false;
+    }
+}
+
+fn add_selected_virtual_machine(state: &mut State) {
+    let Some((host_id, vm_id)) = state.fleet.selected_vm.as_ref() else {
+        return;
+    };
+    let Some(item) = state
+        .fleet
+        .virtual_machines
+        .iter()
+        .find(|item| item.host_id == *host_id && item.machine.id == *vm_id)
+    else {
+        state.fleet.vm_error = "Selected virtual machine is no longer available.".into();
+        return;
+    };
+    let action = virtual_machine_mutation(item);
+    start_virtual_machine_mutation(state, action);
+    if state.fleet.vm_busy {
+        state.fleet.add_resource_dialog_open = false;
+    }
+}
+
+pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
+    let selected_type = state.fleet.resource_type;
+    let type_buttons = row()
+        .gaps(6.0, 6.0)
+        .children(ComputeResourceType::ALL.map(|kind| {
+            form_button(
+                if selected_type == kind {
+                    format!("Selected: {}", kind.label())
+                } else {
+                    kind.label().to_owned()
+                },
+                theme,
+            )
+            .key(format!("fleet-compute-type-{}", kind.label()))
+            .on_press(move |state: &mut State| {
+                state.fleet.resource_type = kind;
+                state.fleet.selected_vm = None;
+            })
+        }));
+    let mut rows = vec![crate::workspace_creation::row_with_control(
+        "Compute Type",
+        "Select how the resource runs.",
+        type_buttons,
+        theme,
+    )];
+    match selected_type {
+        ComputeResourceType::Docker => {
+            rows.extend(crate::swarm_controls::container_fields(state, false, theme));
+        }
+        ComputeResourceType::Podman => {
+            rows.extend(crate::swarm_controls::container_fields(state, true, theme));
+            rows.push(crate::workspace_creation::row_with_control(
+                "Podman",
+                "Podman resource registration is not available yet.",
+                el(),
+                theme,
+            ));
+        }
+        ComputeResourceType::HyperV => {
+            let choices: Vec<_> = state
+                .fleet
+                .virtual_machines
+                .iter()
+                .filter(|item| item.machine.provider == "Hyper-V" && !item.machine.registered)
+                .collect();
+            let selection = if choices.is_empty() {
+                text(if state.fleet.vm_loading {
+                    "Finding Hyper-V virtual machines…"
+                } else {
+                    "No unregistered Hyper-V virtual machines found."
+                })
+                .font(ui_font(13.0, 400.0))
+                .color(theme.color("#969696"))
+            } else {
+                col().gap(6.0).children(choices.into_iter().map(|item| {
+                    let host_id = item.host_id.clone();
+                    let vm_id = item.machine.id.clone();
+                    let selected =
+                        state.fleet.selected_vm.as_ref() == Some(&(host_id.clone(), vm_id.clone()));
+                    form_button(
+                        format!(
+                            "{}{} · {}",
+                            if selected { "Selected: " } else { "" },
+                            item.machine.name,
+                            item.host_name
+                        ),
+                        theme,
+                    )
+                    .key(format!("fleet-compute-vm-{}-{}", host_id, vm_id))
+                    .on_press(move |state: &mut State| {
+                        state.fleet.selected_vm = Some((host_id.clone(), vm_id.clone()))
+                    })
+                }))
+            };
+            rows.push(crate::workspace_creation::row_with_control(
+                "Virtual Machine",
+                "Choose a discovered Hyper-V machine. Run access stays off until enabled on its resource card.",
+                selection,
+                theme,
+            ));
+            if !state.fleet.vm_error.is_empty() {
+                rows.push(text(state.fleet.vm_error.clone()).color(theme.color("#e07676")));
+            }
+        }
+        ComputeResourceType::Tart => rows.push(crate::workspace_creation::row_with_control(
+            "Tart",
+            "Tart VM discovery and registration are not available yet.",
+            el(),
+            theme,
+        )),
+    }
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(crate::settings_form_card(rows, theme));
+    if selected_type == ComputeResourceType::Docker && !state.swarm_controls.error.is_empty() {
+        body = body.child(text(state.swarm_controls.error.clone()).color(theme.color("#e07676")));
+    }
+    let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
+        form_button("Cancel", theme)
+            .key("fleet-compute-cancel")
+            .on_press(close_add_compute_resource),
+    );
+    if !state.swarm_controls.busy && !state.fleet.vm_busy {
+        actions = match selected_type {
+            ComputeResourceType::Docker => actions.child(
+                form_button("Add Compute Resource", theme)
+                    .key("fleet-compute-save")
+                    .on_press(crate::swarm_controls::save_container),
+            ),
+            ComputeResourceType::HyperV if state.fleet.selected_vm.is_some() => actions.child(
+                form_button("Add Compute Resource", theme)
+                    .key("fleet-compute-save")
+                    .on_press(add_selected_virtual_machine),
+            ),
+            _ => actions,
+        };
+    }
+    modal_dialog::render(
+        modal_dialog::DialogSpec {
+            key: "fleet-add-compute-dialog",
+            title: "Add Compute Resource",
+            width: 640.0,
+            focus_return: "fleet-add-compute-resource",
+        },
+        body,
+        actions,
+        theme,
+        close_add_compute_resource,
+    )
+}
+
 pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> Vec<El> {
     let section = state.fleet_section;
     let tab_widths =
@@ -1347,7 +1534,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
     let add_width = if section == FleetSection::AppServers {
         38.0
     } else if section == FleetSection::VirtualMachines {
-        150.0
+        205.0
     } else {
         0.0
     };
@@ -1418,11 +1605,15 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
         }
     }
     if section == FleetSection::VirtualMachines {
-        let add = crate::form_button("Add Container", theme)
-            .key("fleet-add-container")
+        let add = crate::form_button("Add Compute Resource", theme)
+            .key("fleet-add-compute-resource")
             .on_press(|s: &mut State| {
-                s.swarm_controls.add_open = !s.swarm_controls.add_open;
+                s.fleet.add_resource_dialog_open = true;
+                s.fleet.resource_type = ComputeResourceType::Docker;
+                s.fleet.selected_vm = None;
+                s.swarm_controls.error.clear();
                 crate::swarm_controls::refresh(s);
+                start_virtual_machine_load(s);
             });
         header = if add_wraps {
             col()
@@ -1500,10 +1691,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
             .virtual_machines
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                let _ = item;
-                state.fleet.tab != FleetTab::Enabled
-            })
+            .filter(|(_, item)| item.machine.registered && state.fleet.tab != FleetTab::Enabled)
         {
             count += 1;
             cards = cards.child(virtual_machine_card(index, item, state, text_width, theme));
@@ -1529,15 +1717,12 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
             (FleetSection::AppServers, FleetTab::All) => "No remote app servers connected.",
             (FleetSection::AppServers, FleetTab::Available) => "No app servers available.",
             (FleetSection::AppServers, FleetTab::Enabled) => "No app servers enabled.",
-            (FleetSection::VirtualMachines, _) if state.fleet.vm_loading => {
-                "Loading virtual machines…"
-            }
-            (FleetSection::VirtualMachines, FleetTab::Available) => "No virtual machines detected.",
+            (FleetSection::VirtualMachines, FleetTab::Available) => "No virtual machines added.",
             (FleetSection::VirtualMachines, FleetTab::Enabled) => {
-                "No container configurations or instances. Use Add Container to register an image."
+                "No container configurations or instances. Use Add Compute Resource to register an image."
             }
             (FleetSection::VirtualMachines, _) => {
-                "No VMs or containers. Use Add Container to register an image."
+                "No compute resources. Use Add Compute Resource to get started."
             }
             (FleetSection::ResearchTools, _) => "No research tools available.",
         };
@@ -2472,6 +2657,7 @@ mod tests {
                 all_workspaces: true,
                 workspace_ids: Vec::new(),
                 can_run: false,
+                registered: true,
             },
         };
         let mut state = State::default();
@@ -2511,6 +2697,89 @@ mod tests {
             FleetTab::Enabled.label(FleetSection::VirtualMachines),
             "Containers"
         );
+    }
+
+    #[test]
+    fn discovered_vms_stay_in_add_dialog_until_registered() {
+        let mut state = State {
+            primary_view: PrimaryView::Fleet,
+            fleet_section: FleetSection::VirtualMachines,
+            ..State::default()
+        };
+        state.fleet.virtual_machines.push(VirtualMachineItem {
+            host_id: "local".into(),
+            host_name: "Example app server".into(),
+            machine: beale_contracts::v1::FleetVirtualMachine {
+                id: "hyper-v:00000000-0000-4000-8000-000000000001".into(),
+                name: "Example VM".into(),
+                provider: "Hyper-V".into(),
+                state: "Off".into(),
+                generation: 2,
+                enabled: true,
+                all_workspaces: true,
+                ..Default::default()
+            },
+        });
+        let mut runtime = Runtime::new(state, crate::view, (1000.0, 760.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("fleet-add-compute-resource").is_some());
+        assert!(
+            runtime
+                .find("fleet-vm-card-local-hyper-v:00000000-0000-4000-8000-000000000001")
+                .is_none()
+        );
+
+        runtime.update(|state, _| {
+            state.fleet.add_resource_dialog_open = true;
+            state.fleet.resource_type = ComputeResourceType::HyperV;
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("fleet-add-compute-dialog").is_some());
+        assert!(
+            runtime
+                .find("fleet-compute-vm-local-hyper-v:00000000-0000-4000-8000-000000000001")
+                .is_some()
+        );
+        assert!(runtime.find("fleet-compute-save").is_none());
+
+        runtime.update(|state, _| {
+            state.fleet.selected_vm = Some((
+                "local".into(),
+                "hyper-v:00000000-0000-4000-8000-000000000001".into(),
+            ));
+        });
+        runtime.frame(0.0);
+        assert!(runtime.find("fleet-compute-save").is_some());
+
+        runtime.update(|state, _| {
+            state.fleet.add_resource_dialog_open = false;
+            state.fleet.virtual_machines[0].machine.registered = true;
+        });
+        runtime.frame(0.0);
+        assert!(
+            runtime
+                .find("fleet-vm-card-local-hyper-v:00000000-0000-4000-8000-000000000001")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn unsupported_compute_types_have_no_save_action() {
+        let mut state = State {
+            primary_view: PrimaryView::Fleet,
+            fleet_section: FleetSection::VirtualMachines,
+            ..State::default()
+        };
+        state.fleet.add_resource_dialog_open = true;
+        let mut runtime = Runtime::new(state, crate::view, (1000.0, 760.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("container-image").is_some());
+        assert!(runtime.find("fleet-compute-save").is_some());
+        for kind in [ComputeResourceType::Podman, ComputeResourceType::Tart] {
+            runtime.update(|state, _| state.fleet.resource_type = kind);
+            runtime.frame(0.0);
+            assert!(runtime.find("fleet-compute-save").is_none());
+        }
     }
 
     #[test]

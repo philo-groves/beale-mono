@@ -1030,6 +1030,7 @@ message FleetVirtualMachine {
   repeated string workspace_ids = 8;
   bool can_run = 9;
   reserved 10;
+  bool registered = 11;
 }
 
 message FleetVirtualMachinesResponse {

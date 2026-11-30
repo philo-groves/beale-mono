@@ -1223,7 +1223,7 @@ pub(crate) fn swarm_models_group_dialog(state: &State, theme: ThemeStyle<'_>) ->
         .expect("group dialog requires a selection");
     let rows = swarm_profiles(state, top_level).into_iter().map(|role| {
         let purpose = if role == beale_swarms::ProfileId::Leader {
-            "Leads the scan and coordinates specialist tasks."
+            "Leads the session and coordinates specialist tasks."
         } else if role.is_top_level() {
             role.instruction()
                 .split_once(". ")
@@ -1275,15 +1275,15 @@ fn swarm_profile_form(state: &State, theme: ThemeStyle<'_>, available_width: f32
     )
     .key("new-research-swarm-control")
     .role("button")
-    .label(format!("Scan swarm: {label}"));
+    .label(format!("Session swarm: {label}"));
     let mut rows = vec![
-        row_with_control("Swarm", "Choose the scan workflow.", swarm, theme)
+        row_with_control("Swarm", "Choose the session workflow.", swarm, theme)
             .key("new-scan-swarm-row"),
     ];
     rows.push(
         row_with_control(
             "Leader",
-            "Leads the scan and coordinates specialist tasks.",
+            "Leads the session and coordinates specialist tasks.",
             swarm_model_control(state, beale_swarms::ProfileId::Leader, theme),
             theme,
         )
@@ -1385,7 +1385,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
         .center_y()
         .gap(8.0)
         .child(
-            text("Scan the security of")
+            text("Research the security of")
                 .key("new-research-heading-prompt")
                 .role("heading")
                 .font(crate::view_title_font())
@@ -1720,7 +1720,7 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
     }
     if matches!(tool.name.as_str(), "memory_session_query" | "memory_query") {
         let (subject, prefix) = if tool.name == "memory_session_query" {
-            ("scan", "Memory session query: ")
+            ("session", "Memory session query: ")
         } else {
             ("memory", "Memory query: ")
         };
@@ -1846,8 +1846,8 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                 }
                 "findings_reject" => ("Rejecting", "Rejected", "finding", "findings"),
                 "memory_session_query" => (
-                    "Searching scan for",
-                    "Searched scan for",
+                    "Searching session for",
+                    "Searched session for",
                     "query",
                     "queries",
                 ),
@@ -2636,9 +2636,9 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
         .label(if attach {
             "Send message to the running Swarm"
         } else if state.session_busy && state.session_stopping {
-            "Stopping scan"
+            "Stopping session"
         } else if state.session_busy {
-            "Stop scan"
+            "Stop session"
         } else {
             "Send message"
         })
@@ -3810,11 +3810,11 @@ mod tests {
             (
                 "memory_session_query",
                 "Memory session query: parser",
-                "Searching scan for \"parser\"",
-                "Searched scan for \"parser\"",
-                "Searching scan for 2 queries",
-                "Searched scan for 2 queries",
-                "Searched scan, edited a file",
+                "Searching session for \"parser\"",
+                "Searched session for \"parser\"",
+                "Searching session for 2 queries",
+                "Searched session for 2 queries",
+                "Searched session, edited a file",
             ),
             (
                 "memory_query",

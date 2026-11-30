@@ -87,6 +87,8 @@ pub struct BrowserSettings {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VirtualMachineSettings {
+    /// True when a settings row exists; saving settings registers the VM.
+    pub registered: bool,
     pub enabled: bool,
     pub all_workspaces: bool,
     pub workspace_ids: Vec<String>,
@@ -96,6 +98,7 @@ pub struct VirtualMachineSettings {
 impl Default for VirtualMachineSettings {
     fn default() -> Self {
         Self {
+            registered: false,
             enabled: true,
             all_workspaces: true,
             workspace_ids: Vec::new(),
@@ -317,6 +320,7 @@ impl FleetStore for HostDatabase {
             )?;
             let ids = statement.query_map([id], |row| row.get(0))?;
             Ok(VirtualMachineSettings {
+                registered: true,
                 enabled,
                 all_workspaces,
                 workspace_ids: ids.collect::<rusqlite::Result<Vec<_>>>()?,
@@ -457,6 +461,7 @@ mod tests {
             VirtualMachineSettings::default()
         );
         let selected = VirtualMachineSettings {
+            registered: true,
             enabled: false,
             all_workspaces: false,
             workspace_ids: vec![uuid::Uuid::nil().to_string()],

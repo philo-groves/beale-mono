@@ -104,10 +104,8 @@ pub(crate) struct Controls {
     pub pacing: Vec<SwarmPacingTarget>,
     pub choices: Vec<DestinationChoice>,
     pub inventories: Vec<HostInventory>,
-    pub storage: Vec<(String, beale_contracts::v1::FleetSystemResources)>,
     pub hosts: Vec<(String, String)>,
     pub selector_open: Option<ComputeKind>,
-    pub add_open: bool,
     pub image: TextEdit,
     pub container_host: String,
     pub arm64: bool,
@@ -141,10 +139,8 @@ impl Default for Controls {
             pacing: vec![],
             choices: vec![],
             inventories: vec![],
-            storage: vec![],
             hosts: vec![("local".into(), "Local app server".into())],
             selector_open: None,
-            add_open: false,
             image: TextEdit::new(""),
             container_host: "local".into(),
             arm64: false,
@@ -215,7 +211,6 @@ struct InventorySnapshot {
     hosts: Vec<(String, String)>,
     choices: Vec<DestinationChoice>,
     inventories: Vec<HostInventory>,
-    storage: Vec<(String, beale_contracts::v1::FleetSystemResources)>,
     error: String,
 }
 /// Hosts whose inventory is fetched at the same time during one pass.
@@ -255,21 +250,6 @@ async fn fetch_inventory() -> Result<InventorySnapshot, String> {
         snapshot: fleet,
         mut connections,
     } = fleet_connection::connect().await?;
-    let storage = std::iter::once(&fleet.local)
-        .chain(fleet.servers.iter().filter(|s| s.enabled))
-        .filter_map(|s| {
-            s.resources.clone().map(|r| {
-                (
-                    if s.display_name.is_empty() {
-                        s.host_name.clone()
-                    } else {
-                        s.display_name.clone()
-                    },
-                    r,
-                )
-            })
-        })
-        .collect::<Vec<_>>();
     let mut hosts = vec![("local".to_owned(), "Local app server".to_owned())];
     hosts.extend(fleet.servers.into_iter().filter(|s| s.enabled).map(|s| {
         (
@@ -348,7 +328,6 @@ async fn fetch_inventory() -> Result<InventorySnapshot, String> {
         hosts,
         choices,
         inventories,
-        storage,
         error: errors.join("\n"),
     })
 }
@@ -361,7 +340,6 @@ fn apply_inventory(state: &mut State, epoch: u64, result: Result<InventorySnapsh
             state.swarm_controls.hosts = snapshot.hosts;
             state.swarm_controls.choices = snapshot.choices;
             state.swarm_controls.inventories = snapshot.inventories;
-            state.swarm_controls.storage = snapshot.storage;
             state.swarm_controls.refresh_error = snapshot.error;
         }
         Err(error) => state.swarm_controls.refresh_error = error,
@@ -422,7 +400,7 @@ pub(crate) fn select_mode(state: &mut State, mode: String) {
         state.swarm_controls.selector_open = None;
         state.swarm_controls.pacing.clear();
         state.swarm_controls.notice =
-            "Destinations and pacing cleared. This new scan will run locally with No Subagents."
+            "Destinations and pacing cleared. This new session will run locally with No Subagents."
                 .into();
     }
     state.new_research_swarm_id = mode;
@@ -442,7 +420,7 @@ pub(crate) fn validate_draft(
         return Err("No Subagents cannot have destinations or Swarm pacing. Clear these selections before Start.".into());
     }
     if !mode.is_empty() && !enabled {
-        return Err("Swarms is disabled for new scans. Enable it or intentionally choose No Subagents to run locally.".into());
+        return Err("Swarms is disabled for new sessions. Enable it or intentionally choose No Subagents to run locally.".into());
     }
     if [discovery_destination, validation_destination]
         .into_iter()
@@ -712,7 +690,7 @@ pub(crate) fn new_scan(state: &State, theme: ThemeStyle<'_>) -> El {
     view
 }
 
-fn save_container(state: &mut State) {
+pub(crate) fn save_container(state: &mut State) {
     if state.swarm_controls.busy {
         return;
     }
@@ -743,8 +721,11 @@ fn save_container(state: &mut State) {
         .await?;
         Ok("Container configuration saved. Instances are allocated as research requires.".into())
     });
+    if state.swarm_controls.busy {
+        state.fleet.add_resource_dialog_open = false;
+    }
 }
-pub(crate) fn container_form(state: &State, theme: ThemeStyle<'_>) -> El {
+pub(crate) fn container_fields(state: &State, podman: bool, theme: ThemeStyle<'_>) -> Vec<El> {
     let c = &state.swarm_controls;
     let hosts = row()
         .gaps(6.0, 6.0)
@@ -765,11 +746,62 @@ pub(crate) fn container_form(state: &State, theme: ThemeStyle<'_>) -> El {
             )
             .on_press(move |s: &mut State| s.swarm_controls.container_host = id.clone())
         }));
-    col().key("add-container-form").w_full().gap(10.0).child(row().gap(8.0).child(icon(&crate::icons::DOCKER,22.0).color(theme.color("#eeeeee"))).child(label("Add Container",theme))).child(hosts)
-        .child(input("container-image","Docker image",&c.image,|s|&mut s.swarm_controls.image,theme))
-        .child(label("Enter an image name, such as ubuntu:24.04 or alpine:3.21. Some images may be incompatible. More instances may be allocated as research requires, with one subagent per instance.",theme))
-        .child(button("container-architecture",if c.arm64{"Linux Arm64"}else{"Linux AMD64"},theme).on_press(|s:&mut State|s.swarm_controls.arm64 = !s.swarm_controls.arm64))
-        .child(if c.busy{label("Saving…",theme)}else{button("container-save","Save container",theme).on_press(save_container)})
+    vec![
+        crate::workspace_creation::row_with_control(
+            "App Server",
+            "Host that will run this image.",
+            hosts,
+            theme,
+        ),
+        crate::workspace_creation::row_with_control(
+            "Image",
+            "Docker image name and tag.",
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    icon(
+                        if podman {
+                            &crate::icons::PACKAGE
+                        } else {
+                            &crate::icons::DOCKER
+                        },
+                        20.0,
+                    )
+                    .color(theme.color("#eeeeee")),
+                )
+                .child(
+                    input(
+                        "container-image",
+                        if podman {
+                            "Podman image"
+                        } else {
+                            "Docker image"
+                        },
+                        &c.image,
+                        |s| &mut s.swarm_controls.image,
+                        theme,
+                    )
+                    .min_w(220.0),
+                ),
+            theme,
+        ),
+        crate::workspace_creation::row_with_control(
+            "Architecture",
+            "Linux architecture for this image.",
+            button(
+                "container-architecture",
+                if c.arm64 {
+                    "Linux Arm64"
+                } else {
+                    "Linux AMD64"
+                },
+                theme,
+            )
+            .on_press(|s: &mut State| s.swarm_controls.arm64 = !s.swarm_controls.arm64),
+            theme,
+        ),
+    ]
 }
 /// Reload even after a rejected action or a lost acknowledgement. The original
 /// action result is retained independently of inventory/transport health.
@@ -1119,16 +1151,16 @@ pub(crate) fn session(
     // still be ended when its status cannot be displayed.
     if overview.running {
         view = view.child(if ending {
-            label("Ending scan…", theme)
+            label("Ending session…", theme)
         } else {
-            button("session-end-swarm-scan", "End scan", theme).on_press(crate::end_swarm_scan)
+            button("session-end-swarm-scan", "End session", theme).on_press(crate::end_swarm_scan)
         });
     }
     let Some(snapshot) = overview.snapshot.as_ref() else {
-        return view.child(label("Swarm status unavailable. Refresh from a compatible app server; this scan retains its saved execution configuration.",theme));
+        return view.child(label("Swarm status unavailable. Refresh from a compatible app server; this session retains its saved execution configuration.",theme));
     };
     view=view.child(label(format!("{} · definition revision {} · {}",snapshot.definition_id,snapshot.definition_revision,if snapshot.destinations.is_empty(){"Local execution".into()}else{format!("{} saved destinations",snapshot.destinations.len())}),theme))
-        .child(label(format!("Leader-only review: {}\nGlobal toggles apply to new scans and cannot disable this saved rule. Edit a new definition revision for future scans. Use End scan to stop this hierarchy.",snapshot.leader_rule),theme));
+        .child(label(format!("Leader-only review: {}\nGlobal toggles apply to new sessions and cannot disable this saved rule. Edit a new definition revision for future sessions. Use End session to stop this hierarchy.",snapshot.leader_rule),theme));
     for agent in &snapshot.agents {
         let uncertain = agent.termination_unconfirmed || agent.unknown_commands > 0;
         let saved_state =
@@ -1183,11 +1215,7 @@ pub(crate) fn session(
 
 pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     let c = &state.swarm_controls;
-    let mut views =
-        vec![button("fleet-container-refresh", "Refresh environments", theme).on_press(refresh)];
-    if c.add_open {
-        views.push(container_form(state, theme));
-    }
+    let mut views = Vec::new();
     if !c.error.is_empty() {
         views.push(label(&c.error, theme));
     }
@@ -1199,20 +1227,6 @@ pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     }
     if state.fleet.tab == crate::fleet_view::FleetTab::Available {
         return views;
-    }
-    for (name, resources) in &c.storage {
-        views.push(label(
-            format!(
-                "{name} · host storage: {} GiB used / {} GiB total ({} GiB available)",
-                (resources
-                    .disk_total_bytes
-                    .saturating_sub(resources.disk_available_bytes))
-                    / (1024 * 1024 * 1024),
-                resources.disk_total_bytes / (1024 * 1024 * 1024),
-                resources.disk_available_bytes / (1024 * 1024 * 1024)
-            ),
-            theme,
-        ));
     }
     for (i, choice) in c.choices.iter().enumerate() {
         views.push(
@@ -1281,7 +1295,7 @@ pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                 continue;
             }
             let deleting = e.deletion != DeletionStep::Retained;
-            let mut card=col().key(format!("environment-{}",e.instance)).w_full().gap(6.0).child(label(format!("{} environment {} · {} · {} · deadline {} · {} protected references · {} pending outputs",if native{"Native local (no OS isolation)"}else{"Retained container"},e.instance,inventory.name,if e.deletion==DeletionStep::Deleted{"Deleted"}else if deleting{"Deletion in progress"}else if e.keep{"Keep"}else{"Retained"},e.deadline_ms.map_or("while scan is active".into(),|ms|chrono::DateTime::from_timestamp_millis(ms).map_or("unknown".into(),|d|d.to_rfc3339())),e.references.len(),e.pending_outputs.len()),theme));
+            let mut card=col().key(format!("environment-{}",e.instance)).w_full().gap(6.0).child(label(format!("{} environment {} · {} · {} · deadline {} · {} protected references · {} pending outputs",if native{"Native local (no OS isolation)"}else{"Retained container"},e.instance,inventory.name,if e.deletion==DeletionStep::Deleted{"Deleted"}else if deleting{"Deletion in progress"}else if e.keep{"Keep"}else{"Retained"},e.deadline_ms.map_or("while session is active".into(),|ms|chrono::DateTime::from_timestamp_millis(ms).map_or("unknown".into(),|d|d.to_rfc3339())),e.references.len(),e.pending_outputs.len()),theme));
             if !deleting {
                 let (host, instance, generation, keep) = (
                     inventory.connection.clone(),
@@ -1462,16 +1476,8 @@ pub(crate) fn preview(state: &mut State, variant: &str) {
     }
     let c = &mut state.swarm_controls;
     c.choices=vec![DestinationChoice{host_name:"Example Linux host".into(),readiness:ConfigurationReadiness{configuration:ImageConfiguration{version:1,id:"image-example".into(),revision:1,image:"example/research-environment-with-a-long-image-name:synthetic-review-build".into(),architecture:LinuxArchitecture::Amd64,options:Default::default()},host_id:"host-example".into(),state:swarm_container::Readiness::Unavailable,reason:Some("Preparation failed: shell unavailable. Choose a compatible image or retry preparation.".into()),image_digest:None}}];
-    c.storage = vec![(
-        "Example host".into(),
-        beale_contracts::v1::FleetSystemResources {
-            disk_total_bytes: 256 * 1024 * 1024 * 1024,
-            disk_available_bytes: 128 * 1024 * 1024 * 1024,
-            ..Default::default()
-        },
-    )];
     c.selector_open = (variant == "stage9-destinations").then_some(ComputeKind::Discovery);
-    c.add_open = variant == "stage9-container-form";
+    state.fleet.add_resource_dialog_open = variant == "stage9-container-form";
     c.account_open = variant == "stage9-pacing";
     c.image = TextEdit::new("ubuntu:24.04");
     c.group = TextEdit::new("account-example");
@@ -1480,7 +1486,7 @@ pub(crate) fn preview(state: &mut State, variant: &str) {
     c.pace_amount = TextEdit::new("1.25");
     if variant == "stage9-local" {
         state.new_research_swarm_id.clear();
-        c.notice = "Destinations cleared. This scan will run locally with No Subagents.".into();
+        c.notice = "Destinations cleared. This session will run locally with No Subagents.".into();
         c.choices.clear();
     }
     if variant == "stage9-empty" {
@@ -1642,7 +1648,6 @@ mod tests {
     #[test]
     fn compute_selectors_are_single_choice_and_independent() {
         let mut s = state();
-        s.swarm_controls.add_open = true;
         let mut validation_choice = s.swarm_controls.choices[0].clone();
         validation_choice.host_name = "Second example host".into();
         validation_choice.readiness.host_id = "second-host".into();
@@ -1799,7 +1804,7 @@ mod tests {
     fn image_registration_has_no_instance_count_and_filters_separate_configurations() {
         let mut s = state();
         s.fleet_section = crate::fleet_view::FleetSection::VirtualMachines;
-        s.swarm_controls.add_open = true;
+        s.fleet.add_resource_dialog_open = true;
         let mut rt = Runtime::new(
             s,
             |s, _| col().children(fleet(s, s.appearance.style())),
@@ -1807,7 +1812,8 @@ mod tests {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        assert!(rt.find("container-image").is_some());
+        assert!(rt.find("fleet-container-refresh").is_none());
+        assert!(rt.find("container-image").is_none());
         assert!(rt.find("container-instance-count").is_none());
         assert!(rt.find("fleet-container-config-0").is_some());
         rt.update(|s, _| s.fleet.tab = crate::fleet_view::FleetTab::Available);
@@ -1944,15 +1950,15 @@ mod tests {
         // An overview this build cannot fully parse still offers End scan.
         let newer = texts(detail(running), false);
         assert!(newer.contains("Swarm status unavailable"), "{newer}");
-        assert!(newer.contains("End scan"), "{newer}");
-        assert!(texts(detail(running), true).contains("Ending scan"));
+        assert!(newer.contains("End session"), "{newer}");
+        assert!(texts(detail(running), true).contains("Ending session"));
         // An ended scan offers nothing to end, whatever its agents say.
         let ended = texts(
             detail(r#"{"ended_at_ms":1000,"agents":[{"summary":{"state":"suspended"}}]}"#),
             false,
         );
-        assert!(!ended.contains("End scan"), "{ended}");
-        assert!(!texts(detail("not json"), false).contains("End scan"));
+        assert!(!ended.contains("End session"), "{ended}");
+        assert!(!texts(detail("not json"), false).contains("End session"));
     }
     #[test]
     fn session_overview_is_decoded_once_per_overview_change() {
@@ -2143,7 +2149,6 @@ mod tests {
                 allocations,
                 environments,
             }],
-            storage: vec![],
             error: String::new(),
         }
     }

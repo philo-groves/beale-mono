@@ -267,7 +267,11 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
     let saved = swarm_definition(state, swarm_id);
     let graph = saved.as_deref();
     let peer_graph = active_here && graph.is_some();
-    let session_label = if started { "Main Agent" } else { "New Scan" };
+    let session_label = if started {
+        "Main Agent"
+    } else {
+        "New Research"
+    };
     let compact = peer_graph && window_width < 1250.0;
     let narrow = peer_graph && window_width < 950.0;
     let selected_role = peer_graph.then(|| selected_role(state, swarm_id));
@@ -649,7 +653,7 @@ mod tests {
             runtime
                 .elements()
                 .iter()
-                .any(|item| item.text.as_deref() == Some("New Scan"))
+                .any(|item| item.text.as_deref() == Some("New Research"))
         );
 
         click(&mut runtime, "header-session-tab");
@@ -690,7 +694,7 @@ mod tests {
             runtime
                 .elements()
                 .iter()
-                .any(|item| item.text.as_deref() == Some("New Scan"))
+                .any(|item| item.text.as_deref() == Some("New Research"))
         );
         click(&mut runtime, "header-session-tab");
         assert!(runtime.state.active_session.is_none());
@@ -725,7 +729,7 @@ mod tests {
                 let label = if scene == "session" {
                     "Main Agent"
                 } else {
-                    "New Scan"
+                    "New Research"
                 };
                 assert!(
                     runtime
