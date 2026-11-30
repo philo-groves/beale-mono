@@ -1076,7 +1076,13 @@ fn swarm_profiles(state: &State, top_level: bool) -> Vec<beale_swarms::ProfileId
             |swarm| swarm.nodes.to_vec(),
         )
         .into_iter()
-        .filter(|role| role.is_top_level() == top_level)
+        .filter(|role| {
+            if top_level {
+                role.role() == beale_contracts::swarms::Role::Deputy
+            } else {
+                role.role() == beale_contracts::swarms::Role::Worker
+            }
+        })
         .collect()
 }
 
@@ -1115,22 +1121,19 @@ fn model_summary(state: &State, roles: &[beale_swarms::ProfileId], theme: ThemeS
 }
 
 fn model_group_control(state: &State, top_level: bool, theme: ThemeStyle<'_>) -> El {
-    if top_level && state.new_research_swarm_id == beale_swarms::BASIC_ID {
-        return swarm_model_control(state, beale_swarms::ProfileId::Leader, theme);
-    }
     let roles = swarm_profiles(state, top_level);
     if let (true, [role]) = (top_level, roles.as_slice()) {
         return swarm_model_control(state, *role, theme);
     }
     let key = if top_level {
-        "new-scan-agent-models-edit"
+        "new-scan-deputies-edit"
     } else {
-        "new-scan-subagent-models-edit"
+        "new-scan-workers-edit"
     };
     let title = if top_level {
-        "Edit agent models"
+        "Edit deputies"
     } else {
-        "Edit subagent models"
+        "Edit workers"
     };
     let mut edit = el()
         .key(key)
@@ -1239,16 +1242,12 @@ pub(crate) fn swarm_models_group_dialog(state: &State, theme: ThemeStyle<'_>) ->
     modal_dialog::render(
         modal_dialog::DialogSpec {
             key: "swarm-models-group-dialog",
-            title: if top_level {
-                "Agent Models"
-            } else {
-                "Subagent Models"
-            },
+            title: if top_level { "Deputies" } else { "Workers" },
             width: 620.0,
             focus_return: if top_level {
-                "new-scan-agent-models-edit"
+                "new-scan-deputies-edit"
             } else {
-                "new-scan-subagent-models-edit"
+                "new-scan-workers-edit"
             },
         },
         settings_form_card(rows, theme),
@@ -1281,53 +1280,43 @@ fn swarm_profile_form(state: &State, theme: ThemeStyle<'_>, available_width: f32
         row_with_control("Swarm", "Choose the scan workflow.", swarm, theme)
             .key("new-scan-swarm-row"),
     ];
-    let top_roles = if state.new_research_swarm_id == beale_swarms::BASIC_ID {
-        vec![beale_swarms::ProfileId::Leader]
-    } else {
-        swarm_profiles(state, true)
-    };
-    let top_count = top_roles.len();
     rows.push(
         row_with_control(
-            if top_count == 1 {
-                "Agent Model"
-            } else {
-                "Agent Models"
-            },
-            match top_roles.as_slice() {
-                [beale_swarms::ProfileId::Leader] => {
-                    "Leads the scan and coordinates specialist tasks."
-                }
-                [role] => role
-                    .instruction()
-                    .split_once(". ")
-                    .map_or(role.instruction(), |(first, _)| first),
-                _ => "Models used by persistent scan agents.",
-            },
+            "Leader",
+            "Leads the scan and coordinates specialist tasks.",
+            swarm_model_control(state, beale_swarms::ProfileId::Leader, theme),
+            theme,
+        )
+        .key("new-scan-leader-row"),
+    );
+    rows.push(
+        row()
+            .w_full()
+            .py(14.0)
+            .child(
+                text("Subagents")
+                    .font(ui_font(14.0, 600.0))
+                    .color(theme.color("#eeeeee")),
+            )
+            .key("new-scan-subagents-heading"),
+    );
+    rows.push(
+        row_with_control(
+            "Deputies",
+            "Coordinate assigned work and delegate specialist tasks.",
             model_group_control(state, true, theme),
             theme,
         )
-        .key("new-scan-agent-models-row"),
+        .key("new-scan-deputies-row"),
     );
-    if state.new_research_swarm_id == beale_swarms::BASIC_ID {
-        rows.push(
-            row_with_control(
-                "Research Deputy",
-                "Owns an assigned research area and delegates specialist work.",
-                swarm_model_control(state, beale_swarms::ProfileId::ResearchDeputy, theme),
-                theme,
-            )
-            .key("new-scan-deputy-model-row"),
-        );
-    }
     rows.push(
         row_with_control(
-            "Subagent Models",
-            "Models used by task workers.",
+            "Workers",
+            "Carry out specialist tasks delegated by deputies.",
             model_group_control(state, false, theme),
             theme,
         )
-        .key("new-scan-subagent-models-row"),
+        .key("new-scan-workers-row"),
     );
 
     settings_form_card(rows, theme)

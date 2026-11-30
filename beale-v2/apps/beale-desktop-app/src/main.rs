@@ -1573,7 +1573,9 @@ impl State {
             self.new_research_goal_max_turns.clear();
             self.new_research_goal_max_duration_minutes.clear();
         }
-        self.swarm_controls.destinations.clear();
+        self.swarm_controls.discovery_destination = None;
+        self.swarm_controls.validation_destination = None;
+        self.swarm_controls.selector_open = None;
         self.swarm_controls.pacing.clear();
         self.swarm_controls.notice.clear();
         self.new_research_swarm_models.clear();
@@ -2555,7 +2557,8 @@ fn start_session_turn(state: &mut State) {
         && let Err(error) = swarm_controls::validate_draft(
             &state.new_research_swarm_id,
             extensions_view::swarms_enabled(state),
-            &state.swarm_controls.destinations,
+            state.swarm_controls.discovery_destination.as_ref(),
+            state.swarm_controls.validation_destination.as_ref(),
             &state.swarm_controls.pacing,
         )
     {
@@ -2594,7 +2597,12 @@ fn start_session_turn(state: &mut State) {
         swarm_id,
         swarm_models,
         swarm_destinations: if is_new_scan {
-            state.swarm_controls.destinations.clone()
+            state
+                .swarm_controls
+                .discovery_destination
+                .clone()
+                .into_iter()
+                .collect()
         } else {
             Vec::new()
         },
@@ -10612,8 +10620,8 @@ mod tests {
         assert_eq!(runtime.state.new_research_swarm_id, beale_swarms::BASIC_ID);
         let (heading, _) = runtime.presented("new-research-workspace-heading").unwrap();
         let (graph, _) = runtime.presented("new-scan-swarm-row").unwrap();
-        let (agents, _) = runtime.presented("new-scan-agent-models-row").unwrap();
-        let (workers, _) = runtime.presented("new-scan-subagent-models-row").unwrap();
+        let (agents, _) = runtime.presented("new-scan-leader-row").unwrap();
+        let (workers, _) = runtime.presented("new-scan-workers-row").unwrap();
         assert!(heading[1] + heading[3] <= graph[1]);
         let (scroll, _) = runtime.presented("new-research-swarm-scroll").unwrap();
         let (form, _) = runtime.presented("new-research-basic-swarm").unwrap();
@@ -10634,9 +10642,14 @@ mod tests {
         assert!(graph[1] < agents[1] && agents[1] < workers[1]);
         assert!(runtime.find("new-scan-worker-budget-row").is_none());
         assert!(runtime.find("new-research-model-control").is_none());
-        assert!(runtime.find("new-scan-agent-models-edit").is_none());
+        assert!(runtime.find("new-scan-deputies-edit").is_none());
+        assert!(
+            runtime
+                .find("swarm-editor-model-control-research_deputy")
+                .is_some()
+        );
         assert!(runtime.find("swarm-editor-model-control-leader").is_some());
-        assert!(runtime.find("new-scan-subagent-models-edit").is_some());
+        assert!(runtime.find("new-scan-workers-edit").is_some());
         assert!(
             runtime
                 .elements()
@@ -10679,7 +10692,7 @@ mod tests {
         );
         assert!(runtime.find("swarm-models-group-dialog").is_none());
         assert!(runtime.find("swarm-editor-model-menu").is_none());
-        let (x, y) = runtime.find("new-scan-subagent-models-edit").unwrap();
+        let (x, y) = runtime.find("new-scan-workers-edit").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.11);
@@ -10915,8 +10928,10 @@ mod tests {
             assert!(stage[0] + stage[2] <= surface[0] + surface[2] + 1.0);
             for key in [
                 "new-scan-swarm-row",
-                "new-scan-agent-models-row",
-                "new-scan-subagent-models-row",
+                "new-scan-leader-row",
+                "new-scan-subagents-heading",
+                "new-scan-deputies-row",
+                "new-scan-workers-row",
                 "swarm-editor-model-control-leader",
             ] {
                 let (node, _) = runtime.presented(key).unwrap();
@@ -10938,21 +10953,33 @@ mod tests {
                 runtime.frame(0.0);
                 let (stage, _) = runtime.presented("new-research-workflow-swarm").unwrap();
 
-                assert!(runtime.find("new-scan-agent-models-edit").is_some());
-                assert!(runtime.find("new-scan-subagent-models-edit").is_some());
-                assert!(runtime.find("swarm-editor-model-control-leader").is_none());
+                assert!(runtime.find("new-scan-deputies-edit").is_some());
+                assert!(runtime.find("new-scan-workers-edit").is_some());
+                assert!(runtime.find("swarm-editor-model-control-leader").is_some());
                 assert!(stage[2] <= 640.0);
                 assert_eq!(
                     new_research::swarm_model_config(&runtime.state).len(),
                     graph.nodes.len()
                 );
                 if width == 1200.0 {
-                    let (x, y) = runtime.find("new-scan-agent-models-edit").unwrap();
+                    let (x, y) = runtime.find("new-scan-deputies-edit").unwrap();
                     runtime.pointer_down(x, y);
                     runtime.pointer_up(x, y);
                     runtime.frame(0.1);
                     assert_eq!(runtime.state.swarm_models_group, Some(true));
                     assert!(runtime.find("swarm-models-group-dialog").is_some());
+                    assert!(runtime.find("new-research-swarm-node-leader").is_none());
+                    for role in graph
+                        .nodes
+                        .iter()
+                        .filter(|role| role.role() == beale_contracts::swarms::Role::Deputy)
+                    {
+                        assert!(
+                            runtime
+                                .find(&format!("new-research-swarm-node-{}", role.id()))
+                                .is_some()
+                        );
+                    }
                 }
             }
         }

@@ -18,6 +18,31 @@ pub(crate) struct DestinationChoice {
     pub host_name: String,
     pub readiness: ConfigurationReadiness,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComputeKind {
+    Discovery,
+    Validation,
+}
+impl ComputeKind {
+    fn destination(self, controls: &Controls) -> &Option<SwarmDestination> {
+        match self {
+            Self::Discovery => &controls.discovery_destination,
+            Self::Validation => &controls.validation_destination,
+        }
+    }
+    fn destination_mut(self, controls: &mut Controls) -> &mut Option<SwarmDestination> {
+        match self {
+            Self::Discovery => &mut controls.discovery_destination,
+            Self::Validation => &mut controls.validation_destination,
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Discovery => "discovery",
+            Self::Validation => "validation",
+        }
+    }
+}
 #[derive(Clone)]
 pub(crate) struct HostInventory {
     pub connection: String,
@@ -74,13 +99,14 @@ fn apply_account_resolution(
     }
 }
 pub(crate) struct Controls {
-    pub destinations: Vec<SwarmDestination>,
+    pub discovery_destination: Option<SwarmDestination>,
+    pub validation_destination: Option<SwarmDestination>,
     pub pacing: Vec<SwarmPacingTarget>,
     pub choices: Vec<DestinationChoice>,
     pub inventories: Vec<HostInventory>,
     pub storage: Vec<(String, beale_contracts::v1::FleetSystemResources)>,
     pub hosts: Vec<(String, String)>,
-    pub selector_open: bool,
+    pub selector_open: Option<ComputeKind>,
     pub add_open: bool,
     pub image: TextEdit,
     pub container_host: String,
@@ -110,13 +136,14 @@ pub(crate) struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self {
-            destinations: vec![],
+            discovery_destination: None,
+            validation_destination: None,
             pacing: vec![],
             choices: vec![],
             inventories: vec![],
             storage: vec![],
             hosts: vec![("local".into(), "Local app server".into())],
-            selector_open: false,
+            selector_open: None,
             add_open: false,
             image: TextEdit::new(""),
             container_host: "local".into(),
@@ -386,10 +413,13 @@ fn start_inventory_load(state: &mut State) {
 /// A mode change is an explicit user action. Feature refresh never calls this.
 pub(crate) fn select_mode(state: &mut State, mode: String) {
     if mode.is_empty()
-        && (!state.swarm_controls.destinations.is_empty()
+        && (state.swarm_controls.discovery_destination.is_some()
+            || state.swarm_controls.validation_destination.is_some()
             || !state.swarm_controls.pacing.is_empty())
     {
-        state.swarm_controls.destinations.clear();
+        state.swarm_controls.discovery_destination = None;
+        state.swarm_controls.validation_destination = None;
+        state.swarm_controls.selector_open = None;
         state.swarm_controls.pacing.clear();
         state.swarm_controls.notice =
             "Destinations and pacing cleared. This new scan will run locally with No Subagents."
@@ -400,26 +430,29 @@ pub(crate) fn select_mode(state: &mut State, mode: String) {
 pub(crate) fn validate_draft(
     mode: &str,
     enabled: bool,
-    destinations: &[SwarmDestination],
+    discovery_destination: Option<&SwarmDestination>,
+    validation_destination: Option<&SwarmDestination>,
     pacing: &[SwarmPacingTarget],
 ) -> Result<(), String> {
-    if mode.is_empty() && (!destinations.is_empty() || !pacing.is_empty()) {
+    if mode.is_empty()
+        && (discovery_destination.is_some()
+            || validation_destination.is_some()
+            || !pacing.is_empty())
+    {
         return Err("No Subagents cannot have destinations or Swarm pacing. Clear these selections before Start.".into());
     }
     if !mode.is_empty() && !enabled {
         return Err("Swarms is disabled for new scans. Enable it or intentionally choose No Subagents to run locally.".into());
     }
-    let mut seen = std::collections::HashSet::new();
-    if destinations.len() > 128
-        || destinations.iter().any(|d| {
+    if [discovery_destination, validation_destination]
+        .into_iter()
+        .flatten()
+        .any(|d| {
             !beale_contracts::swarms::valid_id(&d.host_id)
                 || !beale_contracts::swarms::valid_id(&d.configuration_id)
-                || !seen.insert((&d.host_id, &d.configuration_id))
         })
     {
-        return Err(
-            "Invalid or duplicate saved destination. Correct the draft before Start.".into(),
-        );
+        return Err("Invalid saved destination. Correct the draft before Start.".into());
     }
     if pacing.len() > 64 {
         return Err("Too many saved pacing targets.".into());
@@ -497,117 +530,127 @@ fn input(
             .on_edit(accessor),
     )
 }
+fn compute_row(state: &State, kind: ComputeKind, enabled: bool, theme: ThemeStyle<'_>) -> El {
+    let controls = &state.swarm_controls;
+    let selected = kind.destination(controls);
+    let title = match kind {
+        ComputeKind::Discovery => "Discovery Compute",
+        ComputeKind::Validation => "Validation Compute",
+    };
+    let key = kind.key();
+    let selection = selected.as_ref().map_or_else(
+        || "Locally".to_owned(),
+        |destination| {
+            controls
+                .choices
+                .iter()
+                .find(|choice| {
+                    choice.readiness.host_id == destination.host_id
+                        && choice.readiness.configuration.id == destination.configuration_id
+                })
+                .map_or_else(
+                    || format!("Unavailable: {}", destination.configuration_id),
+                    |choice| {
+                        format!(
+                            "{} — {}",
+                            choice.readiness.configuration.image, choice.host_name
+                        )
+                    },
+                )
+        },
+    );
+    let mut selector = button(format!("scan-{key}-compute"), selection, theme);
+    if enabled {
+        selector = selector.on_press(move |state: &mut State| {
+            state.swarm_controls.selector_open =
+                (state.swarm_controls.selector_open != Some(kind)).then_some(kind);
+            if state.swarm_controls.selector_open.is_some() {
+                refresh(state);
+            }
+        });
+    } else {
+        selector = selector.focusable(false).opacity(0.5);
+    }
+    let mut section = col()
+        .w_full()
+        .child(crate::workspace_creation::row_with_control(
+            title,
+            "Choose one VM or container configuration, or run locally.",
+            selector,
+            theme,
+        ));
+    if controls.selector_open == Some(kind) && enabled {
+        let mut menu = col()
+            .key(format!("scan-{key}-compute-menu"))
+            .w_full()
+            .gap(6.0)
+            .pb(12.0)
+            .child(
+                button(format!("scan-{key}-locally"), "Locally", theme).on_press(
+                    move |state: &mut State| {
+                        *kind.destination_mut(&mut state.swarm_controls) = None;
+                        state.swarm_controls.selector_open = None;
+                    },
+                ),
+            );
+        for (index, choice) in controls.choices.iter().enumerate() {
+            let destination = SwarmDestination {
+                host_id: choice.readiness.host_id.clone(),
+                configuration_id: choice.readiness.configuration.id.clone(),
+            };
+            menu = menu.child(
+                button(
+                    format!("scan-{key}-destination-{index}"),
+                    format!(
+                        "{} — {}",
+                        choice.readiness.configuration.image, choice.host_name
+                    ),
+                    theme,
+                )
+                .on_press(move |state: &mut State| {
+                    *kind.destination_mut(&mut state.swarm_controls) = Some(destination.clone());
+                    state.swarm_controls.selector_open = None;
+                }),
+            );
+        }
+        if controls.choices.is_empty() {
+            menu = menu.child(label(
+                if controls.loading {
+                    "Loading configurations…"
+                } else {
+                    "No saved container configurations. Register an image in Fleet to begin. VM execution will be supported later."
+                },
+                theme,
+            ));
+        }
+        section = section.child(menu);
+    }
+    section
+}
+
 pub(crate) fn new_scan(state: &State, theme: ThemeStyle<'_>) -> El {
     let c = &state.swarm_controls;
     let enabled =
         crate::extensions_view::swarms_enabled(state) && !state.new_research_swarm_id.is_empty();
-    let mut plus = crate::form_controls::icon_action_button(
-        "scan-add-container",
-        "Add Container",
-        &crate::icons::PLUS,
+    let compute = crate::settings_form_card(
+        [
+            compute_row(state, ComputeKind::Discovery, enabled, theme),
+            compute_row(state, ComputeKind::Validation, enabled, theme),
+        ],
         theme,
-    );
-    let mut selector = button(
-        "scan-destinations",
-        if enabled {
-            if c.destinations.is_empty() {
-                "Local execution".into()
-            } else {
-                format!("{} destinations selected", c.destinations.len())
-            }
-        } else {
-            "Local-only execution".into()
-        },
-        theme,
-    );
-    if enabled {
-        plus = plus.focusable(true).on_press(|s: &mut State| {
-            s.swarm_controls.add_open = !s.swarm_controls.add_open;
-            refresh(s);
-        });
-        selector = selector.on_press(|s: &mut State| {
-            s.swarm_controls.selector_open = !s.swarm_controls.selector_open;
-            if s.swarm_controls.selector_open {
-                refresh(s);
-            }
-        });
-    } else {
-        plus = plus.focusable(false).opacity(0.4);
-        selector = selector.focusable(false).opacity(0.5);
-    }
-    let mut view=col().key("scan-execution-controls").w_full().gap(10.0)
-        .child(label("VMs / Containers",theme))
-        .child(label("Choose isolated destinations for subagents. Empty selections run locally; selected destinations never fall back locally. Remote hosts require a reachable leader origin configured by the host operator.",theme))
-        .child(row().gap(6.0).child(plus).child(selector));
+    )
+    .max_w(640.0)
+    .self_center();
+    let mut view = col()
+        .key("scan-execution-controls")
+        .w_full()
+        .gap(10.0)
+        .child(compute);
     if !crate::extensions_view::swarms_enabled(state) && !state.new_research_swarm_id.is_empty() {
         view = view.child(
             button("scan-local-mode", "Choose No Subagents", theme)
                 .on_press(|s: &mut State| select_mode(s, String::new())),
         );
-    }
-    if c.selector_open && enabled {
-        let mut list = col().key("scan-destination-menu").gap(6.0);
-        for (index, choice) in c.choices.iter().enumerate() {
-            let dest = SwarmDestination {
-                host_id: choice.readiness.host_id.clone(),
-                configuration_id: choice.readiness.configuration.id.clone(),
-            };
-            let selected = c.destinations.contains(&dest);
-            list = list.child(
-                button(
-                    format!("scan-destination-{index}"),
-                    format!(
-                        "{} {} — {}",
-                        if selected { "Selected:" } else { "Select:" },
-                        choice.readiness.configuration.image,
-                        choice.host_name
-                    ),
-                    theme,
-                )
-                .on_press(move |s: &mut State| {
-                    if let Some(i) = s
-                        .swarm_controls
-                        .destinations
-                        .iter()
-                        .position(|d| d == &dest)
-                    {
-                        s.swarm_controls.destinations.remove(i);
-                    } else {
-                        s.swarm_controls.destinations.push(dest.clone());
-                    }
-                }),
-            );
-        }
-        for (i, d) in c.destinations.iter().enumerate().filter(|(_, d)| {
-            !c.choices.iter().any(|x| {
-                x.readiness.host_id == d.host_id
-                    && x.readiness.configuration.id == d.configuration_id
-            })
-        }) {
-            let d = d.clone();
-            list = list.child(
-                button(
-                    format!("unavailable-destination-{i}"),
-                    format!(
-                        "Unavailable saved destination {} — remove",
-                        d.configuration_id
-                    ),
-                    theme,
-                )
-                .on_press(move |s: &mut State| s.swarm_controls.destinations.retain(|x| x != &d)),
-            );
-        }
-        if c.choices.is_empty() {
-            list=list.child(label(if c.loading{"Loading destinations…"}else{"No saved container configurations. Add an image to begin. VM execution will be supported later."},theme));
-        }
-        list = list.child(
-            button("scan-clear-destinations", "Clear destinations", theme).on_press(
-                |s: &mut State| {
-                    s.swarm_controls.destinations.clear();
-                },
-            ),
-        );
-        view = view.child(list);
     }
     if enabled {
         view = view.child(
@@ -648,9 +691,6 @@ pub(crate) fn new_scan(state: &State, theme: ThemeStyle<'_>) -> El {
                 ),
         );
     }
-    if c.add_open && enabled {
-        view = view.child(container_form(state, theme));
-    }
     if !c.notice.is_empty() {
         view = view.child(label(&c.notice, theme));
     }
@@ -663,7 +703,8 @@ pub(crate) fn new_scan(state: &State, theme: ThemeStyle<'_>) -> El {
     if let Err(e) = validate_draft(
         &state.new_research_swarm_id,
         crate::extensions_view::swarms_enabled(state),
-        &c.destinations,
+        c.discovery_destination.as_ref(),
+        c.validation_destination.as_ref(),
         &c.pacing,
     ) {
         view = view.child(label(e, theme));
@@ -1045,7 +1086,8 @@ fn add_pacing(state: &mut State) {
     if let Err(e) = validate_draft(
         &state.new_research_swarm_id,
         crate::extensions_view::swarms_enabled(state),
-        &c.destinations,
+        c.discovery_destination.as_ref(),
+        c.validation_destination.as_ref(),
         std::slice::from_ref(&target),
     ) {
         state.swarm_controls.error = e;
@@ -1428,7 +1470,7 @@ pub(crate) fn preview(state: &mut State, variant: &str) {
             ..Default::default()
         },
     )];
-    c.selector_open = variant == "stage9-destinations";
+    c.selector_open = (variant == "stage9-destinations").then_some(ComputeKind::Discovery);
     c.add_open = variant == "stage9-container-form";
     c.account_open = variant == "stage9-pacing";
     c.image = TextEdit::new("ubuntu:24.04");
@@ -1516,34 +1558,60 @@ mod tests {
     #[test]
     fn drafts_reject_invalid_saved_modes_and_feature_disable_without_conversion() {
         let mut s = state();
-        s.swarm_controls.destinations.push(destination());
-        assert!(validate_draft("basic", true, &s.swarm_controls.destinations, &[]).is_ok());
+        s.swarm_controls.discovery_destination = Some(destination());
         assert!(
-            validate_draft("basic", false, &s.swarm_controls.destinations, &[])
-                .unwrap_err()
-                .contains("disabled")
+            validate_draft(
+                "basic",
+                true,
+                s.swarm_controls.discovery_destination.as_ref(),
+                None,
+                &[]
+            )
+            .is_ok()
         );
-        assert!(validate_draft("", true, &s.swarm_controls.destinations, &[]).is_err());
-        assert_eq!(s.swarm_controls.destinations.len(), 1);
+        assert!(
+            validate_draft(
+                "basic",
+                false,
+                s.swarm_controls.discovery_destination.as_ref(),
+                None,
+                &[]
+            )
+            .unwrap_err()
+            .contains("disabled")
+        );
+        assert!(
+            validate_draft(
+                "",
+                true,
+                s.swarm_controls.discovery_destination.as_ref(),
+                None,
+                &[]
+            )
+            .is_err()
+        );
+        s.swarm_controls.validation_destination = Some(destination());
         select_mode(&mut s, String::new());
-        assert!(s.swarm_controls.destinations.is_empty());
+        assert!(s.swarm_controls.discovery_destination.is_none());
+        assert!(s.swarm_controls.validation_destination.is_none());
         assert!(s.swarm_controls.notice.contains("locally"));
         select_mode(&mut s, "basic".into());
-        assert!(s.swarm_controls.destinations.is_empty());
-        assert!(validate_draft("", false, &[], &[]).is_ok());
-        assert!(validate_draft("basic", true, &[destination(), destination()], &[]).is_err());
+        assert!(validate_draft("", false, None, None, &[]).is_ok());
+        let invalid = SwarmDestination {
+            host_id: "".into(),
+            configuration_id: "image-example".into(),
+        };
+        assert!(validate_draft("basic", true, None, Some(&invalid), &[]).is_err());
     }
     #[test]
-    fn multiple_destinations_and_both_pacing_modes_roundtrip_submission() {
+    fn single_discovery_destination_and_both_pacing_modes_roundtrip_submission() {
         use prost::Message;
         let mut s = state();
-        s.swarm_controls.destinations = vec![
-            destination(),
-            SwarmDestination {
-                host_id: "second-host".into(),
-                configuration_id: "second-image".into(),
-            },
-        ];
+        s.swarm_controls.discovery_destination = Some(destination());
+        s.swarm_controls.validation_destination = Some(SwarmDestination {
+            host_id: "second-host".into(),
+            configuration_id: "second-image".into(),
+        });
         resolve_fixture(&mut s, "account-api");
         s.swarm_controls.pace_amount = TextEdit::new("1.25");
         add_pacing(&mut s);
@@ -1557,7 +1625,7 @@ mod tests {
         assert_eq!(s.swarm_controls.pacing[1].amount, 275);
         let request = beale_contracts::v1::SubmitSessionTurnRequest {
             swarm_id: s.new_research_swarm_id,
-            swarm_destinations: s.swarm_controls.destinations,
+            swarm_destinations: s.swarm_controls.discovery_destination.into_iter().collect(),
             swarm_pacing: s.swarm_controls.pacing,
             ..Default::default()
         };
@@ -1566,14 +1634,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(decoded, request);
+        assert_eq!(decoded.swarm_destinations, vec![destination()]);
         for value in ["-1", "NaN", "1.001", "1e2", "0.0001"] {
             assert!(decimal_units(value, 100).is_none());
         }
     }
     #[test]
-    fn destination_selector_is_multiselect_and_disabled_local_mode_has_no_action() {
+    fn compute_selectors_are_single_choice_and_independent() {
         let mut s = state();
-        s.swarm_controls.selector_open = true;
+        s.swarm_controls.add_open = true;
+        let mut validation_choice = s.swarm_controls.choices[0].clone();
+        validation_choice.host_name = "Second example host".into();
+        validation_choice.readiness.host_id = "second-host".into();
+        validation_choice.readiness.configuration.id = "second-image".into();
+        validation_choice.readiness.configuration.image = "example/validation:latest".into();
+        s.swarm_controls.choices.push(validation_choice);
+        s.swarm_controls.selector_open = Some(ComputeKind::Discovery);
         let mut rt = Runtime::new(
             s,
             |s, _| new_scan(s, s.appearance.style()),
@@ -1581,19 +1657,54 @@ mod tests {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let (x, y) = rt.find("scan-destination-0").unwrap();
+        assert!(rt.find("scan-add-container").is_none());
+        assert!(rt.find("add-container-form").is_none());
+        let (x, y) = rt.find("scan-discovery-destination-0").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert_eq!(rt.state.swarm_controls.destinations, vec![destination()]);
+        assert_eq!(
+            rt.state.swarm_controls.discovery_destination,
+            Some(destination())
+        );
+        let (x, y) = rt.find("scan-validation-compute").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        let (x, y) = rt.find("scan-validation-destination-1").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert_eq!(
+            rt.state.swarm_controls.validation_destination,
+            Some(SwarmDestination {
+                host_id: "second-host".into(),
+                configuration_id: "second-image".into(),
+            })
+        );
+        let (x, y) = rt.find("scan-validation-compute").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        rt.frame(0.2);
+        let (x, y) = rt.find("scan-validation-locally").unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.0);
+        assert!(rt.state.swarm_controls.validation_destination.is_none());
+        assert_eq!(
+            rt.state.swarm_controls.discovery_destination,
+            Some(destination())
+        );
         rt.update(|s, _| select_mode(s, String::new()));
         rt.frame(0.0);
-        assert!(rt.find("scan-destination-0").is_none());
-        let (x, y) = rt.find("scan-destinations").unwrap();
+        assert!(rt.find("scan-discovery-destination-0").is_none());
+        let (x, y) = rt.find("scan-discovery-compute").unwrap();
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
         rt.frame(0.0);
-        assert!(rt.state.swarm_controls.destinations.is_empty());
+        assert!(rt.state.swarm_controls.discovery_destination.is_none());
     }
     #[test]
     fn keyboard_opens_selector_and_selects_destination() {
@@ -1604,7 +1715,7 @@ mod tests {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        for target in ["scan-destinations", "scan-destination-0"] {
+        for target in ["scan-discovery-compute", "scan-discovery-destination-0"] {
             for _ in 0..12 {
                 if rt
                     .elements()
@@ -1631,7 +1742,10 @@ mod tests {
             });
             rt.frame(0.0);
         }
-        assert_eq!(rt.state.swarm_controls.destinations, vec![destination()]);
+        assert_eq!(
+            rt.state.swarm_controls.discovery_destination,
+            Some(destination())
+        );
     }
     #[test]
     fn pacing_form_remains_reachable_in_minimum_window_and_formats_human_units() {

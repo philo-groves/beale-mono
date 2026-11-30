@@ -12,6 +12,11 @@
 
 - V2 adds a globally enabled HackerOne Research Kit in Extensions and New Workspace, with streamed import and model review progress in the workspace quick chat.
 
+#### Changed
+
+- V2 New Scan presents Leader, Deputies, and Workers model selectors for every Swarm, with deputies and workers grouped under Subagents.
+- V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
+
 #### Fixed
 
 - V2 Swarm agent tabs read the host's agent states (running, waiting and suspended count as active; any active agent of a profile wins), so scans reopened without a stream no longer show active agents as Inactive. The status line shows queued, blocked and stopped agents.
