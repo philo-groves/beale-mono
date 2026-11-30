@@ -4,6 +4,7 @@ use beale_contracts::{
     swarm_container::*, swarm_host::ExecutionTarget, swarm_worker::ExecutionIdentity,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 struct Fixed;
 impl CapacitySource for Fixed {
     fn measure<'a>(&'a self, _: &'a DockerEnvironments, _: &'a [Allocation]) -> CapacityFuture<'a> {
@@ -16,6 +17,15 @@ impl CapacitySource for Fixed {
                 measured_memory: BTreeMap::new(),
                 measured_storage: BTreeSet::new(),
             })
+        })
+    }
+}
+struct Unavailable(Arc<AtomicUsize>);
+impl CapacitySource for Unavailable {
+    fn measure<'a>(&'a self, _: &'a DockerEnvironments, _: &'a [Allocation]) -> CapacityFuture<'a> {
+        Box::pin(async move {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            anyhow::bail!("synthetic Docker daemon unavailable")
         })
     }
 }
@@ -68,6 +78,24 @@ async fn enqueue(a: &Allocator, s: AllocationSpec) -> Allocation {
         panic!("allocation not queued")
     };
     allocation
+}
+#[tokio::test]
+async fn idle_fleet_does_not_probe_optional_docker() {
+    let root =
+        std::env::temp_dir().join(format!("beale-idle-fleet-example-{}", uuid::Uuid::new_v4()));
+    let mut allocator = allocator(&root);
+    let probes = Arc::new(AtomicUsize::new(0));
+    allocator.source = Arc::new(Unavailable(probes.clone()));
+    assert!(allocator.prepare_next().await.unwrap().is_none());
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+
+    allocator.source = Arc::new(Fixed);
+    enqueue(&allocator, spec("queued-example")).await;
+    allocator.source = Arc::new(Unavailable(probes.clone()));
+    assert!(allocator.prepare_next().await.is_err());
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    drop(allocator);
+    std::fs::remove_dir_all(root).unwrap();
 }
 async fn command(a: &Allocator, h: &ContainerHandle, script: &str) -> String {
     let out = a

@@ -492,6 +492,7 @@
 
 #### Fixed
 
+- V2 Fleet maintenance skips Docker capacity probes when no container allocation is queued, so an optional Docker daemon's absence does not log startup preparation errors. Queued container work still reports unavailable capacity.
 - V2 Swarms initialize replacement Docker instances from the saved scan snapshot after retention cleanup, while preserving existing and restored private workspaces.
 - V2 native subagents retry resource admission after losing an execution slot instead of becoming blocked on an unclaimed reservation; interrupted release recovery retains execution-binding checks.
 - V2 Fleet placement cancellation interrupts export, restore, and Busy waits, durably fences pending intents, and leaves uncertain remote cleanup to maintenance without releasing protected source state early.

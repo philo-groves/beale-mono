@@ -83,6 +83,16 @@ impl Allocator {
     /// Admission and preparation are separate durable steps. Crash recovery
     /// inspects named resources; it never treats a deadline as proof of stop.
     pub async fn prepare_next(&self) -> Result<Option<Allocation>> {
+        // Docker is optional. Do not probe its daemon on an idle host; an
+        // unavailable daemon matters only when a container is queued.
+        if !self
+            .store
+            .allocations()?
+            .iter()
+            .any(|row| row.phase == AllocationPhase::Queued && row.request.domain == "docker")
+        {
+            return Ok(None);
+        }
         let capacity = self.capacity().await?;
         let Some(row) = self.store.admit_next(&capacity, Self::now())? else {
             return Ok(None);
