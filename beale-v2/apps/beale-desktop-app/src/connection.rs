@@ -13,7 +13,7 @@ pub(crate) enum ConnectionStatus {
     Connecting,
     Connected { major: u32, minor: u32 },
     Offline,
-    Incompatible,
+    Incompatible { version: Option<(u32, u32)> },
     InvalidAddress,
 }
 
@@ -23,7 +23,7 @@ impl ConnectionStatus {
             Self::Connecting => "Connecting…".to_owned(),
             Self::Connected { major, minor } => format!("Connected · v{major}.{minor}"),
             Self::Offline => "Offline".to_owned(),
-            Self::Incompatible => "Incompatible protocol".to_owned(),
+            Self::Incompatible { .. } => "Incompatible protocol".to_owned(),
             Self::InvalidAddress => "Invalid local address".to_owned(),
         }
     }
@@ -61,16 +61,19 @@ fn decode_health(content_type: Option<&str>, body: &[u8]) -> ConnectionStatus {
         .and_then(|value| value.split(';').next())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case(PROTOBUF_CONTENT_TYPE));
     if !valid_type || body.len() > MAX_HEALTH_BYTES {
-        return ConnectionStatus::Incompatible;
+        return ConnectionStatus::Incompatible { version: None };
     }
     let Ok(health) = HealthResponse::decode(body) else {
-        return ConnectionStatus::Incompatible;
+        return ConnectionStatus::Incompatible { version: None };
     };
     if health.service != SERVICE_NAME
         || health.protocol_major != PROTOCOL_MAJOR
         || (health.protocol_major, health.protocol_minor) < (PROTOCOL_MAJOR, PROTOCOL_MINOR)
     {
-        return ConnectionStatus::Incompatible;
+        return ConnectionStatus::Incompatible {
+            version: (health.service == SERVICE_NAME && health.protocol_major != 0)
+                .then_some((health.protocol_major, health.protocol_minor)),
+        };
     }
     ConnectionStatus::Connected {
         major: health.protocol_major,
@@ -84,7 +87,7 @@ pub(crate) async fn probe(client: &Client, addr: SocketAddr) -> ConnectionStatus
         return ConnectionStatus::Offline;
     };
     if response.status() != StatusCode::OK {
-        return ConnectionStatus::Incompatible;
+        return ConnectionStatus::Incompatible { version: None };
     }
     let content_type = response
         .headers()
@@ -98,7 +101,7 @@ pub(crate) async fn probe(client: &Client, addr: SocketAddr) -> ConnectionStatus
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            Ok(Some(_)) => return ConnectionStatus::Incompatible,
+            Ok(Some(_)) => return ConnectionStatus::Incompatible { version: None },
             Err(_) => return ConnectionStatus::Offline,
         }
     }
@@ -162,23 +165,25 @@ mod tests {
         health.protocol_major += 1;
         assert_eq!(
             decode_health(Some(PROTOBUF_CONTENT_TYPE), &health.encode_to_vec()),
-            ConnectionStatus::Incompatible
+            ConnectionStatus::Incompatible {
+                version: Some((PROTOCOL_MAJOR + 1, PROTOCOL_MINOR)),
+            }
         );
-        health.protocol_major = PROTOCOL_MAJOR - 1;
+        health.protocol_major = 0;
         assert_eq!(
             decode_health(Some(PROTOBUF_CONTENT_TYPE), &health.encode_to_vec()),
-            ConnectionStatus::Incompatible
+            ConnectionStatus::Incompatible { version: None }
         );
         health.protocol_major = PROTOCOL_MAJOR;
         health.service = "example-service".to_owned();
         assert_eq!(
             decode_health(Some(PROTOBUF_CONTENT_TYPE), &health.encode_to_vec()),
-            ConnectionStatus::Incompatible
+            ConnectionStatus::Incompatible { version: None }
         );
         health.service = SERVICE_NAME.to_owned();
         assert_eq!(
             decode_health(Some("text/plain"), &health.encode_to_vec()),
-            ConnectionStatus::Incompatible
+            ConnectionStatus::Incompatible { version: None }
         );
     }
 }

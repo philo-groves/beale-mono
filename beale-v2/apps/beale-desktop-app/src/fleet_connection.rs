@@ -889,11 +889,9 @@ async fn probe_with(server: &mut FleetServer, client: &Client) -> Result<(), Str
     }
     let descriptor = FleetAppServerDescriptor::decode(read_bounded(response).await?.as_slice())
         .map_err(|_| "Remote app-server descriptor is invalid.".to_owned())?;
-    if !valid_descriptor(&descriptor) {
-        server.condition = "Issue".to_owned();
+    if !apply_descriptor(server, descriptor) {
         return Err("Remote app-server contract is incompatible.".to_owned());
     }
-    apply_descriptor(server, descriptor);
     Ok(())
 }
 
@@ -922,7 +920,15 @@ fn valid_descriptor(descriptor: &FleetAppServerDescriptor) -> bool {
             == descriptor.allowed_research_tools.len()
 }
 
-fn apply_descriptor(server: &mut FleetServer, descriptor: FleetAppServerDescriptor) {
+fn apply_descriptor(server: &mut FleetServer, descriptor: FleetAppServerDescriptor) -> bool {
+    if !valid_descriptor(&descriptor) {
+        if descriptor.service == SERVICE_NAME && descriptor.protocol_major != 0 {
+            server.protocol_major = descriptor.protocol_major;
+            server.protocol_minor = descriptor.protocol_minor;
+        }
+        server.condition = "Incompatible".to_owned();
+        return false;
+    }
     server.host_name = descriptor.host_name;
     server.os_name = descriptor.os_name;
     server.os_vendor = descriptor.os_vendor;
@@ -933,6 +939,7 @@ fn apply_descriptor(server: &mut FleetServer, descriptor: FleetAppServerDescript
     server.allowed_research_tools = descriptor.allowed_research_tools;
     server.condition = "Online".to_owned();
     server.condition_detail = "Connected to a compatible app server.".to_owned();
+    true
 }
 
 fn valid_resources(resources: &FleetSystemResources) -> bool {
@@ -971,8 +978,8 @@ pub(crate) fn local_placeholder() -> FleetServer {
         os_name: os_name.to_owned(),
         os_vendor: os_vendor.to_owned(),
         cpu_architecture: FleetCpuArchitecture::Unknown as i32,
-        protocol_major: PROTOCOL_MAJOR,
-        protocol_minor: PROTOCOL_MINOR,
+        protocol_major: 0,
+        protocol_minor: 0,
         enabled: true,
         condition: "Checking".to_owned(),
         condition_detail: "Local app-server connection.".to_owned(),
@@ -1048,7 +1055,9 @@ async fn connect() -> Result<FleetSnapshot, String> {
         Err(error) => Err(error.clone()),
     };
     if let Err(error) = local_probe {
-        local.condition = "Offline".to_owned();
+        if local.condition != "Incompatible" {
+            local.condition = "Offline".to_owned();
+        }
         local.condition_detail = error;
     }
     let mut servers_to_probe = saved.servers;
@@ -1062,6 +1071,8 @@ async fn connect() -> Result<FleetSnapshot, String> {
         let status = &status;
         async move {
             if !server.enabled {
+                server.condition = "Disabled".to_owned();
+                server.condition_detail = "Connection disabled.".to_owned();
                 return (server, Err("App server is disabled.".to_owned()));
             }
             let connection = match status {
@@ -1079,7 +1090,7 @@ async fn connect() -> Result<FleetSnapshot, String> {
                 Err(error) => Err(error.clone()),
             };
             if let Err(error) = &connection {
-                if server.condition != "Issue" {
+                if !matches!(server.condition.as_str(), "Issue" | "Incompatible") {
                     server.condition = "Offline".to_owned();
                 }
                 server.condition_detail = error.clone();
@@ -1118,10 +1129,9 @@ async fn probe_local(server: &mut FleetServer, connection: &HostConnection) -> R
     }
     let descriptor = FleetAppServerDescriptor::decode(read_bounded(response).await?.as_slice())
         .map_err(|_| "Local app-server descriptor is invalid.".to_owned())?;
-    if !valid_descriptor(&descriptor) {
+    if !apply_descriptor(server, descriptor) {
         return Err("Local app-server contract is incompatible.".to_owned());
     }
-    apply_descriptor(server, descriptor);
     Ok(())
 }
 
@@ -2316,8 +2326,14 @@ mod tests {
         assert!(!valid_descriptor(&descriptor));
         descriptor.cpu_architecture = FleetCpuArchitecture::Arm64 as i32;
         assert!(valid_descriptor(&descriptor));
+        let mut server = local_placeholder();
+        assert!(apply_descriptor(&mut server, descriptor.clone()));
         descriptor.protocol_major -= 1;
         assert!(!valid_descriptor(&descriptor));
+        assert!(!apply_descriptor(&mut server, descriptor.clone()));
+        assert_eq!(server.condition, "Incompatible");
+        assert_eq!(server.protocol_major, descriptor.protocol_major);
+        assert_eq!(server.protocol_minor, descriptor.protocol_minor);
         descriptor.protocol_major = PROTOCOL_MAJOR;
         descriptor.resources.as_mut().unwrap().cpu_logical_cores = 65_537;
         assert!(!valid_descriptor(&descriptor));

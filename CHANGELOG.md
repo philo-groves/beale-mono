@@ -24,6 +24,8 @@
 
 #### Changed
 
+- V2 Hive app-server cards have transparent backgrounds and retain their rounded borders. A status dot and contract version sit beneath the name beside the OS logo, and CPU, memory, and disk share one stats section.
+
 - V2 Hive joins establish reciprocal, pairwise app-server connections and reconcile earlier Desktop connections into a shared host roster. Protocol 2.61 requires all participating Desktops and app servers to be updated together.
 
 - V2 New Research selects the active Research Kit from a dropdown beside its Import Source option; Import Details contains the selected program input.

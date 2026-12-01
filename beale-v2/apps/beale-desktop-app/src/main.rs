@@ -4577,7 +4577,7 @@ fn hive_issue(
         || matches!(
             connection,
             ConnectionStatus::Offline
-                | ConnectionStatus::Incompatible
+                | ConnectionStatus::Incompatible { .. }
                 | ConnectionStatus::InvalidAddress
         )
     {

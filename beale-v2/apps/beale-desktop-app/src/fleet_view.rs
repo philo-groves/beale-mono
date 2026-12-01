@@ -252,8 +252,32 @@ impl FleetSection {
 }
 
 impl FleetState {
+    fn displayed_local_server(&self, connection: &ConnectionStatus) -> FleetServer {
+        let mut local = self.local.clone();
+        local.condition = match *connection {
+            ConnectionStatus::Connected { .. } if local.condition == "Incompatible" => {
+                "Incompatible"
+            }
+            ConnectionStatus::Connected { major, minor } => {
+                (local.protocol_major, local.protocol_minor) = (major, minor);
+                "Online"
+            }
+            ConnectionStatus::Incompatible { version } => {
+                (local.protocol_major, local.protocol_minor) = version.unwrap_or_default();
+                "Incompatible"
+            }
+            ConnectionStatus::Connecting => "Checking",
+            ConnectionStatus::Offline | ConnectionStatus::InvalidAddress => "Offline",
+        }
+        .to_owned();
+        local
+    }
+
     pub(crate) fn has_local_issue(&self) -> bool {
-        matches!(self.local.condition.as_str(), "Offline" | "Issue")
+        matches!(
+            self.local.condition.as_str(),
+            "Offline" | "Issue" | "Incompatible"
+        )
     }
 
     pub(crate) fn has_remote_issue(&self) -> bool {
@@ -1078,17 +1102,9 @@ fn stat_row(label: &'static str, value: String, theme: ThemeStyle<'_>) -> El {
         )
 }
 
-fn stat_block(
-    rows: impl IntoIterator<Item = El>,
-    top_spacing: f32,
-    top_divider: bool,
-    theme: ThemeStyle<'_>,
-) -> El {
+fn stat_block(rows: impl IntoIterator<Item = El>, theme: ThemeStyle<'_>) -> El {
     let divider = || el().w_full().h(1.0).fill(theme.color("#303030"));
-    let mut block = col().w_full().mt(top_spacing);
-    if top_divider {
-        block = block.child(divider());
-    }
+    let mut block = col().w_full().mt(12.0).child(divider());
     for row in rows {
         block = block.child(row);
     }
@@ -1101,6 +1117,28 @@ fn server_name(server: &FleetServer) -> &str {
     } else {
         &server.display_name
     }
+}
+
+fn contract_version(server: &FleetServer) -> Option<String> {
+    (server.protocol_major != 0)
+        .then(|| format!("v{}.{}", server.protocol_major, server.protocol_minor))
+}
+
+fn server_card_status(server: &FleetServer) -> (&'static str, String) {
+    let (color, suffix) = match server.condition.as_str() {
+        "Online" => (crate::HEALTHY_RING_COLOR, ""),
+        "Incompatible" => (crate::PROVIDER_WARNING_COLOR, "incompatible"),
+        "Offline" | "Issue" => (crate::PROVIDER_ERROR_COLOR, "unavailable"),
+        "Checking" => ("#969696", ""),
+        _ => ("#969696", "unavailable"),
+    };
+    let label = match (contract_version(server), suffix) {
+        (Some(version), "") => version,
+        (Some(version), suffix) => format!("{version}, {suffix}"),
+        (None, "") => "Contract unknown".to_owned(),
+        (None, suffix) => format!("Contract {suffix}"),
+    };
+    (color, label)
 }
 
 fn resource_size(bytes: u64) -> String {
@@ -1176,6 +1214,7 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
     let enabled = server.enabled;
     let display_name = server.display_name.clone();
     let [cpu, memory, disk] = resource_values(server, false);
+    let (status_color, contract_label) = server_card_status(server);
     let toggle = if is_local {
         text("Local")
             .font(ui_font(13.0, 450.0))
@@ -1207,55 +1246,61 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
         .key(format!("fleet-server-card-{}", server.id))
         .w_full()
         .min_w(0.0)
-        .min_h(214.0)
         .px(12.0)
         .pt(16.0)
         .pb(14.0)
         .radius(crate::design::CARD_RADIUS)
         .continuous_corners()
-        .fill(theme.color("#191919"))
         .border(1.0, theme.color("#2a2a2a"))
         .child(
             row()
                 .w_full()
-                .h(40.0)
+                .min_h(40.0)
                 .gap(10.0)
                 .center_y()
                 .child(server_mark(server, theme))
                 .child(
-                    crate::design::faded_lines(
-                        server_name(server).to_owned(),
-                        ui_font(16.0, 600.0),
-                        theme.color("#f2f2f2"),
-                        2,
-                        text_width - CARD_MARK_WIDTH,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(crate::design::faded_lines(
+                            server_name(server),
+                            ui_font(16.0, 600.0),
+                            theme.color("#f2f2f2"),
+                            2,
+                            text_width - CARD_MARK_WIDTH,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(6.0)
+                                .child(
+                                    el().size(8.0, 8.0)
+                                        .min_w(8.0)
+                                        .radius(4.0)
+                                        .fill(theme.color(status_color))
+                                        .role("img")
+                                        .label(server.condition.clone())
+                                        .help(server.condition.clone()),
+                                )
+                                .child(
+                                    text(contract_label)
+                                        .min_w(0.0)
+                                        .font(ui_font(13.0, 400.0))
+                                        .color(theme.color("#969696"))
+                                        .fade_truncate(),
+                                ),
+                        ),
                 ),
         )
-        .child(stat_block(
-            [
-                stat_row("OS", server.os_name.clone(), theme),
-                stat_row(
-                    "Contract",
-                    format!("v{}.{}", server.protocol_major, server.protocol_minor),
-                    theme,
-                ),
-                stat_row("Condition", server.condition.clone(), theme),
-            ],
-            12.0,
-            true,
-            theme,
-        ))
         .child(stat_block(
             [
                 stat_row("CPU", cpu, theme),
                 stat_row("Memory", memory, theme),
                 stat_row("Disk", disk, theme),
             ],
-            2.0,
-            false,
             theme,
         ))
         .child(
@@ -1486,8 +1531,6 @@ fn virtual_machine_card(
                     theme,
                 ),
             ],
-            12.0,
-            true,
             theme,
         ))
         .child(footer)
@@ -2127,12 +2170,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
     let mut count = 0;
     if section == FleetSection::AppServers {
         if state.fleet.tab != FleetTab::Available {
-            let mut local = state.fleet.local.clone();
-            local.condition = if matches!(state.connection, ConnectionStatus::Connected { .. }) {
-                "Online".to_owned()
-            } else {
-                "Offline".to_owned()
-            };
+            let local = state.fleet.displayed_local_server(&state.connection);
             count += 1;
             cards = cards.child(server_card(&local, state, text_width, theme));
         }
@@ -2689,9 +2727,10 @@ fn close_details(state: &mut State) {
 }
 
 pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
+    let local = state.fleet.displayed_local_server(&state.connection);
     let server = state.fleet.details_id.as_ref().and_then(|id| {
         if id == "local" {
-            Some(&state.fleet.local)
+            Some(&local)
         } else {
             state.fleet.servers.iter().find(|server| server.id == *id)
         }
@@ -2733,22 +2772,10 @@ pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             ))
             .child(stat_row(
                 "Contract",
-                format!("v{}.{}", server.protocol_major, server.protocol_minor),
+                contract_version(server).unwrap_or_else(|| "Unavailable".to_owned()),
                 theme,
             ))
-            .child(stat_row(
-                "Condition",
-                if server.id == "local" {
-                    if matches!(state.connection, ConnectionStatus::Connected { .. }) {
-                        "Online".to_owned()
-                    } else {
-                        "Offline".to_owned()
-                    }
-                } else {
-                    server.condition.clone()
-                },
-                theme,
-            ))
+            .child(stat_row("Condition", server.condition.clone(), theme))
             .child(
                 text(server.condition_detail.clone())
                     .font(ui_font(13.0, 400.0))
@@ -2942,4 +2969,27 @@ pub(crate) fn qr_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         theme,
         close_qr,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_card_shows_reported_contract_and_connection_suffixes() {
+        let fleet = FleetState::default();
+        let local =
+            fleet.displayed_local_server(&ConnectionStatus::Connected { major: 3, minor: 2 });
+        assert_eq!(server_card_status(&local).1, "v3.2");
+
+        let mut incompatible = fleet.displayed_local_server(&ConnectionStatus::Incompatible {
+            version: Some((2, 1)),
+        });
+        assert_eq!(server_card_status(&incompatible).1, "v2.1, incompatible");
+        incompatible.condition = "Offline".to_owned();
+        assert_eq!(server_card_status(&incompatible).1, "v2.1, unavailable");
+
+        let offline = fleet.displayed_local_server(&ConnectionStatus::Offline);
+        assert_eq!(server_card_status(&offline).1, "Contract unavailable");
+    }
 }
