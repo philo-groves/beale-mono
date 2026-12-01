@@ -457,6 +457,28 @@ fn peer_ip(status: &TailnetStatus, host: &str) -> Result<IpAddr, String> {
 }
 
 async fn tailnet_status() -> Result<TailnetStatus, String> {
+    for candidate in tailscale_candidates() {
+        let result = timeout(
+            Duration::from_secs(5),
+            Command::new(candidate)
+                .args(["status", "--json"])
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        match result {
+            Ok(Ok(output)) if output.status.success() && output.stdout.len() <= 2_000_000 => {
+                return serde_json::from_slice(&output.stdout)
+                    .map_err(|_| "Tailscale status is invalid.".to_owned());
+            }
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => break,
+        }
+    }
+    Err("Tailscale status is unavailable.".to_owned())
+}
+
+fn tailscale_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(command) = std::env::var_os("BEALE_TAILSCALE_COMMAND") {
         candidates.push(PathBuf::from(command));
@@ -484,25 +506,104 @@ async fn tailnet_status() -> Result<TailnetStatus, String> {
     } else {
         "tailscale"
     }));
-    for candidate in candidates {
-        let result = timeout(
-            Duration::from_secs(5),
-            Command::new(candidate)
-                .args(["status", "--json"])
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await;
-        match result {
-            Ok(Ok(output)) if output.status.success() && output.stdout.len() <= 2_000_000 => {
-                return serde_json::from_slice(&output.stdout)
-                    .map_err(|_| "Tailscale status is invalid.".to_owned());
-            }
-            Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            _ => break,
-        }
+    candidates
+}
+
+fn serve_status(
+    config: &serde_json::Value,
+    host: &str,
+    port: u16,
+    target: &str,
+) -> Result<bool, String> {
+    let port_key = port.to_string();
+    let web_key = format!("{host}:{port}");
+    let tcp = config.get("TCP").and_then(|tcp| tcp.get(&port_key));
+    let web = config.get("Web").and_then(|web| web.get(&web_key));
+    if tcp.is_none() && web.is_none() {
+        return Ok(false);
     }
-    Err("Tailscale status is unavailable.".to_owned())
+    if tcp
+        .and_then(|entry| entry.get("HTTPS"))
+        .and_then(|value| value.as_bool())
+        == Some(true)
+        && web
+            .and_then(|entry| entry.get("Handlers"))
+            .and_then(|handlers| handlers.get("/"))
+            .and_then(|handler| handler.get("Proxy"))
+            .and_then(|proxy| proxy.as_str())
+            == Some(target)
+    {
+        return Ok(true);
+    }
+    Err("The selected Tailscale Serve HTTPS port is already used by another service.".to_owned())
+}
+
+async fn serve_config(command: &Path) -> Result<serde_json::Value, String> {
+    let output = timeout(
+        Duration::from_secs(5),
+        Command::new(command)
+            .args(["serve", "status", "--json"])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "Tailscale Serve status timed out.".to_owned())?
+    .map_err(|_| "Tailscale Serve status is unavailable.".to_owned())?;
+    if !output.status.success() || output.stdout.len() > 2_000_000 {
+        return Err("Tailscale Serve status is unavailable.".to_owned());
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|_| "Tailscale Serve status is invalid.".to_owned())
+}
+
+/// Opening the local authenticator QR prepares the private HTTPS link needed
+/// by other Beale clients. An occupied Serve port is never overwritten.
+pub(crate) async fn ensure_local_serve() -> Result<(), String> {
+    let status = tailnet_status().await?;
+    let endpoint = local_endpoint(&status)
+        .ok_or("Set a valid Tailscale Serve HTTPS port before pairing.".to_owned())?;
+    let (_, host, port) = normalize_endpoint(&endpoint)?;
+    let addr = crate::connection::configured_addr()
+        .map_err(|_| "Invalid local app-server address.".to_owned())?;
+    let target = format!("http://{addr}");
+    let command = tailscale_candidates()
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            PathBuf::from(if cfg!(windows) {
+                "tailscale.exe"
+            } else {
+                "tailscale"
+            })
+        });
+    let config = serve_config(&command).await?;
+    if serve_status(&config, &host, port, &target)? {
+        return Ok(());
+    }
+    let output = timeout(
+        Duration::from_secs(15),
+        Command::new(&command)
+            .args(["serve", "--bg", &format!("--https={port}"), &target])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| {
+        "Tailscale Serve setup timed out. Configure Serve on this host and reopen this QR code."
+            .to_owned()
+    })?
+    .map_err(|_| {
+        "Could not start Tailscale Serve. Configure Serve on this host and reopen this QR code."
+            .to_owned()
+    })?;
+    if !output.status.success() {
+        return Err("Could not start Tailscale Serve. Enable HTTPS for this tailnet if prompted, then reopen this QR code.".to_owned());
+    }
+    if serve_status(&serve_config(&command).await?, &host, port, &target)? {
+        Ok(())
+    } else {
+        Err("Tailscale Serve did not retain the app-server link. Configure Serve on this host and reopen this QR code.".to_owned())
+    }
 }
 
 pub(crate) async fn read_bounded(response: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -562,7 +663,7 @@ async fn exchange_authenticator_code(
         )
         .send()
         .await
-        .map_err(|_| "Could not reach app server over Tailscale.".to_owned())?;
+        .map_err(|_| "Tailscale HTTPS link is unavailable. On the remote host, keep the app server running and open its authenticator QR code to set up Tailscale Serve. Check that the selected HTTPS port matches.".to_owned())?;
     match response.status() {
         reqwest::StatusCode::UNAUTHORIZED => {
             return Err("Authenticator code is invalid or already used.".to_owned());
@@ -1601,6 +1702,21 @@ mod tests {
         )
         .unwrap();
         assert!(devices_from_status(&stopped).is_err());
+    }
+
+    #[test]
+    fn serve_setup_preserves_existing_port_and_recognizes_own_proxy() {
+        let host = "node.example.ts.net";
+        let target = "http://127.0.0.1:43831";
+        assert!(!serve_status(&serde_json::json!({}), host, 43832, target).unwrap());
+        let own = serde_json::json!({
+            "TCP": {"43832": {"HTTPS": true}},
+            "Web": {"node.example.ts.net:43832": {"Handlers": {"/": {"Proxy": target}}}}
+        });
+        assert!(serve_status(&own, host, 43832, target).unwrap());
+        assert!(serve_status(&own, host, 43832, "http://127.0.0.1:49999").is_err());
+        let other = serde_json::json!({"TCP": {"43832": {"HTTPS": true}}});
+        assert!(serve_status(&other, host, 43832, target).is_err());
     }
 
     #[test]

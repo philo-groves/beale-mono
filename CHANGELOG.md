@@ -46,6 +46,7 @@
 
 #### Fixed
 
+- V2 opening the local app-server pairing QR configures its Tailscale Serve HTTPS link when the port is free, and Tailscale Import explains how to restore an unreachable link. Existing Serve routes are preserved.
 - V2 HackerOne Research Kit imports repeated assets with conflicting public scope records as one out-of-scope candidate with both record links and a manual authorization warning. Model review cannot replace the conflicting source instructions.
 
 - V2 workspace import progress separates status, reasoning summaries, commentary, and tool calls in the Quick Chat panel. Streaming reasoning keeps each provider summary distinct. Protocol 2.57 carries import transcript event types and summary identity; update Desktop and the app server together.

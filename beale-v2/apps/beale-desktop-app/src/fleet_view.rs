@@ -834,22 +834,28 @@ fn start_qr(state: &mut State) {
     state.fleet.qr_generation = state.fleet.qr_generation.wrapping_add(1);
     let generation = state.fleet.qr_generation;
     std::thread::spawn(move || {
-        let (result, pairing) = match tokio::runtime::Builder::new_current_thread()
+        let (result, pairing, serve) = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
-            Ok(runtime) => (
-                runtime
+            Ok(runtime) => {
+                let result = runtime
                     .block_on(fleet_connection::provisioning_uri())
-                    .and_then(|uri| qr_pixels(&uri)),
-                runtime.block_on(fleet_connection::pairing_admin(
+                    .and_then(|uri| qr_pixels(&uri));
+                let pairing = runtime.block_on(fleet_connection::pairing_admin(
                     FleetPairingAdminAction::Status,
                     "",
-                )),
-            ),
+                ));
+                let serve = if result.is_ok() {
+                    runtime.block_on(fleet_connection::ensure_local_serve())
+                } else {
+                    Ok(())
+                };
+                (result, pairing, serve)
+            }
             Err(_) => {
                 let error = "Could not initialize the local connection.".to_owned();
-                (Err(error.clone()), Err(error))
+                (Err(error.clone()), Err(error), Ok(()))
             }
         };
         handle.update(move |state, _| {
@@ -860,6 +866,9 @@ fn start_qr(state: &mut State) {
             match result {
                 Ok(pixels) => state.fleet.qr_pixels = Some(pixels),
                 Err(error) => state.fleet.qr_error = error,
+            }
+            if let Err(error) = serve {
+                state.fleet.qr_error = error;
             }
             match pairing {
                 Ok(status) => state.fleet.pairing = Some(status),
@@ -2598,7 +2607,7 @@ fn connect_import(state: &mut State) {
 
 pub(crate) fn import_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let mut body = col().w_full().gap(12.0).child(
-        text("Select an online device from this tailnet. Beale verifies the app server and requires its authenticator code before saving a connection.")
+        text("Select an online device from this tailnet. On that host, keep the app server running and open its authenticator QR code to enable the Tailscale HTTPS link. Beale verifies the link and code before saving.")
             .font(ui_font(13.0, 400.0))
             .color(theme.color("#bdbdbd"))
             .wrap(),
@@ -2963,7 +2972,7 @@ fn close_qr(state: &mut State) {
 
 pub(crate) fn qr_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let mut body = col().w_full().gap(12.0).child(
-        text("Scan this QR code with an authenticator app. Use its current six-digit code with the Tailscale link to add this app server on another client.")
+        text("Scan this QR code with an authenticator app. Beale sets up this host's Tailscale Serve HTTPS link when the QR opens. Use its current six-digit code to add this app server on another client.")
             .font(ui_font(13.5, 400.0)).color(theme.color("#bdbdbd")).wrap(),
     ).child(text("Keep this QR private; anyone who scans it can generate pairing codes.")
         .font(ui_font(13.0, 400.0)).color(theme.color("#969696")).wrap());
