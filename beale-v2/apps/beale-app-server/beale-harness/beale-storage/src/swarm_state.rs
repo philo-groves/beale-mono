@@ -82,6 +82,24 @@ ALTER TABLE swarm_scans ADD COLUMN ended INTEGER GENERATED ALWAYS AS
 CREATE INDEX swarm_scans_open ON swarm_scans(ended, id);
 ";
 
+// Retain the previous Swarms schema for existing databases. Host startup copies
+// these reservations into the shared workspace name registry.
+const AGENT_NAMES_V4: &str = "CREATE TABLE swarm_agent_names (
+    workspace_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    name TEXT NOT NULL,
+    PRIMARY KEY(workspace_id, ordinal),
+    UNIQUE(workspace_id, name)
+);";
+
+pub(super) fn reserve_agent_name(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    session: &str,
+) -> Result<String> {
+    crate::agent_names::reserve(tx, workspace, Some(session))
+}
+
 /// Trusted execution callback identity. The host supplies the current clock;
 /// these fields are checked against durable state, never taken as authority alone.
 pub struct ExecutionWriteContext {
@@ -228,6 +246,19 @@ impl ScanState {
         ensure!(
             unique(self.agents.iter().map(|a| a.summary.id.as_str())),
             "duplicate agent"
+        );
+        let mut names = HashSet::new();
+        ensure!(
+            self.agents.iter().all(|agent| {
+                let name = agent.summary.name.as_str();
+                name.is_empty()
+                    || (name.len() <= 64
+                        && name.bytes().all(|byte| {
+                            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                        })
+                        && names.insert(name))
+            }),
+            "duplicate or invalid agent name"
         );
         let swarm = matches!(self.config.mode, ScanMode::Swarm { .. });
         ensure!(
@@ -483,7 +514,12 @@ impl SwarmStore {
     pub fn open(db: HostDatabase) -> Result<Self> {
         db.migrate_schema(
             "swarms",
-            &[SCHEMA, INSTANCE_OWNERSHIP_V2, OPEN_SCAN_INDEX_V3],
+            &[
+                SCHEMA,
+                INSTANCE_OWNERSHIP_V2,
+                OPEN_SCAN_INDEX_V3,
+                AGENT_NAMES_V4,
+            ],
         )?;
         db.migrate_schema("swarm-local", &[local::SCHEMA])?;
         db.migrate_schema("swarm-peer-workers", &[peer_workers::SCHEMA])?;
@@ -540,6 +576,7 @@ impl SwarmStore {
                 vec![AgentRecord {
                     summary: AgentSummary {
                         id: new_id(),
+                        name: String::new(),
                         parent_id: None,
                         profile: leader.profile.clone(),
                         role: Role::Leader,
@@ -573,13 +610,18 @@ impl SwarmStore {
         };
         state.validate()?;
         self.transaction(|tx| {
+            let mut state = state;
+            if let Some(leader) = state.agents.first_mut() {
+                leader.summary.name =
+                    reserve_agent_name(tx, &state.config.workspace_id, &state.config.scan_id)?;
+            }
+            state.validate()?;
             tx.execute(
                 "INSERT INTO swarm_scans(id,document) VALUES(?1,?2)",
                 params![state.config.scan_id, serde_json::to_string(&state)?],
             )?;
-            Ok(())
-        })?;
-        Ok(state)
+            Ok(state)
+        })
     }
 
     pub fn load(&self, scan: &str, supported: bool) -> Result<ScanState> {
@@ -639,15 +681,18 @@ impl SwarmStore {
                 "profile concurrent agent limit reached"
             );
             let child_id = new_id();
+            let name = reserve_agent_name(tx, &state.config.workspace_id, &child_id)?;
             let assignment_id = new_id();
             let result = SpawnResult::Queued {
                 child_id: child_id.clone(),
+                name: name.clone(),
                 assignment_id: assignment_id.clone(),
                 wait_reason: wait_reason.to_owned(),
             };
             state.agents.push(AgentRecord {
                 summary: AgentSummary {
                     id: child_id.clone(),
+                    name,
                     parent_id: Some(parent.to_owned()),
                     profile,
                     role,

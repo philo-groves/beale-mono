@@ -112,6 +112,9 @@ pub(crate) struct VirtualMachineMutation {
     pub(crate) can_run: bool,
     pub(crate) used_for_discovery: bool,
     pub(crate) used_for_validation: bool,
+    pub(crate) allow_auto_scaling: bool,
+    pub(crate) guest_username: String,
+    pub(crate) guest_password: String,
 }
 
 #[derive(Clone, Debug)]
@@ -1301,6 +1304,9 @@ pub(crate) async fn mutate_virtual_machine(action: VirtualMachineMutation) -> Re
         can_run: action.can_run,
         used_for_discovery: action.used_for_discovery,
         used_for_validation: action.used_for_validation,
+        allow_auto_scaling: action.allow_auto_scaling,
+        guest_username: action.guest_username,
+        guest_password: action.guest_password,
     };
     let response = client
         .post(format!("{base}{FLEET_VIRTUAL_MACHINE_SETTINGS_PATH}"))

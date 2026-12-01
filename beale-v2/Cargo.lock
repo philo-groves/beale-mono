@@ -367,6 +367,7 @@ dependencies = [
  "beale-contracts",
  "beale-feature-api",
  "beale-host-log",
+ "beale-providers",
  "beale-storage",
  "beale-tools",
  "goblin",

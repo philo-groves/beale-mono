@@ -646,6 +646,7 @@ struct StoredSession {
     id: String,
     workspace_id: String,
     title: String,
+    agent_name: String,
     created_at_ms: u128,
     last_message_at_ms: u64,
 }
@@ -905,6 +906,7 @@ fn load_persisted(
             id: item.session.id,
             workspace_id: item.session.workspace_id,
             title: item.session.title,
+            agent_name: item.session.agent_name,
             created_at_ms: item.session.created_at_ms as u128,
             last_message_at_ms: item.session.last_message_at_ms as u64,
         },
@@ -930,6 +932,7 @@ fn summary(session: &StoredSession) -> SessionSummary {
         workspace_id: session.workspace_id.clone(),
         title: session.title.clone(),
         last_message_at_ms: session.last_message_at_ms,
+        agent_name: session.agent_name.clone(),
     }
 }
 
@@ -1305,6 +1308,7 @@ async fn list(
             title: row.title,
             last_message_at_ms: u64::try_from(row.last_message_at_ms)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+            agent_name: row.agent_name,
         });
     }
     Ok(response(ListSessionsResponse { sessions }))
@@ -2658,6 +2662,7 @@ mod tests {
         crate::features::migrate(&db).unwrap();
         let id = Uuid::new_v4();
         let session = SessionRow {
+            agent_name: String::new(),
             id: id.to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: "Example objective".to_owned(),
@@ -2748,6 +2753,7 @@ mod tests {
         crate::features::migrate(&db).unwrap();
         let id = Uuid::new_v4();
         let session = SessionRow {
+            agent_name: String::new(),
             id: id.to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: "Example objective".to_owned(),
@@ -2827,6 +2833,7 @@ mod tests {
         }])
         .unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
             workspace_id: workspace_id.clone(),
             title: "Example objective".into(),
@@ -2889,6 +2896,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("beale-session-example-{}", Uuid::new_v4()));
         let id = Uuid::new_v4();
         let session = SessionRow {
+            agent_name: String::new(),
             id: id.to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: title("Echo example\nmore details"),
@@ -3001,6 +3009,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: "Example".to_owned(),
@@ -3093,6 +3102,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: "Example".to_owned(),
@@ -3392,6 +3402,7 @@ mod tests {
         .unwrap();
         db.append_turn(
             &SessionRow {
+                agent_name: String::new(),
                 id: session_id.clone(),
                 workspace_id,
                 title: "Example session".to_owned(),
@@ -3525,6 +3536,7 @@ mod tests {
         };
         db.append_turn_with_metadata(
             &SessionRow {
+                agent_name: String::new(),
                 id: session_id.clone(),
                 workspace_id,
                 title: "Example session".to_owned(),
@@ -3710,6 +3722,7 @@ mod tests {
         crate::features::migrate(&db).unwrap();
         db.append_new_quick_chat_turn(
             &SessionRow {
+                agent_name: String::new(),
                 id: id.clone(),
                 workspace_id: quick_chat::WORKSPACE_ID.to_owned(),
                 title: "Example chat".to_owned(),
@@ -3831,6 +3844,7 @@ mod tests {
         }])
         .unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
             workspace_id,
             title: "Example".to_owned(),

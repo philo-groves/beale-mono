@@ -351,6 +351,7 @@ mod tests {
             std::env::temp_dir().join(format!("beale-automation-example-{}", Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: "Example scheduled session".to_owned(),
@@ -426,6 +427,7 @@ mod tests {
             std::env::temp_dir().join(format!("beale-automation-example-{}", Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: "Example scheduled session".to_owned(),
@@ -469,6 +471,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         let anchor = 1_800_000_000_000_i64;
         let session = SessionRow {
+            agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
             workspace_id: Uuid::new_v4().to_string(),
             title: "Example scheduled session".to_owned(),
@@ -522,6 +525,7 @@ mod tests {
         let detail = || {
             Ok(SessionDetail {
                 summary: Some(beale_contracts::v1::SessionSummary {
+                    agent_name: String::new(),
                     id: "session-example".into(),
                     ..Default::default()
                 }),

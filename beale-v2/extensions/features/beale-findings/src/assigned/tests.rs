@@ -128,6 +128,7 @@ fn assigned_verifier_preserves_maximum_saved_profile_in_evidence_provenance() {
     let f = Fixture::new();
     f.db.append_turn_with_tools(
         &beale_storage::SessionRow {
+            agent_name: String::new(),
             id: "session-example".into(),
             workspace_id: f.identity.workspace_id.clone(),
             title: "Synthetic session".into(),

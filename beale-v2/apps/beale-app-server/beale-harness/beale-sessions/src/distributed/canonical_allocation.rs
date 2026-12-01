@@ -52,6 +52,7 @@ fn request(
         domain: "canonical-storage".into(),
         configuration: "canonical-storage".into(),
         configuration_revision: 1,
+        allow_auto_scaling: true,
         instance: uuid::Uuid::new_v4().to_string(),
         memory: 1,
         storage: c

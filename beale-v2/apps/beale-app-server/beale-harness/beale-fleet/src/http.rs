@@ -22,6 +22,7 @@ use beale_contracts::{
         FleetVirtualMachinesResponse,
     },
 };
+use beale_providers::{CredentialStore, VmGuestCredential};
 use beale_storage::{
     HostDatabase,
     fleet_pairing::{FleetPairingStore, PAIRED_CLIENT_LABEL, PairingGuard},
@@ -315,6 +316,7 @@ async fn list_virtual_machines(
         machine.registered = settings.registered;
         machine.used_for_discovery = settings.used_for.discovery;
         machine.used_for_validation = settings.used_for.validation;
+        machine.allow_auto_scaling = settings.allow_auto_scaling;
     }
     let response = FleetVirtualMachinesResponse { virtual_machines };
     Ok((
@@ -341,14 +343,24 @@ async fn set_virtual_machine_settings(
     let inventory = crate::virtual_machines::inventory()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    save_virtual_machine_settings(&state.db, &inventory, request)
+    let credentials = CredentialStore::new().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    save_virtual_machine_settings(&state.db, &credentials, &inventory, request)
 }
 
 fn valid_virtual_machine_settings_request(request: &FleetSetVirtualMachineSettingsRequest) -> bool {
-    request
+    let hyper_v = request
         .id
         .strip_prefix("hyper-v:")
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    let tart = request.id.strip_prefix("tart:").is_some_and(|name| {
+        !name.is_empty()
+            && name.len() <= 120
+            && !name.starts_with(['-', '.'])
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    });
+    (hyper_v || tart)
         && request.workspace_ids.len() <= 128
         && (!request.all_workspaces || request.workspace_ids.is_empty())
         && request
@@ -357,15 +369,38 @@ fn valid_virtual_machine_settings_request(request: &FleetSetVirtualMachineSettin
             .all(|id| uuid::Uuid::parse_str(id).is_ok())
         && request.workspace_ids.iter().collect::<HashSet<_>>().len() == request.workspace_ids.len()
         && (request.used_for_discovery || request.used_for_validation)
+        && request.guest_username.len() <= 256
+        && request.guest_password.len() <= 8192
+        && (request.guest_username.is_empty() == request.guest_password.is_empty())
 }
 
 fn save_virtual_machine_settings(
     db: &HostDatabase,
+    credentials: &CredentialStore,
     inventory: &[FleetVirtualMachine],
     request: FleetSetVirtualMachineSettingsRequest,
 ) -> Result<StatusCode, StatusCode> {
     if !inventory.iter().any(|machine| machine.id == request.id) {
         return Err(StatusCode::NOT_FOUND);
+    }
+    if request.allow_auto_scaling && request.id.starts_with("hyper-v:") {
+        if !request.guest_username.is_empty() {
+            credentials
+                .save_vm_guest_credential(
+                    &request.id,
+                    &VmGuestCredential {
+                        username: request.guest_username.clone(),
+                        password: request.guest_password.clone(),
+                    },
+                )
+                .map_err(|_| StatusCode::BAD_REQUEST)?;
+        } else if credentials
+            .load_vm_guest_credential(&request.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_none()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
     }
     db.set_virtual_machine_settings(
         &request.id,
@@ -379,6 +414,7 @@ fn save_virtual_machine_settings(
                 discovery: request.used_for_discovery,
                 validation: request.used_for_validation,
             },
+            allow_auto_scaling: request.allow_auto_scaling,
         },
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -980,6 +1016,7 @@ mod tests {
             registered: false,
             used_for_discovery: true,
             used_for_validation: true,
+            allow_auto_scaling: false,
         }];
         assert_eq!(
             db.virtual_machine_settings(&id).unwrap(),
@@ -993,15 +1030,27 @@ mod tests {
             can_run: true,
             used_for_discovery: true,
             used_for_validation: false,
+            allow_auto_scaling: true,
+            guest_username: "ExampleUser".into(),
+            guest_password: "example-password".into(),
         };
+        let credentials = CredentialStore::at(root.clone());
         assert!(valid_virtual_machine_settings_request(&request));
         assert_eq!(
-            save_virtual_machine_settings(&db, &[], request.clone()),
+            save_virtual_machine_settings(&db, &credentials, &[], request.clone()),
             Err(StatusCode::NOT_FOUND)
         );
         assert_eq!(
-            save_virtual_machine_settings(&db, &inventory, request.clone()),
+            save_virtual_machine_settings(&db, &credentials, &inventory, request.clone()),
             Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(
+            credentials
+                .load_vm_guest_credential(&id)
+                .unwrap()
+                .unwrap()
+                .username,
+            "ExampleUser"
         );
         let mut invalid = request.clone();
         invalid.workspace_ids.push(uuid::Uuid::nil().to_string());

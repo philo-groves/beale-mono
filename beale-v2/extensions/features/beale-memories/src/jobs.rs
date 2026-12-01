@@ -331,6 +331,7 @@ mod tests {
             ),
         ] {
             let session = SessionRow {
+                agent_name: String::new(),
                 id: session_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "Example session".to_owned(),

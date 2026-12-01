@@ -6,6 +6,10 @@
 
 #### Added
 
+- V2 research sessions and Swarms assign main, leader, and spawned agents short workspace-unique names. Host migration preserves prior Swarm reservations and names existing main sessions; names remain reserved across session history and restarts, including beyond one million agents per workspace. Protocol 2.60 exposes main-agent names in session summaries; update Desktop and app servers together. Existing saved Swarm agents without names remain readable.
+
+- V2 Add Compute Resource offers compute-specific auto scaling. Docker and Podman resources can allow concurrent instances or limit each image configuration to one active allocation. Hyper-V can export and import per-agent VM clones and execute through host-stored PowerShell Direct guest credentials; macOS Tart can clone and run per-agent guests through Tart Guest Agent. Idle managed clones are removed after 24 hours. Protocol 2.59 and Hive VM settings migrations carry the policy; update Desktop and app servers together.
+
 - V2 adds a Bugcrowd Research Kit for public in-progress engagements. New Research imports the published brief, grouped scope, and logo for model review, then saves the brief snapshot in the workspace. Protocol 2.58 updates the Research Kit catalog; update Desktop and the app server together.
 
 - V2 Swarms and Fleet controls add multi-destination drafts, account-aware pacing, saved hierarchy and recovery status, Linux image registration, and retention/discard actions. Existing scans retain their saved configuration when Swarms is disabled for new scans.

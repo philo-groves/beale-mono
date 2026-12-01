@@ -528,6 +528,7 @@ pub(crate) async fn run_one_turn(
                 id: id.to_string(),
                 workspace_id: request.workspace_id.clone(),
                 title: title(&transcript_prompt),
+                agent_name: String::new(),
                 created_at_ms,
                 last_message_at_ms: u64::try_from(created_at_ms)
                     .map_err(|_| TurnError::Internal)?,
@@ -542,6 +543,12 @@ pub(crate) async fn run_one_turn(
         }
         (session, turns)
     };
+    if local.is_none() {
+        session.agent_name = state
+            .db
+            .ensure_session_agent_name(&session.workspace_id, &session.id)
+            .map_err(|_| TurnError::Internal)?;
+    }
     let next_turn_number = turns.last().map_or(Ok(1), |turn| {
         turn.number.checked_add(1).ok_or(TurnError::Conflict)
     })?;
@@ -796,6 +803,12 @@ pub(crate) async fn run_one_turn(
 
     #[allow(unused_mut)]
     let mut system = system;
+    if local.is_none() {
+        system.push_str(&format!(
+            "\n\nMain research agent name: {}. Session identity: {}. Use this stable name when identifying yourself as an author.",
+            session.agent_name, session.id
+        ));
+    }
     #[cfg(feature = "swarms")]
     if let Some(local) = local {
         let saved = saved_scan.as_ref().ok_or(TurnError::Internal)?;
@@ -1011,6 +1024,7 @@ pub(crate) async fn run_one_turn(
     )
     .map_err(|_| TurnError::Internal)?;
     let session_row = SessionRow {
+        agent_name: String::new(),
         id: session.id.clone(),
         workspace_id: session.workspace_id.clone(),
         title: session.title.clone(),
@@ -1176,6 +1190,7 @@ mod tests {
         }])
         .unwrap();
         let session = beale_storage::SessionRow {
+            agent_name: String::new(),
             id: "session-example".into(),
             workspace_id: "workspace-example".into(),
             title: "Example".into(),

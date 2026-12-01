@@ -11,7 +11,7 @@ use beale_storage::{
 use std::collections::HashSet;
 
 /// Ordered schema versions for this feature's tables.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 const V1: &str = "
 CREATE TABLE fleet_totp_secret (
@@ -65,6 +65,18 @@ ALTER TABLE fleet_research_tool_settings DROP COLUMN allow_in_vms;
 ALTER TABLE fleet_research_tool_settings ADD COLUMN preference INTEGER NOT NULL DEFAULT 0 CHECK(preference BETWEEN 0 AND 2);";
 const V4: &str = "ALTER TABLE fleet_vm_settings ADD COLUMN used_for_discovery INTEGER NOT NULL DEFAULT 1 CHECK(used_for_discovery IN (0, 1));
 ALTER TABLE fleet_vm_settings ADD COLUMN used_for_validation INTEGER NOT NULL DEFAULT 1 CHECK(used_for_validation IN (0, 1));";
+const V5: &str = "ALTER TABLE fleet_vm_settings ADD COLUMN allow_auto_scaling INTEGER NOT NULL DEFAULT 0 CHECK(allow_auto_scaling IN (0, 1));";
+const V6: &str = "CREATE TABLE fleet_vm_clones (
+    clone_key TEXT PRIMARY KEY,
+    source_vm_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    clone_name TEXT NOT NULL,
+    clone_vm_id TEXT,
+    last_used_ms INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('preparing', 'ready', 'cleanup_pending')),
+    UNIQUE(source_vm_id, session_id, agent_id)
+);";
 
 /// Creates or upgrades this feature's tables.
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -96,6 +108,7 @@ pub struct VirtualMachineSettings {
     pub workspace_ids: Vec<String>,
     pub can_run: bool,
     pub used_for: beale_contracts::swarm_container::ComputeUsage,
+    pub allow_auto_scaling: bool,
 }
 
 impl Default for VirtualMachineSettings {
@@ -107,6 +120,7 @@ impl Default for VirtualMachineSettings {
             workspace_ids: Vec::new(),
             can_run: false,
             used_for: Default::default(),
+            allow_auto_scaling: false,
         }
     }
 }
@@ -309,11 +323,11 @@ impl FleetStore for HostDatabase {
 
     fn virtual_machine_settings(&self, id: &str) -> Result<VirtualMachineSettings> {
         self.with_connection(|connection| {
-            let Some((enabled, all_workspaces, can_run, discovery, validation)) = connection
+            let Some((enabled, all_workspaces, can_run, discovery, validation, allow_auto_scaling)) = connection
                 .query_row(
-                    "SELECT enabled, all_workspaces, can_run, used_for_discovery, used_for_validation FROM fleet_vm_settings WHERE vm_id = ?1",
+                    "SELECT enabled, all_workspaces, can_run, used_for_discovery, used_for_validation, allow_auto_scaling FROM fleet_vm_settings WHERE vm_id = ?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
                 )
                 .optional()?
             else {
@@ -333,6 +347,7 @@ impl FleetStore for HostDatabase {
                     discovery,
                     validation,
                 },
+                allow_auto_scaling,
             })
         })
     }
@@ -368,13 +383,14 @@ impl FleetStore for HostDatabase {
         self.with_connection(|connection| {
             let transaction = connection.transaction()?;
             transaction.execute(
-                "INSERT INTO fleet_vm_settings(vm_id, enabled, all_workspaces, can_run, used_for_discovery, used_for_validation)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "INSERT INTO fleet_vm_settings(vm_id, enabled, all_workspaces, can_run, used_for_discovery, used_for_validation, allow_auto_scaling)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(vm_id) DO UPDATE SET enabled = excluded.enabled,
                      all_workspaces = excluded.all_workspaces,
                      can_run = excluded.can_run,
                      used_for_discovery = excluded.used_for_discovery,
-                     used_for_validation = excluded.used_for_validation",
+                     used_for_validation = excluded.used_for_validation,
+                     allow_auto_scaling = excluded.allow_auto_scaling",
                 params![
                     id,
                     settings.enabled,
@@ -382,6 +398,7 @@ impl FleetStore for HostDatabase {
                     settings.can_run,
                     settings.used_for.discovery,
                     settings.used_for.validation,
+                    settings.allow_auto_scaling,
                 ],
             )?;
             transaction.execute(
@@ -486,6 +503,7 @@ mod tests {
                 discovery: false,
                 validation: true,
             },
+            allow_auto_scaling: true,
         };
         migrated
             .set_virtual_machine_settings(id, &selected)
@@ -518,7 +536,7 @@ mod tests {
         })
         .unwrap();
         migrate(&db).unwrap();
-        assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 4);
+        assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 6);
         let settings = db.virtual_machine_settings(id).unwrap();
         assert!(settings.enabled && settings.can_run);
         assert_eq!(settings.used_for, Default::default());

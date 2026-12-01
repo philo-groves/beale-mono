@@ -200,6 +200,7 @@ mod tests {
         }])
         .unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example session".to_owned(),
@@ -324,6 +325,7 @@ mod tests {
         assert_eq!(rows[0].role, "main");
         assert_eq!((rows[0].input_tokens, rows[0].total_calls), (200, 2));
         let other = SessionRow {
+            agent_name: String::new(),
             id: "other-session-example".into(),
             ..session.clone()
         };

@@ -56,8 +56,14 @@ pub struct ImageConfiguration {
     pub architecture: LinuxArchitecture,
     #[serde(default)]
     pub used_for: ComputeUsage,
+    #[serde(default = "default_allow_auto_scaling")]
+    pub allow_auto_scaling: bool,
     #[serde(default)]
     pub options: ContainerOptions,
+}
+
+fn default_allow_auto_scaling() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +242,7 @@ mod tests {
         let mut configuration: ImageConfiguration =
             serde_json::from_value(document.clone()).unwrap();
         assert_eq!(configuration.used_for, ComputeUsage::default());
+        assert!(configuration.allow_auto_scaling);
         configuration.validate().unwrap();
 
         configuration.used_for = ComputeUsage {

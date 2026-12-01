@@ -1,6 +1,6 @@
 //! Operator-configured OpenSSH execution in discovered Windows Hyper-V guests.
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 use anyhow::ensure;
 use anyhow::{Result, bail};
 use beale_contracts::v1::FleetVirtualMachine;
@@ -42,14 +42,14 @@ fn permitted(
     settings: &VirtualMachineSettings,
     workspace_id: &str,
 ) -> bool {
-    machine.provider == "Hyper-V"
-        && machine.state == "Running"
+    matches!(machine.provider.as_str(), "Hyper-V" | "Tart")
+        && (machine.state == "Running" || settings.allow_auto_scaling && machine.state == "Off")
         && settings.enabled
         && settings.can_run
         && (settings.all_workspaces || settings.workspace_ids.iter().any(|id| id == workspace_id))
 }
 
-/// Lists only running VMs approved for this workspace, without SSH details.
+/// Lists approved VMs for this workspace, without guest connection details.
 pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Result<Option<String>> {
     let Ok(inventory) = virtual_machines::inventory().await else {
         return Ok(None);
@@ -59,17 +59,27 @@ pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Resul
         let settings = db.virtual_machine_settings(&machine.id)?;
         if permitted(&machine, &settings, workspace_id) {
             lines.push(format!(
-                "- {} (machine: `{}`)",
+                "- {} (machine: `{}`{})",
                 serde_json::to_string(&machine.name)?,
-                machine.id
+                machine.id,
+                if settings.allow_auto_scaling {
+                    "; per-agent clones enabled"
+                } else {
+                    ""
+                }
             ));
         }
     }
     if lines.is_empty() {
         return Ok(None);
     }
+    let note = if cfg!(windows) {
+        "Approved Hyper-V guests for this workspace. Use the optional `machine` argument of `powershell` with an ID above. Clones use PowerShell Direct; unscaled guests use operator-configured OpenSSH."
+    } else {
+        "Approved Tart guests for this workspace. Use the optional `machine` argument of `bash` with an ID above. Tart Guest Agent executes guest commands."
+    };
     Ok(Some(format!(
-        "Approved running Hyper-V guests for this workspace (Windows PowerShell over operator-configured OpenSSH):\n{}\nSet the optional `machine` argument of `powershell` to an ID above. Omit it for host execution. Guest commands start in the SSH user's directory; host workspace files are not automatically present there.",
+        "{note}\n{}\nOmit `machine` for host execution. Host workspace files are not automatically present in guests.",
         lines.join("\n")
     )))
 }
@@ -80,6 +90,8 @@ pub async fn run_machine_command(
     db: &HostDatabase,
     workspace_id: &str,
     machine_id: &str,
+    session_id: &str,
+    agent_id: &str,
     command: &str,
     workspace: &std::path::Path,
     timeout_seconds: u64,
@@ -87,7 +99,6 @@ pub async fn run_machine_command(
     use beale_tools::process::contained_command;
     use std::path::PathBuf;
 
-    let alias = ssh_alias(machine_id)?;
     ensure!(
         !command.trim().is_empty() && command.len() <= beale_tools::MAX_COMMAND_BYTES,
         "invalid command"
@@ -110,6 +121,19 @@ pub async fn run_machine_command(
         permitted(machine, &settings, workspace_id),
         "Hive machine is not running or allowed in this workspace"
     );
+    if settings.allow_auto_scaling {
+        return crate::vm_scaling::run_command(
+            db,
+            machine_id,
+            session_id,
+            agent_id,
+            command,
+            workspace,
+            timeout_seconds,
+        )
+        .await;
+    }
+    let alias = ssh_alias(machine_id)?;
 
     let system_root = std::env::var_os("SystemRoot")
         .ok_or_else(|| anyhow::anyhow!("Windows system root unavailable"))?;
@@ -152,11 +176,59 @@ pub async fn run_machine_command(
     Ok(result)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+pub async fn run_machine_command(
+    db: &HostDatabase,
+    workspace_id: &str,
+    machine_id: &str,
+    session_id: &str,
+    agent_id: &str,
+    command: &str,
+    workspace: &std::path::Path,
+    timeout_seconds: u64,
+) -> Result<CommandOutput> {
+    ensure!(
+        !command.trim().is_empty() && command.len() <= beale_tools::MAX_COMMAND_BYTES,
+        "invalid command"
+    );
+    ensure!(
+        (1..=beale_tools::MAX_COMMAND_TIMEOUT_SECONDS).contains(&timeout_seconds),
+        "invalid timeout_seconds"
+    );
+    let inventory = virtual_machines::inventory()
+        .await
+        .map_err(|_| anyhow::anyhow!("Hive VM inventory unavailable"))?;
+    let machine = inventory
+        .iter()
+        .find(|machine| machine.id == machine_id)
+        .ok_or_else(|| anyhow::anyhow!("Hive machine is not available"))?;
+    let settings = db
+        .virtual_machine_settings(machine_id)
+        .map_err(|_| anyhow::anyhow!("Hive VM settings unavailable"))?;
+    ensure!(
+        permitted(machine, &settings, workspace_id),
+        "Hive machine is not running or allowed in this workspace"
+    );
+    crate::tart_scaling::run_command(
+        db,
+        machine_id,
+        session_id,
+        agent_id,
+        command,
+        workspace,
+        timeout_seconds,
+        settings.allow_auto_scaling,
+    )
+    .await
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 pub async fn run_machine_command(
     _db: &HostDatabase,
     _workspace_id: &str,
     _machine_id: &str,
+    _session_id: &str,
+    _agent_id: &str,
     _command: &str,
     _workspace: &std::path::Path,
     _timeout_seconds: u64,
@@ -198,6 +270,7 @@ mod tests {
             registered: false,
             used_for_discovery: true,
             used_for_validation: true,
+            allow_auto_scaling: false,
         };
         let workspace_id = uuid::Uuid::nil().to_string();
         let mut settings = VirtualMachineSettings::default();

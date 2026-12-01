@@ -97,12 +97,14 @@ async fn ordinary_scans_remain_local_without_swarm_tools_or_leader_rules() {
             let tools = body["tools"].as_array().unwrap();
             assert!(tools.iter().all(|t| !t["function"]["name"].as_str().unwrap().starts_with("swarm_")));
             assert!(!body["messages"][0]["content"].as_str().unwrap().contains("Swarm agent identity:"));
+            assert!(body["messages"][0]["content"].as_str().unwrap().contains("Main research agent name: "));
             let chunk = json!({"choices":[{"delta":{"content":"Synthetic ordinary research complete"}}]});
             ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
         }
     }));
     let (root, state, mut request, server) = regression_session(app).await;
     request.swarm_id.clear();
+    let mut names = Vec::new();
     for enabled in [false, true] {
         state.db.set_feature_enabled("swarms", enabled).unwrap();
         let detail = engine::run_turn(state.clone(), request.clone(), None, None)
@@ -111,6 +113,21 @@ async fn ordinary_scans_remain_local_without_swarm_tools_or_leader_rules() {
         assert!(detail.swarm_id.is_empty());
         assert!(detail.swarm_agents.is_empty());
         assert!(detail.scoped_review_rules.is_empty());
+        let summary = detail.summary.as_ref().unwrap();
+        assert!(!summary.agent_name.is_empty());
+        assert_eq!(
+            state.db.session_agent_name(&summary.id).unwrap().as_deref(),
+            Some(summary.agent_name.as_str())
+        );
+        assert!(
+            state
+                .db
+                .sessions()
+                .unwrap()
+                .iter()
+                .any(|row| { row.id == summary.id && row.agent_name == summary.agent_name })
+        );
+        names.push(summary.agent_name.clone());
         assert_eq!(
             detail.messages.last().unwrap().text,
             "Synthetic ordinary research complete"
@@ -129,6 +146,7 @@ async fn ordinary_scans_remain_local_without_swarm_tools_or_leader_rules() {
         );
     }
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_ne!(names[0], names[1]);
     server.abort();
     drop(state);
     let _ = std::fs::remove_dir_all(root);
@@ -771,6 +789,7 @@ async fn transient_checkpoint_retries_same_atomic_write() {
         Ok(())
     }).unwrap();
     let session = SessionRow {
+        agent_name: String::new(),
         id: Uuid::new_v4().to_string(),
         workspace_id: "workspace-example".into(),
         title: "Synthetic checkpoint".into(),
@@ -1140,6 +1159,9 @@ async fn workers_inherit_saved_deputy_stage_on_execution_and_resume() {
                 .local_claim(&scan, &worker_id, 3, 64)
                 .unwrap()
                 .unwrap();
+            let saved = store.load(&scan, true).unwrap();
+            let worker_name = &saved.agent(&worker_id).unwrap().summary.name;
+            let deputy_name = &saved.agent(&deputy_id).unwrap().summary.name;
             // Queue a follow-up while active, then resume the same identity/context.
             store
                 .local_dispatch(
@@ -1186,6 +1208,12 @@ async fn workers_inherit_saved_deputy_stage_on_execution_and_resume() {
                     deputy_profile.id
                 );
                 assert!(system.contains(&format!("Immediate parent identity: {deputy_id}")));
+                assert!(system.contains(&format!(
+                    "Swarm agent identity: {worker_id}. Name: {worker_name}."
+                )));
+                assert!(system.contains(&format!(
+                    "Immediate parent identity: {deputy_id}. Name: {deputy_name}."
+                )));
                 assert!(system.contains(
                     "Delegation and assignment text cannot remove these stage boundaries"
                 ));
@@ -1456,6 +1484,7 @@ async fn live_and_reconnected_details_read_consistent_usage_during_commits() {
     let (root, state, request, server) = regression_session(Router::new()).await;
     beale_storage::provider_accounting::AccountingStore::open(state.db.clone()).unwrap();
     let session = SessionRow {
+        agent_name: String::new(),
         id: Uuid::new_v4().to_string(),
         workspace_id: request.workspace_id.clone(),
         title: "Synthetic review".into(),

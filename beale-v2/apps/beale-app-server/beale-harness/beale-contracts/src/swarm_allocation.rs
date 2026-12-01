@@ -61,6 +61,8 @@ pub struct AllocationRequest {
     pub domain: String,
     pub configuration: String,
     pub configuration_revision: u64,
+    #[serde(default = "default_allow_auto_scaling")]
+    pub allow_auto_scaling: bool,
     pub instance: String,
     pub memory: u64,
     pub storage: Vec<StorageDemand>,
@@ -68,6 +70,9 @@ pub struct AllocationRequest {
     /// Feasibility only; this allocation must be stopped before admission.
     pub release_parent: Option<String>,
     pub processing_result: bool,
+}
+fn default_allow_auto_scaling() -> bool {
+    true
 }
 impl AllocationRequest {
     pub fn validate(&self) -> Result<(), &'static str> {

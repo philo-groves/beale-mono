@@ -1375,6 +1375,7 @@ async fn closeout(
     {
         let time = now()?;
         let session = SessionRow {
+            agent_name: String::new(),
             id: scan.to_owned(),
             workspace_id: request.workspace_id.clone(),
             title: title(&request.prompt),

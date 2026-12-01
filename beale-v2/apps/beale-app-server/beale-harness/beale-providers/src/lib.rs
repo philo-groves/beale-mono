@@ -10,7 +10,7 @@ pub mod usage;
 mod wire;
 
 pub use codex::configured as codex_configured;
-pub use credentials::{CredentialStore, ModelDefaults, OAuthCredential};
+pub use credentials::{CredentialStore, ModelDefaults, OAuthCredential, VmGuestCredential};
 pub use custom::{CustomProvider, qualified_model, split_qualified_model, valid_custom_id};
 pub use models::{ModelCatalog, ModelEntry, mode_name, provider_name};
 pub use oauth::{OAuthRefreshError, login_xai, login_xai_with_prompt};

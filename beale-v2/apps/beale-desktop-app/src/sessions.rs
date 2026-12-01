@@ -1465,6 +1465,7 @@ mod tests {
         let mut detail = SessionDetail {
             scoped_review_rules: Vec::new(),
             summary: Some(SessionSummary {
+                agent_name: String::new(),
                 id: uuid::Uuid::new_v4().to_string(),
                 workspace_id: uuid::Uuid::new_v4().to_string(),
                 title: "Example research".to_owned(),
@@ -1658,6 +1659,7 @@ mod tests {
             pacing: vec![],
             agents: vec![AgentOverview {
                 summary: AgentSummary {
+                    name: String::new(),
                     id: "leader-example".into(),
                     parent_id: None,
                     profile: ProfileRef {
@@ -1712,6 +1714,7 @@ mod tests {
             pacing: vec![],
             agents: vec![AgentOverview {
                 summary: AgentSummary {
+                    name: String::new(),
                     id: "leader-example".into(),
                     parent_id: None,
                     profile: ProfileRef {
@@ -1731,6 +1734,7 @@ mod tests {
         };
         let detail = SessionDetail {
             summary: Some(SessionSummary {
+                agent_name: String::new(),
                 id: uuid::Uuid::new_v4().to_string(),
                 workspace_id: uuid::Uuid::new_v4().to_string(),
                 title: "Example live research".into(),

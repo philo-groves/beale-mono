@@ -1105,6 +1105,7 @@ mod tests {
             ])
         );
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example".to_owned(),
@@ -1953,6 +1954,7 @@ mod tests {
         .unwrap();
         db.append_turn_with_tools(
             &SessionRow {
+                agent_name: String::new(),
                 id: "session-example".to_owned(),
                 workspace_id: "workspace-example".to_owned(),
                 title: "Example".to_owned(),

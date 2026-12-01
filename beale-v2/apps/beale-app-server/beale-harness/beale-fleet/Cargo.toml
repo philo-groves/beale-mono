@@ -12,6 +12,7 @@ beale-feature-api = { path = "../beale-feature-api" }
 axum.workspace = true
 beale-contracts = { path = "../beale-contracts" }
 beale-storage = { path = "../beale-storage" }
+beale-providers = { path = "../beale-providers" }
 beale-tools = { path = "../beale-tools" }
 beale-host-log = { path = "../beale-host-log" }
 prost.workspace = true

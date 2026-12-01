@@ -3166,6 +3166,7 @@ fn start_archive_restore(state: &mut State, id: String) {
         return;
     };
     let summary = SessionSummary {
+        agent_name: String::new(),
         id: entry.id.clone(),
         workspace_id: entry.workspace_id.clone(),
         title: entry.title.clone(),
@@ -10048,6 +10049,7 @@ mod tests {
                 directory: "example-directory".to_owned(),
             }],
             session_summaries: vec![SessionSummary {
+                agent_name: String::new(),
                 id: session_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "A complete example session title".to_owned(),
@@ -10126,6 +10128,7 @@ mod tests {
                 directory: "/example/workspaces/a-very-long-synthetic-directory-name/another-synthetic-directory-name/research".to_owned(),
             }],
             session_summaries: vec![SessionSummary {
+                agent_name: String::new(),
                 id: session_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "Example session".to_owned(),
@@ -10187,6 +10190,7 @@ mod tests {
                 directory: "example-directory".to_owned(),
             }],
             session_summaries: vec![SessionSummary {
+                agent_name: String::new(),
                 id: session_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "An example research session with a long title".to_owned(),
@@ -10904,6 +10908,7 @@ mod tests {
                 pacing_warnings: Vec::new(),
                 swarm_overview_json: String::new(),
                 summary: Some(SessionSummary {
+                    agent_name: String::new(),
                     id: "session-example".to_owned(),
                     workspace_id: first.to_owned(),
                     title: "Example session".to_owned(),
@@ -11141,6 +11146,7 @@ mod tests {
         let saved = beale_swarms::VDH_VVS_SWARM.snapshot.clone();
         let detail = SessionDetail {
             summary: Some(beale_contracts::v1::SessionSummary {
+                agent_name: String::new(),
                 id: "00000000-0000-4000-8000-000000000012".into(),
                 workspace_id: "00000000-0000-4000-8000-000000000011".into(),
                 title: "Synthetic swarm".into(),
@@ -11197,6 +11203,7 @@ mod tests {
             pacing_warnings: Vec::new(),
             swarm_overview_json: String::new(),
             summary: Some(SessionSummary {
+                agent_name: String::new(),
                 id: session_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "Example objective".to_owned(),
@@ -11368,6 +11375,7 @@ mod tests {
                 directory: "example-directory".to_owned(),
             }],
             session_summaries: vec![SessionSummary {
+                agent_name: String::new(),
                 id: session_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "Example Session".to_owned(),
@@ -11406,6 +11414,7 @@ mod tests {
                 pacing_warnings: Vec::new(),
                 swarm_overview_json: String::new(),
                 summary: Some(SessionSummary {
+                    agent_name: String::new(),
                     id: session_id,
                     workspace_id: uuid::Uuid::new_v4().to_string(),
                     title: "Example Session".to_owned(),
@@ -11469,6 +11478,7 @@ mod tests {
             pacing_warnings: Vec::new(),
             swarm_overview_json: String::new(),
             summary: Some(SessionSummary {
+                agent_name: String::new(),
                 id: session_id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "Echo example".to_owned(),
@@ -11601,6 +11611,7 @@ mod tests {
                     pacing_warnings: Vec::new(),
                     swarm_overview_json: String::new(),
                     summary: Some(SessionSummary {
+                        agent_name: String::new(),
                         id: session_id.to_owned(),
                         workspace_id: workspace_id.to_owned(),
                         title: "Example Session".to_owned(),
@@ -11778,6 +11789,7 @@ mod tests {
             pacing_warnings: Vec::new(),
             swarm_overview_json: String::new(),
                 summary: Some(SessionSummary {
+                    agent_name: String::new(),
                     id: "00000000-0000-4000-8000-000000000002".to_owned(),
                     workspace_id: "00000000-0000-4000-8000-000000000001".to_owned(),
                     title: "Example".to_owned(),
@@ -11936,6 +11948,7 @@ active_runbook_count: 0,
                 pacing_warnings: Vec::new(),
                 swarm_overview_json: String::new(),
                 summary: Some(SessionSummary {
+                    agent_name: String::new(),
                     id: session_id.to_owned(),
                     workspace_id: workspace_id.to_owned(),
                     title: "Example".to_owned(),
@@ -12233,6 +12246,7 @@ active_runbook_count: 0,
         let mut detail = state.active_session.clone().unwrap();
         let id = detail.summary.as_ref().unwrap().id.clone();
         let other = SessionSummary {
+            agent_name: String::new(),
             id: "other-session-example".into(),
             ..detail.summary.clone().unwrap()
         };
@@ -12743,6 +12757,7 @@ active_runbook_count: 0,
             }],
             session_summaries: (1..=6)
                 .map(|index| SessionSummary {
+                    agent_name: String::new(),
                     id: format!("00000000-0000-4000-8000-{index:012x}"),
                     workspace_id: workspace_id.to_owned(),
                     title: format!("Example session {index}"),
@@ -14692,6 +14707,7 @@ active_runbook_count: 0,
             pacing_warnings: Vec::new(),
             swarm_overview_json: String::new(),
             summary: Some(SessionSummary {
+                agent_name: String::new(),
                 id: uuid::Uuid::from_u128(1).to_string(),
                 workspace_id: uuid::Uuid::from_u128(2).to_string(),
                 title: "Example session".to_owned(),

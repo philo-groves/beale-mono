@@ -109,6 +109,9 @@ pub(crate) struct FleetState {
     pub(crate) resource_type: ComputeResourceType,
     pub(crate) resource_type_open: bool,
     pub(crate) resource_usage: ComputeUsage,
+    pub(crate) allow_auto_scaling: bool,
+    guest_username: TextEdit,
+    guest_password: TextEdit,
     pub(crate) usage_menu_open: bool,
     pub(crate) vm_menu_open: bool,
     selected_vm: Option<(String, String)>,
@@ -166,6 +169,9 @@ impl Default for FleetState {
             resource_type: ComputeResourceType::Docker,
             resource_type_open: false,
             resource_usage: ComputeUsage::default(),
+            allow_auto_scaling: false,
+            guest_username: TextEdit::new(""),
+            guest_password: TextEdit::new("").secure(),
             usage_menu_open: false,
             vm_menu_open: false,
             selected_vm: None,
@@ -600,6 +606,9 @@ fn virtual_machine_mutation(item: &VirtualMachineItem) -> VirtualMachineMutation
         can_run: item.machine.can_run,
         used_for_discovery: item.machine.used_for_discovery,
         used_for_validation: item.machine.used_for_validation,
+        allow_auto_scaling: item.machine.allow_auto_scaling,
+        guest_username: String::new(),
+        guest_password: String::new(),
     }
 }
 
@@ -1401,7 +1410,23 @@ fn virtual_machine_card(
                 .child(
                     el().size(40.0, 40.0)
                         .center()
-                        .child(icon(&FLEET_WINDOWS, 28.0).color(theme.color("#0078d4")))
+                        .child(
+                            icon(
+                                if item.machine.provider == "Tart" {
+                                    &FLEET_VIRTUAL_MACHINE
+                                } else {
+                                    &FLEET_WINDOWS
+                                },
+                                28.0,
+                            )
+                            .color(theme.color(
+                                if item.machine.provider == "Tart" {
+                                    "#c8c8c8"
+                                } else {
+                                    "#0078d4"
+                                },
+                            )),
+                        )
                         .child(
                             el().key(format!("fleet-vm-badge-{index}"))
                                 .absolute(18.0, 27.0)
@@ -1436,7 +1461,25 @@ fn virtual_machine_card(
                 stat_row("Host", item.host_name.clone(), theme),
                 stat_row("Status", item.machine.state.clone(), theme),
                 stat_row("Source", item.machine.provider.clone(), theme),
-                stat_row("Generation", item.machine.generation.to_string(), theme),
+                stat_row(
+                    "Generation",
+                    if item.machine.provider == "Tart" {
+                        "—".to_owned()
+                    } else {
+                        item.machine.generation.to_string()
+                    },
+                    theme,
+                ),
+                stat_row(
+                    "Auto-Scaling",
+                    if item.machine.allow_auto_scaling {
+                        "On"
+                    } else {
+                        "Off"
+                    }
+                    .to_owned(),
+                    theme,
+                ),
             ],
             12.0,
             true,
@@ -1452,15 +1495,21 @@ fn close_add_compute_resource(state: &mut State) {
         state.fleet.usage_menu_open = false;
         state.fleet.vm_menu_open = false;
         state.swarm_controls.container_host_menu_open = false;
+        state.fleet.guest_password.clear();
     }
 }
 
-fn unregistered_hyper_v_machines(state: &State) -> Vec<&VirtualMachineItem> {
+fn unregistered_machines(state: &State) -> Vec<&VirtualMachineItem> {
+    let provider = match state.fleet.resource_type {
+        ComputeResourceType::HyperV => "Hyper-V",
+        ComputeResourceType::Tart => "Tart",
+        _ => return Vec::new(),
+    };
     state
         .fleet
         .virtual_machines
         .iter()
-        .filter(|item| item.machine.provider == "Hyper-V" && !item.machine.registered)
+        .filter(|item| item.machine.provider == provider && !item.machine.registered)
         .collect()
 }
 
@@ -1486,7 +1535,11 @@ fn add_selected_virtual_machine(state: &mut State) {
     let mut action = virtual_machine_mutation(item);
     action.used_for_discovery = state.fleet.resource_usage.discovery;
     action.used_for_validation = state.fleet.resource_usage.validation;
+    action.allow_auto_scaling = state.fleet.allow_auto_scaling;
+    action.guest_username = state.fleet.guest_username.text.clone();
+    action.guest_password = state.fleet.guest_password.text.clone();
     start_virtual_machine_mutation(state, action);
+    state.fleet.guest_password.clear();
     if state.fleet.vm_busy {
         state.fleet.add_resource_dialog_open = false;
     }
@@ -1614,6 +1667,59 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
             theme,
         ),
     ];
+    let scaling_description = match selected_type {
+        ComputeResourceType::Docker => {
+            "Start more containers from this Docker image when work needs them."
+        }
+        ComputeResourceType::Podman => {
+            "Start more containers from this Podman image when work needs them."
+        }
+        ComputeResourceType::HyperV => {
+            "Clone this VM with Export-VM and Import-VM as needed. This may use significant time, storage, and memory."
+        }
+        ComputeResourceType::Tart => "Clone this Tart VM when work needs another instance.",
+    };
+    let scaling_checked = state.fleet.allow_auto_scaling;
+    let mut scaling_control = row()
+        .key("fleet-compute-auto-scaling")
+        .role("checkbox")
+        .checked(scaling_checked)
+        .label("Allow Auto-Scaling")
+        .size(22.0, 22.0)
+        .center()
+        .radius(5.0)
+        .border(
+            1.0,
+            theme.color(if scaling_checked {
+                "#c8c8c8"
+            } else {
+                "#555555"
+            }),
+        )
+        .fill(theme.color(if scaling_checked {
+            "#353535"
+        } else {
+            "#282828"
+        }))
+        .hover(theme.color("#414141"))
+        .child(if scaling_checked {
+            icon(&crate::icons::CHECK, 15.0).color(theme.color("#e2e2e2"))
+        } else {
+            el()
+        });
+    if state.swarm_controls.container_edit_locked || state.fleet.vm_busy {
+        scaling_control = scaling_control.focusable(false).opacity(0.5);
+    } else {
+        scaling_control = scaling_control.on_press(|state: &mut State| {
+            state.fleet.allow_auto_scaling = !state.fleet.allow_auto_scaling;
+        });
+    }
+    rows.push(crate::workspace_creation::row_with_control(
+        "Allow Auto-Scaling",
+        scaling_description,
+        scaling_control,
+        theme,
+    ));
     match selected_type {
         ComputeResourceType::Docker => {
             let mut fields = crate::swarm_controls::container_fields(state, false, theme);
@@ -1625,8 +1731,38 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
             rows.insert(1, fields.remove(0));
             rows.extend(fields);
         }
-        ComputeResourceType::HyperV => {
-            let choices = unregistered_hyper_v_machines(state);
+        ComputeResourceType::HyperV | ComputeResourceType::Tart => {
+            if selected_type == ComputeResourceType::HyperV && state.fleet.allow_auto_scaling {
+                rows.push(crate::workspace_creation::row_with_control(
+                    "Guest Username",
+                    "Windows guest account used by PowerShell Direct for cloned VMs.",
+                    crate::workspace_creation::field(
+                        &state.fleet.guest_username,
+                        "fleet-compute-guest-username",
+                        "Guest username",
+                        theme,
+                        |state| &mut state.fleet.guest_username,
+                    ),
+                    theme,
+                ));
+                rows.push(crate::workspace_creation::row_with_control(
+                    "Guest Password",
+                    "Stored on the app server and used only for cloned VM commands.",
+                    text_input(&state.fleet.guest_password, ui_font(14.0, 400.0))
+                        .key("fleet-compute-guest-password")
+                        .secure()
+                        .single_line()
+                        .w(180.0)
+                        .h(32.0)
+                        .px(10.0)
+                        .radius(8.0)
+                        .fill(theme.color("#282828"))
+                        .color(theme.color("#e2e2e2"))
+                        .on_edit(|state: &mut State| &mut state.fleet.guest_password),
+                    theme,
+                ));
+            }
+            let choices = unregistered_machines(state);
             let label = if let Some(item) = choices.iter().find(|item| {
                 state.fleet.selected_vm.as_ref()
                     == Some(&(item.host_id.clone(), item.machine.id.clone()))
@@ -1684,7 +1820,7 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
             }
             rows.push(crate::workspace_creation::row_with_control(
                 "Virtual Machine",
-                "Choose a discovered Hyper-V machine. Run access stays off until enabled on its resource card.",
+                "Choose a discovered virtual machine. Run access stays off until enabled on its resource card.",
                 selection,
                 theme,
             ));
@@ -1692,12 +1828,6 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
                 rows.push(text(state.fleet.vm_error.clone()).color(theme.color("#e07676")));
             }
         }
-        ComputeResourceType::Tart => rows.push(crate::workspace_creation::row_with_control(
-            "Tart",
-            "Tart VM discovery and registration are not available yet.",
-            el(),
-            theme,
-        )),
     }
     let mut body = col()
         .w_full()
@@ -1748,8 +1878,8 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
                 .key("fleet-compute-save")
                 .on_press(crate::swarm_controls::save_podman_container),
             ),
-            ComputeResourceType::HyperV
-                if unregistered_hyper_v_machines(state).iter().any(|item| {
+            ComputeResourceType::HyperV | ComputeResourceType::Tart
+                if unregistered_machines(state).iter().any(|item| {
                     state.fleet.selected_vm.as_ref()
                         == Some(&(item.host_id.clone(), item.machine.id.clone()))
                 }) =>
@@ -1808,6 +1938,9 @@ pub(crate) fn compute_type_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                     .find(|kind| kind.label() == value)
                 {
                     state.fleet.resource_type = kind;
+                    state.fleet.allow_auto_scaling = false;
+                    state.fleet.guest_username.clear();
+                    state.fleet.guest_password.clear();
                     state.fleet.selected_vm = None;
                     state.fleet.resource_type_open = false;
                     state.fleet.usage_menu_open = false;
@@ -1877,7 +2010,7 @@ pub(crate) fn compute_usage_menu(state: &State, theme: ThemeStyle<'_>) -> El {
 }
 
 pub(crate) fn virtual_machine_menu(state: &State, theme: ThemeStyle<'_>) -> El {
-    let choices = unregistered_hyper_v_machines(state);
+    let choices = unregistered_machines(state);
     let active = choices
         .iter()
         .position(|item| {
@@ -1909,7 +2042,7 @@ pub(crate) fn virtual_machine_menu(state: &State, theme: ThemeStyle<'_>) -> El {
             |_state: &mut State, _index| {},
             |state: &mut State, value, _tx| {
                 if let Ok((host_id, vm_id)) = serde_json::from_str::<(String, String)>(&value)
-                    && unregistered_hyper_v_machines(state)
+                    && unregistered_machines(state)
                         .iter()
                         .any(|item| item.host_id == host_id && item.machine.id == vm_id)
                 {
@@ -2007,6 +2140,9 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
                 s.fleet.resource_type = ComputeResourceType::Docker;
                 s.fleet.resource_type_open = false;
                 s.fleet.resource_usage = ComputeUsage::default();
+                s.fleet.allow_auto_scaling = false;
+                s.fleet.guest_username.clear();
+                s.fleet.guest_password.clear();
                 s.fleet.usage_menu_open = false;
                 s.fleet.vm_menu_open = false;
                 s.fleet.selected_vm = None;
@@ -3063,6 +3199,7 @@ mod tests {
                 registered: true,
                 used_for_discovery: true,
                 used_for_validation: true,
+                allow_auto_scaling: false,
             },
         };
         let mut state = State::default();
@@ -3254,6 +3391,12 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find("container-image").is_some());
         assert!(runtime.find("fleet-compute-save").is_some());
+        assert!(!runtime.state.fleet.allow_auto_scaling);
+        let (x, y) = runtime.find("fleet-compute-auto-scaling").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.state.fleet.allow_auto_scaling);
         let (input, _) = runtime.presented("container-image").unwrap();
         let (dialog, _) = runtime.presented("fleet-add-compute-dialog").unwrap();
         assert!((input[2] - 220.0).abs() < 1.0);
@@ -3325,6 +3468,7 @@ mod tests {
             runtime.frame(0.0);
             runtime.frame(1.0);
             assert_eq!(runtime.state.fleet.resource_type, kind);
+            assert!(!runtime.state.fleet.allow_auto_scaling);
             assert!(!runtime.state.fleet.resource_type_open);
             let (selector, _) = runtime.presented("fleet-compute-type-select").unwrap();
             assert!(if kind == ComputeResourceType::Tart {

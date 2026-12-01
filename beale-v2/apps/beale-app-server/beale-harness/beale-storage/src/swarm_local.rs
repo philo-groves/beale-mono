@@ -1015,6 +1015,7 @@ fn dispatch_command(
                 );
                 let role = profile.role;
                 let child = new_id();
+                let name = reserve_agent_name(tx, &state.config.workspace_id, &child)?;
                 let assignment = new_id();
                 let yielding = matches!(admission, Admission::YieldParent { .. });
                 let wait_reason = match admission {
@@ -1046,6 +1047,7 @@ fn dispatch_command(
                 state.agents.push(AgentRecord {
                     summary: AgentSummary {
                         id: child.clone(),
+                        name: name.clone(),
                         parent_id: Some(actor.id.clone()),
                         profile: spawn.profile,
                         role,
@@ -1092,6 +1094,7 @@ fn dispatch_command(
                 }
                 serde_json::to_value(SpawnResult::Queued {
                     child_id: child,
+                    name,
                     assignment_id: assignment,
                     wait_reason,
                 })?

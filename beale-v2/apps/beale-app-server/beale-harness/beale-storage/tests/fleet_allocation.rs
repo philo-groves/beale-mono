@@ -567,6 +567,7 @@ fn request(id: &str) -> AllocationRequest {
         domain: "docker-example".into(),
         configuration: "image-example".into(),
         configuration_revision: 1,
+        allow_auto_scaling: true,
         instance: uuid::Uuid::new_v4().to_string(),
         memory: DEFAULT_MEMORY,
         storage: vec![StorageDemand {
@@ -619,6 +620,32 @@ fn concurrent_owners_cannot_double_reserve_capacity() {
             .filter(|a| a.phase == AllocationPhase::Reserved)
             .count(),
         1
+    );
+}
+
+#[test]
+fn auto_scaling_disabled_limits_active_instances_per_configuration() {
+    let f = Fixture::new();
+    let mut c = capacity();
+    c.available_memory = RAM_FLOOR + DEFAULT_MEMORY * 4;
+    let mut first = request("first");
+    first.allow_auto_scaling = false;
+    let mut second = request("second");
+    second.allow_auto_scaling = false;
+    f.store().enqueue(first, &c, 1000).unwrap();
+    f.store().enqueue(second, &c, 1000).unwrap();
+    assert!(f.store().admit_next(&c, 1000).unwrap().is_some());
+    assert!(f.store().admit_next(&c, 1000).unwrap().is_none());
+    assert_eq!(
+        f.store().allocation("second").unwrap().phase,
+        AllocationPhase::Queued
+    );
+
+    let allowed = request("allowed");
+    f.store().enqueue(allowed, &c, 1000).unwrap();
+    assert_eq!(
+        f.store().admit_next(&c, 1000).unwrap().unwrap().request.id,
+        "allowed"
     );
 }
 #[test]

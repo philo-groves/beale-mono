@@ -14,7 +14,19 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const HOST_OWNER: &str = "host";
 
 /// Ordered host migrations; version N is `HOST_MIGRATIONS[N - 1]`.
-pub const HOST_MIGRATIONS: &[&str] = &[HOST_V1, HOST_V2, HOST_V3];
+pub const HOST_MIGRATIONS: &[&str] = &[HOST_V1, HOST_V2, HOST_V3, HOST_V4];
+
+const HOST_V4: &str = "
+CREATE TABLE workspace_agent_names (
+    workspace_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL CHECK(ordinal >= 0),
+    name TEXT NOT NULL,
+    session_id TEXT UNIQUE,
+    PRIMARY KEY(workspace_id, ordinal),
+    UNIQUE(workspace_id, name)
+);
+CREATE TABLE workspace_agent_name_migrations (key TEXT PRIMARY KEY);
+";
 
 const HOST_V2: &str = "ALTER TABLE session_turns ADD COLUMN model_prompt TEXT;";
 

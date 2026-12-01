@@ -13,11 +13,19 @@ pub use store::{
 mod http;
 mod research_tools;
 mod resources;
+#[cfg(target_os = "macos")]
+mod tart_scaling;
 mod virtual_machines;
+#[cfg(windows)]
+mod vm_scaling;
 pub use execution::{machine_prompt_note, run_machine_command};
 pub use http::router;
 pub use http::router_with_backend;
 pub use research_tools::{allowed_tools, prompt_note, prompt_note_for_os};
+#[cfg(target_os = "macos")]
+pub use tart_scaling::start_maintenance as start_vm_scaling_maintenance;
+#[cfg(windows)]
+pub use vm_scaling::start_maintenance as start_vm_scaling_maintenance;
 
 pub const FEATURE_ID: &str = "fleet";
 pub const FEATURE_NAME: &str = "Hive";

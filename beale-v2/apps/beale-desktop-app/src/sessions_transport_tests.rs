@@ -183,6 +183,7 @@ async fn replayed_stop_preserves_completion_and_retries_without_dropping_stream(
         let warnings = Arc::new(AtomicUsize::new(0));
         let detail = SessionDetail {
             summary: Some(SessionSummary {
+                agent_name: String::new(),
                 id: uuid::Uuid::new_v4().to_string(),
                 workspace_id: uuid::Uuid::new_v4().to_string(),
                 title: "Synthetic research".into(),

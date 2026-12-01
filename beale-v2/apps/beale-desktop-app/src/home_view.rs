@@ -434,6 +434,7 @@ mod tests {
     fn recent_sessions_are_newest_first_and_bounded() {
         let sessions: Vec<_> = (0..8u64)
             .map(|index| SessionSummary {
+                agent_name: String::new(),
                 id: format!("session-{index}"),
                 last_message_at_ms: index * 1_000,
                 ..Default::default()

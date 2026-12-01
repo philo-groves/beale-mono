@@ -864,6 +864,8 @@ pub mod v1 {
         pub title: String,
         #[prost(uint64, tag = "4")]
         pub last_message_at_ms: u64,
+        #[prost(string, tag = "5")]
+        pub agent_name: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1771,6 +1773,8 @@ pub mod v1 {
         pub used_for_discovery: bool,
         #[prost(bool, tag = "13")]
         pub used_for_validation: bool,
+        #[prost(bool, tag = "14")]
+        pub allow_auto_scaling: bool,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1795,6 +1799,12 @@ pub mod v1 {
         pub used_for_discovery: bool,
         #[prost(bool, tag = "8")]
         pub used_for_validation: bool,
+        #[prost(bool, tag = "9")]
+        pub allow_auto_scaling: bool,
+        #[prost(string, tag = "10")]
+        pub guest_username: String,
+        #[prost(string, tag = "11")]
+        pub guest_password: String,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
@@ -1935,7 +1945,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 2;
-pub const PROTOCOL_MINOR: u32 = 58;
+pub const PROTOCOL_MINOR: u32 = 60;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";

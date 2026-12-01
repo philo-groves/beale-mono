@@ -205,6 +205,112 @@ fn instance_for(agent: &str, attempt: &ExecutionAttempt) -> ExecutionInstance {
     }
 }
 
+#[test]
+fn agent_names_are_reserved_across_scans_restarts_and_removed_history() {
+    let f = Fixture::new();
+    let first = f.scan();
+    let leader = &first.agents[0].summary;
+    assert!(!leader.name.is_empty());
+    assert_eq!(
+        f.db.session_agent_name("scan-example").unwrap().as_deref(),
+        Some(leader.name.as_str())
+    );
+    let spawned = f
+        .store
+        .queue_spawn(
+            "scan-example",
+            &leader.id,
+            "spawn-example",
+            profile("research"),
+            task(),
+            "capacity pending",
+        )
+        .unwrap();
+    let SpawnResult::Queued { child_id, name, .. } = spawned.clone() else {
+        panic!("expected queued")
+    };
+    assert_ne!(name, leader.name);
+    assert_eq!(
+        f.db.session_agent_name(&child_id).unwrap().as_deref(),
+        Some(name.as_str())
+    );
+    let main_name =
+        f.db.ensure_session_agent_name("workspace-example", "session-main-example")
+            .unwrap();
+    assert_ne!(main_name, leader.name);
+    assert_ne!(main_name, name);
+    assert_eq!(
+        f.store
+            .load("scan-example", true)
+            .unwrap()
+            .agent(&child_id)
+            .unwrap()
+            .summary
+            .name,
+        name
+    );
+    assert_eq!(
+        f.store
+            .queue_spawn(
+                "scan-example",
+                &leader.id,
+                "spawn-example",
+                profile("research"),
+                task(),
+                "capacity pending"
+            )
+            .unwrap(),
+        spawned
+    );
+    let reserved = || {
+        f.db.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT count(*) FROM workspace_agent_names WHERE workspace_id='workspace-example'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+        })
+        .unwrap()
+    };
+    assert_eq!(reserved(), 3);
+    assert!(f.store.create_scan(config(), true, true).is_err());
+    assert_eq!(reserved(), 3);
+
+    let mut second = config();
+    second.scan_id = "scan-second-example".into();
+    let second_name = f.reopen().create_scan(second, true, true).unwrap().agents[0]
+        .summary
+        .name
+        .clone();
+    assert_ne!(second_name, leader.name);
+    assert_ne!(second_name, name);
+    f.db.with_connection(|db| {
+        db.execute("DELETE FROM swarm_scans WHERE id='scan-second-example'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let mut third = config();
+    third.scan_id = "scan-third-example".into();
+    let third_name = f.reopen().create_scan(third, true, true).unwrap().agents[0]
+        .summary
+        .name
+        .clone();
+    assert_ne!(third_name, second_name);
+
+    let mut other_workspace = config();
+    other_workspace.scan_id = "scan-other-example".into();
+    other_workspace.workspace_id = "workspace-other-example".into();
+    let other_name = f
+        .store
+        .create_scan(other_workspace, true, true)
+        .unwrap()
+        .agents[0]
+        .summary
+        .name
+        .clone();
+    assert_eq!(other_name, leader.name);
+}
+
 fn start_journal(f: &Fixture, agent: &str, attempt: &ExecutionAttempt) -> ToolOperation {
     let mut op = tool_operation(agent, attempt);
     f.store
@@ -1153,7 +1259,7 @@ fn pacing_replay_survives_handover_without_admitting_stale_work() {
 // Recreate the previous owner schema on an isolated fixture to exercise upgrade,
 // without a compatibility reader or changes to the persisted scan documents.
 fn restore_v1_instance_schema(db: &HostDatabase) {
-    db.with_connection(|db| {db.execute_batch("DROP INDEX swarm_scans_open; ALTER TABLE swarm_scans DROP COLUMN ended; DROP TABLE swarm_instance_owners; UPDATE schema_versions SET version=1 WHERE owner='swarms';")?;Ok(())}).unwrap();
+    db.with_connection(|db| {db.execute_batch("DROP INDEX swarm_scans_open; ALTER TABLE swarm_scans DROP COLUMN ended; DROP TABLE swarm_instance_owners; DROP TABLE swarm_agent_names; UPDATE schema_versions SET version=1 WHERE owner='swarms';")?;Ok(())}).unwrap();
 }
 
 #[test]
@@ -1181,7 +1287,7 @@ fn instance_ownership_upgrade_preserves_existing_claims() {
     let before = f.store.load("scan-example", true).unwrap();
     restore_v1_instance_schema(&f.db);
     let reopened = f.reopen();
-    assert_eq!(f.db.schema_version("swarms").unwrap(), 3);
+    assert_eq!(f.db.schema_version("swarms").unwrap(), 4);
     assert_eq!(
         reopened.open_scans("", 16).unwrap(),
         vec!["scan-example".to_owned()]
@@ -1897,7 +2003,15 @@ fn host_fleet_state_is_independent_of_desktop_and_model_projection_is_small() {
         .collect::<Vec<_>>();
     assert_eq!(
         keys,
-        vec!["id", "parent_id", "profile", "revision", "role", "state"]
+        vec![
+            "id",
+            "name",
+            "parent_id",
+            "profile",
+            "revision",
+            "role",
+            "state"
+        ]
     );
     let text = projection.to_string();
     assert!(!text.contains(&token) && !text.contains(credential.bearer()) && !text.contains(&a.id));

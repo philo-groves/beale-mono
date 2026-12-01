@@ -245,6 +245,7 @@ mod tests {
         .unwrap();
         use beale_storage::{ModelUsageRow, SessionRow, TurnActivity, TurnMetadata, TurnRow};
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".into(),
             workspace_id: "workspace-example".into(),
             title: "Example session".into(),

@@ -522,6 +522,7 @@ message SessionSummary {
   string workspace_id = 2;
   string title = 3;
   uint64 last_message_at_ms = 4;
+  string agent_name = 5; // Stable workspace-unique main-agent name; empty for legacy or internal sessions.
 }
 
 message ListSessionsResponse {
@@ -1057,6 +1058,7 @@ message FleetVirtualMachine {
   bool registered = 11;
   bool used_for_discovery = 12;
   bool used_for_validation = 13;
+  bool allow_auto_scaling = 14;
 }
 
 message FleetVirtualMachinesResponse {
@@ -1072,6 +1074,9 @@ message FleetSetVirtualMachineSettingsRequest {
   reserved 6;
   bool used_for_discovery = 7;
   bool used_for_validation = 8;
+  bool allow_auto_scaling = 9;
+  string guest_username = 10;
+  string guest_password = 11;
 }
 
 message FleetResearchTool {

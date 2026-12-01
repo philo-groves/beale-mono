@@ -184,7 +184,7 @@ async fn serve() -> Result<()> {
     beale_host_log::info!("app-server listening on {}", listener.local_addr()?);
     let store = CredentialStore::new()?;
     let token = store.control_token()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     let tray_token = token.clone();
     let workspaces = beale_workspaces::WorkspaceStore::new()?;
     let db = beale_storage::HostDatabase::open(workspaces.root())?;
@@ -329,6 +329,8 @@ async fn serve() -> Result<()> {
     let scheduler = sessions.start_automation_scheduler();
     #[cfg(feature = "swarms")]
     let allocation_maintenance = allocator.start_maintenance();
+    #[cfg(any(windows, target_os = "macos"))]
+    let vm_scaling_maintenance = beale_fleet::start_vm_scaling_maintenance(execution_db.clone());
     let execution_recovery = beale_fleet::worker_host::start_recovery(
         execution_db,
         execution_data_root,
@@ -348,6 +350,8 @@ async fn serve() -> Result<()> {
     accounting_maintenance.abort();
     scheduler.abort();
     execution_recovery.abort();
+    #[cfg(any(windows, target_os = "macos"))]
+    vm_scaling_maintenance.abort();
     #[cfg(feature = "swarms")]
     docker_recovery.abort();
     #[cfg(all(feature = "swarms", any(target_os = "linux", windows)))]

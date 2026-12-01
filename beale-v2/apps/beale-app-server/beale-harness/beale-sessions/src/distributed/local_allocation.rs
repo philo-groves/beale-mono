@@ -96,6 +96,7 @@ fn request(
             domain: "native".into(),
             configuration: "native".into(),
             configuration_revision: 1,
+            allow_auto_scaling: true,
             instance: instance.clone(),
             memory: DEFAULT_MEMORY,
             storage: capacity

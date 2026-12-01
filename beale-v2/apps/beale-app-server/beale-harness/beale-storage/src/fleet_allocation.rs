@@ -381,6 +381,14 @@ impl AllocationStore {
                 if now > row.reservation_deadline_ms {
                     row.phase=AllocationPhase::Blocked;row.reason=Some("Allocation wait exhausted; capacity was not released. Stop lingering subagents with swarm_stop_subagent and retry.".into());write(tx,&row)?;continue;
                 }
+                if !row.request.allow_auto_scaling && rows.iter().any(|other| {
+                    active(other)
+                        && other.request.domain == row.request.domain
+                        && other.request.configuration == row.request.configuration
+                        && other.request.configuration_revision == row.request.configuration_revision
+                }) {
+                    continue;
+                }
                 if let Some(parent)=&row.request.release_parent {
                     let parent=rows.iter().find(|r| &r.request.id==parent).context("release dependency missing")?;
                     // `release_parent` names the parent a child *may* displace.

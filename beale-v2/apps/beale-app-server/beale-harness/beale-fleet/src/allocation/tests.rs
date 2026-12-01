@@ -51,6 +51,7 @@ fn allocator(root: &std::path::Path) -> Allocator {
             image: "alpine:3.22".into(),
             architecture: LinuxArchitecture::Amd64,
             used_for: Default::default(),
+            allow_auto_scaling: true,
             options: ContainerOptions::default(),
         })
         .unwrap();

@@ -20,6 +20,7 @@ pub mod worker_spool;
 /// The SQLite binding features use for their own tables and turn hooks.
 pub use rusqlite;
 pub use schema::{HOST_MIGRATIONS, HOST_OWNER};
+mod agent_names;
 
 #[derive(Clone)]
 pub struct HostDatabase(Arc<Mutex<Connection>>, bool);
@@ -53,6 +54,7 @@ pub struct SessionRow {
     pub title: String,
     pub created_at_ms: i64,
     pub last_message_at_ms: i64,
+    pub agent_name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -467,6 +469,7 @@ impl HostDatabase {
         connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
         schema::ensure_registry(&connection)?;
         schema::apply(&mut connection, schema::HOST_OWNER, schema::HOST_MIGRATIONS)?;
+        agent_names::migrate_existing(&mut connection)?;
         Ok(Self(Arc::new(Mutex::new(connection)), false))
     }
 
@@ -1127,7 +1130,8 @@ impl HostDatabase {
     pub fn sessions(&self) -> Result<Vec<SessionRow>> {
         self.with_connection(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms FROM sessions
+                "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms,
+                 COALESCE((SELECT name FROM workspace_agent_names WHERE session_id=sessions.id),'') FROM sessions
                  ORDER BY created_at_ms DESC LIMIT 1025",
             )?;
             let rows = statement.query_map([], session_from_row)?;
@@ -1139,7 +1143,8 @@ impl HostDatabase {
     pub fn sessions_excluding(&self, workspace_id: &str) -> Result<Vec<SessionRow>> {
         self.with_connection(|connection| {
             let mut statement = connection.prepare(
-                "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms FROM sessions
+                "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms,
+                 COALESCE((SELECT name FROM workspace_agent_names WHERE session_id=sessions.id),'') FROM sessions
                  WHERE workspace_id != ?1 AND archived_at_ms IS NULL
                  ORDER BY created_at_ms DESC LIMIT 1025",
             )?;
@@ -1178,7 +1183,8 @@ impl HostDatabase {
                 ""
             };
             let mut statement = connection.prepare(&format!(
-                "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms FROM sessions
+                "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms,
+                 COALESCE((SELECT name FROM workspace_agent_names WHERE session_id=sessions.id),'') FROM sessions
                  WHERE workspace_id != ?1 AND archived_at_ms IS NULL
                    AND workspace_id IN (SELECT id FROM workspaces) {child_filter}
                  ORDER BY created_at_ms DESC LIMIT ?2"
@@ -1289,7 +1295,8 @@ impl HostDatabase {
         self.with_connection(|connection| {
             let session = connection
                 .query_row(
-                    "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms FROM sessions WHERE id = ?1",
+                    "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms,
+                     COALESCE((SELECT name FROM workspace_agent_names WHERE session_id=sessions.id),'') FROM sessions WHERE id = ?1",
                     [id],
                     session_from_row,
                 )
@@ -1562,7 +1569,11 @@ impl HostDatabase {
             .map(|(preset, _)| automation_next_run(preset, session.last_message_at_ms, 1))
             .transpose()?;
         self.with_connection(|connection| {
-            let transaction = connection.transaction()?;
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            if session.workspace_id != "internal:quick-chats" {
+                agent_names::reserve(&transaction, &session.workspace_id, Some(&session.id))?;
+            }
             transaction.execute(
                 "INSERT INTO sessions(id,workspace_id,title,created_at_ms,last_message_at_ms)
                  VALUES (?1,?2,?3,?4,?5)",
@@ -1750,8 +1761,11 @@ impl HostDatabase {
             .map(|(preset, _)| automation_next_run(preset, session.last_message_at_ms, 1))
             .transpose()?;
         self.with_connection(|connection| {
-            let transaction = connection.transaction()?;
+            let transaction = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             if new_session {
+                if agent_role.is_none() && session.workspace_id != "internal:quick-chats" {
+                    agent_names::reserve(&transaction, &session.workspace_id, Some(&session.id))?;
+                }
                 transaction.execute(
                     "INSERT INTO sessions(id, workspace_id, title, created_at_ms, last_message_at_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![session.id, session.workspace_id, session.title, session.created_at_ms, session.last_message_at_ms],
@@ -2238,6 +2252,7 @@ fn session_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         title: row.get(2)?,
         created_at_ms: row.get(3)?,
         last_message_at_ms: row.get(4)?,
+        agent_name: row.get(5)?,
     })
 }
 
@@ -2388,6 +2403,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         db.migrate_schema("example", EXAMPLE_MIGRATIONS).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example".to_owned(),
@@ -2463,6 +2479,7 @@ mod tests {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example research".to_owned(),
@@ -2577,6 +2594,7 @@ mod tests {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example session".to_owned(),
@@ -2688,6 +2706,7 @@ mod tests {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example session".to_owned(),
@@ -2795,6 +2814,7 @@ mod tests {
             .unwrap()
             .timestamp_millis();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example job".to_owned(),
@@ -2850,6 +2870,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         let anchor = 1_800_000_000_000_i64;
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example scheduled job".to_owned(),
@@ -2960,6 +2981,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         db.migrate_schema("example", EXAMPLE_MIGRATIONS).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example prompt".to_owned(),
@@ -2999,6 +3021,7 @@ mod tests {
             ..first.clone()
         };
         let updated_session = SessionRow {
+            agent_name: String::new(),
             last_message_at_ms: 42,
             ..session.clone()
         };
@@ -3059,7 +3082,10 @@ mod tests {
             db.session(&session.id).unwrap().unwrap().turns,
             [first, second]
         );
-        assert_eq!(db.sessions().unwrap(), [updated_session]);
+        let mut named_session = updated_session;
+        named_session.agent_name = db.session_agent_name(&session.id).unwrap().unwrap();
+        assert!(!named_session.agent_name.is_empty());
+        assert_eq!(db.sessions().unwrap(), [named_session]);
         assert_eq!(db.session_total_duration_ms(&session.id).unwrap(), 2_468);
         assert!(!db.session_has_campaign_activity(&session.id).unwrap());
         drop(db);
@@ -3071,6 +3097,7 @@ mod tests {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example session".to_owned(),
@@ -3236,6 +3263,7 @@ mod tests {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example session".to_owned(),
@@ -3283,6 +3311,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         let anchor = 1_800_000_000_000_i64;
         let session = SessionRow {
+            agent_name: String::new(),
             id: "session-example".to_owned(),
             workspace_id: "workspace-example".to_owned(),
             title: "Example scheduled job".to_owned(),
@@ -3385,6 +3414,7 @@ mod tests {
             ("quick-chat-example", "internal:quick-chats"),
         ] {
             let session = SessionRow {
+                agent_name: String::new(),
                 id: id.to_owned(),
                 workspace_id: workspace_id.to_owned(),
                 title: "Example".to_owned(),
@@ -3509,6 +3539,7 @@ mod tests {
         );
         for workspace_id in ["workspace-a", "workspace-b"] {
             let session = SessionRow {
+                agent_name: String::new(),
                 id: format!("session-{workspace_id}"),
                 workspace_id: workspace_id.to_owned(),
                 title: "Example objective".to_owned(),

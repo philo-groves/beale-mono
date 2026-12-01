@@ -126,6 +126,7 @@ mod tests {
     fn commit(db: &HostDatabase, workspace_id: &str, goal: &GoalRow) -> Result<()> {
         db.append_turn_with_metadata(
             &SessionRow {
+                agent_name: String::new(),
                 id: format!("session-{workspace_id}"),
                 workspace_id: workspace_id.to_owned(),
                 title: "Example objective".to_owned(),

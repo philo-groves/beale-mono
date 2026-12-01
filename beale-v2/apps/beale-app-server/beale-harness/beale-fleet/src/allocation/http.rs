@@ -211,6 +211,7 @@ async fn specification(
         domain: capacity.domain.clone(),
         configuration: config.configuration.id,
         configuration_revision: config.configuration.revision,
+        allow_auto_scaling: config.configuration.allow_auto_scaling,
         instance,
         memory,
         storage: demands,

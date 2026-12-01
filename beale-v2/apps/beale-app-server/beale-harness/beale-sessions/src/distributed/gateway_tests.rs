@@ -418,6 +418,7 @@ async fn restart_maintenance_skips_archived_scans() {
         .db
         .append_turn(
             &beale_storage::SessionRow {
+                agent_name: String::new(),
                 id: "scan-example".into(),
                 workspace_id: "workspace-example".into(),
                 title: "Synthetic scan".into(),
@@ -3358,6 +3359,7 @@ async fn host_bootstrap_uses_only_the_assigned_agents_saved_context_and_rejects_
             .unwrap();
     let save_context = |session: &str, content: &str| {
         let row = beale_storage::SessionRow {
+            agent_name: String::new(),
             id: session.into(),
             workspace_id: "workspace-example".into(),
             title: "Example".into(),

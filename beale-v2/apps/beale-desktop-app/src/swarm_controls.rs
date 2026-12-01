@@ -825,6 +825,7 @@ fn container_registration_plan(
     c: &Controls,
     engine: FleetContainerEngine,
     used_for: swarm_container::ComputeUsage,
+    allow_auto_scaling: bool,
 ) -> Result<Vec<(ComputeHost, ImageConfiguration)>, String> {
     if c.container_hosts.is_empty() {
         return Err("Choose at least one app server.".into());
@@ -846,6 +847,7 @@ fn container_registration_plan(
             image: c.image.text.trim().to_owned(),
             architecture: host.architecture,
             used_for,
+            allow_auto_scaling,
             options: Default::default(),
         };
         config.validate().map_err(str::to_owned)?;
@@ -902,6 +904,7 @@ fn save_container(state: &mut State, engine: FleetContainerEngine) {
         &state.swarm_controls,
         engine,
         state.fleet.resource_usage,
+        state.fleet.allow_auto_scaling,
     ) {
         Ok(plan) => plan,
         Err(error) => {
@@ -1497,15 +1500,16 @@ pub(crate) fn session(
         }
         view = view.child(label(
             format!(
-                "{:?} {} · parent {} · {saved_state} · {status} · {} pending · {} queued wakes{}",
+                "{:?} {} ({}) · parent {} · {saved_state} · {status} · {} pending · {} queued wakes{}",
                 agent.summary.role,
+                if agent.summary.name.is_empty() { agent.summary.id.as_str() } else { agent.summary.name.as_str() },
                 agent.summary.profile.id,
                 agent
                     .summary
                     .parent_id
                     .as_deref()
                     .and_then(|id| snapshot.agents.iter().find(|a| a.summary.id == id))
-                    .map_or("none", |a| a.summary.profile.id.as_str()),
+                    .map_or("none", |a| if a.summary.name.is_empty() { a.summary.id.as_str() } else { a.summary.name.as_str() }),
                 agent.pending_assignments,
                 agent.queued_wakes,
                 if agent.resumable && !agent.termination_unconfirmed && agent.unknown_commands == 0
@@ -1569,8 +1573,9 @@ pub(crate) fn fleet(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                         .child(icon(&crate::icons::PACKAGE, 18.0).color(theme.color("#eeeeee")))
                         .child(label(
                             format!(
-                                "{engine} configuration · {image} · {} app server(s)",
-                                group.len()
+                                "{engine} configuration · {image} · {} app server(s) · Auto-Scaling {}",
+                                group.len(),
+                                if group[0].readiness.configuration.allow_auto_scaling { "On" } else { "Off" }
                             ),
                             theme,
                         )),
@@ -1818,7 +1823,7 @@ pub(crate) fn preview(state: &mut State, variant: &str) {
         architecture: LinuxArchitecture::Amd64,
         engine: FleetContainerEngine::Docker,
     }];
-    c.choices=vec![DestinationChoice{host_name:"Example Linux host".into(),readiness:ConfigurationReadiness{configuration:ImageConfiguration{version:1,id:"image-example".into(),revision:1,image:"example/research-environment-with-a-long-image-name:synthetic-review-build".into(),architecture:LinuxArchitecture::Amd64,used_for:Default::default(),options:Default::default()},host_id:"host-example".into(),state:swarm_container::Readiness::Unavailable,reason:Some("Preparation failed: shell unavailable. Choose a compatible image or retry preparation.".into()),image_digest:None},engine:FleetContainerEngine::Docker}];
+    c.choices=vec![DestinationChoice{host_name:"Example Linux host".into(),readiness:ConfigurationReadiness{configuration:ImageConfiguration{version:1,id:"image-example".into(),revision:1,image:"example/research-environment-with-a-long-image-name:synthetic-review-build".into(),architecture:LinuxArchitecture::Amd64,used_for:Default::default(),allow_auto_scaling:true,options:Default::default()},host_id:"host-example".into(),state:swarm_container::Readiness::Unavailable,reason:Some("Preparation failed: shell unavailable. Choose a compatible image or retry preparation.".into()),image_digest:None},engine:FleetContainerEngine::Docker}];
     c.selector_open = (variant == "stage9-destinations").then_some(ComputeKind::Discovery);
     state.fleet.add_resource_dialog_open = variant == "stage9-container-form";
     c.account_open = variant == "stage9-pacing";
@@ -1868,7 +1873,7 @@ pub(crate) fn preview(state: &mut State, variant: &str) {
             "Accounting authority unavailable. Local pacing is degraded and remains best effort."
                 .into(),
         ];
-        let overview=ScanOverview{ended_at_ms:None,revision:2,definition_id:"basic".into(),definition_revision:1,leader_rule:"Coordinate work and review handoffs. Delegate dedicated research to deputies and workers.".into(),destinations:vec![Destination{host_id:"host-example".into(),configuration_id:"image-example".into()}],pacing:vec![],agents:vec![beale_contracts::swarm_ui::AgentOverview{summary:AgentSummary{id:"deputy-example".into(),parent_id:Some("leader-example".into()),profile:ProfileRef{id:"research_deputy".into(),revision:1},role:Role::Deputy,state:AgentState::Suspended,revision:2},pending_assignments:1,queued_wakes:1,termination_unconfirmed:true,unknown_commands:1,resumable:true}]};
+        let overview=ScanOverview{ended_at_ms:None,revision:2,definition_id:"basic".into(),definition_revision:1,leader_rule:"Coordinate work and review handoffs. Delegate dedicated research to deputies and workers.".into(),destinations:vec![Destination{host_id:"host-example".into(),configuration_id:"image-example".into()}],pacing:vec![],agents:vec![beale_contracts::swarm_ui::AgentOverview{summary:AgentSummary{id:"deputy-example".into(),name:String::new(),parent_id:Some("leader-example".into()),profile:ProfileRef{id:"research_deputy".into(),revision:1},role:Role::Deputy,state:AgentState::Suspended,revision:2},pending_assignments:1,queued_wakes:1,termination_unconfirmed:true,unknown_commands:1,resumable:true}]};
         detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
     }
 }
@@ -1896,6 +1901,7 @@ mod tests {
                     image: "example/research:latest".into(),
                     architecture: LinuxArchitecture::Amd64,
                     used_for: Default::default(),
+                    allow_auto_scaling: true,
                     options: Default::default(),
                 },
                 host_id: "host-example".into(),
@@ -2200,13 +2206,15 @@ mod tests {
             },
         ];
         c.container_hosts = vec!["local".into(), "remote-example".into()];
-        let plan = container_registration_plan(c, FleetContainerEngine::Docker, Default::default())
-            .unwrap();
+        let plan =
+            container_registration_plan(c, FleetContainerEngine::Docker, Default::default(), false)
+                .unwrap();
         assert_eq!(plan.len(), 2);
         assert_eq!(plan[0].1.id, plan[1].1.id);
         assert_eq!(plan[0].1.image, plan[1].1.image);
         assert_eq!(plan[0].1.architecture, LinuxArchitecture::Amd64);
         assert_eq!(plan[1].1.architecture, LinuxArchitecture::Arm64);
+        assert!(!plan[0].1.allow_auto_scaling);
 
         let partial = register_container_plan(plan.clone(), |host_id, _| async move {
             if host_id == "remote-example" {
@@ -2227,7 +2235,7 @@ mod tests {
         );
         c.container_hosts.push("missing-example".into());
         assert!(
-            container_registration_plan(c, FleetContainerEngine::Docker, Default::default())
+            container_registration_plan(c, FleetContainerEngine::Docker, Default::default(), false)
                 .is_err()
         );
     }
@@ -2279,14 +2287,17 @@ mod tests {
             &state.swarm_controls,
             FleetContainerEngine::Podman,
             Default::default(),
+            true,
         )
         .unwrap();
         assert_eq!(plan[0].1.architecture, LinuxArchitecture::Arm64);
+        assert!(plan[0].1.allow_auto_scaling);
         assert!(
             container_registration_plan(
                 &state.swarm_controls,
                 FleetContainerEngine::Docker,
                 Default::default(),
+                true,
             )
             .is_err()
         );
@@ -2435,6 +2446,7 @@ mod tests {
             pacing: vec![],
             agents: vec![beale_contracts::swarm_ui::AgentOverview {
                 summary: AgentSummary {
+                    name: String::new(),
                     id: "agent-example".into(),
                     parent_id: Some("leader-example".into()),
                     profile: ProfileRef {
@@ -2510,6 +2522,7 @@ mod tests {
         let running = r#"{"agents":[{"summary":{"state":"suspended"}}]}"#;
         let detail = |overview: &str| beale_contracts::v1::SessionDetail {
             summary: Some(beale_contracts::v1::SessionSummary {
+                agent_name: String::new(),
                 id: "scan-example".into(),
                 ..Default::default()
             }),
@@ -2712,6 +2725,7 @@ mod tests {
                 domain: domain.into(),
                 configuration: format!("{domain}-config"),
                 configuration_revision: 1,
+                allow_auto_scaling: true,
                 instance: format!("{domain}-instance"),
                 memory: DEFAULT_MEMORY,
                 storage: vec![StorageDemand {

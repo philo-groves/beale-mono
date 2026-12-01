@@ -28,13 +28,29 @@ pub(super) fn instructions(
         anyhow::bail!("not a swarm")
     };
     let mut text = format!(
-        "\n\nSwarm agent identity: {}. Profile: {}. Role: {:?}.\n{}\nWorkflow: {}\nDelegate using only permitted profiles. Results and messages wake waiting parents automatically. End your response when waiting; do not poll. Independent reviewers receive only their assigned task and evidence, never participant conversations.",
-        identity.id, identity.profile.id, identity.role, profile.instruction, snapshot.definition
+        "\n\nSwarm agent identity: {}. Name: {}. Profile: {}. Role: {:?}.\n{}\nWorkflow: {}\nDelegate using only permitted profiles. Results and messages wake waiting parents automatically. End your response when waiting; do not poll. Independent reviewers receive only their assigned task and evidence, never participant conversations.",
+        identity.id,
+        if identity.name.is_empty() {
+            identity.id.as_str()
+        } else {
+            identity.name.as_str()
+        },
+        identity.profile.id,
+        identity.role,
+        profile.instruction,
+        snapshot.definition
     );
     if let Some(parent_id) = &identity.parent_id {
-        text.push_str(&format!("\nImmediate parent identity: {parent_id}."));
+        let parent = &saved.agent(parent_id)?.summary;
+        text.push_str(&format!(
+            "\nImmediate parent identity: {parent_id}. Name: {}.",
+            if parent.name.is_empty() {
+                parent_id.as_str()
+            } else {
+                parent.name.as_str()
+            }
+        ));
         if identity.role == Role::Worker {
-            let parent = &saved.agent(parent_id)?.summary;
             ensure!(
                 parent.role == Role::Deputy,
                 "worker parent must be a deputy"
@@ -120,6 +136,13 @@ pub(super) fn enrich(
         .load(id, true)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let ScanMode::Swarm { snapshot } = &state.config.mode {
+        if let Some(summary) = &mut detail.summary {
+            summary.agent_name = state
+                .agents
+                .iter()
+                .find(|agent| agent.summary.parent_id.is_none())
+                .map_or(String::new(), |agent| agent.summary.name.clone());
+        }
         let overview = beale_contracts::swarm_ui::ScanOverview {
             revision: state.revision,
             definition_id: snapshot.id.clone(),
@@ -325,6 +348,7 @@ pub(super) fn live_detail(
     // configuration without inventing a completed turn or writing placeholder history.
     let mut detail = SessionDetail {
         summary: Some(beale_contracts::v1::SessionSummary {
+            agent_name: String::new(),
             id: scan.into(),
             workspace_id: request.workspace_id.clone(),
             title: title(&request.prompt),

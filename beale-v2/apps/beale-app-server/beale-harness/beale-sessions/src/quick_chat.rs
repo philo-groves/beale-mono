@@ -345,6 +345,7 @@ pub(super) async fn turn(
         .duration_since(UNIX_EPOCH)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let session = SessionRow {
+        agent_name: String::new(),
         id: id.to_string(),
         workspace_id: WORKSPACE_ID.to_owned(),
         title: chat_title,

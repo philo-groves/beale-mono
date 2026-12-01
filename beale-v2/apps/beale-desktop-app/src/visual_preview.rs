@@ -175,6 +175,7 @@ pub(crate) fn fixture(variant: &str) -> State {
     .enumerate()
     {
         s.session_summaries.push(SessionSummary {
+            agent_name: String::new(),
             id: format!("10000000-0000-4000-8000-{:012}", index + 1),
             workspace_id: workspace.id.clone(),
             title: title.to_string(),

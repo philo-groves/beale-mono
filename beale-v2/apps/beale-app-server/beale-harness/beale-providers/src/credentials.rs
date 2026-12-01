@@ -18,6 +18,12 @@ pub struct OAuthCredential {
     pub scopes: Vec<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+pub struct VmGuestCredential {
+    pub username: String,
+    pub password: String,
+}
+
 pub struct CredentialStore {
     root: PathBuf,
     db: Mutex<Option<HostDatabase>>,
@@ -30,6 +36,9 @@ pub struct ModelDefaults {
 }
 
 impl CredentialStore {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
     pub fn new() -> Result<Self> {
         let root = if let Some(path) = std::env::var_os("BEALE_V2_HOME") {
             PathBuf::from(path)
@@ -110,6 +119,22 @@ impl CredentialStore {
                 values.extend(credential.id_token);
             }
         }
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|name| name.strip_prefix("hyper-v-guest-"))
+                else {
+                    continue;
+                };
+                if let Ok(Some(credential)) =
+                    self.load_vm_guest_credential(&format!("hyper-v:{id}"))
+                {
+                    values.push(credential.password);
+                }
+            }
+        }
         values.extend(crate::codex::secret_values());
         values.retain(|value| !value.is_empty());
         values
@@ -139,6 +164,45 @@ impl CredentialStore {
         self.write_private(
             &self.api_key_path(provider)?,
             &protect_api_key(key.as_bytes())?,
+        )
+    }
+
+    fn vm_guest_path(&self, machine_id: &str) -> Result<PathBuf> {
+        let id = machine_id
+            .strip_prefix("hyper-v:")
+            .ok_or_else(|| anyhow::anyhow!("invalid VM ID"))?;
+        let uuid = uuid::Uuid::parse_str(id).context("invalid VM ID")?;
+        if machine_id != format!("hyper-v:{uuid}") {
+            bail!("invalid VM ID");
+        }
+        Ok(self.root.join(format!("hyper-v-guest-{uuid}")))
+    }
+
+    pub fn load_vm_guest_credential(&self, machine_id: &str) -> Result<Option<VmGuestCredential>> {
+        match std::fs::read(self.vm_guest_path(machine_id)?) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&unprotect_api_key(&bytes)?)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("cannot read saved VM guest credential"),
+        }
+    }
+
+    pub fn save_vm_guest_credential(
+        &self,
+        machine_id: &str,
+        credential: &VmGuestCredential,
+    ) -> Result<()> {
+        if credential.username.trim().is_empty()
+            || credential.username.len() > 256
+            || credential.username.chars().any(char::is_control)
+            || credential.password.is_empty()
+            || credential.password.len() > 8192
+            || credential.password.contains('\0')
+        {
+            bail!("invalid VM guest credential");
+        }
+        self.write_private(
+            &self.vm_guest_path(machine_id)?,
+            &protect_api_key(&serde_json::to_vec(credential)?)?,
         )
     }
 
@@ -511,6 +575,34 @@ mod tests {
         ] {
             assert!(values.iter().any(|value| value == expected), "{expected}");
         }
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn vm_guest_credentials_are_host_only_and_redacted() {
+        let root =
+            std::env::temp_dir().join(format!("beale-vm-credential-test-{}", uuid::Uuid::new_v4()));
+        let store = CredentialStore::at(root.clone());
+        let id = "hyper-v:00000000-0000-4000-8000-000000000001";
+        let credential = VmGuestCredential {
+            username: "example-guest".to_owned(),
+            password: "example-guest-secret".to_owned(),
+        };
+        store.save_vm_guest_credential(id, &credential).unwrap();
+        let saved = store.load_vm_guest_credential(id).unwrap().unwrap();
+        assert_eq!(saved.username, credential.username);
+        assert_eq!(saved.password, credential.password);
+        assert!(
+            store
+                .host_secret_values()
+                .contains(&"example-guest-secret".to_owned())
+        );
+        assert!(
+            store
+                .load_vm_guest_credential("hyper-v:../outside")
+                .is_err()
+        );
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -898,6 +898,7 @@ mod tests {
         db.set_feature_enabled(FEATURE_ID, true).unwrap();
         db.append_turn_with_tools(
             &SessionRow {
+                agent_name: String::new(),
                 id: "session-example".into(),
                 workspace_id: "workspace-example-a".into(),
                 title: "Example session".into(),

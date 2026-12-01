@@ -372,11 +372,35 @@ pub enum AgentState {
 #[serde(deny_unknown_fields)]
 pub struct AgentSummary {
     pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
     pub parent_id: Option<String>,
     pub profile: ProfileRef,
     pub role: Role,
     pub state: AgentState,
     pub revision: u64,
+}
+
+#[cfg(test)]
+mod agent_name_compat_tests {
+    use super::*;
+
+    #[test]
+    fn older_agent_summaries_and_spawn_receipts_remain_readable() {
+        let summary: AgentSummary = serde_json::from_value(serde_json::json!({
+            "id": "agent-example", "parent_id": null,
+            "profile": {"id": "coordinator", "revision": 1},
+            "role": "leader", "state": "queued", "revision": 1
+        }))
+        .unwrap();
+        assert!(summary.name.is_empty());
+        let receipt: SpawnResult = serde_json::from_value(serde_json::json!({
+            "status": "queued", "child_id": "agent-child-example",
+            "assignment_id": "assignment-example", "wait_reason": "Capacity pending"
+        }))
+        .unwrap();
+        assert!(matches!(receipt, SpawnResult::Queued { name, .. } if name.is_empty()));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +465,8 @@ pub struct Assignment {
 pub enum SpawnResult {
     Queued {
         child_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
         assignment_id: String,
         wait_reason: String,
     },

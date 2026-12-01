@@ -217,6 +217,7 @@ impl SwarmStore {
                 last.number.checked_add(1).context("turn number exhausted")
             })?;
         let session = crate::SessionRow {
+            agent_name: String::new(),
             id: turn.session_id.clone(),
             workspace_id: saved.config.workspace_id,
             title: "Swarm research".into(),
