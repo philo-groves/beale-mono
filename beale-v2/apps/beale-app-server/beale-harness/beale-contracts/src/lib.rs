@@ -1,6 +1,7 @@
 //! Versioned client-to-host wire contracts. No host-only types belong here.
 
 pub mod findings;
+pub mod hive;
 pub mod memories;
 pub mod pacing;
 pub mod research_tools;
@@ -1945,7 +1946,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 2;
-pub const PROTOCOL_MINOR: u32 = 60;
+pub const PROTOCOL_MINOR: u32 = 61;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";

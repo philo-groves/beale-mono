@@ -118,6 +118,24 @@ impl FleetPairingStore {
         })
     }
 
+    /// Inspect a valid token's label for host-only membership operations.
+    /// The token and digest are never returned to the caller.
+    pub fn label(&self, token: &str) -> Result<Option<String>> {
+        if !valid_token(token) {
+            return Ok(None);
+        }
+        let digest = digest(token);
+        self.db.with_connection(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT label FROM fleet_pairing_tokens WHERE digest = ?1",
+                    [digest.as_slice()],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        })
+    }
+
     /// Records a newly generated peer token. With `replace`, earlier tokens
     /// carrying the same label are revoked in the same transaction.
     pub fn issue(
@@ -177,6 +195,13 @@ impl FleetPairingStore {
     pub fn revoke(&self, id: &str) -> Result<bool> {
         self.db.with_connection(|db| {
             Ok(db.execute("DELETE FROM fleet_pairing_tokens WHERE id = ?1", [id])? > 0)
+        })
+    }
+
+    pub fn revoke_label(&self, label: &str) -> Result<usize> {
+        ensure!(valid_label(label), "invalid peer token label");
+        self.db.with_connection(|db| {
+            Ok(db.execute("DELETE FROM fleet_pairing_tokens WHERE label = ?1", [label])?)
         })
     }
 

@@ -423,7 +423,7 @@ pub(crate) fn start_load(state: &mut State) {
                 Ok(snapshot) => {
                     state.fleet.local = snapshot.local;
                     state.fleet.servers = snapshot.servers;
-                    state.fleet.error.clear();
+                    state.fleet.error = snapshot.sync_error;
                 }
                 Err(error) => state.fleet.error = error,
             }

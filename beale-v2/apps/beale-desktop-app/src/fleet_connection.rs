@@ -6,7 +6,9 @@ use beale_contracts::{
     FLEET_RESEARCH_TOOL_SETTINGS_PATH, FLEET_RESEARCH_TOOLS_PATH, FLEET_TOTP_PROVISION_PATH,
     FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
+    hive::{self, GrantRequest, GrantResponse, JoinRequest, JoinResponse, Peer, PeersResponse},
     research_tools::CATALOG,
+    swarm_host::{HOST_EXECUTION_PATH, HOST_EXECUTION_VERSION, HostExecutionDescriptor},
     v1::{
         FleetAllowedResearchTool, FleetAppServerDescriptor, FleetContainerEngine,
         FleetCpuArchitecture, FleetPairingAdminAction, FleetPairingAdminRequest,
@@ -19,11 +21,13 @@ use beale_contracts::{
 use futures_util::future::join_all;
 use prost::Message;
 use reqwest::{Client, header::CONTENT_TYPE};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::{process::Command, time::timeout};
@@ -68,6 +72,7 @@ struct SavedConnections {
 pub(crate) struct FleetSnapshot {
     pub(crate) local: FleetServer,
     pub(crate) servers: Vec<FleetServer>,
+    pub(crate) sync_error: String,
 }
 
 #[derive(Clone)]
@@ -979,7 +984,11 @@ pub(crate) struct ConnectedFleet {
 }
 
 pub(crate) async fn load() -> Result<FleetSnapshot, String> {
-    connect().await.map(|fleet| fleet.snapshot)
+    let sync_error = sync_hive(false).await.err().unwrap_or_default();
+    connect().await.map(|mut fleet| {
+        fleet.snapshot.sync_error = sync_error;
+        fleet.snapshot
+    })
 }
 
 pub(crate) async fn connect() -> Result<ConnectedFleet, String> {
@@ -1016,7 +1025,15 @@ pub(crate) async fn connect() -> Result<ConnectedFleet, String> {
         local.condition = "Offline".to_owned();
         local.condition_detail = error;
     }
-    let remote = join_all(saved.servers.into_iter().map(|mut server| {
+    let mut servers_to_probe = saved.servers;
+    if let Ok(connection) = &local_connection {
+        if let Ok(roster) =
+            hive_peers(&connection.client, &connection.base, &connection.token).await
+        {
+            merge_roster(&mut servers_to_probe, roster.peers);
+        }
+    }
+    let remote = join_all(servers_to_probe.into_iter().map(|mut server| {
         let status = &status;
         async move {
             if !server.enabled {
@@ -1055,7 +1072,11 @@ pub(crate) async fn connect() -> Result<ConnectedFleet, String> {
         servers.push(server);
     }
     Ok(ConnectedFleet {
-        snapshot: FleetSnapshot { local, servers },
+        snapshot: FleetSnapshot {
+            local,
+            servers,
+            sync_error: String::new(),
+        },
         connections,
     })
 }
@@ -1104,12 +1125,408 @@ async fn local_fleet_client() -> Result<(Client, String, String), String> {
     Ok((client, format!("http://{addr}"), token))
 }
 
+async fn hive_peers(client: &Client, base: &str, token: &str) -> Result<PeersResponse, String> {
+    let response = client
+        .get(format!("{base}{}", hive::PEERS_PATH))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "Could not read Hive membership.".to_owned())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("App server does not support Hive membership.".to_owned());
+    }
+    serde_json::from_slice(&read_limited(response, 65_536).await?)
+        .map_err(|_| "Invalid Hive membership response.".to_owned())
+}
+
+async fn hive_post<B: Serialize, T: DeserializeOwned>(
+    client: &Client,
+    base: &str,
+    token: &str,
+    path: &str,
+    body: &B,
+) -> Result<T, String> {
+    let response = client
+        .post(format!("{base}{path}"))
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| "Could not update Hive membership.".to_owned())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(format!(
+            "Hive membership update was rejected ({}).",
+            response.status().as_u16()
+        ));
+    }
+    serde_json::from_slice(&read_limited(response, 4_096).await?)
+        .map_err(|_| "Invalid Hive membership response.".to_owned())
+}
+
+async fn hive_register(
+    client: &Client,
+    base: &str,
+    token: &str,
+    peer: &Peer,
+) -> Result<(), String> {
+    let response = client
+        .post(format!("{base}{}", hive::PEERS_PATH))
+        .bearer_auth(token)
+        .json(peer)
+        .send()
+        .await
+        .map_err(|_| "Could not register Hive member.".to_owned())?;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        Ok(())
+    } else {
+        Err(format!(
+            "Hive member registration was rejected ({}).",
+            response.status().as_u16()
+        ))
+    }
+}
+
+async fn hive_remove(
+    client: &Client,
+    base: &str,
+    token: &str,
+    host_id: &str,
+) -> Result<(), String> {
+    if !beale_contracts::swarms::valid_id(host_id) {
+        return Err("Invalid Hive host identity.".to_owned());
+    }
+    let response = client
+        .delete(format!("{base}{}/{host_id}", hive::PEERS_PATH))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "Could not remove Hive member.".to_owned())?;
+    if response.status() == reqwest::StatusCode::NO_CONTENT {
+        Ok(())
+    } else {
+        Err(format!(
+            "Hive member removal was rejected ({}).",
+            response.status().as_u16()
+        ))
+    }
+}
+
+async fn execution_host_id(client: &Client, base: &str, token: &str) -> Result<String, String> {
+    let response = client
+        .get(format!("{base}{HOST_EXECUTION_PATH}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "Could not identify Hive host.".to_owned())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("Hive host identity is unavailable.".to_owned());
+    }
+    let descriptor: HostExecutionDescriptor =
+        serde_json::from_slice(&read_limited(response, 4_096).await?)
+            .map_err(|_| "Invalid Hive host identity.".to_owned())?;
+    if descriptor.version != HOST_EXECUTION_VERSION
+        || !beale_contracts::swarms::valid_id(&descriptor.host_id)
+    {
+        return Err("Invalid Hive host identity.".to_owned());
+    }
+    Ok(descriptor.host_id)
+}
+
+fn server_from_peer(peer: Peer) -> Option<FleetServer> {
+    if peer.control_token.len() != 64
+        || !peer
+            .control_token
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+        || !beale_contracts::swarms::valid_id(&peer.host_id)
+        || peer.protocol_major != PROTOCOL_MAJOR
+    {
+        return None;
+    }
+    let (endpoint, _, _) = normalize_endpoint(&peer.endpoint).ok()?;
+    Some(FleetServer {
+        id: peer.host_id,
+        endpoint,
+        token: peer.control_token,
+        host_name: "App Server".to_owned(),
+        display_name: String::new(),
+        os_name: "Other".to_owned(),
+        os_vendor: "Other".to_owned(),
+        cpu_architecture: FleetCpuArchitecture::Unknown as i32,
+        container_engine: FleetContainerEngine::Unknown as i32,
+        protocol_major: PROTOCOL_MAJOR,
+        protocol_minor: PROTOCOL_MINOR,
+        enabled: peer.enabled,
+        condition: "Checking".to_owned(),
+        condition_detail: String::new(),
+        resources: None,
+        allowed_research_tools: Vec::new(),
+    })
+}
+
+fn merge_roster(servers: &mut Vec<FleetServer>, peers: Vec<Peer>) {
+    for peer in peers {
+        let Some(rostered) = server_from_peer(peer) else {
+            continue;
+        };
+        if let Some(saved) = servers
+            .iter_mut()
+            .find(|server| server.endpoint == rostered.endpoint)
+        {
+            saved.token = rostered.token;
+            saved.enabled = rostered.enabled;
+        } else if servers.len() < MAX_CONNECTIONS {
+            servers.push(rostered);
+        }
+    }
+}
+
+struct HiveMember {
+    id: String,
+    endpoint: String,
+    token: String,
+    client: Client,
+    known: HashSet<String>,
+}
+
+fn missing_member_pairs(members: &[HiveMember]) -> Vec<(usize, usize)> {
+    let mut missing = Vec::new();
+    for left in 0..members.len() {
+        for right in left + 1..members.len() {
+            let a = &members[left];
+            let b = &members[right];
+            if a.id != b.id && (!a.known.contains(&b.id) || !b.known.contains(&a.id)) {
+                missing.push((left, right));
+            }
+        }
+    }
+    missing
+}
+
+static HIVE_SYNC_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+static HIVE_LAST_SYNC: AtomicU64 = AtomicU64::new(0);
+
+async fn sync_hive(force: bool) -> Result<(), String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if !force && now.saturating_sub(HIVE_LAST_SYNC.load(Ordering::Relaxed)) < 60 {
+        return Ok(());
+    }
+    let lock = HIVE_SYNC_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = if force {
+        lock.lock().await
+    } else {
+        match lock.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return Ok(()),
+        }
+    };
+    let result = sync_hive_now().await;
+    if result.is_ok() {
+        HIVE_LAST_SYNC.store(now, Ordering::Relaxed);
+    }
+    result
+}
+
+async fn sync_hive_now() -> Result<(), String> {
+    let path = preference_path()?;
+    let mut saved = read_at(&path)?;
+    if !saved.servers.iter().any(|server| server.enabled) {
+        return Ok(());
+    }
+    let status = tailnet_status().await?;
+    ensure_local_serve().await?;
+    let local_endpoint =
+        local_endpoint(&status).ok_or("Local Hive HTTPS endpoint is unavailable.".to_owned())?;
+    let (local_client, local_base, local_token) = local_fleet_client().await?;
+    let local_id = execution_host_id(&local_client, &local_base, &local_token).await?;
+    let mut local_peers = hive_peers(&local_client, &local_base, &local_token)
+        .await?
+        .peers;
+    let mut members = Vec::new();
+    let mut saved_changed = false;
+    let mut first_error = None;
+    for index in 0..saved.servers.len() {
+        if !saved.servers[index].enabled {
+            continue;
+        }
+        let outcome: Result<(), String> = async {
+            let server = &mut saved.servers[index];
+            let previous_token = server.token.clone();
+            if let Some(rostered) = local_peers
+                .iter()
+                .find(|peer| peer.endpoint.trim_end_matches('/') == server.endpoint)
+            {
+                if server.token != rostered.control_token {
+                    server.token = rostered.control_token.clone();
+                    saved_changed = true;
+                }
+            }
+            let client = remote_client(&server.endpoint, &status)?;
+            let mut used_fallback = false;
+            let remote_id = match execution_host_id(&client, &server.endpoint, &server.token).await
+            {
+                Ok(id) => id,
+                Err(error) if server.token != previous_token => {
+                    server.token = previous_token;
+                    saved_changed = true;
+                    used_fallback = true;
+                    execution_host_id(&client, &server.endpoint, &server.token)
+                        .await
+                        .map_err(|_| error)?
+                }
+                Err(error) => return Err(error),
+            };
+            if remote_id == local_id {
+                return Err("A Hive host cannot join itself.".to_owned());
+            }
+            let remote_peers = hive_peers(&client, &server.endpoint, &server.token)
+                .await?
+                .peers;
+            let mut known = remote_peers
+                .iter()
+                .map(|peer| peer.host_id.clone())
+                .collect::<HashSet<_>>();
+            let local_has_remote = local_peers
+                .iter()
+                .any(|peer| peer.host_id == remote_id && peer.enabled);
+            if used_fallback || !local_has_remote || !known.contains(&local_id) {
+                let issued = pairing_admin(FleetPairingAdminAction::IssueToken, &remote_id).await?;
+                if issued.issued_token.is_empty() {
+                    return Err("Local app server did not issue a Hive host token.".to_owned());
+                }
+                let joined: JoinResponse = hive_post(
+                    &client,
+                    &server.endpoint,
+                    &server.token,
+                    hive::JOIN_PATH,
+                    &JoinRequest {
+                        peer: Peer {
+                            host_id: local_id.clone(),
+                            endpoint: local_endpoint.clone(),
+                            control_token: issued.issued_token,
+                            enabled: true,
+                            protocol_major: PROTOCOL_MAJOR,
+                        },
+                    },
+                )
+                .await?;
+                if joined.control_token.len() != 64
+                    || !joined
+                        .control_token
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit())
+                {
+                    return Err("Remote app server did not issue a Hive host token.".to_owned());
+                }
+                server.token = joined.control_token;
+                saved_changed = true;
+                let registration = Peer {
+                    host_id: remote_id.clone(),
+                    endpoint: server.endpoint.clone(),
+                    control_token: server.token.clone(),
+                    enabled: true,
+                    protocol_major: PROTOCOL_MAJOR,
+                };
+                hive_register(&local_client, &local_base, &local_token, &registration).await?;
+                local_peers.retain(|peer| peer.host_id != remote_id);
+                local_peers.push(registration);
+                known.insert(local_id.clone());
+            }
+            members.push(HiveMember {
+                id: remote_id,
+                endpoint: server.endpoint.clone(),
+                token: server.token.clone(),
+                client,
+                known,
+            });
+            Ok(())
+        }
+        .await;
+        if let Err(error) = outcome {
+            first_error.get_or_insert(error);
+        }
+    }
+    if saved_changed {
+        write_at(&path, &saved)?;
+    }
+    for (left, right) in missing_member_pairs(&members) {
+        let outcome: Result<(), String> = async {
+            let a = &members[left];
+            let b = &members[right];
+            if !a.known.contains(&b.id) {
+                let b_grant: GrantResponse = hive_post(
+                    &b.client,
+                    &b.endpoint,
+                    &b.token,
+                    hive::GRANT_PATH,
+                    &GrantRequest {
+                        host_id: a.id.clone(),
+                    },
+                )
+                .await?;
+                hive_register(
+                    &a.client,
+                    &a.endpoint,
+                    &a.token,
+                    &Peer {
+                        host_id: b.id.clone(),
+                        endpoint: b.endpoint.clone(),
+                        control_token: b_grant.control_token,
+                        enabled: true,
+                        protocol_major: PROTOCOL_MAJOR,
+                    },
+                )
+                .await?;
+            }
+            if !b.known.contains(&a.id) {
+                let a_grant: GrantResponse = hive_post(
+                    &a.client,
+                    &a.endpoint,
+                    &a.token,
+                    hive::GRANT_PATH,
+                    &GrantRequest {
+                        host_id: b.id.clone(),
+                    },
+                )
+                .await?;
+                hive_register(
+                    &b.client,
+                    &b.endpoint,
+                    &b.token,
+                    &Peer {
+                        host_id: a.id.clone(),
+                        endpoint: a.endpoint.clone(),
+                        control_token: a_grant.control_token,
+                        enabled: true,
+                        protocol_major: PROTOCOL_MAJOR,
+                    },
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = outcome {
+            first_error.get_or_insert(error);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
+}
+
 pub(crate) async fn fleet_client(host_id: &str) -> Result<(Client, String, String), String> {
     if host_id == "local" {
         return local_fleet_client().await;
     }
-    let mut server = read_saved()?
-        .servers
+    let mut servers = read_saved()?.servers;
+    if let Ok((client, base, token)) = local_fleet_client().await {
+        if let Ok(roster) = hive_peers(&client, &base, &token).await {
+            merge_roster(&mut servers, roster.peers);
+        }
+    }
+    let mut server = servers
         .into_iter()
         .find(|server| server.id == host_id && server.enabled)
         .ok_or("App server is unavailable.")?;
@@ -1492,6 +1909,10 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                 saved.servers.push(server.clone());
             }
             write_at(&path, &saved)?;
+            if let Err(error) = sync_hive(true).await {
+                server.condition_detail =
+                    format!("Connected; Hive membership sync pending: {error}");
+            }
             Ok(MutationResult::Saved(Box::new(server)))
         }
         Mutation::Update {
@@ -1501,6 +1922,30 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
         } => {
             if !display_name.is_empty() && !valid_text(&display_name, 80) {
                 return Err("Invalid display name.".to_owned());
+            }
+            let (client, base, token) = local_fleet_client().await?;
+            let roster = hive_peers(&client, &base, &token).await?;
+            let saved_endpoint = saved
+                .servers
+                .iter()
+                .find(|server| server.id == id)
+                .map(|server| server.endpoint.as_str());
+            let mut peer = roster.peers.into_iter().find(|peer| {
+                peer.host_id == id
+                    || saved_endpoint
+                        .is_some_and(|endpoint| peer.endpoint.trim_end_matches('/') == endpoint)
+            });
+            if let Some(peer) = &mut peer {
+                if peer.enabled != enabled {
+                    peer.enabled = enabled;
+                    hive_register(&client, &base, &token, peer).await?;
+                }
+            }
+            if saved.servers.iter().all(|server| server.id != id) {
+                let peer = peer.ok_or("App server was not found.")?;
+                saved
+                    .servers
+                    .push(server_from_peer(peer).ok_or("Invalid Hive member.")?);
             }
             let server = saved
                 .servers
@@ -1521,6 +1966,34 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
             Ok(MutationResult::Saved(Box::new(updated)))
         }
         Mutation::Remove { id } => {
+            if let Ok((client, base, token)) = local_fleet_client().await {
+                let roster = hive_peers(&client, &base, &token).await?;
+                let saved_endpoint = saved
+                    .servers
+                    .iter()
+                    .find(|server| server.id == id)
+                    .map(|server| server.endpoint.as_str());
+                if let Some(peer) = roster.peers.into_iter().find(|peer| {
+                    peer.host_id == id
+                        || saved_endpoint
+                            .is_some_and(|endpoint| peer.endpoint.trim_end_matches('/') == endpoint)
+                }) {
+                    let local_id = execution_host_id(&client, &base, &token).await?;
+                    let status = tailnet_status().await?;
+                    let remote = remote_client(&peer.endpoint, &status)?;
+                    hive_remove(
+                        &remote,
+                        peer.endpoint.trim_end_matches('/'),
+                        &peer.control_token,
+                        &local_id,
+                    )
+                    .await?;
+                    hive_remove(&client, &base, &token, &peer.host_id).await?;
+                    saved.servers.retain(|server| server.id != id);
+                    write_at(&path, &saved)?;
+                    return Ok(MutationResult::Removed(id));
+                }
+            }
             let before = saved.servers.len();
             saved.servers.retain(|server| server.id != id);
             if saved.servers.len() == before {
@@ -1544,7 +2017,7 @@ pub(crate) async fn sync_execution_hosts(
     destinations: &[beale_contracts::v1::SwarmDestination],
 ) -> Result<(), String> {
     use beale_contracts::{swarm_host::*, swarm_ui::*};
-    let saved = read_saved()?;
+    let servers = connect().await?.snapshot.servers;
     let local: HostExecutionDescriptor =
         crate::swarm_controls::request("local", HOST_EXECUTION_PATH, None).await?;
     let mut unresolved = destinations
@@ -1552,7 +2025,7 @@ pub(crate) async fn sync_execution_hosts(
         .map(|d| d.host_id.clone())
         .collect::<HashSet<_>>();
     unresolved.remove(&local.host_id);
-    for server in saved.servers.iter().filter(|s| s.enabled) {
+    for server in servers.iter().filter(|s| s.enabled) {
         let descriptor: HostExecutionDescriptor =
             match crate::swarm_controls::request(&server.id, HOST_EXECUTION_PATH, None).await {
                 Ok(d) => d,
@@ -1582,71 +2055,38 @@ pub(crate) async fn sync_execution_hosts(
     Ok(())
 }
 
-/// Pair the chosen accounting authority with the participating host before binding.
-/// The only secret transferred is its existing host control pairing.
+/// Verify that the participant already has its own pairing with the accounting host.
 pub(crate) async fn sync_account_authority(
     connection: &str,
     authority: &str,
 ) -> Result<(), String> {
-    use beale_contracts::{swarm_host::*, swarm_ui::*};
+    use beale_contracts::swarm_host::*;
     let participant: HostExecutionDescriptor =
         crate::swarm_controls::request(connection, HOST_EXECUTION_PATH, None).await?;
     if participant.host_id == authority {
         return Ok(());
     }
-    let local: HostExecutionDescriptor =
-        crate::swarm_controls::request("local", HOST_EXECUTION_PATH, None).await?;
-    let peer = if local.host_id == authority {
-        let endpoint = local_endpoint(&tailnet_status().await?)
-            .ok_or("The local accounting authority needs a reachable Hive endpoint.")?;
-        // The participant receives a revocable token scoped to Hive control
-        // routes, issued for its host id; never this host's master token.
-        let issued =
-            pairing_admin(FleetPairingAdminAction::IssueToken, &participant.host_id).await?;
-        if issued.issued_token.is_empty() {
-            return Err("The local app server did not issue an accounting pairing.".to_owned());
-        }
-        PeerRegistration {
-            host_id: local.host_id,
-            endpoint,
-            control_token: issued.issued_token,
-            enabled: true,
-            protocol_major: PROTOCOL_MAJOR,
-        }
+    let (client, base, token) = fleet_client(connection).await?;
+    let peers = hive_peers(&client, &base, &token).await?;
+    if peers
+        .peers
+        .iter()
+        .any(|peer| peer.host_id == authority && peer.enabled)
+    {
+        return Ok(());
+    }
+    let sync_result = sync_hive(true).await;
+    let peers = hive_peers(&client, &base, &token).await?;
+    if peers
+        .peers
+        .iter()
+        .any(|peer| peer.host_id == authority && peer.enabled)
+    {
+        Ok(())
     } else {
-        let mut peer = None;
-        for server in read_saved()?.servers.into_iter().filter(|s| s.enabled) {
-            let Ok(descriptor) = crate::swarm_controls::request::<HostExecutionDescriptor>(
-                &server.id,
-                HOST_EXECUTION_PATH,
-                None,
-            )
-            .await
-            else {
-                continue;
-            };
-            if descriptor.host_id == authority {
-                peer = Some(PeerRegistration {
-                    host_id: descriptor.host_id,
-                    endpoint: server.endpoint,
-                    control_token: server.token,
-                    enabled: true,
-                    protocol_major: PROTOCOL_MAJOR,
-                });
-                break;
-            }
-        }
-        peer.ok_or(
-            "Connect the selected accounting authority in Hive before saving this grouping.",
-        )?
-    };
-    let _: bool = crate::swarm_controls::request(
-        connection,
-        PEER_REGISTRATION_PATH,
-        Some(serde_json::to_value(peer).map_err(|_| "Could not pair accounting authority.")?),
-    )
-    .await?;
-    Ok(())
+        sync_result?;
+        Err("Accounting authority is not joined to this Hive host.".to_owned())
+    }
 }
 
 #[cfg(test)]
@@ -1702,6 +2142,65 @@ mod tests {
         )
         .unwrap();
         assert!(devices_from_status(&stopped).is_err());
+    }
+
+    #[test]
+    fn host_roster_merges_without_duplicate_cards_and_preserves_local_names() {
+        let first = Peer {
+            host_id: uuid::Uuid::new_v4().to_string(),
+            endpoint: "https://one.example.ts.net:43832".to_owned(),
+            control_token: "a".repeat(64),
+            enabled: true,
+            protocol_major: PROTOCOL_MAJOR,
+        };
+        let mut saved = server_from_peer(first.clone()).unwrap();
+        saved.id = uuid::Uuid::new_v4().to_string();
+        saved.display_name = "Example workstation".to_owned();
+        let mut servers = vec![saved];
+        merge_roster(
+            &mut servers,
+            vec![Peer {
+                control_token: "b".repeat(64),
+                enabled: false,
+                ..first
+            }],
+        );
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].display_name, "Example workstation");
+        assert_eq!(servers[0].token, "b".repeat(64));
+        assert!(!servers[0].enabled);
+        merge_roster(
+            &mut servers,
+            vec![Peer {
+                host_id: uuid::Uuid::new_v4().to_string(),
+                endpoint: "https://two.example.ts.net:43832/".to_owned(),
+                control_token: "c".repeat(64),
+                enabled: true,
+                protocol_major: PROTOCOL_MAJOR,
+            }],
+        );
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[1].endpoint, "https://two.example.ts.net:43832");
+    }
+
+    #[test]
+    fn three_host_join_introduces_the_two_remote_members_once() {
+        let member = |id: &str, known: &[&str]| HiveMember {
+            id: id.to_owned(),
+            endpoint: format!("https://{id}.example.ts.net:43832"),
+            token: "a".repeat(64),
+            client: Client::new(),
+            known: known.iter().map(|id| (*id).to_owned()).collect(),
+        };
+        let members = vec![member("one", &["local"]), member("two", &["local"])];
+        assert_eq!(missing_member_pairs(&members), vec![(0, 1)]);
+        let members = vec![
+            member("one", &["local", "two"]),
+            member("two", &["local", "one"]),
+        ];
+        assert!(missing_member_pairs(&members).is_empty());
+        let members = vec![member("one", &["local", "two"]), member("two", &["local"])];
+        assert_eq!(missing_member_pairs(&members), vec![(0, 1)]);
     }
 
     #[test]

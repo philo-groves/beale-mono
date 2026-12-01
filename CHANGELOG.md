@@ -20,6 +20,8 @@
 
 #### Changed
 
+- V2 Hive joins establish reciprocal, pairwise app-server connections and reconcile earlier Desktop connections into a shared host roster. Protocol 2.61 requires all participating Desktops and app servers to be updated together.
+
 - V2 New Research selects the active Research Kit from a dropdown beside its Import Source option; Import Details contains the selected program input.
 
 - V2 workspaces open Findings by default when it is enabled, and place Findings before Surfaces in the workspace view tabs.
@@ -2413,6 +2415,8 @@
 ### app-server
 
 #### Changed
+
+- V2 app servers persist verified Hive members and exchange revocable per-host tokens for introductions. Local Desktop access to the host roster includes connection tokens; remote member views omit them. Existing fleet coordination storage needs no migration.
 
 - App-server launches register custom providers from the host registry and route their model requests through the existing research runtime. Custom provider metadata stays separate from host-only API keys.
 

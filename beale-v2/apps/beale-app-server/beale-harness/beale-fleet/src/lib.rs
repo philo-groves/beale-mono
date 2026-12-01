@@ -10,6 +10,7 @@ pub use beale_storage::fleet_coordination::{FleetCoordinationStore, FleetPeer};
 pub use store::{
     BrowserSettings, FleetStore, MIGRATIONS, ManualBrowserRow, VirtualMachineSettings, migrate,
 };
+mod hive_http;
 mod http;
 mod research_tools;
 mod resources;

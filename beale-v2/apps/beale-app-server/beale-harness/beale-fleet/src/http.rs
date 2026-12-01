@@ -113,7 +113,7 @@ impl Attempts {
     }
 }
 
-fn random_hex_token() -> Result<String, StatusCode> {
+pub(crate) fn random_hex_token() -> Result<String, StatusCode> {
     let mut bytes = [0_u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
@@ -121,7 +121,7 @@ fn random_hex_token() -> Result<String, StatusCode> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn unix_ms() -> i64 {
+pub(crate) fn unix_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -173,6 +173,7 @@ pub fn router_with_backend(
     backend: Arc<dyn crate::worker_host::HostExecutionBackend>,
 ) -> Router {
     let containers = crate::docker::router(token.clone(), db.clone());
+    let hive = crate::hive_http::router(token.clone(), db.clone());
     let executions =
         crate::worker_host::router(token.clone(), db.clone(), data_root.clone(), backend);
     Router::new()
@@ -203,6 +204,7 @@ pub fn router_with_backend(
         })
         .merge(executions)
         .merge(containers)
+        .merge(hive)
 }
 
 /// Fleet control routes accept the master token or a paired-peer token.

@@ -115,7 +115,7 @@ impl FleetCoordinationStore {
         })
     }
 
-    pub fn save_peer(&self, peer: &FleetPeer) -> Result<()> {
+    pub fn validate_peer(peer: &FleetPeer) -> Result<()> {
         let endpoint = url::Url::parse(&peer.endpoint).context("invalid peer origin")?;
         ensure!(
             valid_id(&peer.id)
@@ -143,6 +143,12 @@ impl FleetCoordinationStore {
                 && peer.protocol_major == beale_contracts::PROTOCOL_MAJOR,
             "invalid peer pairing"
         );
+        Ok(())
+    }
+
+    pub fn save_peer(&self, peer: &FleetPeer) -> Result<()> {
+        Self::validate_peer(peer)?;
+        let endpoint = url::Url::parse(&peer.endpoint)?;
         self.transaction(|tx| {
             tx.execute("INSERT INTO fleet_coordination_peers VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET endpoint=excluded.endpoint,control_token=excluded.control_token,enabled=excluded.enabled,protocol_major=excluded.protocol_major", params![peer.id, endpoint.as_str(), peer.control_token, peer.enabled, peer.protocol_major])?;
             Ok(())
@@ -163,6 +169,13 @@ impl FleetCoordinationStore {
         self.db.with_connection(|db| {
             let mut query = db.prepare("SELECT id,endpoint,control_token,enabled,protocol_major FROM fleet_coordination_peers ORDER BY id")?;
             Ok(query.query_map([], |r| Ok(FleetPeer { id: r.get(0)?, endpoint: r.get(1)?, control_token: r.get(2)?, enabled: r.get(3)?, protocol_major: r.get(4)? }))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    pub fn remove_peer(&self, id: &str) -> Result<bool> {
+        ensure!(valid_id(id), "invalid Hive host id");
+        self.transaction(|tx| {
+            Ok(tx.execute("DELETE FROM fleet_coordination_peers WHERE id=?1", [id])? > 0)
         })
     }
 
