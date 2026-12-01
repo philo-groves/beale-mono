@@ -2607,7 +2607,7 @@ fn connect_import(state: &mut State) {
 
 pub(crate) fn import_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let mut body = col().w_full().gap(12.0).child(
-        text("Select an online device from this tailnet. On that host, keep the app server running and open its authenticator QR code to enable the Tailscale HTTPS link. Beale verifies the link and code before saving.")
+        text("Select an online device from this tailnet. On that host, keep the app server running and open its tray QR code to enable the Tailscale HTTPS link. Beale verifies the link and code before saving.")
             .font(ui_font(13.0, 400.0))
             .color(theme.color("#bdbdbd"))
             .wrap(),

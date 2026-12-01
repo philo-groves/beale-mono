@@ -3,6 +3,8 @@ use std::{net::SocketAddr, ptr, thread};
 use tokio::sync::oneshot;
 #[path = "tray_qr.rs"]
 mod qr;
+#[path = "tray_serve.rs"]
+mod serve;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
     System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},

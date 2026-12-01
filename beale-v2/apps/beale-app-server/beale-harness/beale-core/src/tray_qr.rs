@@ -28,6 +28,7 @@ struct PopupState {
     window: HWND,
     code: Option<QrCode>,
     error: bool,
+    link_status: String,
 }
 
 impl Default for PopupState {
@@ -37,6 +38,7 @@ impl Default for PopupState {
             window: ptr::null_mut(),
             code: None,
             error: false,
+            link_status: String::new(),
         }
     }
 }
@@ -88,7 +90,7 @@ pub(super) fn show() {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             430,
-            490,
+            540,
             ptr::null_mut(),
             ptr::null_mut(),
             instance,
@@ -106,22 +108,35 @@ pub(super) fn show() {
         SetForegroundWindow(window);
         UpdateWindow(window);
     }
-    let result = (|| -> Result<QrCode> {
+    let result = (|| -> Result<(QrCode, tokio::runtime::Runtime)> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .context("could not initialize local QR request")?;
         let uri = runtime.block_on(fetch_provisioning_uri(addr, &token))?;
-        QrCode::encode_text(&uri, QrCodeEcc::Medium)
-            .map_err(|_| anyhow::anyhow!("could not encode authenticator QR code"))
+        let code = QrCode::encode_text(&uri, QrCodeEcc::Medium)
+            .map_err(|_| anyhow::anyhow!("could not encode authenticator QR code"))?;
+        Ok((code, runtime))
     })();
-    STATE.with(|state| {
-        let mut state = state.borrow_mut();
-        match result {
-            Ok(code) => state.code = Some(code),
-            Err(_) => state.error = true,
+    match result {
+        Ok((code, runtime)) => {
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.code = Some(code);
+                state.link_status = "Preparing Tailscale HTTPS link…".to_owned();
+            });
+            unsafe {
+                InvalidateRect(window, ptr::null(), 1);
+                UpdateWindow(window);
+            }
+            let link_status = match runtime.block_on(super::serve::ensure(addr)) {
+                Ok(port) => format!("Tailscale HTTPS link ready on port {port}."),
+                Err(error) => format!("Tailscale HTTPS link unavailable: {error}"),
+            };
+            STATE.with(|state| state.borrow_mut().link_status = link_status);
         }
-    });
+        Err(_) => STATE.with(|state| state.borrow_mut().error = true),
+    }
     unsafe { InvalidateRect(window, ptr::null(), 1) };
 }
 
@@ -201,6 +216,7 @@ unsafe extern "system" fn window_proc(
                 state.window = ptr::null_mut();
                 state.code = None;
                 state.error = false;
+                state.link_status.clear();
             });
             0
         }
@@ -279,6 +295,15 @@ fn paint(window: HWND) {
                 );
             } else {
                 draw_text(dc, "Preparing QR code…", 190, 230, client.right);
+            }
+            if !state.link_status.is_empty() {
+                if state
+                    .link_status
+                    .starts_with("Tailscale HTTPS link unavailable")
+                {
+                    SetTextColor(dc, 0x7777ee);
+                }
+                draw_text(dc, &state.link_status, 390, 445, client.right);
             }
         });
         SetTextColor(dc, 0x999999);

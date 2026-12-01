@@ -663,7 +663,7 @@ async fn exchange_authenticator_code(
         )
         .send()
         .await
-        .map_err(|_| "Tailscale HTTPS link is unavailable. On the remote host, keep the app server running and open its authenticator QR code to set up Tailscale Serve. Check that the selected HTTPS port matches.".to_owned())?;
+        .map_err(|_| "Tailscale HTTPS link is unavailable. On the remote host, open the app-server tray QR and check its link status. If ready, check the selected HTTPS port and tailnet access rules.".to_owned())?;
     match response.status() {
         reqwest::StatusCode::UNAUTHORIZED => {
             return Err("Authenticator code is invalid or already used.".to_owned());
