@@ -7,13 +7,12 @@ license.workspace = true
 
 [features]
 webfetch = ["beale-sessions/webfetch", "dep:beale-webfetch"]
-default = ["swarms", "surfaces", "findings", "memories", "runbooks", "agent-feedback", "webfetch"]
+default = ["surfaces", "findings", "memories", "runbooks", "agent-feedback", "webfetch"]
 agent-feedback = ["beale-sessions/agent-feedback", "dep:beale-agent-feedback"]
 findings = ["beale-sessions/findings", "dep:beale-findings"]
 memories = ["beale-sessions/memories", "dep:beale-memories"]
 runbooks = ["beale-sessions/runbooks", "dep:beale-runbooks"]
 surfaces = ["beale-sessions/surfaces", "dep:beale-surfaces"]
-swarms = ["beale-sessions/swarms", "dep:beale-swarms"]
 
 [dependencies]
 beale-tools = { path = "../beale-tools" }
@@ -27,7 +26,6 @@ beale-host-log = { path = "../beale-host-log" }
 beale-fleet = { path = "../beale-fleet" }
 beale-findings = { path = "../../../../extensions/features/beale-findings", optional = true }
 beale-memories = { path = "../../../../extensions/features/beale-memories", optional = true }
-beale-swarms = { path = "../../../../extensions/features/beale-swarms", optional = true }
 beale-goals = { path = "../beale-goals" }
 beale-runbooks = { path = "../../../../extensions/features/beale-runbooks", optional = true }
 beale-tracking = { path = "../beale-tracking" }

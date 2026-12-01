@@ -1,10 +1,13 @@
 //! Immutable, portable model resources shared by local publication and workers.
 use super::*;
-use beale_contracts::swarm_plugins::{
+use beale_contracts::plugins::{
     MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, MAX_RESOURCE_BYTES, ResourceFile, ResourceManifest,
     resource_path,
 };
-use beale_storage::swarm_files::hash;
+use sha2::{Digest, Sha256};
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 use std::io::Read;
 
 /// Bytes are captured once. Consumers must verify the manifest when receiving a bundle.

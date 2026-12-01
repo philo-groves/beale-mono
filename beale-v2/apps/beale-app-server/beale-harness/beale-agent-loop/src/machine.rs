@@ -3,7 +3,7 @@
 //! access, tool execution, persistence, and stop/yield signals through
 //! [`AgentPorts`]; the loop owns the shared policy.
 use crate::{answers, policy::*};
-use beale_contracts::swarm_worker::{InferenceCall, InferenceUsage, MessageFormat};
+use beale_contracts::inference::{InferenceCall, InferenceUsage, MessageFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, future::Future, time::Duration};
@@ -134,17 +134,8 @@ pub struct LoopConfig {
     pub context_budget: Option<usize>,
 }
 
-/// Worker conversation budget, below the 1 MiB worker document bound with room
-/// for the checkpoint envelope, continuation items, and the current round.
-pub const WORKER_CONTEXT_BUDGET: usize = 640 * 1024;
-
-/// The per-turn tool activity safeguard shared by Swarm agents.
-pub const SWARM_TOOL_ACTIVITY_LIMIT: u32 = 512;
-
 impl LoopConfig {
-    /// In-process session turns. Swarm turns add call replay, recovery
-    /// retries, and the activity safeguard.
-    pub fn session(swarm: bool, batch_results: bool) -> Self {
+    pub fn session(batch_results: bool) -> Self {
         Self {
             retry: RetryPolicy {
                 attempts: 2,
@@ -153,37 +144,14 @@ impl LoopConfig {
                 retry_empty_while_recovering: true,
                 delay: Duration::from_millis(500),
             },
-            recovery_after_activity: swarm,
-            dedupe: swarm,
-            max_tool_activity: swarm.then_some(SWARM_TOOL_ACTIVITY_LIMIT),
+            recovery_after_activity: false,
+            dedupe: false,
+            max_tool_activity: None,
             batch_results,
             assistant_text_fallback: false,
             interrupt_after_activity: true,
             reject_empty_answer: true,
             context_budget: None,
-        }
-    }
-
-    /// Assigned workers, whose durable journal replays operations itself.
-    /// Like Swarm session turns they reject empty answers and stop at the
-    /// tool activity safeguard.
-    pub fn worker() -> Self {
-        Self {
-            retry: RetryPolicy {
-                attempts: 3,
-                recovering_attempts: 3,
-                retry_any_error_while_recovering: false,
-                retry_empty_while_recovering: false,
-                delay: Duration::ZERO,
-            },
-            recovery_after_activity: false,
-            dedupe: false,
-            max_tool_activity: Some(SWARM_TOOL_ACTIVITY_LIMIT),
-            batch_results: false,
-            assistant_text_fallback: true,
-            interrupt_after_activity: false,
-            reject_empty_answer: true,
-            context_budget: Some(WORKER_CONTEXT_BUDGET),
         }
     }
 }

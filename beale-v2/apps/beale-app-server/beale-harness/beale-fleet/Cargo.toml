@@ -6,8 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-tar = "0.4"
-goblin = "0.10"
 beale-feature-api = { path = "../beale-feature-api" }
 axum.workspace = true
 beale-contracts = { path = "../beale-contracts" }

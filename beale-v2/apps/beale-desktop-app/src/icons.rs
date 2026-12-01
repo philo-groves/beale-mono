@@ -363,12 +363,6 @@ pub(crate) static CHEVRON_RIGHT: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m9 18 6-6-6-6"/>"#,
 };
 
-pub(crate) static CHEVRON_LEFT: Icon = Icon {
-    name: "lucide-chevron-left",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m15 18-6-6 6-6"/>"#,
-};
-
 pub(crate) static BRAIN: Icon = Icon {
     name: "beale-brain",
     view: 24.0,
@@ -437,11 +431,6 @@ pub(crate) static PACKAGE: Icon = Icon {
 };
 
 // Tabler brand-docker, MIT. See TABLER-LICENSE; upstream tabler/tabler-icons.
-pub(crate) static DOCKER: Icon = Icon {
-    name: "tabler-brand-docker",
-    view: 24.0,
-    body: include_str!("tabler-brand-docker.svg"),
-};
 
 #[cfg(test)]
 mod tests {

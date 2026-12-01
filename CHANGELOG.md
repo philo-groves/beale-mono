@@ -4,6 +4,10 @@
 
 ### Beale
 
+#### Removed
+
+- Removed the v2 Swarms feature, templates, compute selection, and swarm session controls.
+
 #### Added
 
 - V2 research sessions and Swarms assign main, leader, and spawned agents short workspace-unique names. Host migration preserves prior Swarm reservations and names existing main sessions; names remain reserved across session history and restarts, including beyond one million agents per workspace. Protocol 2.60 exposes main-agent names in session summaries; update Desktop and app servers together. Existing saved Swarm agents without names remain readable.
@@ -459,6 +463,10 @@
 - Bundled Inter for the v2 desktop so the Beale interface font remains distinct from the system font when Inter is not installed.
 
 ### app-server
+
+#### Removed
+
+- Removed the v2 swarm scheduler, distributed workers, container execution, allocation storage, and account pacing. Protocol 3.0 removes the shared swarm contracts; rebuild Desktop and participating hosts together. Existing local databases are not deleted.
 
 #### Documentation
 

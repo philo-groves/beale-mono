@@ -4,7 +4,6 @@ mod codex;
 mod credentials;
 mod models;
 mod oauth;
-pub mod pacing;
 pub mod subscription;
 pub mod usage;
 mod wire;

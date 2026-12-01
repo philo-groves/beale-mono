@@ -209,13 +209,4 @@ impl SettingsScroll {
     pub(crate) fn position(&self) -> ScrollPos {
         self.position.get()
     }
-
-    #[cfg(test)]
-    pub(crate) fn metrics(&self) -> (f32, f32, f32) {
-        (
-            self.track_height.get(),
-            self.opacity.get(),
-            self.thumb_rect.get()[3],
-        )
-    }
 }

@@ -10,7 +10,7 @@ mod policy;
 
 pub use machine::{
     AgentPorts, Checkpoint, Ending, Finished, InferOutcome, LoopConfig, LoopError, LoopState,
-    ModelStep, PendingCall, Phase, SWARM_TOOL_ACTIVITY_LIMIT, ToolOutcome, run, step,
+    ModelStep, PendingCall, Phase, ToolOutcome, run, step,
 };
 pub use policy::{
     CompletedCall, MAX_CALL_ARGUMENT_BYTES, MAX_CALL_ID_BYTES, MAX_CALL_NAME_BYTES, Replay,

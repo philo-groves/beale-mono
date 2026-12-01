@@ -27,10 +27,9 @@ struct FeatureSpec {
 }
 
 /// Catalog display order; features missing from this build are skipped.
-const CATALOG_ORDER: [&str; 7] = [
+const CATALOG_ORDER: [&str; 6] = [
     "webfetch",
     "beale-agent-feedback",
-    "swarms",
     "surfaces",
     "beale-findings",
     "beale-memories",
@@ -287,7 +286,6 @@ mod tests {
         }
         legacy!("webfetch", beale_webfetch);
         legacy!("agent-feedback", beale_agent_feedback);
-        legacy!("swarms", beale_swarms);
         for descriptor in [
             &beale_goals::FEATURE,
             &beale_fleet::FEATURE,
@@ -377,17 +375,7 @@ mod tests {
                 assert!(!surfaces.enabled);
                 assert_eq!(surfaces.tool_count, beale_surfaces::TOOL_COUNT);
             }
-            #[cfg(feature = "swarms")]
-            {
-                let swarms = catalog
-                    .features
-                    .iter()
-                    .find(|feature| feature.id == beale_swarms::FEATURE_ID)
-                    .unwrap();
-                assert!(!swarms.enabled);
-                assert_eq!(swarms.tool_count, beale_swarms::TOOL_COUNT);
-                assert!(!swarms.has_prompt_extension);
-            }
+
             let feature = catalog
                 .features
                 .iter()

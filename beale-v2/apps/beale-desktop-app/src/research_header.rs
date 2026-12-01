@@ -136,89 +136,6 @@ fn tab(
     item
 }
 
-fn role_tab_label(role: beale_swarms::ProfileId, narrow: bool) -> &'static str {
-    match role {
-        beale_swarms::ProfileId::DiscoveryHarness | beale_swarms::ProfileId::Discovery => {
-            if narrow { "Disc" } else { "Discovery" }
-        }
-        beale_swarms::ProfileId::ValidationSystem | beale_swarms::ProfileId::Validation => {
-            if narrow { "Valid" } else { "Validation" }
-        }
-        beale_swarms::ProfileId::Reporter => {
-            if narrow {
-                "Report"
-            } else {
-                "Reporter"
-            }
-        }
-        beale_swarms::ProfileId::PatchGeneration => "Patch",
-        _ => role.label(),
-    }
-}
-
-pub(crate) fn swarm_definition(
-    state: &State,
-    swarm_id: &str,
-) -> Option<std::sync::Arc<beale_swarms::SwarmDefinition>> {
-    match state
-        .active_session
-        .as_ref()
-        .filter(|detail| detail.swarm_id == swarm_id)
-    {
-        Some(detail) => crate::sessions::swarm_definition(detail),
-        None => beale_swarms::swarm_definition(swarm_id),
-    }
-}
-
-pub(crate) fn selected_role(state: &State, swarm_id: &str) -> String {
-    let Some(graph) = swarm_definition(state, swarm_id) else {
-        return "main".to_owned();
-    };
-    graph
-        .nodes
-        .iter()
-        .copied()
-        .filter(|role| graph.is_top_level(*role))
-        .find(|role| role.id() == state.session_agent_role)
-        .or_else(|| graph.entry_role())
-        .unwrap_or(beale_swarms::ProfileId::Leader)
-        .id()
-        .to_owned()
-}
-
-pub(crate) fn sync_model_for_role(state: &mut State, role: &str) {
-    let model = state.active_session.as_ref().and_then(|detail| {
-        detail
-            .swarm_models
-            .iter()
-            .find(|model| model.node_id == role)
-            .or_else(|| {
-                crate::sessions::swarm_definition(detail)
-                    .and_then(|graph| graph.entry_role())
-                    .and_then(|entry| {
-                        detail
-                            .swarm_models
-                            .iter()
-                            .find(|model| model.node_id == entry.id())
-                    })
-            })
-            .cloned()
-    });
-    if let Some(model) = model
-        && let (Ok(provider_id), Ok(method)) = (
-            beale_contracts::v1::ProviderId::try_from(model.provider),
-            beale_contracts::v1::AuthMethod::try_from(model.method),
-        )
-        && let Some(provider) = crate::Provider::from_id(provider_id)
-    {
-        state.new_research_model = Some(crate::new_research::ModelSelection {
-            provider,
-            method,
-            id: model.model,
-        });
-    }
-}
-
 fn agent_activity_label(state: &State, role: &str, working: bool) -> String {
     let active_subagents = crate::session_sidenav::subagent_entries(
         state.active_session.as_ref(),
@@ -239,7 +156,7 @@ fn agent_activity_label(state: &State, role: &str, working: bool) -> String {
     }
 }
 
-pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> Option<El> {
+pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> Option<El> {
     let (id, section) = workspace(state)?;
     let name = state
         .workspaces
@@ -258,41 +175,16 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
             || state.session_loading_id.is_some()
             || state.session_pending_prompt.is_some());
     let started = active_here || (state.active_session.is_none() && pending_here);
-    let swarm_id = state
-        .active_session
-        .as_ref()
-        .filter(|_| active_here)
-        .map(|session| session.swarm_id.as_str())
-        .unwrap_or(&state.new_research_swarm_id);
-    let saved = swarm_definition(state, swarm_id);
-    let graph = saved.as_deref();
-    let peer_graph = active_here && graph.is_some();
+
     let session_label = if started {
         "Main Agent"
     } else {
         "New Research"
     };
-    let compact = peer_graph && window_width < 1250.0;
-    let narrow = peer_graph && window_width < 950.0;
-    let selected_role = peer_graph.then(|| selected_role(state, swarm_id));
-    let next_tab_active = !in_workspace
-        && if peer_graph {
-            graph
-                .and_then(|graph| graph.nodes.iter().find(|role| graph.is_top_level(**role)))
-                .is_some_and(|role| selected_role.as_deref() == Some(role.id()))
-        } else {
-            true
-        };
-    let next_tab_key = if peer_graph {
-        graph
-            .and_then(|graph| graph.nodes.iter().find(|role| graph.is_top_level(**role)))
-            .map(|role| format!("header-agent-tab-{}", role.id()))
-    } else {
-        Some("header-session-tab".to_owned())
-    };
-    let workspace_tab_max_width = if compact {
-        DEFAULT_TAB_MAX_WIDTH
-    } else {
+
+    let next_tab_active = !in_workspace;
+    let next_tab_key = Some("header-session-tab".to_owned());
+    let workspace_tab_max_width = {
         let name_width = rune::text::measure(name, &[], ui_font(13.0, 500.0), None).0;
         let section_width = rune::text::measure(section.label(), &[], ui_font(13.0, 400.0), None).0;
         (name_width + section_width + 72.0).clamp(DEFAULT_TAB_MAX_WIDTH, WORKSPACE_TAB_MAX_WIDTH)
@@ -302,7 +194,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
         &format!("{name}, {}", section.label()),
         None,
         in_workspace,
-        peer_graph,
+        false,
         TabSeparators {
             left: false,
             right: !next_tab_active,
@@ -316,13 +208,13 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
             .workspaces
             .iter()
             .find(|workspace| workspace.id == workspace_id),
-        if peer_graph { 14.0 } else { 16.0 },
+        16.0,
         theme.color(if in_workspace { "#dddddd" } else { "#aaaaaa" }),
     ))
     // Longer workspace labels can use extra room before the name fades.
     .max_w(workspace_tab_max_width)
     .min_w(0.0);
-    if !compact {
+    {
         workspace_tab = workspace_tab.child(
             text(name)
                 .min_w(0.0)
@@ -333,7 +225,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
                 .color(theme.color("#e2e2e2")),
         );
     }
-    if !narrow {
+    {
         workspace_tab = workspace_tab.child(
             text(section.label())
                 .font(ui_font(13.0, 400.0))
@@ -355,73 +247,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
         .center_y()
         .gap(2.0)
         .child(workspace_tab);
-    if peer_graph {
-        if let Some(graph) = graph {
-            let roles: Vec<_> = graph
-                .nodes
-                .iter()
-                .copied()
-                .filter(|role| graph.is_top_level(*role))
-                .collect();
-            for (index, role) in roles.iter().copied().enumerate() {
-                let role_id = role.id().to_owned();
-                let next_key = roles
-                    .get(index + 1)
-                    .map(|next| format!("header-agent-tab-{}", next.id()));
-                let next_active = !in_workspace
-                    && roles
-                        .get(index + 1)
-                        .is_some_and(|next| selected_role.as_deref() == Some(next.id()));
-                let label = role.label();
-                let tab_label = role_tab_label(role, narrow);
-                let working = state.active_session.as_ref().is_some_and(|detail| {
-                    crate::sessions::profile_status(detail, &role_id)
-                        == Some(crate::sessions::ProfileStatus::Active)
-                });
-                let activity_label = agent_activity_label(state, &role_id, working);
-                tabs = tabs.child(
-                    tab(
-                        format!("header-agent-tab-{role_id}"),
-                        &format!("{label}, {activity_label}"),
-                        (!narrow).then_some(&icons::AGENT),
-                        !in_workspace && selected_role.as_deref() == Some(role_id.as_str()),
-                        true,
-                        TabSeparators {
-                            left: false,
-                            right: !next_active,
-                            hovered_key: state.hovered_header_tab.as_deref(),
-                            next_key: next_key.as_deref(),
-                        },
-                        theme,
-                    )
-                    .child(
-                        text(tab_label)
-                            .min_w(0.0)
-                            .shrink()
-                            .fade_truncate()
-                            .font(ui_font(13.0, 500.0))
-                            .color(theme.color("#e2e2e2")),
-                    )
-                    .child(
-                        text(activity_label.clone())
-                            .min_w(0.0)
-                            .shrink()
-                            .fade_truncate()
-                            .help_when_truncated(activity_label)
-                            .font(ui_font(13.0, 400.0))
-                            .color(theme.color("#aaaaaa")),
-                    )
-                    .on_press(move |state: &mut State| {
-                        state.session_agent_role = role_id.clone();
-                        state.session_agent_tab_manual = true;
-                        sync_model_for_role(state, &role_id);
-                        state.clear_tool_detail();
-                        state.navigate_to(ViewLocation::NewResearch);
-                    }),
-                );
-            }
-        }
-    } else {
+    {
         let activity_label =
             started.then(|| agent_activity_label(state, "main", state.session_busy));
         let accessible_label = activity_label.as_ref().map_or_else(
@@ -478,10 +304,6 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, window_width: f32) -> O
 mod tests {
     use super::*;
     use crate::{AppearanceTheme, TextSize, view, visual_preview};
-    use beale_contracts::v1::{
-        SessionStreamEvent, SessionStreamKind, SessionSubagentSummary, SessionSwarmAgent,
-        SessionToolSummary,
-    };
     use rune::{Env, Runtime, TextEdit};
 
     fn click(runtime: &mut Runtime<State>, key: &str) {
@@ -489,112 +311,6 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
-    }
-
-    fn agent_tab_texts(runtime: &Runtime<State>) -> Vec<(String, String, [f32; 4])> {
-        runtime
-            .elements()
-            .into_iter()
-            .filter(|item| {
-                item.path.contains("header-agent-tab-") && item.text.is_some() && !item.exiting
-            })
-            .map(|item| (item.text.unwrap(), item.path, item.rect))
-            .collect()
-    }
-
-    #[test]
-    fn header_tabs_read_host_agent_states_and_any_active_agent_wins() {
-        let agent = |id: &str, status: &str| SessionSwarmAgent {
-            id: id.to_owned(),
-            parent_id: String::new(),
-            agent_kind: "deputy".to_owned(),
-            role: "discovery".to_owned(),
-            status: status.to_owned(),
-        };
-        let discovery_texts = |agents: Vec<SessionSwarmAgent>| {
-            let mut state = visual_preview::fixture("graph-session");
-            state.active_session.as_mut().unwrap().swarm_agents = agents;
-            let mut runtime = Runtime::new(state, view, (1500.0, 720.0), Env::new(true, 1.0));
-            runtime.frame(0.0);
-            agent_tab_texts(&runtime)
-                .into_iter()
-                .filter(|(_, path, _)| path.contains("header-agent-tab-discovery"))
-                .map(|(text, _, _)| text)
-                .collect::<Vec<_>>()
-        };
-        // A finished agent listed first does not hide a later running one.
-        for active in ["running", "waiting", "suspended"] {
-            let texts = discovery_texts(vec![
-                agent("agent-example-1", "completed"),
-                agent("agent-example-2", active),
-            ]);
-            assert!(
-                texts.contains(&"0 Subagents".to_owned()),
-                "{active}: {texts:?}"
-            );
-        }
-        for inactive in ["queued", "completed", "blocked", "stopped", "working"] {
-            let texts = discovery_texts(vec![agent("agent-example-1", inactive)]);
-            assert!(
-                texts.contains(&"Inactive".to_owned()),
-                "{inactive}: {texts:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn header_activity_labels_follow_live_role_scoped_subagents() {
-        let mut state = visual_preview::fixture("graph-session");
-        assert_eq!(agent_activity_label(&state, "discovery", false), "Inactive");
-        state.active_session.as_mut().unwrap().swarm_agents = vec![SessionSwarmAgent {
-            id: String::new(),
-            parent_id: String::new(),
-            agent_kind: String::new(),
-            role: "discovery".to_owned(),
-            status: "running".to_owned(),
-        }];
-        assert_eq!(
-            agent_activity_label(&state, "discovery", true),
-            "0 Subagents"
-        );
-        let child = |id: &str, status: &str| SessionSubagentSummary {
-            id: id.to_owned(),
-            parent_role: "discovery".to_owned(),
-            role: "scout".to_owned(),
-            task: "Inspect example boundary".to_owned(),
-            status: status.to_owned(),
-            completed_at_ms: 0,
-        };
-        state.active_session.as_mut().unwrap().subagents = vec![
-            child("child-example-1", "active"),
-            child("child-example-2", "active"),
-        ];
-        assert_eq!(
-            agent_activity_label(&state, "discovery", true),
-            "2 Subagents"
-        );
-        assert_eq!(
-            agent_activity_label(&state, "validation", false),
-            "Inactive"
-        );
-        state.session_live_events.push(SessionStreamEvent {
-            kind: SessionStreamKind::SubagentCompleted as i32,
-            subagent: Some(child("child-example-1", "completed")),
-            ..Default::default()
-        });
-        assert_eq!(
-            agent_activity_label(&state, "discovery", true),
-            "1 Subagent"
-        );
-        let mut runtime = Runtime::new(state, view, (1500.0, 720.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        let labels: Vec<_> = runtime
-            .elements()
-            .into_iter()
-            .filter_map(|item| item.text)
-            .collect();
-        assert!(labels.contains(&"1 Subagent".to_owned()));
-        assert!(labels.contains(&"Inactive".to_owned()));
     }
 
     #[test]
@@ -746,245 +462,6 @@ mod tests {
     }
 
     #[test]
-    fn pipeline_roles_have_distinct_navigable_tabs() {
-        let mut state = visual_preview::fixture("session");
-        state.active_session.as_mut().unwrap().swarm_id = beale_swarms::OAI_948_ID.to_owned();
-        state.active_session.as_mut().unwrap().swarm_template_json =
-            beale_swarms::template_snapshot(beale_swarms::OAI_948_ID).unwrap();
-        let workspace_id = state.workspace_id.unwrap();
-        let mut runtime = Runtime::new(state, view, (1100.0, 720.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        for role in [
-            beale_swarms::ProfileId::Discovery,
-            beale_swarms::ProfileId::Validation,
-            beale_swarms::ProfileId::Reporter,
-            beale_swarms::ProfileId::PatchGeneration,
-        ] {
-            assert!(
-                runtime
-                    .find(&format!("header-agent-tab-{}", role.id()))
-                    .is_some()
-            );
-        }
-        assert!(runtime.find("header-session-tab").is_none());
-        click(&mut runtime, "header-agent-tab-validation");
-        assert_eq!(runtime.state.session_agent_role, "validation");
-        assert_eq!(runtime.state.primary_view, PrimaryView::NewResearch);
-        click(&mut runtime, "header-view-tab");
-        assert_eq!(runtime.state.primary_view, PrimaryView::Workspace);
-        click(&mut runtime, "header-agent-tab-reporter");
-        assert_eq!(runtime.state.session_agent_role, "reporter");
-        assert_eq!(runtime.state.workspace_id, Some(workspace_id));
-    }
-
-    #[test]
-    fn saved_swarm_views_validate_and_render_their_own_snapshot() {
-        let mut state = visual_preview::fixture("session");
-        let mut saved = beale_swarms::VDH_VVS_SWARM.snapshot.clone();
-        // Simulate a saved bundle with a different topology and profile revision.
-        saved.id = beale_swarms::BASIC_ID.into();
-        saved.revision = 2;
-        let mut definition = beale_swarms::VDH_VVS_SWARM.snapshot.workflow().unwrap();
-        definition.id = saved.id.clone();
-        definition.revision = 2;
-        definition.name = "Saved Example Swarm".into();
-        for node in &mut definition.nodes {
-            node.profile.revision = 2;
-        }
-        saved.definition = serde_json::to_value(definition).unwrap();
-        for profile in &mut saved.profiles {
-            profile.profile.revision = 2;
-            profile.instruction = "Saved example research instructions".into();
-        }
-        saved.leader_rule.revision = 2;
-        saved.leader_rule.instruction = "Saved example coordinator rule".into();
-        let mut detail = beale_contracts::v1::SessionDetail {
-            scoped_review_rules: Vec::new(),
-            summary: state.active_session.as_ref().unwrap().summary.clone(),
-            provider: 1,
-            method: 1,
-            model: "example-model".into(),
-            first_turn_number: 1,
-            swarm_id: saved.id.clone(),
-            swarm_template_json: serde_json::to_string(&saved).unwrap(),
-            swarm_agents: vec![SessionSwarmAgent {
-                id: String::new(),
-                parent_id: String::new(),
-                agent_kind: String::new(),
-                role: "discovery_harness".into(),
-                status: "idle".into(),
-            }],
-            ..Default::default()
-        };
-        assert!(crate::sessions::valid_detail(&detail));
-        assert_eq!(
-            crate::sessions::swarm_definition(&detail).unwrap().snapshot,
-            saved
-        );
-        let valid_json = detail.swarm_template_json.clone();
-        for malformed in ["", "{}"] {
-            detail.swarm_template_json = malformed.into();
-            assert!(!crate::sessions::valid_detail(&detail));
-        }
-        detail.swarm_template_json = valid_json;
-        let mut invalid = saved.clone();
-        invalid.profiles[0].profile.revision = 3;
-        detail.swarm_template_json = serde_json::to_string(&invalid).unwrap();
-        assert!(!crate::sessions::valid_detail(&detail));
-        detail.swarm_template_json = serde_json::to_string(&saved).unwrap();
-        state.active_session = Some(detail);
-        let mut runtime = Runtime::new(state, view, (1100.0, 720.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("header-agent-tab-discovery_harness").is_some());
-        assert!(runtime.find("header-agent-tab-research_deputy").is_none());
-        let label = runtime
-            .elements()
-            .into_iter()
-            .find(|item| item.key.as_deref() == Some("session-swarm-label"))
-            .unwrap();
-        assert_eq!(label.text.as_deref(), Some("Saved Example Swarm"));
-        click(&mut runtime, "header-agent-tab-validation_system");
-        assert_eq!(runtime.state.session_agent_role, "validation_system");
-        // Switching to another scan with the same bundle ID resolves its own view.
-        let detail = runtime.state.active_session.as_mut().unwrap();
-        detail.swarm_template_json =
-            beale_swarms::template_snapshot(beale_swarms::BASIC_ID).unwrap();
-        detail.swarm_agents.clear();
-        assert!(crate::sessions::valid_detail(detail));
-        let mut runtime = Runtime::new(
-            std::mem::take(&mut runtime.state),
-            view,
-            (1100.0, 720.0),
-            Env::new(true, 1.0),
-        );
-        runtime.frame(0.0);
-        assert!(runtime.find("header-agent-tab-research_deputy").is_some());
-        assert_eq!(
-            selected_role(&runtime.state, beale_swarms::BASIC_ID),
-            "leader"
-        );
-        assert_eq!(beale_swarms::BASIC_SWARM.name, "Basic Subagents");
-    }
-
-    #[test]
-    fn two_stage_swarm_has_one_tab_per_peer() {
-        let mut state = visual_preview::fixture("session");
-        state.active_session.as_mut().unwrap().swarm_id = beale_swarms::VDH_VVS_ID.to_owned();
-        state.active_session.as_mut().unwrap().swarm_template_json =
-            beale_swarms::template_snapshot(beale_swarms::VDH_VVS_ID).unwrap();
-        let mut runtime = Runtime::new(state, view, (840.0, 720.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("header-agent-tab-discovery_harness").is_some());
-        assert!(runtime.find("header-agent-tab-validation_system").is_some());
-        assert!(runtime.find("header-session-tab").is_none());
-        click(&mut runtime, "header-agent-tab-validation_system");
-        assert_eq!(runtime.state.session_agent_role, "validation_system");
-    }
-
-    #[test]
-    fn pipeline_tabs_show_their_own_live_tools() {
-        let mut state = visual_preview::fixture("session");
-        state.active_session.as_mut().unwrap().swarm_id = beale_swarms::OAI_948_ID.to_owned();
-        state.active_session.as_mut().unwrap().swarm_template_json =
-            beale_swarms::template_snapshot(beale_swarms::OAI_948_ID).unwrap();
-        state.session_busy = true;
-        for role in ["discovery", "validation"] {
-            state.session_live_events.push(SessionStreamEvent {
-                kind: SessionStreamKind::ToolStarted as i32,
-                agent_role: role.to_owned(),
-                tool: Some(SessionToolSummary {
-                    id: format!("{role}-example"),
-                    name: "read".to_owned(),
-                    summary: "Read example.txt".to_owned(),
-                    is_error: false,
-                    agent_role: role.to_owned(),
-                }),
-                ..Default::default()
-            });
-        }
-        let mut runtime = Runtime::new(state, view, (1100.0, 720.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        click(&mut runtime, "header-agent-tab-discovery");
-        assert!(runtime.find("session-tool-discovery-example").is_some());
-        assert!(runtime.find("session-tool-validation-example").is_none());
-        click(&mut runtime, "header-agent-tab-validation");
-        assert!(runtime.find("session-tool-discovery-example").is_none());
-        assert!(runtime.find("session-tool-validation-example").is_some());
-    }
-
-    #[test]
-    fn compact_pipeline_tabs_fit_header() {
-        for theme in [
-            AppearanceTheme::Light,
-            AppearanceTheme::Dark,
-            AppearanceTheme::Cream,
-            AppearanceTheme::Midnight,
-        ] {
-            let mut state = visual_preview::fixture("graph-session");
-            state.appearance.theme = theme;
-            let mut runtime = Runtime::new(state, view, (840.0, 720.0), Env::new(true, 1.0));
-            runtime.frame(0.0);
-            let (header, _) = runtime.presented("header-title").unwrap();
-            for role in ["discovery", "validation", "reporter", "patch_generation"] {
-                let (area, _) = runtime
-                    .presented(&format!("header-agent-tab-{role}"))
-                    .unwrap();
-                assert!(
-                    area[0] >= header[0] && area[0] + area[2] <= header[0] + header[2] + 1.0,
-                    "{theme:?} {role}: {area:?} outside {header:?}"
-                );
-            }
-            let activity_text: Vec<_> = runtime
-                .elements()
-                .into_iter()
-                .filter(|item| {
-                    item.path.contains("header-agent-tab-")
-                        && item.text.as_deref() == Some("Inactive")
-                })
-                .collect();
-            assert_eq!(activity_text.len(), 6);
-            assert!(
-                activity_text.iter().all(|item| item.visible[2] > 0.0),
-                "{theme:?}: {activity_text:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn header_tabs_expand_then_shrink_with_tab_count() {
-        let mut sparse = Runtime::new(
-            visual_preview::fixture("session"),
-            view,
-            (1100.0, 720.0),
-            Env::new(true, 1.0),
-        );
-        sparse.frame(0.0);
-        let (sparse_workspace, _) = sparse.presented("header-view-tab").unwrap();
-        let (sparse_session, _) = sparse.presented("header-session-tab").unwrap();
-        assert!(sparse.find("header-view-tab-left-separator").is_none());
-        assert!(sparse_workspace[2] >= 200.0);
-        assert!(sparse_session[2] >= 200.0);
-
-        let mut crowded = Runtime::new(
-            visual_preview::fixture("graph-session"),
-            view,
-            (1100.0, 720.0),
-            Env::new(true, 1.0),
-        );
-        crowded.frame(0.0);
-        let (header, _) = crowded.presented("header-title").unwrap();
-        let (crowded_workspace, _) = crowded.presented("header-view-tab").unwrap();
-        assert!(crowded_workspace[2] < sparse_workspace[2]);
-        for role in ["discovery", "validation", "reporter", "patch_generation"] {
-            let (area, _) = crowded
-                .presented(&format!("header-agent-tab-{role}"))
-                .unwrap();
-            assert!(area[0] >= header[0]);
-            assert!(area[0] + area[2] <= header[0] + header[2] + 1.0);
-        }
-    }
-
-    #[test]
     fn workspace_tab_only_expands_for_long_names() {
         let mut short = visual_preview::fixture("session");
         for workspace in &mut short.workspaces {
@@ -1006,163 +483,5 @@ mod tests {
         assert!(long_tab[2] > short_tab[2]);
         assert!(long_tab[2] <= WORKSPACE_TAB_MAX_WIDTH + 1.0);
         assert!(long_tab[0] + long_tab[2] <= session_tab[0]);
-    }
-
-    #[test]
-    fn hovered_inactive_tab_hides_adjacent_separators() {
-        let mut runtime = Runtime::new(
-            visual_preview::fixture("graph-session"),
-            view,
-            (1100.0, 720.0),
-            Env::new(true, 1.0),
-        );
-        runtime.frame(0.0);
-        runtime.frame(0.3);
-        let before_texts = agent_tab_texts(&runtime);
-        assert_eq!(
-            runtime
-                .presented("header-agent-tab-validation-right-separator")
-                .unwrap()
-                .1,
-            1.0
-        );
-        assert_eq!(
-            runtime
-                .presented("header-agent-tab-reporter-right-separator")
-                .unwrap()
-                .1,
-            1.0
-        );
-        let (x, y) = runtime.find("header-agent-tab-reporter").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(0.0);
-        assert_eq!(agent_tab_texts(&runtime), before_texts);
-        runtime.frame(0.2);
-        assert_eq!(agent_tab_texts(&runtime), before_texts);
-        let elements = runtime.elements();
-        let active = elements
-            .iter()
-            .find(|item| item.key.as_deref() == Some("header-agent-tab-discovery"))
-            .unwrap();
-        let hovered = elements
-            .iter()
-            .find(|item| item.key.as_deref() == Some("header-agent-tab-reporter"))
-            .unwrap();
-        assert!(hovered.hover > 0.0);
-        assert_eq!(hovered.radius, active.radius);
-        assert_eq!(
-            runtime
-                .presented("header-agent-tab-validation-right-separator")
-                .unwrap()
-                .1,
-            0.0
-        );
-        assert_eq!(
-            runtime
-                .presented("header-agent-tab-reporter-right-separator")
-                .unwrap()
-                .1,
-            0.0
-        );
-        assert_eq!(
-            runtime
-                .presented("header-agent-tab-patch_generation-right-separator")
-                .unwrap()
-                .1,
-            1.0
-        );
-        runtime.pointer_move(0.0, 0.0);
-        runtime.frame(0.0);
-        assert_eq!(agent_tab_texts(&runtime), before_texts);
-        assert_eq!(
-            runtime
-                .presented("header-agent-tab-validation-right-separator")
-                .unwrap()
-                .1,
-            1.0
-        );
-        assert_eq!(
-            runtime
-                .presented("header-agent-tab-reporter-right-separator")
-                .unwrap()
-                .1,
-            1.0
-        );
-    }
-
-    #[test]
-    fn switching_session_tabs_keeps_positions_and_separators_still() {
-        let mut runtime = Runtime::new(
-            visual_preview::fixture("graph-session"),
-            view,
-            (1100.0, 720.0),
-            Env::new(true, 1.0),
-        );
-        runtime.frame(0.0);
-        runtime.frame(0.3);
-        let keys = [
-            "header-view-tab",
-            "header-agent-tab-discovery",
-            "header-agent-tab-validation",
-            "header-agent-tab-reporter",
-            "header-agent-tab-patch_generation",
-        ];
-        let before: Vec<_> = keys
-            .iter()
-            .map(|key| runtime.presented(key).unwrap().0)
-            .collect();
-        let before_texts = agent_tab_texts(&runtime);
-        click(&mut runtime, "header-agent-tab-reporter");
-        let after: Vec<_> = keys
-            .iter()
-            .map(|key| runtime.presented(key).unwrap().0)
-            .collect();
-        assert_eq!(before, after, "tab positions changed after selection");
-        assert_eq!(agent_tab_texts(&runtime), before_texts);
-        let animated_separators: Vec<_> = runtime
-            .elements()
-            .into_iter()
-            .filter(|item| {
-                item.key
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with("header-") && key.ends_with("-separator"))
-                    && (item.exiting || (item.opacity > 0.01 && item.opacity < 0.99))
-            })
-            .map(|item| item.key.unwrap())
-            .collect();
-        assert!(
-            animated_separators.is_empty(),
-            "separators animate after tab selection: {animated_separators:?}"
-        );
-    }
-
-    #[test]
-    fn live_handoffs_follow_the_active_role_until_a_tab_is_selected() {
-        let mut state = visual_preview::fixture("graph-session");
-        state.session_busy = true;
-        state.session_generation = 1;
-        state.apply_session_progress(
-            1,
-            SessionStreamEvent {
-                kind: SessionStreamKind::MessageDelta as i32,
-                text: "Example validation update".to_owned(),
-                agent_role: "validation".to_owned(),
-                segment_index: 1,
-                ..Default::default()
-            },
-        );
-        assert_eq!(state.session_agent_role, "validation");
-        state.session_agent_tab_manual = true;
-        state.apply_session_progress(
-            1,
-            SessionStreamEvent {
-                kind: SessionStreamKind::MessageDelta as i32,
-                text: "Example report update".to_owned(),
-                agent_role: "reporter".to_owned(),
-                segment_index: 2,
-                ..Default::default()
-            },
-        );
-        assert_eq!(state.session_agent_role, "validation");
     }
 }

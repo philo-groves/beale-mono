@@ -159,23 +159,8 @@ fn base32(secret: &[u8]) -> String {
 }
 
 pub fn router(token: String, db: HostDatabase, data_root: PathBuf) -> Router {
-    router_with_backend(
-        token,
-        db,
-        data_root,
-        Arc::new(crate::worker_host::UnavailableBackend),
-    )
-}
-pub fn router_with_backend(
-    token: String,
-    db: HostDatabase,
-    data_root: PathBuf,
-    backend: Arc<dyn crate::worker_host::HostExecutionBackend>,
-) -> Router {
-    let containers = crate::docker::router(token.clone(), db.clone());
     let hive = crate::hive_http::router(token.clone(), db.clone());
-    let executions =
-        crate::worker_host::router(token.clone(), db.clone(), data_root.clone(), backend);
+
     Router::new()
         .route(FLEET_DESCRIPTOR_PATH, get(descriptor))
         .route(FLEET_TOTP_PROVISION_PATH, get(provision))
@@ -202,8 +187,6 @@ pub fn router_with_backend(
             data_root,
             attempts: Arc::new(Mutex::new(Attempts::default())),
         })
-        .merge(executions)
-        .merge(containers)
         .merge(hive)
 }
 
@@ -412,7 +395,7 @@ fn save_virtual_machine_settings(
             all_workspaces: request.all_workspaces,
             workspace_ids: request.workspace_ids,
             can_run: request.can_run,
-            used_for: beale_contracts::swarm_container::ComputeUsage {
+            used_for: beale_contracts::hive::ComputeUsage {
                 discovery: request.used_for_discovery,
                 validation: request.used_for_validation,
             },
@@ -731,7 +714,7 @@ async fn pairing_admin(
                 String::new()
             }
             FleetPairingAdminAction::IssueToken => {
-                if !beale_contracts::swarms::valid_id(&request.target) {
+                if !beale_contracts::valid_id(&request.target) {
                     return Err(StatusCode::BAD_REQUEST);
                 }
                 let token = random_hex_token()?;
@@ -789,17 +772,6 @@ async fn descriptor(
             "x86_64" => beale_contracts::v1::FleetCpuArchitecture::Amd64 as i32,
             "aarch64" => beale_contracts::v1::FleetCpuArchitecture::Arm64 as i32,
             _ => beale_contracts::v1::FleetCpuArchitecture::Unknown as i32,
-        },
-        container_engine: match crate::docker::DockerStore::open_current(state.db.clone())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .engine()
-        {
-            crate::docker::ContainerEngine::Docker => {
-                beale_contracts::v1::FleetContainerEngine::Docker as i32
-            }
-            crate::docker::ContainerEngine::Podman => {
-                beale_contracts::v1::FleetContainerEngine::Podman as i32
-            }
         },
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
@@ -1560,10 +1532,6 @@ mod tests {
         );
         assert_eq!(descriptor.protocol_minor, PROTOCOL_MINOR);
         assert_eq!(
-            descriptor.container_engine,
-            beale_contracts::v1::FleetContainerEngine::Docker as i32
-        );
-        assert_eq!(
             descriptor.allowed_research_tools.len(),
             beale_contracts::research_tools::CATALOG.len()
         );
@@ -1716,9 +1684,7 @@ mod tests {
 
     #[tokio::test]
     async fn paired_peer_tokens_reach_fleet_routes_and_are_revocable() {
-        use beale_contracts::{
-            swarm_container::CONFIGURATIONS_PATH, swarm_host::HOST_EXECUTION_PATH,
-        };
+        use beale_contracts::hive::HOST_IDENTITY_PATH;
         let root =
             std::env::temp_dir().join(format!("beale-pairing-example-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
@@ -1746,8 +1712,7 @@ mod tests {
             FLEET_DESCRIPTOR_PATH,
             FLEET_BROWSERS_PATH,
             FLEET_RESEARCH_TOOLS_PATH,
-            HOST_EXECUTION_PATH,
-            CONFIGURATIONS_PATH,
+            HOST_IDENTITY_PATH,
         ] {
             assert_eq!(
                 status(bearer_request("GET", path, &peer, vec![])).await,

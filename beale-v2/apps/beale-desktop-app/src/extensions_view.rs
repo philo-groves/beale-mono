@@ -172,16 +172,6 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             all_workspaces: true,
         },
         FeatureEntry {
-            id: beale_swarms::FEATURE_ID.to_owned(),
-            name: beale_swarms::FEATURE_NAME.to_owned(),
-            description: beale_swarms::FEATURE_DESCRIPTION.to_owned(),
-            enabled: false,
-            has_prompt_extension: false,
-            tool_count: 0,
-            workspace_ids: Vec::new(),
-            all_workspaces: true,
-        },
-        FeatureEntry {
             id: beale_findings::FEATURE_ID.to_owned(),
             name: beale_findings::FEATURE_NAME.to_owned(),
             description: beale_findings::FEATURE_DESCRIPTION.to_owned(),
@@ -248,19 +238,6 @@ pub(crate) fn surfaces_enabled_for_creation(state: &State) -> bool {
 
 pub(crate) fn goal_mode_enabled(state: &State) -> bool {
     matches!(state.connection, ConnectionStatus::Connected { .. })
-}
-
-pub(crate) fn swarms_enabled(state: &State) -> bool {
-    matches!(state.connection, ConnectionStatus::Connected { .. })
-        && state.features.iter().any(|feature| {
-            feature.id == beale_swarms::FEATURE_ID
-                && feature.enabled
-                && (feature.all_workspaces
-                    || state
-                        .new_research_workspace_id
-                        .as_ref()
-                        .is_some_and(|workspace_id| feature.workspace_ids.contains(workspace_id)))
-        })
 }
 
 impl PluginEntry {
@@ -1663,7 +1640,6 @@ fn feature_mark(id: &str, theme: ThemeStyle<'_>) -> El {
     use crate::icons::*;
     let glyph = match id {
         "goal-mode" => &TARGET,
-        "swarms" => &AGENT,
         "fleet" => &FLEET,
         "findings" => &FINDINGS,
         "memories" => &BRAIN,
@@ -1959,11 +1935,7 @@ fn feature_card(
     let id = feature.id.clone();
     let mut action = toggle_button(
         format!("feature-toggle-{}", feature.id),
-        if feature.id == beale_swarms::FEATURE_ID {
-            "Swarms for new sessions".to_owned()
-        } else {
-            format!("{} feature", feature.name)
-        },
+        format!("Enable {}", feature.name),
         feature.enabled,
         available,
         theme,
@@ -1993,11 +1965,7 @@ fn feature_card(
                 .child(feature_mark(&feature.id, theme).key(format!("feature-logo-{}", feature.id)))
                 .child(
                     crate::design::faded_lines(
-                        if feature.id == beale_swarms::FEATURE_ID {
-                            "Swarms (new sessions)".into()
-                        } else {
-                            feature.name.clone()
-                        },
+                        feature.name.clone(),
                         ui_font(16.0, 600.0),
                         theme.color("#f2f2f2"),
                         2,

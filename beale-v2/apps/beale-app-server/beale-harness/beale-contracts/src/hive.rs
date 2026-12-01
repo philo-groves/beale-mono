@@ -47,3 +47,30 @@ pub struct GrantRequest {
 pub struct GrantResponse {
     pub control_token: String,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputeUsage {
+    pub discovery: bool,
+    pub validation: bool,
+}
+
+impl Default for ComputeUsage {
+    fn default() -> Self {
+        Self {
+            discovery: true,
+            validation: true,
+        }
+    }
+}
+
+pub const HOST_IDENTITY_PATH: &str = "/v1/fleet/hive/identity";
+
+pub const HOST_IDENTITY_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostIdentityDescriptor {
+    pub version: u32,
+    pub host_id: String,
+}

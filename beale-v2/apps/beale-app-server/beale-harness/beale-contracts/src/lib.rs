@@ -2,22 +2,11 @@
 
 pub mod findings;
 pub mod hive;
+pub mod inference;
 pub mod memories;
-pub mod pacing;
+pub mod plugins;
 pub mod research_tools;
 pub mod runbooks;
-pub mod swarm_allocation;
-pub mod swarm_container;
-pub mod swarm_files;
-pub mod swarm_findings;
-pub mod swarm_host;
-pub mod swarm_local;
-pub mod swarm_plugins;
-pub mod swarm_runbooks;
-pub mod swarm_ui;
-pub mod swarm_worker;
-pub mod swarm_workflows;
-pub mod swarms;
 pub mod workspace_logo;
 
 pub mod v1 {
@@ -767,7 +756,6 @@ pub mod v1 {
         UsageUpdated = 13,
         SubagentStarted = 14,
         SubagentCompleted = 15,
-        SwarmUpdated = 16,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -924,12 +912,6 @@ pub mod v1 {
         pub goal: Option<SessionGoal>,
         #[prost(uint64, tag = "7")]
         pub first_turn_number: u64,
-        #[prost(string, tag = "8")]
-        pub swarm_id: String,
-        #[prost(message, repeated, tag = "9")]
-        pub swarm_models: Vec<SwarmNodeModel>,
-        #[prost(message, repeated, tag = "10")]
-        pub swarm_node_concurrency: Vec<SwarmNodeConcurrency>,
         #[prost(uint64, tag = "11")]
         pub total_duration_ms: u64,
         #[prost(bool, tag = "12")]
@@ -947,22 +929,10 @@ pub mod v1 {
         /// All recorded calls in this session, independent of transcript pagination.
         #[prost(message, repeated, tag = "18")]
         pub model_usage: Vec<SessionModelUsage>,
-        #[prost(message, repeated, tag = "19")]
-        pub swarm_agents: Vec<SessionSwarmAgent>,
-        #[prost(message, repeated, tag = "20")]
-        pub swarm_handoffs: Vec<SessionSwarmHandoff>,
         #[prost(message, repeated, tag = "21")]
         pub agent_metrics: Vec<SessionAgentMetrics>,
         #[prost(message, repeated, tag = "22")]
         pub subagents: Vec<SessionSubagentSummary>,
-        #[prost(string, tag = "24")]
-        pub swarm_template_json: String,
-        #[prost(uint32, tag = "25")]
-        pub max_concurrent_workers: u32,
-        #[prost(string, repeated, tag = "27")]
-        pub pacing_warnings: Vec<String>,
-        #[prost(string, tag = "28")]
-        pub swarm_overview_json: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1021,34 +991,6 @@ pub mod v1 {
         pub usage_snapshots: Vec<SessionUsageSnapshot>,
         #[prost(uint64, tag = "5")]
         pub duration_ms: u64,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SessionSwarmAgent {
-        #[prost(string, tag = "3")]
-        pub id: String,
-        #[prost(string, tag = "4")]
-        pub parent_id: String,
-        #[prost(string, tag = "5")]
-        pub agent_kind: String,
-        #[prost(string, tag = "1")]
-        pub role: String,
-        #[prost(string, tag = "2")]
-        pub status: String,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SessionSwarmHandoff {
-        #[prost(string, tag = "1")]
-        pub id: String,
-        #[prost(string, tag = "2")]
-        pub from_role: String,
-        #[prost(string, tag = "3")]
-        pub to_role: String,
-        #[prost(string, tag = "4")]
-        pub task: String,
-        #[prost(string, tag = "5")]
-        pub status: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1125,54 +1067,6 @@ pub mod v1 {
         pub subagent_usage: Option<SessionTokenUsage>,
     }
 
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SwarmNodeModel {
-        #[prost(string, tag = "1")]
-        pub node_id: String,
-        #[prost(enumeration = "ProviderId", tag = "2")]
-        pub provider: i32,
-        #[prost(enumeration = "AuthMethod", tag = "3")]
-        pub method: i32,
-        #[prost(string, tag = "4")]
-        pub model: String,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SwarmNodeConcurrency {
-        #[prost(string, tag = "1")]
-        pub node_id: String,
-        #[prost(uint32, tag = "2")]
-        pub max_concurrent: u32,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SessionSwarmConfig {
-        #[prost(message, repeated, tag = "1")]
-        pub models: Vec<SwarmNodeModel>,
-        #[prost(message, repeated, tag = "2")]
-        pub concurrency: Vec<SwarmNodeConcurrency>,
-        #[prost(string, tag = "4")]
-        pub template_json: String,
-        #[prost(uint32, tag = "5")]
-        pub max_concurrent_workers: u32,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SwarmTemplate {
-        #[prost(string, tag = "1")]
-        pub id: String,
-        #[prost(string, tag = "2")]
-        pub name: String,
-        #[prost(string, tag = "3")]
-        pub definition_json: String,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct ListSwarmTemplatesResponse {
-        #[prost(message, repeated, tag = "1")]
-        pub templates: Vec<SwarmTemplate>,
-    }
-
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
     #[repr(i32)]
     pub enum GoalStatus {
@@ -1238,50 +1132,8 @@ pub mod v1 {
         pub goal_max_duration_minutes: u64,
         #[prost(string, tag = "11")]
         pub repeat_preset: String,
-        #[prost(string, tag = "12")]
-        pub swarm_id: String,
-        #[prost(message, repeated, tag = "13")]
-        pub swarm_models: Vec<SwarmNodeModel>,
-        #[prost(message, repeated, tag = "14")]
-        pub swarm_node_concurrency: Vec<SwarmNodeConcurrency>,
         #[prost(string, tag = "15")]
         pub agent_role: String,
-        #[prost(uint32, tag = "17")]
-        pub max_concurrent_workers: u32,
-        #[prost(message, repeated, tag = "18")]
-        pub swarm_destinations: Vec<SwarmDestination>,
-        #[prost(message, optional, tag = "19")]
-        pub swarm_retention: Option<SwarmRetentionPolicy>,
-        #[prost(message, repeated, tag = "20")]
-        pub swarm_pacing: Vec<SwarmPacingTarget>,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SwarmPacingTarget {
-        #[prost(string, tag = "1")]
-        pub budget_group_id: String,
-        #[prost(uint32, tag = "2")]
-        pub interval_seconds: u32,
-        #[prost(string, tag = "3")]
-        pub unit: String,
-        #[prost(string, tag = "4")]
-        pub denomination: String,
-        #[prost(uint64, tag = "5")]
-        pub amount: u64,
-    }
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SwarmDestination {
-        #[prost(string, tag = "1")]
-        pub host_id: String,
-        #[prost(string, tag = "2")]
-        pub configuration_id: String,
-    }
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SwarmRetentionPolicy {
-        #[prost(uint64, tag = "1")]
-        pub ended_scan_seconds: u64,
-        #[prost(uint64, tag = "2")]
-        pub storage_reserve_bytes: u64,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1580,8 +1432,6 @@ pub mod v1 {
         pub allowed_research_tools: Vec<FleetAllowedResearchTool>,
         #[prost(enumeration = "FleetCpuArchitecture", tag = "9")]
         pub cpu_architecture: i32,
-        #[prost(enumeration = "FleetContainerEngine", tag = "10")]
-        pub container_engine: i32,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
@@ -1590,14 +1440,6 @@ pub mod v1 {
         Unknown = 0,
         Amd64 = 1,
         Arm64 = 2,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
-    #[repr(i32)]
-    pub enum FleetContainerEngine {
-        Unknown = 0,
-        Docker = 1,
-        Podman = 2,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1873,7 +1715,7 @@ mod fleet_allowed_tools_tests {
 
 #[cfg(test)]
 mod fleet_descriptor_tests {
-    use super::v1::{FleetAppServerDescriptor, FleetContainerEngine, FleetCpuArchitecture};
+    use super::v1::{FleetAppServerDescriptor, FleetCpuArchitecture};
     use prost::Message;
 
     #[test]
@@ -1882,16 +1724,11 @@ mod fleet_descriptor_tests {
         assert_eq!(older.cpu_architecture, FleetCpuArchitecture::Unknown as i32);
         let descriptor = FleetAppServerDescriptor {
             cpu_architecture: FleetCpuArchitecture::Arm64 as i32,
-            container_engine: FleetContainerEngine::Podman as i32,
             ..Default::default()
         };
         let decoded =
             FleetAppServerDescriptor::decode(descriptor.encode_to_vec().as_slice()).unwrap();
         assert_eq!(decoded.cpu_architecture, FleetCpuArchitecture::Arm64 as i32);
-        assert_eq!(
-            decoded.container_engine,
-            FleetContainerEngine::Podman as i32
-        );
     }
 }
 
@@ -1945,8 +1782,8 @@ mod fleet_pairing_admin_tests {
     }
 }
 
-pub const PROTOCOL_MAJOR: u32 = 2;
-pub const PROTOCOL_MINOR: u32 = 61;
+pub const PROTOCOL_MAJOR: u32 = 3;
+pub const PROTOCOL_MINOR: u32 = 0;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1976,7 +1813,6 @@ pub const WORKSPACE_SURFACE_THREAT_MODEL_PATH: &str =
     "/v1/workspaces/{id}/surfaces/{surface_id}/threat-model";
 pub const WORKSPACE_RULES_PATH: &str = "/v1/workspaces/{id}/rules";
 pub const SESSIONS_PATH: &str = "/v1/sessions";
-pub const SWARM_TEMPLATES_PATH: &str = "/v1/swarms/templates";
 pub const SESSION_DETAIL_PATH: &str = "/v1/sessions/{id}";
 pub const SESSION_ARCHIVE_PATH: &str = "/v1/sessions/{id}/archive";
 pub const SESSION_RESTORE_PATH: &str = "/v1/sessions/{id}/restore";
@@ -1986,8 +1822,6 @@ pub const SESSION_TURNS_PATH: &str = "/v1/sessions/turns";
 pub const QUICK_CHAT_TURNS_PATH: &str = "/v1/quick-chats/turns";
 pub const SESSION_TURN_STREAM_PATH: &str = "/v1/sessions/turns/stream";
 pub const SESSION_TURN_STOP_PATH: &str = "/v1/sessions/turns/{id}/stop";
-/// Ends a Swarm scan by session ID, whether or not a client is attached.
-pub const SESSION_SWARM_STOP_PATH: &str = "/v1/sessions/{id}/swarm/stop";
 pub const SESSION_TURN_ID_HEADER: &str = "x-beale-turn-id";
 pub const SESSION_TOOL_DETAIL_PATH: &str = "/v1/sessions/{id}/tools/{tool_id}";
 pub const SESSION_SUBAGENT_DETAIL_PATH: &str = "/v1/sessions/{id}/subagents/{agent_id}";
@@ -2045,10 +1879,7 @@ pub fn control_proof(token: &str, nonce: &[u8]) -> [u8; 32] {
 
 #[cfg(test)]
 mod tracking_tests {
-    use super::v1::{
-        ListSwarmTemplatesResponse, SessionDetail, SessionSwarmConfig, SwarmTemplate,
-        TrackingModelDay,
-    };
+    use super::v1::TrackingModelDay;
     use prost::Message;
 
     #[test]
@@ -2195,91 +2026,16 @@ mod tracking_tests {
         assert!(encoded.ends_with(&[0x58, 0, 0x60, 100, 0x68, 1]));
         assert_eq!(TrackingModelDay::decode(encoded.as_slice()).unwrap(), day);
     }
-
-    #[test]
-    fn scan_worker_budget_round_trips_and_old_messages_default_to_zero() {
-        use crate::v1::SubmitSessionTurnRequest;
-        let config = SessionSwarmConfig {
-            max_concurrent_workers: 7,
-            ..Default::default()
-        };
-        assert_eq!(
-            SessionSwarmConfig::decode(config.encode_to_vec().as_slice()).unwrap(),
-            config
-        );
-        let request = SubmitSessionTurnRequest {
-            max_concurrent_workers: 7,
-            ..Default::default()
-        };
-        assert_eq!(
-            SubmitSessionTurnRequest::decode(request.encode_to_vec().as_slice()).unwrap(),
-            request
-        );
-        let detail = SessionDetail {
-            scoped_review_rules: Vec::new(),
-            max_concurrent_workers: 7,
-            ..Default::default()
-        };
-        assert_eq!(
-            SessionDetail::decode(detail.encode_to_vec().as_slice()).unwrap(),
-            detail
-        );
-        assert_eq!(
-            SessionSwarmConfig::decode(&[][..])
-                .unwrap()
-                .max_concurrent_workers,
-            0
-        );
-        assert_eq!(
-            SubmitSessionTurnRequest::decode(&[][..])
-                .unwrap()
-                .max_concurrent_workers,
-            0
-        );
-        assert_eq!(
-            SessionDetail::decode(&[][..])
-                .unwrap()
-                .max_concurrent_workers,
-            0
-        );
-    }
-
-    #[test]
-    fn custom_swarm_snapshot_round_trips_on_the_wire() {
-        let snapshot = "{\"id\":\"example_review\"}".to_owned();
-        let config = SessionSwarmConfig {
-            template_json: snapshot.clone(),
-            ..Default::default()
-        };
-        assert_eq!(
-            SessionSwarmConfig::decode(config.encode_to_vec().as_slice())
-                .unwrap()
-                .template_json,
-            snapshot
-        );
-        let listing = ListSwarmTemplatesResponse {
-            templates: vec![SwarmTemplate {
-                id: "custom:example_review:example".to_owned(),
-                name: "Example Review".to_owned(),
-                definition_json: snapshot.clone(),
-            }],
-        };
-        assert_eq!(
-            ListSwarmTemplatesResponse::decode(listing.encode_to_vec().as_slice()).unwrap(),
-            listing
-        );
-        let detail = SessionDetail {
-            scoped_review_rules: Vec::new(),
-            swarm_template_json: snapshot,
-            ..Default::default()
-        };
-        assert_eq!(
-            SessionDetail::decode(detail.encode_to_vec().as_slice())
-                .unwrap()
-                .swarm_template_json,
-            detail.swarm_template_json
-        );
-    }
 }
 
 pub mod tool_error;
+
+pub const MAX_ID_BYTES: usize = 128;
+
+pub fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ID_BYTES
+        && value
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+}

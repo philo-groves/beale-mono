@@ -473,7 +473,7 @@ enum SessionStreamKind {
   SESSION_STREAM_KIND_USAGE_UPDATED = 13;
   SESSION_STREAM_KIND_SUBAGENT_STARTED = 14;
   SESSION_STREAM_KIND_SUBAGENT_COMPLETED = 15;
-  SESSION_STREAM_KIND_SWARM_UPDATED = 16;
+  reserved 16;
 }
 
 message SessionStreamEvent {
@@ -554,11 +554,11 @@ message SessionDetail {
   string model = 5;
   SessionGoal goal = 6;
   uint64 first_turn_number = 7; // Earlier turns remain stored when this is greater than one.
-  string swarm_id = 8; // Empty when the session has no Swarm.
-  repeated SwarmNodeModel swarm_models = 9; // Saved role model choices; hierarchy execution is separate.
-  repeated SwarmNodeConcurrency swarm_node_concurrency = 10; // Configured per-role maximums.
+  reserved 8;
+  reserved 9;
+  reserved 10;
   uint64 total_duration_ms = 11; // Sum of saved turn durations, including turns outside the recent transcript.
-  bool has_campaign_activity = 12; // A successful campaign creation or Swarm delegation call occurred in any saved turn.
+  bool has_campaign_activity = 12; // A successful campaign creation call occurred in any saved turn.
   SessionTokenUsage token_usage = 13; // All saved main and subagent model calls, including turns outside the recent transcript.
   repeated SessionUsageSnapshot usage_snapshots = 14; // Cumulative usage at five-minute active-work intervals, plus the latest partial interval.
   uint64 runbook_count = 15; // Distinct runbooks created, edited, or run in this session.
@@ -566,16 +566,16 @@ message SessionDetail {
   repeated SessionRunbook runbooks = 17; // Runbooks created, edited, or run in this session.
   // All recorded calls in this session, independent of transcript pagination.
   repeated SessionModelUsage model_usage = 18;
-  repeated SessionSwarmAgent swarm_agents = 19;
-  repeated SessionSwarmHandoff swarm_handoffs = 20;
+  reserved 19;
+  reserved 20;
   repeated SessionAgentMetrics agent_metrics = 21; // Saved usage for each coordinating agent and its subagents.
   repeated SessionSubagentSummary subagents = 22;
   reserved 23;
-  uint32 max_concurrent_workers = 25;
+  reserved 25;
   repeated PermissionRule scoped_review_rules = 26; // Active immutable scan rules; not global toggles.
-  string swarm_template_json = 24; // Saved definition/profile/rule snapshot.
-  repeated string pacing_warnings = 27;
-  string swarm_overview_json = 28;
+  reserved 24;
+  reserved 27;
+  reserved 28;
 }
 
 message SessionSubagentSummary {
@@ -609,22 +609,6 @@ message SessionAgentMetrics {
   repeated SessionModelUsage model_usage = 3;
   repeated SessionUsageSnapshot usage_snapshots = 4;
   uint64 duration_ms = 5;
-}
-
-message SessionSwarmAgent {
-  string id = 3;
-  string parent_id = 4;
-  string agent_kind = 5;
-  string role = 1;
-  string status = 2; // queued, running, waiting, suspended, completed, blocked, or stopped.
-}
-
-message SessionSwarmHandoff {
-  string id = 1;        // Host-derived handoff identity (not necessarily a UUID).
-  string from_role = 2; // Sending profile; empty when the sender is unknown.
-  string to_role = 3;
-  string task = 4;      // Task question, at most 4096 bytes.
-  string status = 5;    // pending, assigned, completed, blocked, or canceled.
 }
 
 message SessionModelUsage {
@@ -668,36 +652,6 @@ message SessionUsageSnapshot {
   SessionTokenUsage subagent_usage = 10; // Cumulative usage for nonempty roles other than "main".
 }
 
-message SwarmNodeModel {
-  string node_id = 1;
-  ProviderId provider = 2;
-  AuthMethod method = 3;
-  string model = 4;
-}
-
-message SwarmNodeConcurrency {
-  string node_id = 1;
-  uint32 max_concurrent = 2; // Positive; an absent role has no configured maximum.
-}
-
-message SessionSwarmConfig {
-  repeated SwarmNodeModel models = 1;
-  repeated SwarmNodeConcurrency concurrency = 2;
-  reserved 3;
-  uint32 max_concurrent_workers = 5; // Zero uses the default shared worker budget.
-  string template_json = 4; // Exact definition/profile/rule snapshot saved at scan creation.
-}
-
-message SwarmTemplate {
-  string id = 1; // Content-derived ID.
-  string name = 2;
-  string definition_json = 3;
-}
-
-message ListSwarmTemplatesResponse {
-  repeated SwarmTemplate templates = 1;
-}
-
 enum GoalStatus {
   GOAL_STATUS_UNSPECIFIED = 0;
   GOAL_STATUS_ACTIVE = 1;
@@ -739,24 +693,15 @@ message SubmitSessionTurnRequest {
   uint64 goal_max_turns = 9; // Zero means unlimited.
   uint64 goal_max_duration_minutes = 10; // Zero means unlimited active work time.
   string repeat_preset = 11; // Empty for no repeat; accepted only on the first turn.
-  string swarm_id = 12; // Chosen Swarm on the first turn; empty for No Subagents or later turns.
-  repeated SwarmNodeModel swarm_models = 13; // Role model choices on the first turn only.
-  repeated SwarmNodeConcurrency swarm_node_concurrency = 14; // Per-role maximums on the first turn only.
+  reserved 12;
+  reserved 13;
+  reserved 14;
   string agent_role = 15; // Optional top-level role to address for this turn.
   reserved 16;
-  uint32 max_concurrent_workers = 17;
-  repeated SwarmDestination swarm_destinations = 18;
-  SwarmRetentionPolicy swarm_retention = 19;
-  repeated SwarmPacingTarget swarm_pacing = 20;
-}
-
-message SwarmDestination {
-  string host_id = 1;
-  string configuration_id = 2;
-}
-message SwarmRetentionPolicy {
-  uint64 ended_scan_seconds = 1;
-  uint64 storage_reserve_bytes = 2;
+  reserved 17;
+  reserved 18;
+  reserved 19;
+  reserved 20;
 }
 
 message AutomationJob {
@@ -935,19 +880,13 @@ message FleetAppServerDescriptor {
   FleetSystemResources resources = 7;
   repeated FleetAllowedResearchTool allowed_research_tools = 8;
   FleetCpuArchitecture cpu_architecture = 9;
-  FleetContainerEngine container_engine = 10;
+  reserved 10;
 }
 
 enum FleetCpuArchitecture {
   FLEET_CPU_ARCHITECTURE_UNKNOWN = 0;
   FLEET_CPU_ARCHITECTURE_AMD64 = 1;
   FLEET_CPU_ARCHITECTURE_ARM64 = 2;
-}
-
-enum FleetContainerEngine {
-  FLEET_CONTAINER_ENGINE_UNKNOWN = 0;
-  FLEET_CONTAINER_ENGINE_DOCKER = 1;
-  FLEET_CONTAINER_ENGINE_PODMAN = 2;
 }
 
 message FleetAllowedResearchTool {
@@ -1097,15 +1036,6 @@ message FleetSetResearchToolSettingsRequest {
   string id = 1;
   reserved 2, 3;
   ResearchToolPreference preference = 5;
-}
-
-// Host-only budget group returned by provider-accounting; never a credential.
-message SwarmPacingTarget {
-  string budget_group_id = 1;
-  uint32 interval_seconds = 2;
-  string unit = 3; // subscription, currency, credits
-  string denomination = 4; // Named allowance window or ISO currency; empty for credits.
-  uint64 amount = 5; // Basis points of the full allowance, or currency/credit micros.
 }
 
 enum ResearchToolPreference {

@@ -270,10 +270,10 @@ async fn cleanup_stale(db: &HostDatabase, credentials: &CredentialStore) -> Resu
 pub fn start_maintenance(db: HostDatabase) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Ok(credentials) = CredentialStore::new() {
-                if let Err(error) = cleanup_stale(&db, &credentials).await {
-                    beale_host_log::error!("VM clone cleanup remains pending: {error:#}");
-                }
+            if let Ok(credentials) = CredentialStore::new()
+                && let Err(error) = cleanup_stale(&db, &credentials).await
+            {
+                beale_host_log::error!("VM clone cleanup remains pending: {error:#}");
             }
             tokio::time::sleep(std::time::Duration::from_secs(300)).await;
         }

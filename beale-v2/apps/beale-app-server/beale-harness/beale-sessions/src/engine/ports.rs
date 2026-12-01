@@ -1,12 +1,8 @@
-//! Shared-loop ports for in-process turns: ordinary sessions and the Swarm
-//! leader. Provider calls stream progress to the client, tools run through
-//! [`tool_runtime::ToolRuntime`], and activity rows are held in memory until
-//! the engine commits the turn in one transaction.
 use super::*;
 use beale_agent_loop::{
     AgentPorts, Checkpoint, InferOutcome, LoopState, ModelStep, PendingCall, ToolOutcome,
 };
-use beale_contracts::swarm_worker::{InferenceCall, InferenceUsage};
+use beale_contracts::inference::{InferenceCall, InferenceUsage};
 use beale_tools::Redactor;
 use std::path::Path;
 
@@ -14,10 +10,9 @@ pub(super) struct EnginePorts<'a> {
     pub state: &'a SessionState,
     pub workspace_id: &'a str,
     pub session_id: &'a str,
-    pub local: Option<&'a beale_storage::swarm_state::LocalTurn>,
     pub provider: Provider,
     pub mode: AuthMode,
-    pub active_model: &'a SwarmNodeModel,
+    pub active_model: &'a SessionModel,
     pub definitions: &'a [Value],
     pub system: &'a str,
     pub reasoning_effort: Option<&'static str>,
@@ -202,7 +197,7 @@ impl AgentPorts for EnginePorts<'_> {
         let state = self.state;
         let provider = self.provider;
         let mode = self.mode;
-        let local = self.local;
+
         let step_request = ToolStepRequest {
             model: &self.active_model.model,
             input,
@@ -237,20 +232,8 @@ impl AgentPorts for EnginePorts<'_> {
                     .await
             }
         };
-        let attributed = async {
-            if let Some(local) = local {
-                beale_providers::pacing::scope(
-                    state.db.clone(),
-                    &local.scan_id,
-                    beale_contracts::pacing::CallClass::Research,
-                    call,
-                )
-                .await
-            } else {
-                call.await
-            }
-        };
-        let step = until_stopped(attributed, &mut self.stop).await;
+
+        let step = until_stopped(call, &mut self.stop).await;
         drop(provider_tx);
         if let Some(forward) = forward {
             let _ = forward.await;
@@ -356,15 +339,10 @@ impl AgentPorts for EnginePorts<'_> {
             let _ = tx.send(event).await;
         }
         let runtime = tool_runtime::ToolRuntime {
-            local: self.local,
             state: self.state,
             workspace_id: self.workspace_id,
             session_id: self.session_id,
-            agent_id: self
-                .local
-                .map_or(self.active_model.node_id.as_str(), |local| {
-                    local.agent_id.as_str()
-                }),
+            agent_id: self.active_model.node_id.as_str(),
             agent_role: &self.active_model.node_id,
             workspace: self.workspace,
             review: tool_runtime::ReviewTarget {
@@ -481,10 +459,6 @@ impl AgentPorts for EnginePorts<'_> {
     }
 
     fn yield_requested(&mut self) -> anyhow::Result<bool> {
-        match self.local {
-            Some(local) => beale_storage::swarm_state::SwarmStore::open(self.state.db.clone())?
-                .local_yield_requested(local),
-            None => Ok(false),
-        }
+        Ok(false)
     }
 }

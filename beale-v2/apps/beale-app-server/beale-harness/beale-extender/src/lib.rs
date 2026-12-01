@@ -7,6 +7,7 @@ mod resources;
 pub use active::GuardedToolResult;
 use active::{ActivePlugin, ActiveServer};
 pub use resources::{PluginResource, PluginSnapshot};
+
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, ensure};
@@ -127,10 +128,7 @@ impl PluginRuntime {
                 let entry = entry?;
                 let path = entry.path().join("SKILL.md");
                 if path.exists() {
-                    ensure!(
-                        skills.len() < beale_contracts::swarm_plugins::MAX_BUNDLE_FILES - 1,
-                        "too many plugin skills"
-                    );
+                    ensure!(skills.len() < 4_095, "too many plugin skills");
                     let instructions = resources::skill_instructions(&root, &path)?;
                     skill_bytes = skill_bytes
                         .checked_add(instructions.len())
@@ -175,7 +173,7 @@ impl PluginRuntime {
         arguments: Value,
         workspace_id: &str,
     ) -> Result<Value> {
-        let invocation = beale_contracts::swarm_plugins::Invocation {
+        let invocation = beale_contracts::plugins::Invocation {
             plugin: plugin.into(),
             server: server.into(),
             tool: tool.into(),

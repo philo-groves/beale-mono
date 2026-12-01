@@ -7,15 +7,15 @@ use beale_contracts::{
     FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
     hive::{self, GrantRequest, GrantResponse, JoinRequest, JoinResponse, Peer, PeersResponse},
+    hive::{HOST_IDENTITY_PATH, HOST_IDENTITY_VERSION, HostIdentityDescriptor},
     research_tools::CATALOG,
-    swarm_host::{HOST_EXECUTION_PATH, HOST_EXECUTION_VERSION, HostExecutionDescriptor},
     v1::{
-        FleetAllowedResearchTool, FleetAppServerDescriptor, FleetContainerEngine,
-        FleetCpuArchitecture, FleetPairingAdminAction, FleetPairingAdminRequest,
-        FleetPairingRequest, FleetPairingResponse, FleetPairingStatus, FleetResearchTool,
-        FleetResearchToolsResponse, FleetSetResearchToolSettingsRequest,
-        FleetSetVirtualMachineSettingsRequest, FleetSystemResources, FleetTotpProvisioningResponse,
-        FleetVirtualMachine, FleetVirtualMachinesResponse,
+        FleetAllowedResearchTool, FleetAppServerDescriptor, FleetCpuArchitecture,
+        FleetPairingAdminAction, FleetPairingAdminRequest, FleetPairingRequest,
+        FleetPairingResponse, FleetPairingStatus, FleetResearchTool, FleetResearchToolsResponse,
+        FleetSetResearchToolSettingsRequest, FleetSetVirtualMachineSettingsRequest,
+        FleetSystemResources, FleetTotpProvisioningResponse, FleetVirtualMachine,
+        FleetVirtualMachinesResponse,
     },
 };
 use futures_util::future::join_all;
@@ -46,8 +46,6 @@ pub(crate) struct FleetServer {
     pub(crate) os_vendor: String,
     #[serde(skip)]
     pub(crate) cpu_architecture: i32,
-    #[serde(skip)]
-    pub(crate) container_engine: i32,
     pub(crate) protocol_major: u32,
     pub(crate) protocol_minor: u32,
     pub(crate) enabled: bool,
@@ -581,16 +579,15 @@ fn serve_status(
         && tcp
             .and_then(|entry| entry.as_object())
             .is_some_and(|entry| entry.len() == 1);
-    if https {
-        if let (Some(proxy), Some(desired)) = (proxy, loopback_proxy(target)) {
-            if loopback_proxy(proxy) == Some(desired) {
-                return Ok(ServeStatus::Current);
-            }
-            if sole_port_route && handlers.is_some_and(|handlers| handlers.len() == 1) {
-                if let Some(old) = loopback_proxy(proxy) {
-                    return Ok(ServeStatus::StaleLoopback(old));
-                }
-            }
+    if https && let (Some(proxy), Some(desired)) = (proxy, loopback_proxy(target)) {
+        if loopback_proxy(proxy) == Some(desired) {
+            return Ok(ServeStatus::Current);
+        }
+        if sole_port_route
+            && handlers.is_some_and(|handlers| handlers.len() == 1)
+            && let Some(old) = loopback_proxy(proxy)
+        {
+            return Ok(ServeStatus::StaleLoopback(old));
         }
     }
     Err("The selected Tailscale Serve HTTPS port is already used by another service.".to_owned())
@@ -674,11 +671,6 @@ pub(crate) async fn ensure_local_serve() -> Result<(), String> {
 pub(crate) async fn read_bounded(response: reqwest::Response) -> Result<Vec<u8>, String> {
     read_limited(response, 8_192).await
 }
-
-/// Swarm/Hive control replies carry inventories (allocations, retained
-/// environments, accounting snapshots) that grow with use; they need a larger
-/// bound than pairing and descriptor messages.
-pub(crate) const CONTROL_REPLY_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(crate) async fn read_limited(
     mut response: reqwest::Response,
@@ -908,12 +900,12 @@ async fn probe_with(server: &mut FleetServer, client: &Client) -> Result<(), Str
 fn valid_descriptor(descriptor: &FleetAppServerDescriptor) -> bool {
     descriptor.service == SERVICE_NAME
         && descriptor.protocol_major == PROTOCOL_MAJOR
-        && descriptor.protocol_minor >= PROTOCOL_MINOR
+        && (descriptor.protocol_major, descriptor.protocol_minor)
+            >= (PROTOCOL_MAJOR, PROTOCOL_MINOR)
         && valid_text(&descriptor.host_name, 100)
         && valid_text(&descriptor.os_name, 40)
         && valid_text(&descriptor.os_vendor, 40)
         && FleetCpuArchitecture::try_from(descriptor.cpu_architecture).is_ok()
-        && FleetContainerEngine::try_from(descriptor.container_engine).is_ok()
         && descriptor.resources.as_ref().is_none_or(valid_resources)
         && descriptor.allowed_research_tools.len() <= CATALOG.len()
         && descriptor.allowed_research_tools.iter().all(|tool| {
@@ -935,7 +927,6 @@ fn apply_descriptor(server: &mut FleetServer, descriptor: FleetAppServerDescript
     server.os_name = descriptor.os_name;
     server.os_vendor = descriptor.os_vendor;
     server.cpu_architecture = descriptor.cpu_architecture;
-    server.container_engine = descriptor.container_engine;
     server.protocol_major = descriptor.protocol_major;
     server.protocol_minor = descriptor.protocol_minor;
     server.resources = descriptor.resources;
@@ -980,7 +971,6 @@ pub(crate) fn local_placeholder() -> FleetServer {
         os_name: os_name.to_owned(),
         os_vendor: os_vendor.to_owned(),
         cpu_architecture: FleetCpuArchitecture::Unknown as i32,
-        container_engine: FleetContainerEngine::Unknown as i32,
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
         enabled: true,
@@ -1019,39 +1009,15 @@ pub(crate) struct HostConnection {
     token: String,
 }
 
-impl HostConnection {
-    /// A control request to `path`: JSON POST with a body, GET otherwise.
-    pub(crate) fn request(
-        &self,
-        path: &str,
-        body: Option<&serde_json::Value>,
-    ) -> reqwest::RequestBuilder {
-        let url = format!("{}{path}", self.base);
-        match body {
-            Some(body) => self.client.post(url).json(body),
-            None => self.client.get(url),
-        }
-        .bearer_auth(&self.token)
-    }
-}
-
-/// One refresh pass: a single Tailscale status read and one descriptor probe
-/// per enabled host, with the resulting connections ready for reuse.
-pub(crate) struct ConnectedFleet {
-    pub(crate) snapshot: FleetSnapshot,
-    /// `local` first, then enabled saved servers in saved order.
-    pub(crate) connections: Vec<(String, Result<HostConnection, String>)>,
-}
-
 pub(crate) async fn load() -> Result<FleetSnapshot, String> {
     let sync_error = sync_hive(false).await.err().unwrap_or_default();
     connect().await.map(|mut fleet| {
-        fleet.snapshot.sync_error = sync_error;
-        fleet.snapshot
+        fleet.sync_error = sync_error;
+        fleet
     })
 }
 
-pub(crate) async fn connect() -> Result<ConnectedFleet, String> {
+async fn connect() -> Result<FleetSnapshot, String> {
     let saved = read_saved()?;
     let status = tailnet_status().await;
     let mut local = local_placeholder();
@@ -1086,12 +1052,11 @@ pub(crate) async fn connect() -> Result<ConnectedFleet, String> {
         local.condition_detail = error;
     }
     let mut servers_to_probe = saved.servers;
-    if let Ok(connection) = &local_connection {
-        if let Ok(roster) =
+    if let Ok(connection) = &local_connection
+        && let Ok(roster) =
             hive_peers(&connection.client, &connection.base, &connection.token).await
-        {
-            merge_roster(&mut servers_to_probe, roster.peers);
-        }
+    {
+        merge_roster(&mut servers_to_probe, roster.peers);
     }
     let remote = join_all(servers_to_probe.into_iter().map(|mut server| {
         let status = &status;
@@ -1123,21 +1088,14 @@ pub(crate) async fn connect() -> Result<ConnectedFleet, String> {
         }
     }))
     .await;
-    let mut connections = vec![("local".to_owned(), local_connection)];
     let mut servers = Vec::with_capacity(remote.len());
-    for (server, connection) in remote {
-        if server.enabled {
-            connections.push((server.id.clone(), connection));
-        }
+    for (server, _) in remote {
         servers.push(server);
     }
-    Ok(ConnectedFleet {
-        snapshot: FleetSnapshot {
-            local,
-            servers,
-            sync_error: String::new(),
-        },
-        connections,
+    Ok(FleetSnapshot {
+        local,
+        servers,
+        sync_error: String::new(),
     })
 }
 
@@ -1252,7 +1210,7 @@ async fn hive_remove(
     token: &str,
     host_id: &str,
 ) -> Result<(), String> {
-    if !beale_contracts::swarms::valid_id(host_id) {
+    if !beale_contracts::valid_id(host_id) {
         return Err("Invalid Hive host identity.".to_owned());
     }
     let response = client
@@ -1273,7 +1231,7 @@ async fn hive_remove(
 
 async fn execution_host_id(client: &Client, base: &str, token: &str) -> Result<String, String> {
     let response = client
-        .get(format!("{base}{HOST_EXECUTION_PATH}"))
+        .get(format!("{base}{HOST_IDENTITY_PATH}"))
         .bearer_auth(token)
         .send()
         .await
@@ -1281,11 +1239,11 @@ async fn execution_host_id(client: &Client, base: &str, token: &str) -> Result<S
     if response.status() != reqwest::StatusCode::OK {
         return Err("Hive host identity is unavailable.".to_owned());
     }
-    let descriptor: HostExecutionDescriptor =
+    let descriptor: HostIdentityDescriptor =
         serde_json::from_slice(&read_limited(response, 4_096).await?)
             .map_err(|_| "Invalid Hive host identity.".to_owned())?;
-    if descriptor.version != HOST_EXECUTION_VERSION
-        || !beale_contracts::swarms::valid_id(&descriptor.host_id)
+    if descriptor.version != HOST_IDENTITY_VERSION
+        || !beale_contracts::valid_id(&descriptor.host_id)
     {
         return Err("Invalid Hive host identity.".to_owned());
     }
@@ -1298,7 +1256,7 @@ fn server_from_peer(peer: Peer) -> Option<FleetServer> {
             .control_token
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
-        || !beale_contracts::swarms::valid_id(&peer.host_id)
+        || !beale_contracts::valid_id(&peer.host_id)
         || peer.protocol_major != PROTOCOL_MAJOR
     {
         return None;
@@ -1313,7 +1271,6 @@ fn server_from_peer(peer: Peer) -> Option<FleetServer> {
         os_name: "Other".to_owned(),
         os_vendor: "Other".to_owned(),
         cpu_architecture: FleetCpuArchitecture::Unknown as i32,
-        container_engine: FleetContainerEngine::Unknown as i32,
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
         enabled: peer.enabled,
@@ -1418,11 +1375,10 @@ async fn sync_hive_now() -> Result<(), String> {
             if let Some(rostered) = local_peers
                 .iter()
                 .find(|peer| peer.endpoint.trim_end_matches('/') == server.endpoint)
+                && server.token != rostered.control_token
             {
-                if server.token != rostered.control_token {
-                    server.token = rostered.control_token.clone();
-                    saved_changed = true;
-                }
+                server.token = rostered.control_token.clone();
+                saved_changed = true;
             }
             let client = remote_client(&server.endpoint, &status)?;
             let mut used_fallback = false;
@@ -1581,10 +1537,10 @@ pub(crate) async fn fleet_client(host_id: &str) -> Result<(Client, String, Strin
         return local_fleet_client().await;
     }
     let mut servers = read_saved()?.servers;
-    if let Ok((client, base, token)) = local_fleet_client().await {
-        if let Ok(roster) = hive_peers(&client, &base, &token).await {
-            merge_roster(&mut servers, roster.peers);
-        }
+    if let Ok((client, base, token)) = local_fleet_client().await
+        && let Ok(roster) = hive_peers(&client, &base, &token).await
+    {
+        merge_roster(&mut servers, roster.peers);
     }
     let mut server = servers
         .into_iter()
@@ -1594,17 +1550,6 @@ pub(crate) async fn fleet_client(host_id: &str) -> Result<(Client, String, Strin
     probe(&mut server, &status).await?;
     let client = remote_client(&server.endpoint, &status)?;
     Ok((client, server.endpoint, server.token))
-}
-
-/// A single-request connection. Refresh passes use [`connect`] instead so
-/// Tailscale status and the descriptor probe are not repeated per request.
-pub(crate) async fn host_connection(host_id: &str) -> Result<HostConnection, String> {
-    let (client, base, token) = fleet_client(host_id).await?;
-    Ok(HostConnection {
-        client,
-        base,
-        token,
-    })
 }
 
 async fn fetch_virtual_machines(
@@ -1950,7 +1895,6 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                 os_name: "Other".to_owned(),
                 os_vendor: "Other".to_owned(),
                 cpu_architecture: FleetCpuArchitecture::Unknown as i32,
-                container_engine: FleetContainerEngine::Unknown as i32,
                 protocol_major: PROTOCOL_MAJOR,
                 protocol_minor: PROTOCOL_MINOR,
                 enabled: true,
@@ -1995,11 +1939,11 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                     || saved_endpoint
                         .is_some_and(|endpoint| peer.endpoint.trim_end_matches('/') == endpoint)
             });
-            if let Some(peer) = &mut peer {
-                if peer.enabled != enabled {
-                    peer.enabled = enabled;
-                    hive_register(&client, &base, &token, peer).await?;
-                }
+            if let Some(peer) = &mut peer
+                && peer.enabled != enabled
+            {
+                peer.enabled = enabled;
+                hive_register(&client, &base, &token, peer).await?;
             }
             if saved.servers.iter().all(|server| server.id != id) {
                 let peer = peer.ok_or("App server was not found.")?;
@@ -2070,82 +2014,6 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
             write_at(&path, &saved)?;
             Ok(MutationResult::LocalName(display_name))
         }
-    }
-}
-/// Register paired execution hosts with the leader; no provider credentials are sent.
-pub(crate) async fn sync_execution_hosts(
-    destinations: &[beale_contracts::v1::SwarmDestination],
-) -> Result<(), String> {
-    use beale_contracts::{swarm_host::*, swarm_ui::*};
-    let servers = connect().await?.snapshot.servers;
-    let local: HostExecutionDescriptor =
-        crate::swarm_controls::request("local", HOST_EXECUTION_PATH, None).await?;
-    let mut unresolved = destinations
-        .iter()
-        .map(|d| d.host_id.clone())
-        .collect::<HashSet<_>>();
-    unresolved.remove(&local.host_id);
-    for server in servers.iter().filter(|s| s.enabled) {
-        let descriptor: HostExecutionDescriptor =
-            match crate::swarm_controls::request(&server.id, HOST_EXECUTION_PATH, None).await {
-                Ok(d) => d,
-                Err(_) => continue,
-            };
-        if !unresolved.contains(&descriptor.host_id) {
-            continue;
-        }
-        let peer = PeerRegistration {
-            host_id: descriptor.host_id.clone(),
-            endpoint: server.endpoint.clone(),
-            control_token: server.token.clone(),
-            enabled: true,
-            protocol_major: PROTOCOL_MAJOR,
-        };
-        let _: bool = crate::swarm_controls::request(
-            "local",
-            PEER_REGISTRATION_PATH,
-            Some(serde_json::to_value(peer).map_err(|_| "Could not register execution host.")?),
-        )
-        .await?;
-        unresolved.remove(&descriptor.host_id);
-    }
-    if !unresolved.is_empty() {
-        return Err("Selected execution hosts are unavailable. Reconnect them or correct the draft; execution will not fall back locally.".into());
-    }
-    Ok(())
-}
-
-/// Verify that the participant already has its own pairing with the accounting host.
-pub(crate) async fn sync_account_authority(
-    connection: &str,
-    authority: &str,
-) -> Result<(), String> {
-    use beale_contracts::swarm_host::*;
-    let participant: HostExecutionDescriptor =
-        crate::swarm_controls::request(connection, HOST_EXECUTION_PATH, None).await?;
-    if participant.host_id == authority {
-        return Ok(());
-    }
-    let (client, base, token) = fleet_client(connection).await?;
-    let peers = hive_peers(&client, &base, &token).await?;
-    if peers
-        .peers
-        .iter()
-        .any(|peer| peer.host_id == authority && peer.enabled)
-    {
-        return Ok(());
-    }
-    let sync_result = sync_hive(true).await;
-    let peers = hive_peers(&client, &base, &token).await?;
-    if peers
-        .peers
-        .iter()
-        .any(|peer| peer.host_id == authority && peer.enabled)
-    {
-        Ok(())
-    } else {
-        sync_result?;
-        Err("Accounting authority is not joined to this Hive host.".to_owned())
     }
 }
 
@@ -2344,7 +2212,6 @@ mod tests {
             os_name: "Linux".to_owned(),
             os_vendor: "Linux".to_owned(),
             cpu_architecture: FleetCpuArchitecture::Amd64 as i32,
-            container_engine: FleetContainerEngine::Docker as i32,
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
             enabled: true,
@@ -2383,10 +2250,6 @@ mod tests {
         assert_eq!(
             saved.servers[0].cpu_architecture,
             FleetCpuArchitecture::Unknown as i32
-        );
-        assert_eq!(
-            saved.servers[0].container_engine,
-            FleetContainerEngine::Unknown as i32
         );
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2437,7 +2300,6 @@ mod tests {
             os_name: "Linux".to_owned(),
             os_vendor: "Linux".to_owned(),
             cpu_architecture: FleetCpuArchitecture::Amd64 as i32,
-            container_engine: FleetContainerEngine::Docker as i32,
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
             resources: Some(FleetSystemResources {
@@ -2454,13 +2316,9 @@ mod tests {
         assert!(!valid_descriptor(&descriptor));
         descriptor.cpu_architecture = FleetCpuArchitecture::Arm64 as i32;
         assert!(valid_descriptor(&descriptor));
-        descriptor.container_engine = 99;
+        descriptor.protocol_major -= 1;
         assert!(!valid_descriptor(&descriptor));
-        descriptor.container_engine = FleetContainerEngine::Podman as i32;
-        assert!(valid_descriptor(&descriptor));
-        descriptor.protocol_minor -= 1;
-        assert!(!valid_descriptor(&descriptor));
-        descriptor.protocol_minor = PROTOCOL_MINOR;
+        descriptor.protocol_major = PROTOCOL_MAJOR;
         descriptor.resources.as_mut().unwrap().cpu_logical_cores = 65_537;
         assert!(!valid_descriptor(&descriptor));
         descriptor.resources.as_mut().unwrap().cpu_logical_cores = 8;

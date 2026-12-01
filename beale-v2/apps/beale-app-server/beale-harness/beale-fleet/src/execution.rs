@@ -86,6 +86,7 @@ pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Resul
 
 /// Rechecks discovery, state, Can Run, and workspace scope on every call.
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_machine_command(
     db: &HostDatabase,
     workspace_id: &str,

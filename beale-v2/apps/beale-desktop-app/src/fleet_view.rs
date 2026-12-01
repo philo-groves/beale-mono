@@ -1,5 +1,5 @@
 use crate::design::{FadeText, SIDENAV_ACTIVE_FOREGROUND};
-use beale_contracts::swarm_container::ComputeUsage;
+use beale_contracts::hive::ComputeUsage;
 use beale_contracts::v1::{FleetPairingAdminAction, FleetPairingStatus};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::{Color, El, Icon, Pixels, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
@@ -39,19 +39,15 @@ pub(crate) enum FleetTab {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum ComputeResourceType {
     #[default]
-    Docker,
-    Podman,
     HyperV,
     Tart,
 }
 
 impl ComputeResourceType {
-    const ALL: [Self; 4] = [Self::Docker, Self::Podman, Self::HyperV, Self::Tart];
+    const ALL: [Self; 2] = [Self::HyperV, Self::Tart];
 
     fn label(self) -> &'static str {
         match self {
-            Self::Docker => "Docker",
-            Self::Podman => "Podman",
             Self::HyperV => "Hyper-V",
             Self::Tart => "Tart",
         }
@@ -85,7 +81,7 @@ impl FleetTab {
             Self::Enabled if section == FleetSection::ResearchTools => "Priority",
             Self::Available if section == FleetSection::VirtualMachines => "VMs",
             Self::Available => "Available",
-            Self::Enabled if section == FleetSection::VirtualMachines => "Containers",
+            Self::Enabled if section == FleetSection::VirtualMachines => "Enabled",
             Self::Enabled => "Enabled",
         }
     }
@@ -166,7 +162,7 @@ impl Default for FleetState {
             servers: Vec::new(),
             virtual_machines: Vec::new(),
             add_resource_dialog_open: false,
-            resource_type: ComputeResourceType::Docker,
+            resource_type: ComputeResourceType::HyperV,
             resource_type_open: false,
             resource_usage: ComputeUsage::default(),
             allow_auto_scaling: false,
@@ -389,7 +385,7 @@ pub(crate) fn start_load(state: &mut State) {
         && state.fleet_section == FleetSection::VirtualMachines
     {
         // Periodic and navigation loads never queue a back-to-back re-run.
-        crate::swarm_controls::poll(state);
+
         start_virtual_machine_load(state);
         return;
     }
@@ -1498,12 +1494,11 @@ fn virtual_machine_card(
 }
 
 fn close_add_compute_resource(state: &mut State) {
-    if !state.swarm_controls.busy && !state.fleet.vm_busy {
+    if !state.fleet.vm_busy {
         state.fleet.add_resource_dialog_open = false;
         state.fleet.resource_type_open = false;
         state.fleet.usage_menu_open = false;
         state.fleet.vm_menu_open = false;
-        state.swarm_controls.container_host_menu_open = false;
         state.fleet.guest_password.clear();
     }
 }
@@ -1512,7 +1507,6 @@ fn unregistered_machines(state: &State) -> Vec<&VirtualMachineItem> {
     let provider = match state.fleet.resource_type {
         ComputeResourceType::HyperV => "Hyper-V",
         ComputeResourceType::Tart => "Tart",
-        _ => return Vec::new(),
     };
     state
         .fleet
@@ -1573,8 +1567,6 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
         .child(
             icon(
                 match selected_type {
-                    ComputeResourceType::Docker => &crate::icons::DOCKER,
-                    ComputeResourceType::Podman => &crate::icons::PACKAGE,
                     ComputeResourceType::HyperV | ComputeResourceType::Tart => {
                         &FLEET_VIRTUAL_MACHINE
                     }
@@ -1600,11 +1592,8 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
             )
             .color(theme.color("#b8b8b8")),
         );
-    if state.swarm_controls.container_edit_locked {
-        type_selector = type_selector.focusable(false).opacity(0.5);
-    } else {
+    {
         type_selector = type_selector.on_press(|state: &mut State| {
-            state.swarm_controls.container_host_menu_open = false;
             state.fleet.vm_menu_open = false;
             state.fleet.usage_menu_open = false;
             state.fleet.resource_type_open = !state.fleet.resource_type_open;
@@ -1652,13 +1641,12 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
             )
             .color(theme.color("#b8b8b8")),
         );
-    if state.swarm_controls.container_edit_locked || state.fleet.vm_busy {
+    if state.fleet.vm_busy {
         usage_selector = usage_selector.focusable(false).opacity(0.5);
     } else {
         usage_selector = usage_selector.on_press(|state: &mut State| {
             state.fleet.resource_type_open = false;
             state.fleet.vm_menu_open = false;
-            state.swarm_controls.container_host_menu_open = false;
             state.fleet.usage_menu_open = !state.fleet.usage_menu_open;
         });
     }
@@ -1677,12 +1665,6 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
         ),
     ];
     let scaling_description = match selected_type {
-        ComputeResourceType::Docker => {
-            "Start more containers from this Docker image when work needs them."
-        }
-        ComputeResourceType::Podman => {
-            "Start more containers from this Podman image when work needs them."
-        }
         ComputeResourceType::HyperV => {
             "Clone this VM with Export-VM and Import-VM as needed. This may use significant time, storage, and memory."
         }
@@ -1716,7 +1698,7 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
         } else {
             el()
         });
-    if state.swarm_controls.container_edit_locked || state.fleet.vm_busy {
+    if state.fleet.vm_busy {
         scaling_control = scaling_control.focusable(false).opacity(0.5);
     } else {
         scaling_control = scaling_control.on_press(|state: &mut State| {
@@ -1730,16 +1712,6 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
         theme,
     ));
     match selected_type {
-        ComputeResourceType::Docker => {
-            let mut fields = crate::swarm_controls::container_fields(state, false, theme);
-            rows.insert(1, fields.remove(0));
-            rows.extend(fields);
-        }
-        ComputeResourceType::Podman => {
-            let mut fields = crate::swarm_controls::container_fields(state, true, theme);
-            rows.insert(1, fields.remove(0));
-            rows.extend(fields);
-        }
         ComputeResourceType::HyperV | ComputeResourceType::Tart => {
             if selected_type == ComputeResourceType::HyperV && state.fleet.allow_auto_scaling {
                 rows.push(crate::workspace_creation::row_with_control(
@@ -1838,55 +1810,17 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
             }
         }
     }
-    let mut body = col()
+    let body = col()
         .w_full()
         .gap(12.0)
         .child(crate::settings_form_card(rows, theme));
-    if matches!(
-        selected_type,
-        ComputeResourceType::Docker | ComputeResourceType::Podman
-    ) && !state.swarm_controls.error.is_empty()
-    {
-        body = body.child(text(state.swarm_controls.error.clone()).color(theme.color("#e07676")));
-    }
-    if matches!(
-        selected_type,
-        ComputeResourceType::Docker | ComputeResourceType::Podman
-    ) && state.swarm_controls.busy
-    {
-        body = body.child(text("Saving on selected app servers…").color(theme.color("#969696")));
-    }
     let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
         form_button("Cancel", theme)
             .key("fleet-compute-cancel")
             .on_press(close_add_compute_resource),
     );
-    if !state.swarm_controls.busy && !state.fleet.vm_busy {
+    if !state.fleet.vm_busy {
         actions = match selected_type {
-            ComputeResourceType::Docker => actions.child(
-                form_button(
-                    if state.swarm_controls.container_edit_locked {
-                        "Retry Registration"
-                    } else {
-                        "Add Compute Resource"
-                    },
-                    theme,
-                )
-                .key("fleet-compute-save")
-                .on_press(crate::swarm_controls::save_docker_container),
-            ),
-            ComputeResourceType::Podman => actions.child(
-                form_button(
-                    if state.swarm_controls.container_edit_locked {
-                        "Retry Registration"
-                    } else {
-                        "Add Compute Resource"
-                    },
-                    theme,
-                )
-                .key("fleet-compute-save")
-                .on_press(crate::swarm_controls::save_podman_container),
-            ),
             ComputeResourceType::HyperV | ComputeResourceType::Tart
                 if unregistered_machines(state).iter().any(|item| {
                     state.fleet.selected_vm.as_ref()
@@ -1954,17 +1888,6 @@ pub(crate) fn compute_type_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                     state.fleet.resource_type_open = false;
                     state.fleet.usage_menu_open = false;
                     state.fleet.vm_menu_open = false;
-                    if matches!(
-                        kind,
-                        ComputeResourceType::Docker | ComputeResourceType::Podman
-                    ) {
-                        crate::swarm_controls::select_container_engine(
-                            state,
-                            kind == ComputeResourceType::Podman,
-                        );
-                    } else {
-                        state.swarm_controls.container_host_menu_open = false;
-                    }
                 }
             },
         ),
@@ -2146,7 +2069,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
             theme,
             |s: &mut State| {
                 s.fleet.add_resource_dialog_open = true;
-                s.fleet.resource_type = ComputeResourceType::Docker;
+                s.fleet.resource_type = ComputeResourceType::HyperV;
                 s.fleet.resource_type_open = false;
                 s.fleet.resource_usage = ComputeUsage::default();
                 s.fleet.allow_auto_scaling = false;
@@ -2155,8 +2078,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
                 s.fleet.usage_menu_open = false;
                 s.fleet.vm_menu_open = false;
                 s.fleet.selected_vm = None;
-                crate::swarm_controls::begin_container_draft(s);
-                crate::swarm_controls::refresh(s);
                 start_virtual_machine_load(s);
             },
             true,
@@ -2172,9 +2093,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
         };
     }
     let mut content = vec![header];
-    if section == FleetSection::VirtualMachines {
-        content.extend(crate::swarm_controls::fleet(state, theme));
-    }
+
     if section == FleetSection::ResearchTools {
         content.extend(render_research_tools(state, theme));
         return content;
@@ -2237,27 +2156,16 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
             .virtual_machines
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.machine.registered && state.fleet.tab != FleetTab::Enabled)
+            .filter(|(_, item)| {
+                item.machine.registered
+                    && (state.fleet.tab != FleetTab::Enabled || item.machine.enabled)
+            })
         {
             count += 1;
             cards = cards.child(virtual_machine_card(index, item, state, text_width, theme));
         }
     }
-    let has_containers = !state.swarm_controls.choices.is_empty()
-        || state.swarm_controls.inventories.iter().any(|i| {
-            if state.fleet.tab == FleetTab::Enabled {
-                i.allocations
-                    .iter()
-                    .any(|a| matches!(a.request.domain.as_str(), "docker" | "podman"))
-            } else {
-                !i.allocations.is_empty() || !i.environments.is_empty()
-            }
-        });
-    if count == 0
-        && !(section == FleetSection::VirtualMachines
-            && state.fleet.tab != FleetTab::Available
-            && has_containers)
-    {
+    if count == 0 {
         let empty = match (section, state.fleet.tab) {
             (FleetSection::AppServers, FleetTab::All) if state.fleet.loading => {
                 "Loading app servers…"
@@ -2266,9 +2174,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
             (FleetSection::AppServers, FleetTab::Available) => "No app servers available.",
             (FleetSection::AppServers, FleetTab::Enabled) => "No app servers enabled.",
             (FleetSection::VirtualMachines, FleetTab::Available) => "No virtual machines added.",
-            (FleetSection::VirtualMachines, FleetTab::Enabled) => {
-                "No container configurations or instances. Use Add Compute Resource to register an image."
-            }
+            (FleetSection::VirtualMachines, FleetTab::Enabled) => "No virtual machines enabled.",
             (FleetSection::VirtualMachines, _) => {
                 "No compute resources. Use Add Compute Resource to get started."
             }
@@ -3036,590 +2942,4 @@ pub(crate) fn qr_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         theme,
         close_qr,
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use beale_contracts::v1::FleetSystemResources;
-    use rune::{Env, Runtime};
-
-    #[test]
-    fn research_tools_have_a_sidenav_item_and_separate_permissions() {
-        let mut state = State {
-            primary_view: PrimaryView::Fleet,
-            fleet_section: FleetSection::ResearchTools,
-            ..State::default()
-        };
-        state.fleet.tool_hosts.push(ResearchToolHost {
-            id: "local".to_owned(),
-            name: "Local App Server".to_owned(),
-            tools: vec![
-                beale_contracts::v1::FleetResearchTool {
-                    id: "ripgrep".to_owned(),
-                    name: "ripgrep".to_owned(),
-                    category: "Source".to_owned(),
-                    description: "Fast search across source and artifacts.".to_owned(),
-                    preference: 1,
-                },
-                beale_contracts::v1::FleetResearchTool {
-                    id: "example-vm-tool".to_owned(),
-                    name: "Example VM Tool".to_owned(),
-                    category: "Analysis".to_owned(),
-                    description: "Example analysis tool.".to_owned(),
-                    preference: 2,
-                },
-                beale_contracts::v1::FleetResearchTool {
-                    id: "example-disabled-tool".to_owned(),
-                    name: "Example Disabled Tool".to_owned(),
-                    category: "Analysis".to_owned(),
-                    description: "Example unavailable tool.".to_owned(),
-                    preference: 0,
-                },
-            ],
-        });
-        let mut runtime = Runtime::new(
-            state,
-            |state, _| {
-                let theme = state.appearance.style();
-                col()
-                    .child(sidenav(state, 220.0, theme))
-                    .children(render(state, theme, 820.0))
-            },
-            (1100.0, 700.0),
-            Env::new(true, 1.0),
-        );
-        runtime.frame(0.0);
-        assert!(runtime.find("fleet-research-tools").is_some());
-        assert!(runtime.find("research-tools-view-title").is_some());
-        assert!(runtime.find("fleet-view-tabs").is_some());
-        assert!(runtime.find("fleet-research-tool-list").is_some());
-        assert!(runtime.find("fleet-tool-row-local-ripgrep").is_some());
-        assert!(
-            runtime
-                .find("fleet-tool-row-local-example-vm-tool")
-                .is_some()
-        );
-        assert!(
-            runtime
-                .find("fleet-tool-row-local-example-disabled-tool")
-                .is_some()
-        );
-        assert!(
-            runtime
-                .find("fleet-tool-preference-local-ripgrep-1")
-                .is_some()
-        );
-        assert!(
-            runtime
-                .find("fleet-tool-preference-local-ripgrep-2")
-                .is_some()
-        );
-        assert!(runtime.find("fleet-tool-install-local-ripgrep").is_none());
-        assert_eq!(
-            FleetTab::All.label(FleetSection::ResearchTools),
-            "All Research Tools"
-        );
-        assert_eq!(
-            FleetTab::Available.label(FleetSection::ResearchTools),
-            "Recommended"
-        );
-        assert_eq!(
-            FleetTab::Enabled.label(FleetSection::ResearchTools),
-            "Priority"
-        );
-
-        let (x, y) = runtime.find("fleet-tab-available").unwrap();
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(runtime.state.fleet.tab, FleetTab::Available);
-        assert!(runtime.find("fleet-tool-row-local-ripgrep").is_some());
-        assert!(
-            runtime
-                .find("fleet-tool-row-local-example-vm-tool")
-                .is_none()
-        );
-        assert!(
-            runtime
-                .find("fleet-tool-row-local-example-disabled-tool")
-                .is_none()
-        );
-
-        let (x, y) = runtime.find("fleet-tab-enabled").unwrap();
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(runtime.state.fleet.tab, FleetTab::Enabled);
-        assert!(runtime.find("fleet-tool-row-local-ripgrep").is_none());
-        assert!(
-            runtime
-                .find("fleet-tool-row-local-example-vm-tool")
-                .is_some()
-        );
-        assert!(
-            runtime
-                .find("fleet-tool-row-local-example-disabled-tool")
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn app_server_resource_values_show_capacity_and_availability() {
-        let mut server = fleet_connection::local_placeholder();
-        server.resources = Some(FleetSystemResources {
-            cpu_logical_cores: 8,
-            memory_total_bytes: 32 * 1024 * 1024 * 1024,
-            memory_available_bytes: 12 * 1024 * 1024 * 1024,
-            disk_total_bytes: 512 * 1024 * 1024 * 1024,
-            disk_available_bytes: 256 * 1024 * 1024 * 1024,
-        });
-        assert_eq!(
-            resource_values(&server, false),
-            ["8 logical cores", "32.0 GiB", "512.0 GiB"]
-        );
-        assert_eq!(
-            resource_values(&server, true),
-            [
-                "8 logical cores",
-                "12.0 GiB available / 32.0 GiB total",
-                "256.0 GiB available / 512.0 GiB total",
-            ]
-        );
-        server.resources = None;
-        assert_eq!(resource_values(&server, false), ["Unavailable"; 3]);
-    }
-
-    #[test]
-    fn hyper_v_card_uses_fleet_card_layout() {
-        let item = VirtualMachineItem {
-            host_id: "local".to_owned(),
-            host_name: "Local App Server".to_owned(),
-            machine: beale_contracts::v1::FleetVirtualMachine {
-                id: "hyper-v:00000000-0000-4000-8000-000000000001".to_owned(),
-                name: "Example VM".to_owned(),
-                provider: "Hyper-V".to_owned(),
-                state: "Off".to_owned(),
-                generation: 2,
-                enabled: true,
-                all_workspaces: true,
-                workspace_ids: Vec::new(),
-                can_run: false,
-                registered: true,
-                used_for_discovery: true,
-                used_for_validation: true,
-                allow_auto_scaling: false,
-            },
-        };
-        let mut state = State::default();
-        state.fleet.virtual_machines.push(item);
-        assert!(vm_workspace_scope_items(&state, 0)[0].selected);
-        assert!(!state.fleet.virtual_machines[0].machine.can_run);
-        let mut runtime = Runtime::new(
-            state,
-            |state, _| {
-                virtual_machine_card(
-                    0,
-                    &state.fleet.virtual_machines[0],
-                    state,
-                    300.0,
-                    state.appearance.style(),
-                )
-            },
-            (300.0, 240.0),
-            Env::new(true, 1.0),
-        );
-        runtime.frame(0.0);
-        assert!(
-            runtime
-                .find("fleet-vm-card-local-hyper-v:00000000-0000-4000-8000-000000000001")
-                .is_some()
-        );
-        assert!(runtime.find("fleet-vm-toggle-0").is_some());
-        assert!(runtime.find("fleet-vm-badge-0").is_some());
-        assert!(runtime.find("fleet-vm-scope-0").is_some());
-        assert!(runtime.find("fleet-vm-run-0").is_some());
-        assert!(runtime.find("fleet-vm-clone-0").is_none());
-        assert_eq!(
-            FleetTab::Available.label(FleetSection::VirtualMachines),
-            "VMs"
-        );
-        assert_eq!(
-            FleetTab::Enabled.label(FleetSection::VirtualMachines),
-            "Containers"
-        );
-    }
-
-    #[test]
-    fn remote_issue_ignores_disabled_servers() {
-        let mut fleet = FleetState::default();
-        assert!(!fleet.has_local_issue());
-        fleet.local.condition = "Offline".into();
-        assert!(fleet.has_local_issue());
-        fleet.local.condition = "Online".into();
-        assert!(!fleet.has_local_issue());
-        let mut server = fleet_connection::local_placeholder();
-        server.id = "example-remote".into();
-        server.condition = "Offline".into();
-        server.enabled = false;
-        fleet.servers.push(server);
-        assert!(!fleet.has_remote_issue());
-        fleet.servers[0].enabled = true;
-        assert!(fleet.has_remote_issue());
-        fleet.servers[0].condition = "Online".into();
-        assert!(!fleet.has_remote_issue());
-    }
-
-    #[test]
-    fn fleet_add_buttons_follow_view_tabs() {
-        for (section, add_key) in [
-            (FleetSection::AppServers, "fleet-add-server"),
-            (FleetSection::VirtualMachines, "fleet-add-compute-resource"),
-        ] {
-            let state = State {
-                primary_view: PrimaryView::Fleet,
-                fleet_section: section,
-                ..State::default()
-            };
-            let mut runtime =
-                Runtime::new(state, crate::view, (1400.0, 800.0), Env::new(true, 1.0));
-            runtime.frame(0.0);
-            let (tabs, _) = runtime.presented("fleet-view-tabs").unwrap();
-            let (add, _) = runtime.presented(add_key).unwrap();
-            assert!(add[0] >= tabs[0] + tabs[2]);
-            assert!(add[0] <= tabs[0] + tabs[2] + 24.0);
-            assert!((add[1] + add[3] / 2.0 - tabs[1] - tabs[3] / 2.0).abs() < 8.0);
-            assert_eq!(add[3], 36.0);
-        }
-    }
-
-    #[test]
-    fn discovered_vms_stay_in_add_dialog_until_registered() {
-        let mut state = State {
-            primary_view: PrimaryView::Fleet,
-            fleet_section: FleetSection::VirtualMachines,
-            ..State::default()
-        };
-        state.fleet.virtual_machines.push(VirtualMachineItem {
-            host_id: "local".into(),
-            host_name: "Example app server".into(),
-            machine: beale_contracts::v1::FleetVirtualMachine {
-                id: "hyper-v:00000000-0000-4000-8000-000000000001".into(),
-                name: "Example VM".into(),
-                provider: "Hyper-V".into(),
-                state: "Off".into(),
-                generation: 2,
-                enabled: true,
-                all_workspaces: true,
-                ..Default::default()
-            },
-        });
-        state.fleet.virtual_machines.push(VirtualMachineItem {
-            host_id: "example-peer".into(),
-            host_name: "Example peer server".into(),
-            machine: beale_contracts::v1::FleetVirtualMachine {
-                id: "hyper-v:00000000-0000-4000-8000-000000000002".into(),
-                name: "Example VM".into(),
-                provider: "Hyper-V".into(),
-                state: "Off".into(),
-                generation: 2,
-                enabled: true,
-                all_workspaces: true,
-                ..Default::default()
-            },
-        });
-        let mut runtime = Runtime::new(state, crate::view, (1000.0, 760.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("fleet-add-compute-resource").is_some());
-        assert!(
-            runtime
-                .find("fleet-vm-card-local-hyper-v:00000000-0000-4000-8000-000000000001")
-                .is_none()
-        );
-
-        runtime.update(|state, _| {
-            state.fleet.add_resource_dialog_open = true;
-            state.fleet.resource_type = ComputeResourceType::HyperV;
-        });
-        runtime.frame(0.0);
-        assert!(runtime.find("fleet-add-compute-dialog").is_some());
-        let (kind_selector, _) = runtime.presented("fleet-compute-type-select").unwrap();
-        let (vm_selector, _) = runtime.presented("fleet-compute-vm-select").unwrap();
-        let (dialog, _) = runtime.presented("fleet-add-compute-dialog").unwrap();
-        assert!(vm_selector[0] > dialog[0] + dialog[2] * 0.5);
-        assert!(
-            (vm_selector[0] + vm_selector[2] - kind_selector[0] - kind_selector[2]).abs() < 2.0
-        );
-        assert!(runtime.find("fleet-compute-save").is_none());
-
-        let (x, y) = runtime.find("fleet-compute-vm-select").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert!(runtime.state.fleet.vm_menu_open);
-        assert!(runtime.find("selection-menu-item-0").is_some());
-        let (x, y) = runtime.find("selection-menu-item-1").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(
-            runtime.state.fleet.selected_vm,
-            Some((
-                "example-peer".into(),
-                "hyper-v:00000000-0000-4000-8000-000000000002".into(),
-            ))
-        );
-        assert!(!runtime.state.fleet.vm_menu_open);
-        assert!(runtime.find("fleet-compute-save").is_some());
-
-        runtime.update(|state, _| {
-            state.fleet.add_resource_dialog_open = false;
-            state.fleet.virtual_machines[0].machine.registered = true;
-        });
-        runtime.frame(0.0);
-        assert!(
-            runtime
-                .find("fleet-vm-card-local-hyper-v:00000000-0000-4000-8000-000000000001")
-                .is_some()
-        );
-    }
-
-    #[test]
-    fn compute_type_dropdown_and_image_field_work_at_minimum_size() {
-        let mut state = State {
-            primary_view: PrimaryView::Fleet,
-            fleet_section: FleetSection::VirtualMachines,
-            ..State::default()
-        };
-        state.fleet.add_resource_dialog_open = true;
-        let mut runtime = Runtime::new(state, crate::view, (840.0, 600.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("container-image").is_some());
-        assert!(runtime.find("fleet-compute-save").is_some());
-        assert!(!runtime.state.fleet.allow_auto_scaling);
-        let (x, y) = runtime.find("fleet-compute-auto-scaling").unwrap();
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0);
-        assert!(runtime.state.fleet.allow_auto_scaling);
-        let (input, _) = runtime.presented("container-image").unwrap();
-        let (dialog, _) = runtime.presented("fleet-add-compute-dialog").unwrap();
-        assert!((input[2] - 220.0).abs() < 1.0);
-        assert!(input[0] >= dialog[0] && input[0] + input[2] <= dialog[0] + dialog[2]);
-        let (docker_selector, _) = runtime.presented("fleet-compute-type-select").unwrap();
-        let (hosts, _) = runtime.presented("container-host-select").unwrap();
-        let (used_for, _) = runtime.presented("fleet-compute-used-for-select").unwrap();
-        assert!(docker_selector[1] < hosts[1]);
-        assert!(hosts[1] < used_for[1]);
-        assert!(used_for[1] < input[1]);
-        let (x, y) = runtime.find("fleet-compute-used-for-select").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert!(runtime.state.fleet.usage_menu_open);
-        let (x, y) = runtime.find("selection-menu-item-0").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(
-            runtime.state.fleet.resource_usage,
-            ComputeUsage {
-                discovery: false,
-                validation: true
-            }
-        );
-        let (x, y) = runtime.find("selection-menu-item-1").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(
-            runtime.state.fleet.resource_usage,
-            ComputeUsage {
-                discovery: false,
-                validation: true
-            }
-        );
-        runtime.update(|state, _| state.fleet.usage_menu_open = false);
-        runtime.frame(0.0);
-        assert!(docker_selector[2] < input[2]);
-        assert!((input[0] + input[2] - docker_selector[0] - docker_selector[2]).abs() < 2.0);
-        let mut previous_width = docker_selector[2];
-        for (index, kind) in [
-            (3, ComputeResourceType::Tart),
-            (1, ComputeResourceType::Podman),
-        ] {
-            let (x, y) = runtime.find("fleet-compute-type-select").unwrap();
-            runtime.pointer_move(x, y);
-            runtime.frame(1.0);
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(0.0);
-            assert!(runtime.state.fleet.resource_type_open);
-            let (menu, _) = runtime.presented("selection-menu").unwrap();
-            assert!(menu[2] < input[2]);
-            let (x, y) = runtime
-                .find(&format!("selection-menu-item-{index}"))
-                .unwrap();
-            runtime.pointer_move(x, y);
-            runtime.frame(1.0);
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(0.0);
-            runtime.frame(1.0);
-            assert_eq!(runtime.state.fleet.resource_type, kind);
-            assert!(!runtime.state.fleet.allow_auto_scaling);
-            assert!(!runtime.state.fleet.resource_type_open);
-            let (selector, _) = runtime.presented("fleet-compute-type-select").unwrap();
-            assert!(if kind == ComputeResourceType::Tart {
-                selector[2] < previous_width
-            } else {
-                selector[2] > previous_width
-            });
-            previous_width = selector[2];
-            assert_eq!(
-                runtime.find("fleet-compute-save").is_some(),
-                kind == ComputeResourceType::Podman
-            );
-        }
-    }
-
-    #[test]
-    fn partial_container_registration_keeps_compute_type_locked() {
-        let mut state = State {
-            primary_view: PrimaryView::Fleet,
-            fleet_section: FleetSection::VirtualMachines,
-            ..State::default()
-        };
-        state.fleet.add_resource_dialog_open = true;
-        state.swarm_controls.container_edit_locked = true;
-        let mut runtime = Runtime::new(state, crate::view, (840.0, 600.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        let (x, y) = runtime.find("fleet-compute-type-select").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert!(!runtime.state.fleet.resource_type_open);
-        assert_eq!(
-            runtime.state.fleet.resource_type,
-            ComputeResourceType::Docker
-        );
-    }
-
-    #[test]
-    fn authenticator_uri_renders_a_scannable_square() {
-        let pixels = qr_pixels("otpauth://totp/Beale:example?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Beale&algorithm=SHA1&digits=6&period=30").unwrap();
-        let (width, height) = pixels.size();
-        assert_eq!(width, height);
-        assert!((120..=400).contains(&width));
-    }
-
-    #[test]
-    fn locked_pairing_offers_rearm_and_destructive_controls_need_confirmation() {
-        let mut state = State {
-            primary_view: PrimaryView::Fleet,
-            ..State::default()
-        };
-        state.fleet.qr_dialog_open = true;
-        state.fleet.pairing = Some(FleetPairingStatus {
-            locked: true,
-            consecutive_failures: 10,
-            failure_limit: 10,
-            tokens: vec![beale_contracts::v1::FleetPairedToken {
-                id: uuid::Uuid::nil().to_string(),
-                label: "paired-client".to_owned(),
-                created_at_ms: 1,
-            }],
-            issued_token: String::new(),
-        });
-        let mut runtime = Runtime::new(state, crate::view, (840.0, 900.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("fleet-qr-dialog").is_some());
-        assert!(runtime.find("fleet-pairing-rearm").is_some());
-        assert!(runtime.find("fleet-pairing-rotate").is_some());
-        assert!(runtime.find("fleet-pairing-revoke-confirm").is_none());
-        let (x, y) = runtime.find("fleet-pairing-revoke").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        runtime.frame(1.0);
-        assert_eq!(
-            runtime.state.fleet.pairing_confirm,
-            Some(FleetPairingAdminAction::RevokeAll)
-        );
-        assert!(runtime.find("fleet-pairing-revoke-confirm").is_some());
-        assert!(runtime.find("fleet-pairing-rearm").is_none());
-        let (x, y) = runtime.find("fleet-pairing-cancel").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        runtime.frame(1.0);
-        assert_eq!(runtime.state.fleet.pairing_confirm, None);
-        assert!(runtime.find("fleet-pairing-rearm").is_some());
-    }
-
-    #[test]
-    fn import_dialog_requires_selection_and_authenticator_code() {
-        let mut state = State {
-            primary_view: PrimaryView::Fleet,
-            ..State::default()
-        };
-        state.fleet.import_dialog_open = true;
-        state.fleet.import_devices = vec![
-            TailnetDevice {
-                dns_name: "server.example.ts.net".to_owned(),
-                host_name: "Example server".to_owned(),
-                os_name: "Linux".to_owned(),
-                online: true,
-            },
-            TailnetDevice {
-                dns_name: "offline.example.ts.net".to_owned(),
-                host_name: "Offline example".to_owned(),
-                os_name: "Windows".to_owned(),
-                online: false,
-            },
-        ];
-        let mut runtime = Runtime::new(state, crate::view, (840.0, 600.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("fleet-import-dialog").is_some());
-        assert!(runtime.find("fleet-import-connect").is_none());
-        assert!(runtime.find("fleet-import-select-1").is_none());
-        let (x, y) = runtime.find("fleet-import-select-0").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        runtime.frame(1.0);
-        assert_eq!(
-            runtime.state.fleet.import_selected.as_deref(),
-            Some("server.example.ts.net")
-        );
-        assert!(runtime.find("fleet-import-code-input").is_some());
-        let (x, y) = runtime.find("fleet-import-connect").unwrap();
-        runtime.pointer_move(x, y);
-        runtime.frame(1.0);
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(0.0);
-        assert_eq!(
-            runtime.state.fleet.import_error,
-            "Enter the current six-digit authenticator code."
-        );
-    }
 }

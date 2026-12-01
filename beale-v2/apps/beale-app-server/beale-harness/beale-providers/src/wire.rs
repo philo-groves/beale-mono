@@ -519,8 +519,8 @@ pub fn tool_output(provider: Provider, mode: AuthMode, id: &str, output: &str) -
 pub fn message_format(
     provider: Provider,
     mode: AuthMode,
-) -> beale_contracts::swarm_worker::MessageFormat {
-    use beale_contracts::swarm_worker::MessageFormat;
+) -> beale_contracts::inference::MessageFormat {
+    use beale_contracts::inference::MessageFormat;
     match route(provider, mode).shape {
         WireShape::Responses => MessageFormat::Responses,
         WireShape::Chat => MessageFormat::Chat,
@@ -842,7 +842,7 @@ impl ProviderClient {
         }
         let cyber_program = request_cyber_program(Provider::OpenAi, request.model, store)?;
         for attempt in 0..2 {
-            let step = crate::pacing::dispatch(Provider::OpenAi, mode, request.model, async {
+            let step = async {
                 let token = self.token(Provider::OpenAi, mode, store).await?;
                 if connection.socket.is_none() {
                     let handshake = openai_socket_request(&token)?;
@@ -901,7 +901,7 @@ impl ProviderClient {
                     .send(Message::Text(payload.to_string().into()))
                     .await?;
                 read_openai_socket(socket, progress, cyber_program).await
-            })
+            }
             .await;
             match step {
                 Ok(step) => {
@@ -929,10 +929,8 @@ impl ProviderClient {
         store: &CredentialStore,
         progress: Option<&mpsc::Sender<ProviderProgress>>,
     ) -> Result<ProviderStep> {
-        let model = request.model.to_owned();
-        crate::pacing::dispatch(Provider::OpenAi, AuthMode::Subscription, &model, async {
+        async {
             let credential = crate::codex::credential()?;
-            crate::pacing::verify_codex_account(&credential.account_id)?;
             let cyber_program = request_cyber_program(Provider::OpenAi, request.model, store)?;
             let body = codex_request_body(request, cyber_program);
             let response = self
@@ -952,7 +950,7 @@ impl ProviderClient {
             }
             read_tool_stream_with_program(response, WireShape::Responses, progress, cyber_program)
                 .await
-        })
+        }
         .await
     }
 
@@ -1109,24 +1107,10 @@ impl ProviderClient {
         if mode == AuthMode::Subscription {
             match provider {
                 Provider::Anthropic => {
-                    let model = request.model.to_owned();
-                    return crate::pacing::dispatch(
-                        provider,
-                        mode,
-                        &model,
-                        crate::subscription::claude_step(request),
-                    )
-                    .await;
+                    return crate::subscription::claude_step(request).await;
                 }
                 Provider::Zai => {
-                    let model = request.model.to_owned();
-                    return crate::pacing::dispatch(
-                        provider,
-                        mode,
-                        &model,
-                        crate::subscription::zcode_step(request),
-                    )
-                    .await;
+                    return crate::subscription::zcode_step(request).await;
                 }
                 _ => {}
             }
@@ -1136,7 +1120,7 @@ impl ProviderClient {
             "invalid model name"
         );
         ensure!(!request.input.is_empty(), "empty provider input");
-        crate::pacing::dispatch(provider, mode, request.model, async {
+        async {
             let route = route(provider, mode);
             let (endpoint, model, token) = if provider == Provider::Custom {
                 ensure!(
@@ -1199,7 +1183,7 @@ impl ProviderClient {
                 return Err(rejected_response(response).await.into());
             }
             read_tool_stream(response, route.shape, progress).await
-        })
+        }
         .await
     }
 }
@@ -1289,44 +1273,6 @@ where
                 continue;
             }
             let event: Value = serde_json::from_str(data).context("invalid provider event JSON")?;
-            let observed = match shape {
-                WireShape::Responses
-                    if matches!(
-                        event["type"].as_str(),
-                        Some(
-                            "response.completed"
-                                | "response.done"
-                                | "response.failed"
-                                | "response.incomplete"
-                        )
-                    ) =>
-                {
-                    event.pointer("/response/usage").and_then(|v| {
-                        token_usage_with_cache(
-                            v,
-                            "input_tokens",
-                            "output_tokens",
-                            "/input_tokens_details/cached_tokens",
-                        )
-                    })
-                }
-                WireShape::Chat => event.get("usage").and_then(|v| {
-                    token_usage_with_cache(
-                        v,
-                        "prompt_tokens",
-                        "completion_tokens",
-                        "/prompt_tokens_details/cached_tokens",
-                    )
-                }),
-                _ => None,
-            };
-            if let Some(usage) = observed {
-                crate::pacing::observe_usage(
-                    Some(usage.input_tokens),
-                    Some(usage.output_tokens),
-                    usage.cache_read_tokens,
-                )?;
-            }
 
             match shape {
                 WireShape::Responses => {
@@ -1803,15 +1749,6 @@ fn frame_end(pending: &[u8]) -> Option<usize> {
         (Some(a), None) => Some(a + 4),
         (None, None) => None,
     }
-}
-
-#[cfg(test)]
-pub(crate) async fn test_interrupted_usage_stream() -> Result<ProviderStep> {
-    let events = futures_util::stream::iter(vec![
-        Ok(b"data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10}}\n\n".to_vec()),
-        Err(anyhow::anyhow!("synthetic interrupted stream")),
-    ]);
-    read_tool_events(events, WireShape::Chat, None).await
 }
 
 #[cfg(test)]

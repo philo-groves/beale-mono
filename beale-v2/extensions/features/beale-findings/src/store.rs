@@ -57,27 +57,8 @@ CREATE TABLE finding_tool_sources (
 );
 ";
 
-const V2: &str = "
-CREATE TABLE finding_worker_verifications (
-    id TEXT PRIMARY KEY,
-    identity TEXT NOT NULL,
-    session_id TEXT NOT NULL,
-    agent_role TEXT NOT NULL,
-    tool_call_id TEXT NOT NULL,
-    command TEXT NOT NULL,
-    state TEXT NOT NULL CHECK(state IN ('running','completed','conflict','interrupted')),
-    finished TEXT,
-    UNIQUE(identity,tool_call_id)
-);
-CREATE TABLE finding_worker_observations (
-    run_id TEXT NOT NULL REFERENCES finding_worker_verifications(id),
-    ordinal INTEGER NOT NULL CHECK(ordinal >= 0 AND ordinal < 2),
-    artifact TEXT NOT NULL,
-    result TEXT NOT NULL,
-    PRIMARY KEY(run_id,ordinal),
-    UNIQUE(run_id,artifact)
-);
-";
+// Reserved migration version for databases created by earlier builds.
+const V2: &str = "";
 
 /// Creates or upgrades the Findings tables.
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -430,7 +411,7 @@ impl<T: FindingConnection> FindingStore for T {
                 && session_id.len() <= 128
                 && !source.id.is_empty()
                 && source.id.len() <= 128
-                && source.agent_role.len() <= beale_contracts::swarms::MAX_ID_BYTES
+                && source.agent_role.len() <= beale_contracts::MAX_ID_BYTES
                 && source.created_at_ms >= 0,
             "invalid finding evidence source"
         );
@@ -564,7 +545,6 @@ impl<T: FindingConnection> FindingStore for T {
         self.mutate(|tx| {
             let registered: i64 = tx.query_row("SELECT EXISTS(SELECT 1 FROM workspaces WHERE id=?1)", [&finding.workspace_id], |row| row.get(0))?;
             ensure!(registered == 1, "workspace is not registered");
-            beale_storage::swarm_files::validate_record_artifacts(tx, session_id, &finding.workspace_id, &serde_json::to_value(&finding)?)?;
             tx.execute("INSERT OR IGNORE INTO finding_counters(workspace_id) VALUES(?1)", [&finding.workspace_id])?;
             let next: i64 = tx.query_row("SELECT next_id FROM finding_counters WHERE workspace_id=?1", [&finding.workspace_id], |row| row.get(0))?;
             tx.execute("UPDATE finding_counters SET next_id=next_id+1 WHERE workspace_id=?1", [&finding.workspace_id])?;
@@ -602,7 +582,6 @@ impl<T: FindingConnection> FindingStore for T {
             ensure!(finding.history.is_empty(), "finding history is host-owned");
             let revision = Revision { number: finding.revision, at_ms: finding.updated_at_ms, session_id: session_id.to_owned(), reason: reason.to_owned(), before_json, after_json: snapshot(&finding)? };
             validate(&finding)?;
-            beale_storage::swarm_files::validate_record_artifacts(tx, session_id, &finding.workspace_id, &serde_json::to_value(&finding)?)?;
             tx.execute("UPDATE findings SET updated_at_ms=?3,revision=?4,record_json=?5 WHERE workspace_id=?1 AND id=?2", params![finding.workspace_id, finding.id, finding.updated_at_ms as i64, finding.revision as i64, serde_json::to_string(&finding)?])?;
             insert_revision(tx, &finding.workspace_id, &finding.id, &revision)?;
             Ok(finding)

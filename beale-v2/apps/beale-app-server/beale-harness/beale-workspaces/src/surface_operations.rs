@@ -31,9 +31,9 @@ pub(super) struct SurfaceReceipt {
 pub(super) fn validate_receipts(receipts: &[SurfaceReceipt]) -> Result<(), WorkspaceError> {
     let mut ids = HashSet::new();
     if receipts.iter().any(|r| {
-        !beale_contracts::swarms::valid_id(&r.operation)
-            || !beale_contracts::swarm_files::digest(&r.request_hash)
-            || r.result.len() > beale_contracts::swarms::MAX_DOCUMENT_BYTES / 2
+        !beale_contracts::valid_id(&r.operation)
+            || !beale_contracts::plugins::digest(&r.request_hash)
+            || r.result.len() > 524_288
             || !serde_json::from_str::<serde_json::Value>(&r.result)
                 .is_ok_and(|value| value.is_object())
             || !ids.insert(&r.operation)
@@ -123,8 +123,7 @@ impl SurfaceWriter<'_> {
         action: impl FnOnce(&WorkspaceStore) -> anyhow::Result<String>,
     ) -> anyhow::Result<String> {
         ensure!(
-            beale_contracts::swarms::valid_id(operation)
-                && beale_contracts::swarm_files::digest(request_hash),
+            beale_contracts::valid_id(operation) && beale_contracts::plugins::digest(request_hash),
             "invalid Surface operation identity"
         );
         let current = self.load(target)?;
@@ -154,7 +153,7 @@ impl SurfaceWriter<'_> {
         view.surface_stage = Some(stage.clone());
         let result = action(&view)?;
         ensure!(
-            result.len() <= beale_contracts::swarms::MAX_DOCUMENT_BYTES / 2,
+            result.len() <= 524_288,
             "Surface result exceeds receipt bound"
         );
         ensure!(

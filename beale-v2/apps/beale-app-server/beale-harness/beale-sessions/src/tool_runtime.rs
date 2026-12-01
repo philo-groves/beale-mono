@@ -123,37 +123,12 @@ impl ToolResult {
     pub(crate) fn error(output: String) -> Self {
         Self::new(output, true)
     }
-
-    /// Model-facing result for a rejected Swarm or artifact request.
-    ///
-    /// A typed [`ToolError`](beale_contracts::tool_error::ToolError) is a known
-    /// rejection that applied nothing, so its code and message reach the model
-    /// as they do from the remote-worker gateway. The message is redacted
-    /// before it is bounded, so truncation cannot split a secret. Any other
-    /// error is a host-side condition: it is logged and `fallback` is returned.
-    #[cfg_attr(not(feature = "swarms"), allow(dead_code))]
-    pub(crate) fn rejection(
-        redactor: &Redactor,
-        prefix: &str,
-        error: &anyhow::Error,
-        fallback: &str,
-    ) -> Self {
-        use beale_contracts::tool_error::ToolError;
-        let Some(rejection) = error.downcast_ref::<ToolError>() else {
-            beale_host_log::error!("{prefix} failed: {error:#}");
-            return Self::error(fallback.to_owned());
-        };
-        let mut rejection = rejection.clone();
-        rejection.message = redactor.redact(&rejection.message).into_owned();
-        Self::error(rejection.model_text(prefix))
-    }
 }
 
 /// Everything one agent needs to review and run its tool calls. Some fields
 /// are read only by optional features.
 #[allow(dead_code)]
 pub(crate) struct ToolRuntime<'a> {
-    pub local: Option<&'a beale_storage::swarm_state::LocalTurn>,
     pub state: &'a SessionState,
     pub workspace_id: &'a str,
     pub session_id: &'a str,
@@ -177,43 +152,7 @@ impl ToolRuntime<'_> {
         self.definitions.iter().any(|tool| tool["name"] == name)
     }
 
-    /// Whether the coordinator-only leader rule reviews this call. A leader
-    /// keeps its managerial hierarchy tools without review; every other leader
-    /// call, including tools that are otherwise unreviewed, is reviewed.
-    fn leader_reviews(&self, name: &str) -> bool {
-        if !self
-            .local
-            .is_some_and(|local| local.role == beale_contracts::swarms::Role::Leader)
-        {
-            return false;
-        }
-        #[cfg(feature = "swarms")]
-        if beale_swarms::coordination_tool(name) {
-            return false;
-        }
-        let _ = name;
-        true
-    }
-
     async fn review_call(&self, name: &str, arguments: &Value) -> ReviewDecision {
-        if let Some(local) = self.local {
-            return beale_safety::review_agent(
-                &self.state.db,
-                &self.state.provider,
-                &self.state.credentials,
-                ReviewRequest {
-                    provider: self.review.provider,
-                    mode: self.review.mode,
-                    model: self.review.model,
-                    name,
-                    arguments,
-                    workspace_context: self.review.context,
-                },
-                &local.scan_id,
-                &local.agent_id,
-            )
-            .await;
-        }
         beale_safety::review(
             &self.state.db,
             &self.state.provider,
@@ -241,7 +180,7 @@ impl ToolRuntime<'_> {
         let Some(arguments) = arguments else {
             return Gate::Run { reviewed: false };
         };
-        if !self.available(name) || (!requires_call_review(name) && !self.leader_reviews(name)) {
+        if !self.available(name) || !requires_call_review(name) {
             return Gate::Run { reviewed: false };
         }
         match until_stopped(self.review_call(name, arguments), stop).await {
@@ -287,13 +226,6 @@ impl ToolRuntime<'_> {
         pending: &[ToolCallRow],
         stop: &mut Option<watch::Receiver<bool>>,
     ) -> ToolResult {
-        if let Some(local) = self.local
-            && beale_storage::swarm_state::SwarmStore::open(self.state.db.clone())
-                .and_then(|s| s.local_authorize(local))
-                .is_err()
-        {
-            return ToolResult::error("Local execution is no longer authorized.".into());
-        }
         let Ok(arguments) = arguments else {
             return ToolResult::error("Tool error: invalid JSON arguments".to_owned());
         };
@@ -327,64 +259,10 @@ impl ToolRuntime<'_> {
     ) -> ToolResult {
         // Pending reviews remain cancelable. A local supervisor releases
         // capacity only after an already dispatched managed effect finishes.
-        let mut execution_stop = if self.local.is_some() {
-            None
-        } else {
-            review_stop.clone()
-        };
+        let mut execution_stop = { review_stop.clone() };
         let stop = &mut execution_stop;
         let _ = (call_id, reviewed, pending);
-        #[cfg(feature = "swarms")]
-        let mut arguments = arguments;
-        #[cfg(feature = "swarms")]
-        if let Some(turn) = self.local {
-            if name == "swarm_materialize_artifact" {
-                return match self.materialize(arguments) {
-                    Ok(value) => ToolResult::new(value.to_string(), false),
-                    Err(error) => super::research_files::tool_error(self.redactor, &error),
-                };
-            }
-            if (matches!(name, "swarm_message_parent" | "swarm_handoff")
-                || name.starts_with("findings_"))
-                && let Err(error) = self.attachments(
-                    &super::research_files::operation(turn, call_id),
-                    &mut arguments,
-                )
-            {
-                return super::research_files::tool_error(self.redactor, &error);
-            }
-        }
 
-        #[cfg(feature = "swarms")]
-        if name.starts_with("swarm_") {
-            let Some(local) = self.local else {
-                return ToolResult::error("No active Swarm identity".into());
-            };
-            let admission = if name == "swarm_spawn_subagent" {
-                crate::distributed::placement::admission(self.state, local).await
-            } else {
-                beale_contracts::swarm_local::Admission::Ready
-            };
-            return match beale_storage::swarm_state::SwarmStore::open(self.state.db.clone())
-                .and_then(|store| {
-                    let command = beale_contracts::tool_error::arguments(
-                        serde_json::json!({"tool":name,"arguments":arguments}),
-                    )?;
-                    store.local_dispatch(local, call_id, command, admission)
-                }) {
-                Ok(value) => {
-                    // A spawn, message, or stop can make another agent eligible.
-                    crate::hierarchy::scheduler::wake(self.state, &local.scan_id);
-                    ToolResult::new(value.to_string(), false)
-                }
-                Err(error) => ToolResult::rejection(
-                    self.redactor,
-                    "Swarm request",
-                    &error,
-                    "Swarm request was not applied because of a host-side condition, such as this branch stopping or storage being unavailable. Retry the same request later or report the problem to your parent.",
-                ),
-            };
-        }
         #[cfg(feature = "webfetch")]
         if name == beale_webfetch::TOOL_NAME {
             return match until_stopped(
@@ -511,18 +389,7 @@ impl ToolRuntime<'_> {
             }
             return match until_stopped(
                 async {
-                    if self
-                        .local
-                        .is_some_and(|turn| turn.role != beale_contracts::swarms::Role::Leader)
                     {
-                        beale_tools::execute_in_environment(
-                            name,
-                            &arguments,
-                            self.workspace,
-                            self.state.workspaces.root(),
-                        )
-                        .await
-                    } else {
                         execute(
                             name,
                             &arguments,

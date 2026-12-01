@@ -68,7 +68,7 @@ fn decode_health(content_type: Option<&str>, body: &[u8]) -> ConnectionStatus {
     };
     if health.service != SERVICE_NAME
         || health.protocol_major != PROTOCOL_MAJOR
-        || health.protocol_minor < PROTOCOL_MINOR
+        || (health.protocol_major, health.protocol_minor) < (PROTOCOL_MAJOR, PROTOCOL_MINOR)
     {
         return ConnectionStatus::Incompatible;
     }
@@ -164,13 +164,12 @@ mod tests {
             decode_health(Some(PROTOBUF_CONTENT_TYPE), &health.encode_to_vec()),
             ConnectionStatus::Incompatible
         );
-        health.protocol_major = PROTOCOL_MAJOR;
-        health.protocol_minor = PROTOCOL_MINOR - 1;
+        health.protocol_major = PROTOCOL_MAJOR - 1;
         assert_eq!(
             decode_health(Some(PROTOBUF_CONTENT_TYPE), &health.encode_to_vec()),
             ConnectionStatus::Incompatible
         );
-        health.protocol_minor = PROTOCOL_MINOR;
+        health.protocol_major = PROTOCOL_MAJOR;
         health.service = "example-service".to_owned();
         assert_eq!(
             decode_health(Some(PROTOBUF_CONTENT_TYPE), &health.encode_to_vec()),

@@ -23,8 +23,6 @@ pub fn native_features() -> Vec<&'static Feature> {
         #[cfg(feature = "runbooks")]
         &beale_runbooks::FEATURE,
         &beale_goals::FEATURE,
-        #[cfg(feature = "swarms")]
-        &beale_swarms::FEATURE,
     ]
 }
 

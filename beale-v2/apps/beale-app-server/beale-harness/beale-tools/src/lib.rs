@@ -10,8 +10,6 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 mod agent_files;
-#[cfg(target_os = "linux")]
-pub mod linux_worker;
 pub mod process;
 pub mod redact;
 pub use agent_files::AgentFiles;
@@ -57,28 +55,13 @@ pub async fn run_command(
     workspace: &Path,
     timeout_seconds: u64,
 ) -> Result<CommandOutput> {
-    run_command_policy(command, workspace, timeout_seconds, false).await
-}
-
-/// Worker commands stay inside the dedicated execution tree. A time or output
-/// limit returns [`process::LimitExceeded`] only after the command was ended, so
-/// the worker may record it as a failed result. Any other failed or canceled
-/// collection must stop the worker; it cannot continue with an unknown command
-/// outcome. The entry point terminates its Unix group before exiting.
-pub async fn run_worker_command(
-    command: &str,
-    workspace: &Path,
-    timeout_seconds: u64,
-) -> Result<CommandOutput> {
-    process::require_worker_group()?;
-    run_command_policy(command, workspace, timeout_seconds, true).await
+    run_command_policy(command, workspace, timeout_seconds).await
 }
 
 async fn run_command_policy(
     command: &str,
     workspace: &Path,
     timeout_seconds: u64,
-    worker: bool,
 ) -> Result<CommandOutput> {
     ensure!(
         (1..=MAX_COMMAND_TIMEOUT_SECONDS).contains(&timeout_seconds),
@@ -104,22 +87,15 @@ async fn run_command_policy(
         process
     };
     #[cfg(not(windows))]
-    let process = bash_command(command, worker && process::is_container_worker());
-    let mut process = process;
-    if worker {
-        process::retain_worker_group(&mut process)?;
-    }
-    run_process(process, workspace, timeout_seconds, worker).await
+    let process = bash_command(command);
+
+    run_process(process, workspace, timeout_seconds).await
 }
 
 #[cfg(not(windows))]
-fn bash_command(command: &str, preserve_environment: bool) -> Command {
+fn bash_command(command: &str) -> Command {
     let mut process = process::contained_command(bash_executable());
-    if preserve_environment {
-        // The Docker entry already supplies the image's configured environment.
-        // Login profiles can replace PATH and hide injected/image tools.
-        process.args(["--noprofile", "--norc", "-c"]);
-    } else {
+    {
         process.arg("-lc");
     }
     process.arg(command);
@@ -139,14 +115,13 @@ pub async fn run_contained_process(
     workspace: &Path,
     timeout_seconds: u64,
 ) -> Result<CommandOutput> {
-    run_process(process, workspace, timeout_seconds, false).await
+    run_process(process, workspace, timeout_seconds).await
 }
 
 async fn run_process(
     mut process: Command,
     workspace: &Path,
     timeout_seconds: u64,
-    worker: bool,
 ) -> Result<CommandOutput> {
     ensure!(
         (1..=MAX_COMMAND_TIMEOUT_SECONDS).contains(&timeout_seconds),
@@ -160,13 +135,7 @@ async fn run_process(
     #[cfg(windows)]
     enable_git_long_paths(&mut process);
     let mut child = process.spawn().context("start command")?;
-    // Shared-group worker commands have no group of their own. Attaching a tree
-    // to the command PID would track a nonexistent group and falsely confirm exit.
-    let tree = if worker && !process::worker_commands_are_isolated() {
-        None
-    } else {
-        Some(process::ProcessTree::attach(&child))
-    };
+    let tree = Some(process::ProcessTree::attach(&child));
     let stdout = child.stdout.take().context("command stdout unavailable")?;
     let stderr = child.stderr.take().context("command stderr unavailable")?;
     let collect = async {
@@ -216,7 +185,7 @@ async fn run_process(
         Err(_) => process::LimitExceeded::timed_out("command", budget).into(),
     };
     if error.downcast_ref::<process::LimitExceeded>().is_some() {
-        process::end_limited(tree, worker).context("command termination was not confirmed")?;
+        drop(tree);
     }
     Err(error)
 }
@@ -244,28 +213,6 @@ fn success(output: String) -> ToolOutcome {
         output,
         is_error: false,
     }
-}
-
-/// Assigned execution cannot redirect commands to another Fleet machine.
-pub fn worker_definitions(shell: &str) -> Result<Vec<Value>> {
-    ensure!(
-        matches!(shell, "bash" | "powershell"),
-        "unsupported worker shell"
-    );
-    let mut tools = definitions();
-    let command = tools
-        .iter_mut()
-        .find(|tool| tool["name"] == COMMAND_TOOL_NAME)
-        .context("command definition unavailable")?;
-    command["name"] = json!(shell);
-    command["description"] = json!(format!(
-        "Run a {shell} command in the assigned workspace with the environment's current user privileges. Set timeout_seconds for long operations; default 120 seconds."
-    ));
-    command["parameters"]["properties"]
-        .as_object_mut()
-        .context("invalid command schema")?
-        .remove("machine");
-    Ok(tools)
 }
 
 pub fn definitions() -> Vec<Value> {
@@ -304,7 +251,7 @@ pub fn summary(name: &str, args: &Value) -> String {
     }
 }
 
-fn path(args: &Value, workspace: &Path, host_root: &Path, managed: bool) -> Result<PathBuf> {
+fn path(args: &Value, workspace: &Path, host_root: &Path) -> Result<PathBuf> {
     let value = args
         .get("path")
         .and_then(Value::as_str)
@@ -338,8 +285,7 @@ fn path(args: &Value, workspace: &Path, host_root: &Path, managed: bool) -> Resu
     };
     let private = host_root.canonicalize().context("resolve host data")?;
     ensure!(
-        !resolved.starts_with(&private)
-            || (managed && resolved.starts_with(workspace.canonicalize()?)),
+        !resolved.starts_with(&private),
         "host state is unavailable to tools"
     );
     Ok(resolved)
@@ -391,32 +337,7 @@ pub async fn execute(
     workspace: &Path,
     host_root: &Path,
 ) -> Result<ToolOutcome> {
-    execute_inner(name, args, workspace, host_root, false).await
-}
-
-/// Host-issued private environment exception. Other host state and sibling
-/// environments remain inaccessible through file tools. This is not a shell sandbox.
-pub async fn execute_in_environment(
-    name: &str,
-    args: &Value,
-    workspace: &Path,
-    host_root: &Path,
-) -> Result<ToolOutcome> {
-    let environments = host_root.join("swarm-files/environments");
-    for directory in [workspace, environments.as_path()] {
-        let metadata = std::fs::symlink_metadata(directory)?;
-        ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "managed workspace cannot be a link"
-        );
-    }
-    let workspace = workspace.canonicalize()?;
-    let environments = environments.canonicalize()?;
-    ensure!(
-        workspace.parent() == Some(environments.as_path()),
-        "workspace is not a managed environment"
-    );
-    execute_inner(name, args, &workspace, host_root, true).await
+    execute_inner(name, args, workspace, host_root).await
 }
 
 async fn execute_inner(
@@ -424,11 +345,10 @@ async fn execute_inner(
     args: &Value,
     workspace: &Path,
     host_root: &Path,
-    managed: bool,
 ) -> Result<ToolOutcome> {
     match name {
         "read" => {
-            let path = path(args, workspace, host_root, managed)?;
+            let path = path(args, workspace, host_root)?;
             let size = tokio::fs::metadata(&path)
                 .await
                 .context("inspect file")?
@@ -468,7 +388,7 @@ async fn execute_inner(
             Ok(success(output))
         }
         "write" => {
-            let path = path(args, workspace, host_root, managed)?;
+            let path = path(args, workspace, host_root)?;
             let content = required(args, "content")?;
             let parent = path.parent().context("file has no parent")?;
             tokio::fs::create_dir_all(parent)
@@ -484,7 +404,7 @@ async fn execute_inner(
             )))
         }
         "edit" => {
-            let path = path(args, workspace, host_root, managed)?;
+            let path = path(args, workspace, host_root)?;
             let old = required(args, "old_text")?;
             let new = required(args, "new_text")?;
             ensure!(!old.is_empty(), "old_text is empty");
@@ -648,86 +568,6 @@ mod tests {
         let (first, next) = page(&value, 12000, 8000).unwrap();
         assert!(first.starts_with('é'));
         assert!(next > 12000);
-    }
-
-    #[tokio::test]
-    async fn managed_workspace_exception_does_not_expose_host_or_sibling_files() {
-        let root = std::env::temp_dir().join(format!("beale-managed-example-{}", Uuid::new_v4()));
-        let host = root.join("host");
-        let workspace = host.join("swarm-files/environments/agent-example");
-        let sibling = host.join("swarm-files/environments/other-example");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::create_dir_all(&sibling).unwrap();
-        std::fs::write(host.join("state.sqlite"), "synthetic host bytes").unwrap();
-        std::fs::write(sibling.join("result.txt"), "other agent").unwrap();
-        let args = json!({"path":"result.txt","content":"own result"});
-        assert!(execute("write", &args, &workspace, &host).await.is_err());
-        execute_in_environment("write", &args, &workspace, &host)
-            .await
-            .unwrap();
-        assert!(
-            execute_in_environment("write", &args, &host, &host)
-                .await
-                .is_err()
-        );
-        for path in [
-            host.join("state.sqlite"),
-            sibling.join("result.txt"),
-            workspace.join("../other-example/result.txt"),
-        ] {
-            assert!(
-                execute_in_environment("read", &json!({"path":path}), &workspace, &host)
-                    .await
-                    .is_err()
-            );
-        }
-        assert_eq!(
-            std::fs::read_to_string(workspace.join("result.txt")).unwrap(),
-            "own result"
-        );
-        std::fs::rename(&workspace, workspace.with_extension("retained")).unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&sibling, &workspace).unwrap();
-        #[cfg(windows)]
-        {
-            // mklink requires native separators and no extended-length prefix.
-            let path = |p: &Path| {
-                p.to_str()
-                    .unwrap()
-                    .trim_start_matches(r"\\?\")
-                    .replace('/', "\\")
-            };
-            let output = std::process::Command::new("cmd")
-                .args([
-                    "/d",
-                    "/c",
-                    "mklink",
-                    "/J",
-                    &path(&workspace),
-                    &path(&sibling),
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "synthetic junction fixture failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let linked = execute_in_environment("write", &args, &workspace, &host).await;
-        #[cfg(windows)]
-        std::fs::remove_dir(&workspace).unwrap();
-        #[cfg(unix)]
-        std::fs::remove_file(&workspace).unwrap();
-        assert!(
-            linked.is_err(),
-            "native dispatch must reject a replaced workspace root"
-        );
-        assert_eq!(
-            std::fs::read_to_string(sibling.join("result.txt")).unwrap(),
-            "other agent"
-        );
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -1036,166 +876,5 @@ mod tests {
         );
         assert_eq!(too_large.to_string(), "command output is too large");
         let _ = tokio::fs::remove_dir_all(root).await;
-    }
-
-    /// Whether a process from the background-sleep fixture is still running.
-    /// A killed process that its new parent has not reaped yet is not running.
-    async fn descendant_running(root: &Path, pid: &str) -> bool {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = root;
-            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                Ok(stat) => stat
-                    .rsplit_once(')')
-                    .and_then(|(_, rest)| rest.split_whitespace().next())
-                    .is_some_and(|state| state != "Z"),
-                Err(_) => false,
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let probe = if cfg!(windows) {
-                format!(
-                    "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'alive' }} else {{ 'gone' }}"
-                )
-            } else {
-                format!("kill -0 {pid} 2>/dev/null && echo alive || echo gone")
-            };
-            run_command(&probe, root, 10)
-                .await
-                .unwrap()
-                .stdout
-                .trim()
-                .starts_with("alive")
-        }
-    }
-
-    /// Runs in a child test process that leads its own process group, as a
-    /// dedicated worker does. It records success only after every assertion.
-    #[test]
-    #[ignore = "subprocess fixture invoked by worker_command_limits_end_the_command_and_worker_continues"]
-    fn worker_command_limit_fixture() {
-        let Some(root) = std::env::var_os("BEALE_TEST_WORKER_LIMIT_ROOT") else {
-            return;
-        };
-        let root = PathBuf::from(root);
-        process::adopt_worker_supervision();
-        std::fs::write(
-            root.join("mode"),
-            if process::worker_commands_are_isolated() {
-                "isolated"
-            } else {
-                "shared"
-            },
-        )
-        .unwrap();
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                let timed_out = run_worker_command(BACKGROUND_SLEEP, &root, 2)
-                    .await
-                    .err()
-                    .expect("worker command must reach its time limit");
-                let limit = timed_out
-                    .downcast_ref::<process::LimitExceeded>()
-                    .expect("a time limit is a known failed result");
-                assert_eq!(limit.to_string(), "command timed out after 2 seconds");
-                let pid = tokio::fs::read_to_string(root.join("child.pid"))
-                    .await
-                    .unwrap();
-                let pid = pid.trim();
-                if process::worker_commands_are_isolated() {
-                    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                    while descendant_running(&root, pid).await {
-                        assert!(
-                            std::time::Instant::now() < deadline,
-                            "an isolated worker command must end its descendants"
-                        );
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    assert!(
-                        limit
-                            .worker_message()
-                            .contains("process tree was terminated")
-                    );
-                } else {
-                    // Shared-group platforms end only the direct process; the
-                    // supervisor ends the rest with the worker.
-                    assert!(limit.worker_message().contains("may continue"));
-                }
-                let too_large = run_worker_command(LARGE_OUTPUT, &root, 60)
-                    .await
-                    .err()
-                    .expect("worker command must reach its output limit");
-                assert_eq!(
-                    too_large.downcast_ref::<process::LimitExceeded>(),
-                    Some(&process::LimitExceeded::output("command"))
-                );
-                let next = run_worker_command(
-                    if cfg!(windows) {
-                        "Write-Output continued"
-                    } else {
-                        "echo continued"
-                    },
-                    &root,
-                    10,
-                )
-                .await
-                .unwrap();
-                assert!(next.success && next.stdout.contains("continued"));
-            });
-        std::fs::write(root.join("passed"), b"passed").unwrap();
-    }
-
-    #[tokio::test]
-    async fn worker_command_limits_end_the_command_and_worker_continues() {
-        // Linux isolates commands only under the subreaper supervisor; an
-        // unsupervised worker keeps them in its group so its own supervisor's
-        // group termination still covers them.
-        for supervised in [false, true] {
-            let root = std::env::temp_dir().join(format!("beale-worker-limit-{}", Uuid::new_v4()));
-            tokio::fs::create_dir_all(&root).await.unwrap();
-            // contained_command starts the fixture in its own Unix process group.
-            let mut fixture = process::contained_command(std::env::current_exe().unwrap());
-            fixture
-                .args([
-                    "--ignored",
-                    "--exact",
-                    "tests::worker_command_limit_fixture",
-                    "--test-threads=1",
-                ])
-                .env("BEALE_TEST_WORKER_LIMIT_ROOT", &root)
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit());
-            if supervised {
-                fixture.env(process::SUPERVISED_WORKER_ENV, "1");
-            }
-            let mut child = fixture.spawn().unwrap();
-            #[cfg(unix)]
-            let group = child.id().unwrap() as i32;
-            let status = child.wait().await.unwrap();
-            // A shared-group fixture leaves its limited command's background
-            // child in the fixture group, as a worker would until it ends.
-            #[cfg(unix)]
-            // SAFETY: kill only signals the fixture's own process group, which
-            // contained_command created for this test.
-            unsafe {
-                libc::kill(-group, libc::SIGKILL);
-            }
-            assert!(status.success(), "worker limit fixture failed: {status}");
-            assert!(root.join("passed").is_file());
-            let expected = if cfg!(windows) || (cfg!(target_os = "linux") && supervised) {
-                "isolated"
-            } else {
-                "shared"
-            };
-            assert_eq!(
-                std::fs::read_to_string(root.join("mode")).unwrap(),
-                expected
-            );
-            let _ = tokio::fs::remove_dir_all(root).await;
-        }
     }
 }

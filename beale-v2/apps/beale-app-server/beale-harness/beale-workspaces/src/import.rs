@@ -458,14 +458,12 @@ fn reconcile_kit_review(
                     .is_some_and(|value| value.value.eq_ignore_ascii_case(&locator.value))
                     && item.scope == definition.scope
             })
-        }) {
-            if let Some(base_definition) = base.definition.as_mut()
-                && !definition.description.trim().is_empty()
-                && !research_kits::is_conflict_reason(&base_definition.out_of_scope_reason)
-            {
-                reviewed_keys.insert((locator.value.to_ascii_lowercase(), definition.scope));
-                base_definition.description = definition.description;
-            }
+        }) && let Some(base_definition) = base.definition.as_mut()
+            && !definition.description.trim().is_empty()
+            && !research_kits::is_conflict_reason(&base_definition.out_of_scope_reason)
+        {
+            reviewed_keys.insert((locator.value.to_ascii_lowercase(), definition.scope));
+            base_definition.description = definition.description;
         }
     }
     if !reviewed.guidance.trim().is_empty() {

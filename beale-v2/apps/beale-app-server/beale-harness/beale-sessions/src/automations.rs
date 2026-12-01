@@ -30,64 +30,10 @@ fn now_ms() -> i64 {
 pub(super) async fn run_worker(state: SessionState) {
     let permits = Arc::new(Semaphore::new(4));
     let mut timer = tokio::time::interval(Duration::from_secs(5));
-    #[cfg(feature = "swarms")]
-    let mut recovery_cursor = (String::new(), String::new());
-    #[cfg(feature = "swarms")]
-    let mut retention = tokio::task::JoinSet::new();
-    #[cfg(feature = "swarms")]
-    let mut peer_recovery = super::distributed::peer_recovery::PeerRecovery::new(
-        state.db.clone(),
-        state.workspaces.root().to_path_buf(),
-    );
-    #[cfg(feature = "swarms")]
-    let mut resume_cursor = String::new();
+
     loop {
         timer.tick().await;
-        #[cfg(feature = "swarms")]
-        {
-            while retention.try_join_next().is_some() {}
-            if retention.is_empty() {
-                let state = state.clone();
-                retention.spawn(async move {
-                    if let Err(error) =
-                        super::distributed::placement::lifecycle_maintenance(&state).await
-                    {
-                        beale_host_log::error!("Retention maintenance pending: {error:#}");
-                    }
-                });
-            }
-        }
-        #[cfg(feature = "swarms")]
-        if let Err(error) = peer_recovery.tick() {
-            beale_host_log::error!("Peer recovery discovery remains pending: {error:#}");
-        }
-        #[cfg(feature = "swarms")]
-        {
-            let recovery_state = state.clone();
-            let cursor = recovery_cursor.clone();
-            match tokio::task::spawn_blocking(move || {
-                let leaders =
-                    super::distributed::recover_coordinators(&recovery_state, None, &cursor.0)?;
-                super::distributed::LocalWorkerHost::recover_retained(&recovery_state, None)?;
-                let workers =
-                    super::distributed::recover_local_workers(&recovery_state, None, &cursor.1)?;
-                super::distributed::local_allocation::reconcile(&recovery_state)?;
-                anyhow::Ok((leaders, workers))
-            })
-            .await
-            {
-                Ok(Ok(next)) => {
-                    recovery_cursor = next;
-                    // Recovered executions and released capacity can make
-                    // queued agents eligible.
-                    super::hierarchy::scheduler::wake_all(&state);
-                    super::hierarchy::scheduler::resume_idle(&state, &mut resume_cursor).await;
-                }
-                _ => {
-                    beale_host_log::error!("Saved worker maintenance could not read host storage.")
-                }
-            }
-        }
+
         let now = now_ms();
         if state.db.interrupt_automation_runs(now).is_err() {
             beale_host_log::error!("Beale automation recovery could not read host storage.");
@@ -113,26 +59,7 @@ pub(super) async fn run_worker(state: SessionState) {
 }
 
 async fn execute_claim(state: SessionState, claim: AutomationClaim) {
-    if let Err(error) = super::ensure_local_execution(
-        &state.db,
-        &SubmitSessionTurnRequest {
-            session_id: claim.job_id.clone(),
-            ..Default::default()
-        },
-    ) {
-        if let Err(save_error) =
-            state
-                .db
-                .finish_automation_run(&claim.run_id, None, 3, error.message(), now_ms())
-        {
-            beale_host_log::error!("Could not save unsupported automation outcome: {save_error:#}");
-        }
-        return;
-    }
     let request = SubmitSessionTurnRequest {
-        swarm_destinations: vec![],
-        swarm_retention: None,
-        swarm_pacing: Vec::new(),
         workspace_id: claim.workspace_id,
         session_id: String::new(),
         provider: claim.provider,
@@ -144,11 +71,7 @@ async fn execute_claim(state: SessionState, claim: AutomationClaim) {
         goal_max_turns: claim.options.goal_max_turns,
         goal_max_duration_minutes: claim.options.goal_max_duration_minutes,
         repeat_preset: String::new(),
-        swarm_id: String::new(),
-        swarm_models: vec![],
-        swarm_node_concurrency: vec![],
         agent_role: String::new(),
-        max_concurrent_workers: 0,
     };
     let heartbeat_db = state.db.clone();
     let heartbeat_id = claim.run_id.clone();

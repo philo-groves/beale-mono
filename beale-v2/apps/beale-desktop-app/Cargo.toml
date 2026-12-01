@@ -9,7 +9,6 @@ license.workspace = true
 beale-host-log = { path = "../beale-app-server/beale-harness/beale-host-log" }
 beale-webfetch = { path = "../../extensions/features/beale-webfetch" }
 beale-agent-feedback = { path = "../../extensions/features/beale-agent-feedback" }
-beale-swarms = { path = "../../extensions/features/beale-swarms" }
 beale-findings = { path = "../../extensions/features/beale-findings" }
 beale-memories = { path = "../../extensions/features/beale-memories" }
 beale-runbooks = { path = "../../extensions/features/beale-runbooks" }

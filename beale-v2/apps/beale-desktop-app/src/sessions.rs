@@ -2,11 +2,11 @@ use beale_contracts::{
     PROTOBUF_CONTENT_TYPE, PROTOBUF_STREAM_CONTENT_TYPE, SESSION_ARCHIVE_PATH,
     SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_STREAM_MAX_FRAME_BYTES,
     SESSION_SUBAGENT_DETAIL_PATH, SESSION_TOOL_DETAIL_PATH, SESSION_TURN_ID_HEADER,
-    SESSION_TURN_STOP_PATH, SESSION_TURN_STREAM_PATH, SESSIONS_PATH, SWARM_TEMPLATES_PATH,
+    SESSION_TURN_STOP_PATH, SESSION_TURN_STREAM_PATH, SESSIONS_PATH,
     v1::{
-        GoalStatus, ListSessionsResponse, ListSwarmTemplatesResponse, SessionDetail, SessionRole,
-        SessionStreamEvent, SessionStreamKind, SessionSubagentDetail, SessionSubagentSummary,
-        SessionSummary, SessionToolDetailPage, SubmitSessionTurnRequest, SwarmTemplate,
+        GoalStatus, ListSessionsResponse, SessionDetail, SessionRole, SessionStreamEvent,
+        SessionStreamKind, SessionSubagentDetail, SessionSubagentSummary, SessionSummary,
+        SessionToolDetailPage, SubmitSessionTurnRequest,
     },
 };
 use prost::Message;
@@ -78,7 +78,9 @@ async fn decode<T: Message + Default>(response: reqwest::Response) -> Result<T, 
     if response.status() != StatusCode::OK {
         return Err(match response.status() {
             StatusCode::NOT_FOUND => "Workspace or session is unavailable.".to_owned(),
-            StatusCode::NOT_IMPLEMENTED => "This app-server build does not support the saved Swarm configuration. It cannot run as an ordinary local session.".to_owned(),
+            StatusCode::NOT_IMPLEMENTED => {
+                "This app-server build does not support this session operation.".to_owned()
+            }
             StatusCode::CONFLICT => "Session changed or reached its turn limit.".to_owned(),
             StatusCode::BAD_REQUEST => "The session request is invalid.".to_owned(),
             StatusCode::BAD_GATEWAY => "The provider could not complete this turn.".to_owned(),
@@ -182,11 +184,7 @@ pub(crate) fn detail_with_live_usage(
     for delta in deltas {
         let Some(usage) = &delta.usage else { continue };
         add_usage(&mut total, usage);
-        let scope = if delta.role == "main"
-            || beale_swarms::ProfileId::from_id(&delta.role)
-                .is_some_and(beale_swarms::ProfileId::is_top_level)
-            || delta.role.is_empty()
-        {
+        let scope = if delta.role == "main" || delta.role.is_empty() {
             &mut main
         } else {
             &mut subagents
@@ -243,25 +241,8 @@ pub(crate) fn detail_for_agent(
     role: &str,
     live_ms: u64,
 ) -> Option<SessionDetail> {
-    let detail = detail?;
-    if swarm_definition(detail).is_none() {
-        return detail_with_live_usage(Some(detail), events, live_ms);
-    }
-    let metrics = detail
-        .agent_metrics
-        .iter()
-        .find(|metrics| metrics.role == role)?;
-    let mut scoped = detail.clone();
-    scoped.token_usage = metrics.token_usage.clone();
-    scoped.model_usage = metrics.model_usage.clone();
-    scoped.usage_snapshots = metrics.usage_snapshots.clone();
-    scoped.total_duration_ms = metrics.duration_ms;
-    let events = events
-        .iter()
-        .filter(|event| event.agent_role == role)
-        .cloned()
-        .collect::<Vec<_>>();
-    detail_with_live_usage(Some(&scoped), &events, live_ms)
+    let _ = role;
+    detail_with_live_usage(detail, events, live_ms)
 }
 
 fn valid_model_usage(detail: &SessionDetail) -> bool {
@@ -278,7 +259,7 @@ fn valid_model_usage(detail: &SessionDetail) -> bool {
             || !(1..=2).contains(&model.method)
             || model.model.is_empty()
             || model.model.len() > 200
-            || model.role.len() > beale_contracts::swarms::MAX_ID_BYTES
+            || model.role.len() > beale_contracts::MAX_ID_BYTES
             || !sources.insert((model.provider, model.method, &model.model, &model.role))
             || usage.measured_calls > usage.total_calls
             || usage.cache_measured_calls > usage.measured_calls
@@ -344,10 +325,7 @@ fn valid_scoped_snapshots(detail: &SessionDetail) -> bool {
     for source in &detail.model_usage {
         let index = if source.role.is_empty() {
             continue;
-        } else if source.role == "main"
-            || beale_swarms::ProfileId::from_id(&source.role)
-                .is_some_and(beale_swarms::ProfileId::is_top_level)
-        {
+        } else if source.role == "main" {
             0
         } else {
             1
@@ -362,156 +340,14 @@ fn valid_scoped_snapshots(detail: &SessionDetail) -> bool {
     previous == expected
 }
 
-pub(crate) fn swarm_definition(
-    detail: &SessionDetail,
-) -> Option<std::sync::Arc<beale_swarms::SwarmDefinition>> {
-    if detail.swarm_id.is_empty() {
-        return None;
-    }
-    let saved = beale_swarms::restore_snapshot(&detail.swarm_template_json).ok()?;
-    (saved.id == detail.swarm_id).then_some(saved)
-}
-
-/// The combined host state of the Swarm agents running one profile, ordered
-/// so a later variant outranks an earlier one when agents disagree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum ProfileStatus {
-    /// Every agent finished its assignments.
-    Completed,
-    /// An agent was stopped before it finished.
-    Stopped,
-    /// An agent cannot continue (repeated failures or a lost coordinator).
-    Blocked,
-    /// An assignment or message waits for an agent that is not running.
-    Queued,
-    /// An agent is running, waiting on input, or suspended on delegated work.
-    Active,
-}
-
-/// The status of `role` across the scan's agents, from the host's lowercase
-/// agent states. Any active agent wins. `None` when no agent runs the profile
-/// or none reports a state this build knows.
-pub(crate) fn profile_status(detail: &SessionDetail, role: &str) -> Option<ProfileStatus> {
-    detail
-        .swarm_agents
-        .iter()
-        .filter(|agent| agent.role == role)
-        .filter_map(|agent| match agent.status.as_str() {
-            "running" | "waiting" | "suspended" => Some(ProfileStatus::Active),
-            "queued" => Some(ProfileStatus::Queued),
-            "blocked" => Some(ProfileStatus::Blocked),
-            "stopped" => Some(ProfileStatus::Stopped),
-            "completed" => Some(ProfileStatus::Completed),
-            _ => None,
-        })
-        .max()
-}
-
-fn valid_swarm_state(detail: &SessionDetail) -> bool {
-    if detail.swarm_handoffs.len() > 128 {
-        return false;
-    }
-    if !detail.swarm_overview_json.is_empty() {
-        if detail.swarm_overview_json.len() > 2 * 1024 * 1024 || detail.swarm_id.is_empty() {
-            return false;
-        }
-        // Malformed JSON is rejected. A well-formed overview this build cannot
-        // read (fields or states added by a newer host) is shown as
-        // unavailable instead of rejecting the scan.
-        if !serde_json::from_str::<serde_json::Value>(&detail.swarm_overview_json)
-            .is_ok_and(|value| value.is_object())
-        {
-            return false;
-        }
-        if let Ok(overview) = serde_json::from_str::<beale_contracts::swarm_ui::ScanOverview>(
-            &detail.swarm_overview_json,
-        ) {
-            let mut ids = std::collections::BTreeSet::new();
-            if overview.definition_id != detail.swarm_id
-                || overview.definition_revision == 0
-                || overview.leader_rule.len() > 32768
-                || overview.agents.len() > 1024
-                || overview.destinations.len() > 128
-                || overview.pacing.len() > 64
-                || !overview.agents.iter().all(|a| {
-                    beale_contracts::swarms::valid_id(&a.summary.id) && ids.insert(&a.summary.id)
-                })
-                || overview.agents.iter().any(|a| {
-                    a.summary
-                        .parent_id
-                        .as_ref()
-                        .is_some_and(|p| !ids.contains(p))
-                })
-            {
-                return false;
-            }
-        }
-    }
-    let saved = swarm_definition(detail);
-    let graph = saved.as_deref();
-
-    if detail.swarm_agents.len() > graph.map_or(0, |_| 1024) {
-        return false;
-    }
-    let mut identities = std::collections::BTreeSet::new();
-    if !detail.swarm_agents.iter().all(|agent| {
-        beale_swarms::ProfileId::from_id(&agent.role)
-            .is_some_and(|role| graph.is_some_and(|graph| graph.nodes.contains(&role)))
-            // Known statuses render specifically; a status added by a newer
-            // host is shown as text rather than rejecting the scan.
-            && !agent.status.is_empty()
-            && agent.status.len() <= 32
-            && agent.status.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-            && identities.insert(if agent.id.is_empty() {
-                agent.role.as_str()
-            } else {
-                agent.id.as_str()
-            })
-    }) {
-        return false;
-    }
-    if detail.scoped_review_rules.len() > 1
-        || detail.scoped_review_rules.iter().any(|r| {
-            !r.enabled
-                || !r.id.starts_with("swarm:")
-                || r.instruction.len() > 32768
-                || r.stage != beale_contracts::v1::ReviewStage::AutoReview as i32
-        })
-    {
-        return false;
-    }
-    // Handoff IDs are host-derived identities (not necessarily UUIDs), and
-    // any profile in the saved definition may send or receive one.
-    let in_graph = |role: &str| {
-        beale_swarms::ProfileId::from_id(role)
-            .is_some_and(|role| graph.is_some_and(|graph| graph.nodes.contains(&role)))
-    };
-    detail.swarm_handoffs.iter().all(|item| {
-        beale_contracts::swarms::valid_id(&item.id)
-            && !item.task.trim().is_empty()
-            && item.task.len() <= 4_096
-            && !item.status.is_empty()
-            && item.status.len() <= 32
-            && item
-                .status
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b == b'_')
-            && (item.from_role.is_empty() || in_graph(&item.from_role))
-            && in_graph(&item.to_role)
-    })
-}
-
 pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
     if detail.committed_turn_number > i64::MAX as u64
         || (detail.committed_turn_number > 0
             && detail.committed_turn_number < detail.first_turn_number)
-        || detail.max_concurrent_workers > beale_swarms::MAX_CONCURRENT
     {
         return false;
     }
-    if !detail.swarm_id.is_empty() && swarm_definition(detail).is_none() {
-        return false;
-    }
+
     let Some(summary) = &detail.summary else {
         return false;
     };
@@ -550,14 +386,12 @@ pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
         })
         && valid_model_usage(detail)
         && valid_scoped_snapshots(detail)
-        && valid_swarm_state(detail)
         && detail.subagents.len() <= 1_024
         && detail.subagents.iter().all(valid_subagent_summary)
-        // One entry per Swarm profile in use; definitions allow up to 64.
         && detail.agent_metrics.len() <= 64
         && detail.agent_metrics.iter().all(|item| {
             !item.role.is_empty()
-                && item.role.len() <= beale_contracts::swarms::MAX_ID_BYTES
+                && item.role.len() <= beale_contracts::MAX_ID_BYTES
                 && item
                     .token_usage
                     .as_ref()
@@ -623,7 +457,7 @@ pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
                         && message.commentary.is_empty()
                         && message.duration_ms == 0))
                 && message.tools.len() <= SESSION_DETAIL_MAX_TOOL_SUMMARIES
-                && message.duration_ms <= beale_contracts::swarm_worker::MAX_ACTIVE_ELAPSED_MS
+                && message.duration_ms <= i64::MAX as u64
                 && message.reasoning_summaries.len() <= 8_193
                 && message.commentary.len() <= 8_449
                 && message.commentary.iter().all(|item| {
@@ -654,40 +488,12 @@ pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
         })
 }
 
-pub(crate) async fn list_swarm_templates(
-    client: &Client,
-    addr: SocketAddr,
-) -> Result<Vec<SwarmTemplate>, String> {
-    let token = crate::provider_auth::authenticated_token(client, addr).await?;
-    let reply: ListSwarmTemplatesResponse = decode(
-        client
-            .get(url(addr, SWARM_TEMPLATES_PATH))
-            .bearer_auth(token)
-            .send()
-            .await
-            .map_err(|_| "Could not list Swarm templates".to_owned())?,
-    )
-    .await?;
-    if reply.templates.len() > 64
-        || reply.templates.iter().any(|template| {
-            template.name.is_empty()
-                || template.name.len() > 200
-                || beale_swarms::register_template(&template.definition_json)
-                    .ok()
-                    .is_none_or(|id| id != template.id)
-        })
-    {
-        return Err("Invalid app-server Swarm templates".to_owned());
-    }
-    Ok(reply.templates)
-}
-
 fn valid_subagent_summary(item: &SessionSubagentSummary) -> bool {
     uuid::Uuid::parse_str(&item.id).is_ok()
         && !item.parent_role.is_empty()
-        && item.parent_role.len() <= beale_contracts::swarms::MAX_ID_BYTES
+        && item.parent_role.len() <= beale_contracts::MAX_ID_BYTES
         && !item.role.is_empty()
-        && item.role.len() <= beale_contracts::swarms::MAX_ID_BYTES
+        && item.role.len() <= beale_contracts::MAX_ID_BYTES
         && !item.task.is_empty()
         && item.task.len() <= 16_384
         && matches!(item.status.as_str(), "active" | "completed" | "failed")
@@ -737,7 +543,6 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
         Ok(
             SessionStreamKind::Completed
             | SessionStreamKind::TurnCompleted
-            | SessionStreamKind::SwarmUpdated
             | SessionStreamKind::SessionStarted
             | SessionStreamKind::AgentStarted
             | SessionStreamKind::AgentTurnCompleted,
@@ -789,7 +594,7 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
                         && (1..=2).contains(&model.method)
                         && !model.model.is_empty()
                         && model.model.len() <= 200
-                        && model.role.len() <= beale_contracts::swarms::MAX_ID_BYTES
+                        && model.role.len() <= beale_contracts::MAX_ID_BYTES
                         && model.usage.as_ref().is_some_and(|usage| {
                             usage.total_calls == 1
                                 && usage.measured_calls <= 1
@@ -956,39 +761,20 @@ pub(crate) async fn load(
 #[derive(Clone)]
 pub(crate) struct SubmissionControl {
     canceled: tokio::sync::watch::Sender<bool>,
-    detached: tokio::sync::watch::Sender<bool>,
     registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Default for SubmissionControl {
     fn default() -> Self {
         Self {
             canceled: tokio::sync::watch::channel(false).0,
-            detached: tokio::sync::watch::channel(false).0,
             registered: Default::default(),
         }
     }
 }
-/// Error text for a stream that was detached in favor of a newer one.
-pub(crate) const DETACHED: &str = "Session stream detached.";
 impl SubmissionControl {
     pub(crate) fn cancel(&self) -> bool {
         self.canceled.send_replace(true);
         self.registered.load(std::sync::atomic::Ordering::SeqCst)
-    }
-    /// Ends this submission's stream without stopping the scan. Used when a
-    /// newer submission attaches to the same running Swarm. A submission
-    /// whose request is not yet accepted still sends it; only its stream ends.
-    pub(crate) fn detach(&self) {
-        self.detached.send_replace(true);
-    }
-    /// Whether the host accepted this submission's request.
-    pub(crate) fn is_accepted(&self) -> bool {
-        self.registered.load(std::sync::atomic::Ordering::SeqCst)
-    }
-    #[cfg(test)]
-    pub(crate) fn mark_accepted(&self) {
-        self.registered
-            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
     async fn prepare<T>(
         &self,
@@ -1020,12 +806,7 @@ pub(crate) async fn submit_stream(
     on_stop_error: impl FnMut(String),
 ) -> Result<SessionDetail, String> {
     let token = control
-        .prepare(async {
-            if request.session_id.is_empty() && !request.swarm_destinations.is_empty() {
-                crate::fleet_connection::sync_execution_hosts(&request.swarm_destinations).await?;
-            }
-            crate::provider_auth::authenticated_token(client, addr).await
-        })
+        .prepare(async { crate::provider_auth::authenticated_token(client, addr).await })
         .await?;
     submit_authenticated_stream(
         client,
@@ -1092,15 +873,8 @@ async fn submit_authenticated_stream(
         return Err("Invalid app-server session stream".to_owned());
     }
     let mut decoder = StreamDecoder::default();
-    // The request is accepted; a detach now ends only this stream.
-    let mut detached = control.detached.subscribe();
-    if *detached.borrow_and_update() {
-        return Err(DETACHED.into());
-    }
     loop {
         let chunk = tokio::select! {
-            // Detaching drops this stream only; it never replays a stop.
-            _ = detached.changed() => return Err(DETACHED.into()),
             result = &mut replay, if replay_active => {
                 replay_active = false;
                 if let Err(error) = result { on_stop_error(format!("{error}. Stop can be retried; the session stream is still connected.")); }
@@ -1121,7 +895,7 @@ async fn submit_authenticated_stream(
                 return Err("Invalid app-server session stream event".to_owned());
             }
             match SessionStreamKind::try_from(event.kind) {
-                Ok(SessionStreamKind::TurnCompleted | SessionStreamKind::SwarmUpdated) => {
+                Ok(SessionStreamKind::TurnCompleted) => {
                     if event.detail.as_ref().is_none_or(|detail| {
                         detail.summary.as_ref().is_none_or(|summary| {
                             summary.workspace_id != request.workspace_id
@@ -1149,29 +923,6 @@ async fn submit_authenticated_stream(
         }
     }
     Err("Session stream ended before completion".to_owned())
-}
-
-/// Ends a Swarm scan by session ID, whether or not a stream is attached.
-pub(crate) async fn stop_swarm(client: &Client, addr: SocketAddr, id: &str) -> Result<(), String> {
-    if uuid::Uuid::parse_str(id).is_err() {
-        return Err("Invalid session ID".to_owned());
-    }
-    let token = crate::provider_auth::authenticated_token(client, addr).await?;
-    let path = beale_contracts::SESSION_SWARM_STOP_PATH.replace("{id}", id);
-    let response = client
-        .post(url(addr, &path))
-        .timeout(Duration::from_secs(10))
-        .bearer_auth(token)
-        .send()
-        .await
-        .map_err(|_| "Could not end the session; the app server is unavailable.".to_owned())?;
-    match response.status() {
-        StatusCode::NO_CONTENT => Ok(()),
-        StatusCode::CONFLICT => {
-            Err("The session is busy with another request; try ending it again.".to_owned())
-        }
-        status => Err(format!("Could not end the session ({status}).")),
-    }
 }
 
 pub(crate) async fn stop_turn(
@@ -1205,608 +956,6 @@ async fn stop_authenticated(
             "Could not stop session turn ({})",
             response.status()
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use beale_contracts::session_stream_frame;
-
-    #[test]
-    fn model_breakdown_validates_coverage_and_reconciles_with_session_totals() {
-        use beale_contracts::v1::{SessionModelUsage, SessionTokenUsage};
-        let usage = SessionTokenUsage {
-            input_tokens: 100,
-            output_tokens: 20,
-            measured_calls: 1,
-            total_calls: 2,
-            cache_read_tokens: 40,
-            cache_input_tokens: 100,
-            cache_measured_calls: 1,
-        };
-        let mut detail = SessionDetail {
-            scoped_review_rules: Vec::new(),
-            token_usage: Some(usage.clone()),
-            model_usage: vec![SessionModelUsage {
-                provider: 1,
-                method: 1,
-                model: "example-model".into(),
-                role: "main".into(),
-                usage: Some(usage),
-            }],
-            ..Default::default()
-        };
-        assert!(valid_model_usage(&detail));
-        detail.model_usage[0].role = "p".repeat(beale_contracts::swarms::MAX_ID_BYTES);
-        assert!(valid_model_usage(&detail));
-        detail.model_usage[0].role.push('p');
-        assert!(!valid_model_usage(&detail));
-        detail.model_usage[0].role.pop();
-        detail.model_usage[0].usage.as_mut().unwrap().input_tokens += 1;
-        assert!(!valid_model_usage(&detail));
-        detail.model_usage[0].usage.as_mut().unwrap().input_tokens -= 1;
-        detail.model_usage.push(detail.model_usage[0].clone());
-        assert!(!valid_model_usage(&detail));
-        detail.model_usage.pop();
-        detail.model_usage[0]
-            .usage
-            .as_mut()
-            .unwrap()
-            .cache_read_tokens = 101;
-        assert!(!valid_model_usage(&detail));
-        detail.model_usage.clear();
-        assert!(valid_model_usage(&detail));
-    }
-
-    #[test]
-    fn scoped_activity_reconciles_with_roles_and_rejects_partial_or_decreasing_samples() {
-        let state = crate::visual_preview::fixture("session-insights");
-        let detail = state.active_session.unwrap();
-        assert!(valid_scoped_snapshots(&detail));
-        let mut invalid = detail.clone();
-        invalid.usage_snapshots[1].main_usage = None;
-        assert!(!valid_scoped_snapshots(&invalid));
-        invalid = detail.clone();
-        invalid.usage_snapshots[2]
-            .main_usage
-            .as_mut()
-            .unwrap()
-            .input_tokens = 1;
-        assert!(!valid_scoped_snapshots(&invalid));
-        invalid = detail.clone();
-        invalid
-            .usage_snapshots
-            .last_mut()
-            .unwrap()
-            .subagent_usage
-            .as_mut()
-            .unwrap()
-            .total_calls -= 1;
-        assert!(!valid_scoped_snapshots(&invalid));
-        invalid = detail.clone();
-        invalid.model_usage[0].role = "scout".into();
-        assert!(!valid_scoped_snapshots(&invalid));
-        invalid = detail.clone();
-        invalid.usage_snapshots[1]
-            .main_usage
-            .as_mut()
-            .unwrap()
-            .cache_read_tokens = 100_000;
-        assert!(!valid_scoped_snapshots(&invalid));
-        invalid = detail;
-        for point in &mut invalid.usage_snapshots {
-            point.main_usage = None;
-            point.subagent_usage = None;
-        }
-        assert!(valid_scoped_snapshots(&invalid));
-    }
-
-    #[test]
-    fn live_usage_updates_reconcile_across_top_level_and_subagents() {
-        use beale_contracts::v1::{SessionModelUsage, SessionTokenUsage};
-        let state = crate::visual_preview::fixture("session-insights");
-        let saved = state.active_session.unwrap();
-        let before = saved.token_usage.as_ref().unwrap().clone();
-        let event = |role: &str, input_tokens| SessionStreamEvent {
-            kind: SessionStreamKind::UsageUpdated as i32,
-            agent_role: "discovery".to_owned(),
-            usage_delta: Some(SessionModelUsage {
-                provider: 1,
-                method: 1,
-                model: "example-model".to_owned(),
-                role: role.to_owned(),
-                usage: Some(SessionTokenUsage {
-                    input_tokens,
-                    output_tokens: 4,
-                    measured_calls: 1,
-                    total_calls: 1,
-                    ..Default::default()
-                }),
-            }),
-            ..Default::default()
-        };
-        let events = [event("discovery", 10), event("scout", 20)];
-        assert!(events.iter().all(valid_stream_event));
-        let live = detail_with_live_usage(Some(&saved), &events, 5_000).unwrap();
-        let total = live.token_usage.as_ref().unwrap();
-        assert_eq!(total.input_tokens, before.input_tokens + 30);
-        assert_eq!(total.output_tokens, before.output_tokens + 8);
-        assert_eq!(total.total_calls, before.total_calls + 2);
-        assert!(valid_model_usage(&live));
-        assert!(valid_scoped_snapshots(&live));
-        let last = live.usage_snapshots.last().unwrap();
-        assert_eq!(
-            last.main_usage.as_ref().unwrap().input_tokens,
-            saved
-                .usage_snapshots
-                .last()
-                .unwrap()
-                .main_usage
-                .as_ref()
-                .unwrap()
-                .input_tokens
-                + 10
-        );
-        assert_eq!(
-            last.subagent_usage.as_ref().unwrap().input_tokens,
-            saved
-                .usage_snapshots
-                .last()
-                .unwrap()
-                .subagent_usage
-                .as_ref()
-                .unwrap()
-                .input_tokens
-                + 20
-        );
-        let mut invalid = events[0].clone();
-        invalid
-            .usage_delta
-            .as_mut()
-            .unwrap()
-            .usage
-            .as_mut()
-            .unwrap()
-            .total_calls = 0;
-        assert!(!valid_stream_event(&invalid));
-    }
-
-    #[test]
-    fn stream_decoder_handles_fragmented_and_adjacent_frames() {
-        let first = SessionStreamEvent {
-            runbook_progress: None,
-            kind: SessionStreamKind::ReasoningDelta as i32,
-            text: "Checking example input".to_owned(),
-            tool: None,
-            detail: None,
-            segment_index: 1,
-            ..Default::default()
-        };
-        let second = SessionStreamEvent {
-            runbook_progress: None,
-            kind: SessionStreamKind::MessageDelta as i32,
-            text: "Example answer".to_owned(),
-            tool: None,
-            detail: None,
-            segment_index: 1,
-            ..Default::default()
-        };
-        let mut bytes = session_stream_frame(&first).unwrap();
-        bytes.extend(session_stream_frame(&second).unwrap());
-        let mut decoder = StreamDecoder::default();
-        assert!(decoder.push(&bytes[..2]).unwrap().is_empty());
-        let events = decoder.push(&bytes[2..]).unwrap();
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].text, first.text);
-        assert_eq!(events[1].text, second.text);
-        assert!(decoder.pending.is_empty());
-    }
-
-    #[test]
-    fn stream_decoder_rejects_oversized_frames() {
-        let mut decoder = StreamDecoder::default();
-        let length = (SESSION_STREAM_MAX_FRAME_BYTES as u32 + 1).to_be_bytes();
-        assert!(decoder.push(&length).is_err());
-    }
-
-    #[test]
-    fn spawn_event_has_no_model_visible_payload() {
-        let event = SessionStreamEvent {
-            runbook_progress: None,
-            kind: SessionStreamKind::SubagentsSpawned as i32,
-            ..Default::default()
-        };
-        assert!(valid_stream_event(&event));
-        assert!(!valid_stream_event(&SessionStreamEvent {
-            runbook_progress: None,
-            text: "unexpected".to_owned(),
-            ..event
-        }));
-    }
-
-    #[test]
-    fn runbook_progress_event_requires_bounded_identity_and_cell() {
-        let event = SessionStreamEvent {
-            kind: SessionStreamKind::RunbookProgress as i32,
-            runbook_progress: Some(beale_contracts::v1::RunbookProgress {
-                runbook_id: "R1".to_owned(),
-                title: "Example procedure".to_owned(),
-                cell_number: 2,
-                cell_name: "Example step".to_owned(),
-            }),
-            ..Default::default()
-        };
-        assert!(valid_stream_event(&event));
-        let mut invalid = event.clone();
-        invalid.runbook_progress.as_mut().unwrap().cell_number = 65;
-        assert!(!valid_stream_event(&invalid));
-        invalid = event.clone();
-        invalid.runbook_progress.as_mut().unwrap().title.clear();
-        assert!(!valid_stream_event(&invalid));
-        let mut invalid = event;
-        invalid.runbook_progress.as_mut().unwrap().cell_name = "x".repeat(41);
-        assert!(!valid_stream_event(&invalid));
-    }
-
-    #[test]
-    fn peer_swarm_detail_accepts_top_level_usage_and_swarm_turn_activity() {
-        use beale_contracts::v1::{
-            SessionMessage, SessionModelUsage, SessionSwarmAgent, SessionTokenUsage,
-            SessionUsageSnapshot,
-        };
-        let usage = SessionTokenUsage {
-            input_tokens: 100,
-            output_tokens: 20,
-            measured_calls: 1,
-            total_calls: 1,
-            ..Default::default()
-        };
-        let mut detail = SessionDetail {
-            scoped_review_rules: Vec::new(),
-            summary: Some(SessionSummary {
-                agent_name: String::new(),
-                id: uuid::Uuid::new_v4().to_string(),
-                workspace_id: uuid::Uuid::new_v4().to_string(),
-                title: "Example research".to_owned(),
-                last_message_at_ms: 1,
-            }),
-            messages: vec![
-                SessionMessage {
-                    role: SessionRole::User as i32,
-                    text: "Check the example package".to_owned(),
-                    agent_role: "discovery".to_owned(),
-                    ..Default::default()
-                },
-                SessionMessage {
-                    role: SessionRole::Assistant as i32,
-                    text: "Example observation".to_owned(),
-                    duration_ms: 1,
-                    agent_role: "discovery".to_owned(),
-                    ..Default::default()
-                },
-            ],
-            provider: 1,
-            method: 1,
-            model: "example-model".to_owned(),
-            first_turn_number: 1,
-            swarm_id: beale_swarms::OAI_948_ID.to_owned(),
-            swarm_template_json: beale_swarms::template_snapshot(beale_swarms::OAI_948_ID).unwrap(),
-            total_duration_ms: 1,
-            token_usage: Some(usage.clone()),
-            model_usage: vec![SessionModelUsage {
-                provider: 1,
-                method: 1,
-                model: "example-model".to_owned(),
-                role: "discovery".to_owned(),
-                usage: Some(usage.clone()),
-            }],
-            usage_snapshots: vec![SessionUsageSnapshot {
-                work_duration_ms: 1,
-                input_tokens: 100,
-                output_tokens: 20,
-                measured_calls: 1,
-                total_calls: 1,
-                main_usage: Some(usage),
-                subagent_usage: Some(SessionTokenUsage::default()),
-                ..Default::default()
-            }],
-            swarm_agents: [
-                "audit_targets",
-                "discovery",
-                "validation",
-                "reporter",
-                "patch_generation",
-            ]
-            .into_iter()
-            .map(|role| SessionSwarmAgent {
-                id: String::new(),
-                parent_id: String::new(),
-                agent_kind: String::new(),
-                role: role.to_owned(),
-                status: "idle".to_owned(),
-            })
-            .collect(),
-            ..Default::default()
-        };
-        let message = &mut detail.messages[1];
-        for index in 0..708 {
-            message.tools.push(beale_contracts::v1::SessionToolSummary {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: "read".to_owned(),
-                summary: format!("Read synthetic file {index}"),
-                agent_role: "discovery".to_owned(),
-                ..Default::default()
-            });
-        }
-        assert!(valid_detail(&detail));
-        let mut long = detail.clone();
-        long.messages[1].duration_ms = 86_400_001;
-        long.total_duration_ms = 86_400_001;
-        long.usage_snapshots[0].work_duration_ms = 86_400_001;
-        assert!(valid_detail(&long));
-        let invalid_duration = beale_contracts::swarm_worker::MAX_ACTIVE_ELAPSED_MS + 1;
-        long.messages[1].duration_ms = invalid_duration;
-        long.total_duration_ms = invalid_duration;
-        long.usage_snapshots[0].work_duration_ms = invalid_duration;
-        assert!(!valid_detail(&long));
-
-        let template =
-            include_str!("../../../extensions/features/beale-swarms/examples/example-review.json");
-        let custom_id = beale_swarms::register_template(template).unwrap();
-        let mut custom = detail.clone();
-        custom.swarm_template_json = beale_swarms::template_snapshot(&custom_id).unwrap();
-        custom.swarm_id = custom_id;
-        custom.swarm_agents.retain(|agent| {
-            matches!(
-                agent.role.as_str(),
-                "discovery_harness" | "validation_system"
-            )
-        });
-        assert!(valid_detail(&custom));
-        let mut altered: serde_json::Value =
-            serde_json::from_str(&custom.swarm_template_json).unwrap();
-        altered["definition"]["id"] = serde_json::json!("custom:example-mismatched-id");
-        custom.swarm_template_json = altered.to_string();
-        assert!(!valid_detail(&custom));
-        let mut earlier_pipeline = detail.clone();
-        earlier_pipeline.swarm_agents.remove(0);
-        assert!(valid_detail(&earlier_pipeline));
-        let mut retired = detail.clone();
-        retired.swarm_id = "sequential_pipeline".into();
-        assert!(!valid_detail(&retired));
-        detail.messages[1].commentary = (0..40)
-            .map(|index| beale_contracts::v1::SessionCommentary {
-                text: format!("Example progress {index}"),
-                after_tool_count: index,
-                agent_role: "discovery".to_owned(),
-            })
-            .collect();
-        assert!(valid_detail(&detail));
-        let started = SessionStreamEvent {
-            kind: SessionStreamKind::SessionStarted as i32,
-            detail: Some(detail.clone()),
-            ..Default::default()
-        };
-        assert!(valid_stream_event(&started));
-        let mut oversized = detail.clone();
-        let message = &mut oversized.messages[1];
-        for _ in message.tools.len()..=SESSION_DETAIL_MAX_TOOL_SUMMARIES {
-            message.tools.push(beale_contracts::v1::SessionToolSummary {
-                id: uuid::Uuid::new_v4().to_string(),
-                name: "read".to_owned(),
-                summary: "Read synthetic file".to_owned(),
-                ..Default::default()
-            });
-        }
-        assert!(!valid_detail(&oversized));
-        let mut invalid = detail;
-        invalid.swarm_agents[1].status = "Not a status".to_owned();
-        assert!(!valid_detail(&invalid));
-        // A lowercase status added by a newer host is displayed, not rejected.
-        let mut newer = invalid.clone();
-        newer.swarm_agents[1].status = "draining".to_owned();
-        assert!(valid_detail(&newer));
-    }
-
-    #[test]
-    fn local_hierarchy_projection_accepts_repeated_profiles_and_scoped_rules() {
-        let mut detail = SessionDetail {
-            swarm_id: "basic".into(),
-            swarm_template_json: beale_swarms::template_snapshot("basic").unwrap(),
-            ..Default::default()
-        };
-        detail.swarm_agents = (0..2)
-            .map(|_| beale_contracts::v1::SessionSwarmAgent {
-                id: uuid::Uuid::new_v4().to_string(),
-                parent_id: uuid::Uuid::new_v4().to_string(),
-                agent_kind: "deputy".into(),
-                role: "research_deputy".into(),
-                status: "suspended".into(),
-            })
-            .collect();
-        detail
-            .scoped_review_rules
-            .push(beale_contracts::v1::PermissionRule {
-                id: "swarm:coordinator-only:1".into(),
-                title: "Coordinator only".into(),
-                instruction: "Delegate dedicated research".into(),
-                enabled: true,
-                stage: beale_contracts::v1::ReviewStage::AutoReview as i32,
-            });
-        assert!(valid_swarm_state(&detail));
-        detail.swarm_agents[1].id = detail.swarm_agents[0].id.clone();
-        assert!(!valid_swarm_state(&detail));
-        detail.swarm_agents.pop();
-        detail.scoped_review_rules[0].enabled = false;
-        assert!(!valid_swarm_state(&detail));
-    }
-    #[test]
-    fn client_overview_rejects_foreign_definitions_duplicates_and_dangling_parents() {
-        use beale_contracts::{swarm_ui::*, swarms::*};
-        let mut detail = SessionDetail {
-            swarm_id: "basic".into(),
-            swarm_template_json: beale_swarms::template_snapshot("basic").unwrap(),
-            ..Default::default()
-        };
-        let mut overview = ScanOverview {
-            ended_at_ms: None,
-            revision: 1,
-            definition_id: "basic".into(),
-            definition_revision: 1,
-            leader_rule: "Delegate research".into(),
-            destinations: vec![],
-            pacing: vec![],
-            agents: vec![AgentOverview {
-                summary: AgentSummary {
-                    name: String::new(),
-                    id: "leader-example".into(),
-                    parent_id: None,
-                    profile: ProfileRef {
-                        id: "leader".into(),
-                        revision: 1,
-                    },
-                    role: Role::Leader,
-                    state: AgentState::Waiting,
-                    revision: 1,
-                },
-                pending_assignments: 0,
-                queued_wakes: 1,
-                termination_unconfirmed: false,
-                unknown_commands: 0,
-                resumable: true,
-            }],
-        };
-        detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
-        assert!(valid_swarm_state(&detail));
-        // A field added by a newer host leaves the scan readable.
-        let mut newer = serde_json::to_value(&overview).unwrap();
-        newer["added_by_newer_host_example"] = serde_json::json!(true);
-        detail.swarm_overview_json = newer.to_string();
-        assert!(valid_swarm_state(&detail));
-        detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
-        overview.agents.push(overview.agents[0].clone());
-        detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
-        assert!(!valid_swarm_state(&detail));
-        overview.agents.pop();
-        overview.agents[0].summary.parent_id = Some("missing-example".into());
-        detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
-        assert!(!valid_swarm_state(&detail));
-        overview.agents[0].summary.parent_id = None;
-        overview.definition_id = "other-example".into();
-        detail.swarm_overview_json = serde_json::to_string(&overview).unwrap();
-        assert!(!valid_swarm_state(&detail));
-        detail.swarm_overview_json = "{".into();
-        assert!(!valid_swarm_state(&detail));
-        detail.swarm_id.clear();
-        assert!(!valid_swarm_state(&detail));
-    }
-    #[test]
-    fn live_swarm_status_uses_validated_stream_detail() {
-        use beale_contracts::{swarm_ui::*, swarms::*};
-        let overview = ScanOverview {
-            ended_at_ms: None,
-            revision: 1,
-            definition_id: "basic".into(),
-            definition_revision: 1,
-            leader_rule: "Coordinate synthetic work".into(),
-            destinations: vec![],
-            pacing: vec![],
-            agents: vec![AgentOverview {
-                summary: AgentSummary {
-                    name: String::new(),
-                    id: "leader-example".into(),
-                    parent_id: None,
-                    profile: ProfileRef {
-                        id: "leader".into(),
-                        revision: 1,
-                    },
-                    role: Role::Leader,
-                    state: AgentState::Running,
-                    revision: 1,
-                },
-                pending_assignments: 0,
-                queued_wakes: 1,
-                termination_unconfirmed: false,
-                unknown_commands: 0,
-                resumable: false,
-            }],
-        };
-        let detail = SessionDetail {
-            summary: Some(SessionSummary {
-                agent_name: String::new(),
-                id: uuid::Uuid::new_v4().to_string(),
-                workspace_id: uuid::Uuid::new_v4().to_string(),
-                title: "Example live research".into(),
-                last_message_at_ms: 1,
-            }),
-            provider: 1,
-            method: 1,
-            model: "example-model".into(),
-            first_turn_number: 1,
-            swarm_id: "basic".into(),
-            swarm_template_json: beale_swarms::template_snapshot("basic").unwrap(),
-            swarm_overview_json: serde_json::to_string(&overview).unwrap(),
-            swarm_agents: vec![beale_contracts::v1::SessionSwarmAgent {
-                id: "leader-example".into(),
-                parent_id: String::new(),
-                agent_kind: "leader".into(),
-                role: "leader".into(),
-                status: "running".into(),
-            }],
-            pacing_warnings: vec!["Synthetic authority warning".into()],
-            ..Default::default()
-        };
-        let event = SessionStreamEvent {
-            kind: SessionStreamKind::SwarmUpdated as i32,
-            detail: Some(detail),
-            ..Default::default()
-        };
-        assert!(valid_stream_event(&event));
-        let frame = beale_contracts::session_stream_frame(&event).unwrap();
-        let decoded = StreamDecoder::default().push(&frame).unwrap();
-        assert_eq!(decoded, vec![event.clone()]);
-        let mut malformed = event;
-        malformed.detail.as_mut().unwrap().swarm_overview_json = "{".into();
-        assert!(!valid_stream_event(&malformed));
-    }
-    #[tokio::test]
-    async fn cancellation_during_peer_discovery_prevents_submission_and_covers_post_race() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        };
-        let control = SubmissionControl::default();
-        let pending = control.clone();
-        let posts = Arc::new(AtomicUsize::new(0));
-        let observed = posts.clone();
-        let (entered, ready) = tokio::sync::oneshot::channel();
-        let (release, wait) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            pending
-                .prepare(async {
-                    entered.send(()).unwrap();
-                    let _ = wait.await;
-                    Ok(())
-                })
-                .await?;
-            observed.fetch_add(1, Ordering::SeqCst);
-            Ok::<(), String>(())
-        });
-        ready.await.unwrap();
-        assert!(!control.cancel(), "the host has not accepted a turn yet");
-        assert!(task.await.unwrap().unwrap_err().contains("canceled"));
-        let _ = release.send(());
-        assert_eq!(posts.load(Ordering::SeqCst), 0);
-        let late = SubmissionControl::default();
-        assert!(!late.cancel());
-        assert!(
-            late.accepted(),
-            "cancel during POST must be delivered after acceptance"
-        );
-        let running = SubmissionControl::default();
-        assert!(!running.accepted());
-        assert!(running.cancel(), "running turns use the host stop endpoint");
     }
 }
 

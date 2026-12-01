@@ -21,26 +21,12 @@ use uuid::Uuid;
 /// Ordered Runbooks schema versions.
 pub const MIGRATIONS: &[&str] = &[V1, V2];
 
-/// Interrupts host-local executions at startup. Assigned runs retain their
-/// ledger until the owning worker attempt is reconciled.
-pub const STARTUP: &[&str] = &[
-    "UPDATE runbook_runs SET status='interrupted' WHERE status='running' AND id NOT IN (SELECT run_id FROM runbook_worker_runs)",
-];
+/// Interrupts unfinished executions at startup.
+pub const STARTUP: &[&str] =
+    &["UPDATE runbook_runs SET status='interrupted' WHERE status='running'"];
 
-const V2: &str = "
-CREATE TABLE runbook_worker_runs (
-    run_id TEXT PRIMARY KEY REFERENCES runbook_runs(id),
-    identity TEXT NOT NULL,
-    document TEXT NOT NULL,
-    finished INTEGER NOT NULL DEFAULT 0 CHECK(finished IN (0,1))
-);
-CREATE TABLE runbook_worker_cells (
-    run_id TEXT NOT NULL REFERENCES runbook_worker_runs(run_id),
-    cell_id TEXT NOT NULL,
-    outcome TEXT NOT NULL,
-    PRIMARY KEY(run_id,cell_id)
-);
-";
+// Reserved migration version for databases created by earlier builds.
+const V2: &str = "";
 
 const V1: &str = "
 CREATE TABLE runbook_counters (

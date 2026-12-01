@@ -1,5 +1,5 @@
 //! Pure decisions shared by every agent loop.
-use beale_contracts::swarm_worker::{InferenceCall, MessageFormat};
+use beale_contracts::inference::{InferenceCall, MessageFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -390,8 +390,6 @@ mod tests {
 
     #[test]
     fn retry_policy_reproduces_session_and_worker_limits() {
-        // Sessions: one retry for a retryable error; three attempts for any
-        // error or an empty step once tools ran in a Swarm turn.
         let session = RetryPolicy {
             attempts: 2,
             recovering_attempts: 3,

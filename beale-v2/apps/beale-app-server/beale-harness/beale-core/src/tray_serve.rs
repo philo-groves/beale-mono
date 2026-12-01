@@ -121,16 +121,15 @@ fn serve_status(
         && tcp
             .and_then(Value::as_object)
             .is_some_and(|entry| entry.len() == 1);
-    if https {
-        if let (Some(proxy), Some(desired)) = (proxy, loopback_proxy(target)) {
-            if loopback_proxy(proxy) == Some(desired) {
-                return Ok(ServeStatus::Current);
-            }
-            if sole_port_route && handlers.is_some_and(|handlers| handlers.len() == 1) {
-                if let Some(old) = loopback_proxy(proxy) {
-                    return Ok(ServeStatus::StaleLoopback(old));
-                }
-            }
+    if https && let (Some(proxy), Some(desired)) = (proxy, loopback_proxy(target)) {
+        if loopback_proxy(proxy) == Some(desired) {
+            return Ok(ServeStatus::Current);
+        }
+        if sole_port_route
+            && handlers.is_some_and(|handlers| handlers.len() == 1)
+            && let Some(old) = loopback_proxy(proxy)
+        {
+            return Ok(ServeStatus::StaleLoopback(old));
         }
     }
     Err("This Tailscale HTTPS port is already used by another service.".to_owned())

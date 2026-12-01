@@ -1,11 +1,8 @@
 //! Hive feature metadata and authenticated host descriptor.
 
-pub mod allocation;
 mod browsers;
-pub mod docker;
 mod execution;
 mod store;
-pub mod worker_host;
 pub use beale_storage::fleet_coordination::{FleetCoordinationStore, FleetPeer};
 pub use store::{
     BrowserSettings, FleetStore, MIGRATIONS, ManualBrowserRow, VirtualMachineSettings, migrate,
@@ -21,7 +18,6 @@ mod virtual_machines;
 mod vm_scaling;
 pub use execution::{machine_prompt_note, run_machine_command};
 pub use http::router;
-pub use http::router_with_backend;
 pub use research_tools::{allowed_tools, prompt_note, prompt_note_for_os};
 #[cfg(target_os = "macos")]
 pub use tart_scaling::start_maintenance as start_vm_scaling_maintenance;

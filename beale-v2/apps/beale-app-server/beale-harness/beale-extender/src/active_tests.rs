@@ -1,5 +1,5 @@
 use super::*;
-use beale_contracts::swarm_plugins::Invocation;
+use beale_contracts::plugins::Invocation;
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use tokio::sync::Notify;

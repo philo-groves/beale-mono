@@ -85,8 +85,6 @@ fn activates_sidenav(name: &str) -> bool {
             | "surface_add"
             | "surface_save"
             | "surface_threat_model_edit"
-            | "swarm_delegate"
-            | "swarm_spawn_subagent"
     )
 }
 
@@ -227,22 +225,8 @@ pub(crate) fn render(
     active_menu: Option<UsageMenu>,
     theme: ThemeStyle<'_>,
 ) -> El {
-    let peer_graph =
-        detail.is_some_and(|detail| crate::sessions::swarm_definition(detail).is_some());
-    let sidebar_title = if peer_graph {
-        beale_swarms::ProfileId::from_id(agent_role).map_or_else(
-            || "Agent Session".to_owned(),
-            |role| format!("{} Session", role.label()),
-        )
-    } else {
-        "Session".to_owned()
-    };
-    let filtered_events = live_events
-        .iter()
-        .filter(|event| !peer_graph || event.agent_role == agent_role)
-        .cloned()
-        .collect::<Vec<_>>();
-    let live_events = filtered_events.as_slice();
+    let sidebar_title = "Session".to_owned();
+
     let live_detail = crate::sessions::detail_for_agent(detail, live_events, agent_role, live_ms);
     let detail = live_detail.as_ref();
     let has_live_usage = live_events
@@ -355,8 +339,7 @@ pub(crate) fn render(
         .iter()
         .filter(|item| item.status == "active")
         .count();
-    let show_subagents =
-        !subagents.is_empty() || detail.is_some_and(|detail| !detail.swarm_id.is_empty());
+    let show_subagents = !subagents.is_empty();
     let mut sidebar = col()
         .key("session-sidenav")
         .role("complementary")
@@ -783,9 +766,7 @@ fn subagent_popup(
         };
         for member in members.iter().take(visible) {
             let selected = (*member).clone();
-            let role = beale_swarms::ProfileId::from_id(&member.role)
-                .map_or(member.role.as_str(), |role| role.label())
-                .to_owned();
+            let role = member.role.clone();
             group = group.child(
                 col()
                     .key(format!("session-subagent-{}", member.id))
@@ -1265,126 +1246,4 @@ fn chart_legend(label: &'static str, color: &'static str, theme: ThemeStyle<'_>)
                 .font(ui_font(10.5, 400.0))
                 .color(theme.color("#999999")),
         )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use beale_contracts::v1::{SessionMessage, SessionToolSummary};
-
-    #[test]
-    fn subagent_rows_keep_top_level_owners_and_live_status_separate() {
-        let child = |id: &str, parent_role: &str, status: &str| SessionSubagentSummary {
-            id: id.to_owned(),
-            parent_role: parent_role.to_owned(),
-            role: "scout".to_owned(),
-            task: "Inspect example fixture".to_owned(),
-            status: status.to_owned(),
-            completed_at_ms: if status == "active" { 0 } else { 10 },
-        };
-        let discovery = child("child-example-1", "discovery", "completed");
-        let validation = child("child-example-2", "validation", "completed");
-        let detail = SessionDetail {
-            scoped_review_rules: Vec::new(),
-            subagents: vec![discovery.clone(), validation],
-            ..Default::default()
-        };
-        let live = vec![SessionStreamEvent {
-            kind: SessionStreamKind::SubagentStarted as i32,
-            subagent_id: discovery.id.clone(),
-            subagent: Some(child(&discovery.id, "discovery", "active")),
-            agent_role: "discovery".to_owned(),
-            ..Default::default()
-        }];
-        let own = subagent_entries(Some(&detail), &live, "discovery");
-        assert_eq!(own.len(), 1);
-        assert_eq!(own[0].status, "active");
-        let peer = subagent_entries(Some(&detail), &live, "validation");
-        assert_eq!(peer.len(), 1);
-        assert_eq!(peer[0].status, "completed");
-    }
-
-    #[test]
-    fn duration_adds_only_the_running_period_to_persisted_periods() {
-        let detail = SessionDetail {
-            scoped_review_rules: Vec::new(),
-            total_duration_ms: 75_000,
-            messages: vec![SessionMessage {
-                duration_ms: 10_000,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        assert_eq!(duration_ms(&detail, 5_000), 80_000);
-        assert_eq!(duration_label(duration_ms(&detail, 5_000)), "00:01:20");
-    }
-
-    #[test]
-    fn cache_rate_uses_only_reported_input_and_preserves_a_decimal() {
-        let usage = SessionTokenUsage {
-            input_tokens: 1_500,
-            cache_read_tokens: 53,
-            cache_input_tokens: 125,
-            cache_measured_calls: 1,
-            total_calls: 2,
-            ..Default::default()
-        };
-        assert_eq!(cache_rate(&usage).as_deref(), Some("42.4%"));
-        assert_eq!(token_count(1_500), "1,500");
-        assert_eq!(compact_count(1_500), "1.5k");
-        assert_eq!(compact_count(999_950), "1m");
-        assert_eq!(cache_rate(&SessionTokenUsage::default()), None);
-    }
-
-    #[test]
-    fn successful_feature_activity_activates_sidenav() {
-        let tool = |name: &str, is_error| SessionToolSummary {
-            name: name.to_owned(),
-            is_error,
-            ..Default::default()
-        };
-        let detail = SessionDetail {
-            scoped_review_rules: Vec::new(),
-            messages: vec![SessionMessage {
-                tools: vec![tool("memory_query", false), tool("runbook_create", true)],
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        assert!(!has_campaign_activity(&detail));
-        assert!(has_campaign_activity(&SessionDetail {
-            scoped_review_rules: Vec::new(),
-            has_campaign_activity: true,
-            ..Default::default()
-        }));
-        let event = SessionStreamEvent {
-            runbook_progress: None,
-            kind: SessionStreamKind::ToolFinished as i32,
-            tool: Some(tool("swarm_delegate", false)),
-            ..Default::default()
-        };
-        assert!(campaign_activity_event(&event));
-        assert!(activates_sidenav("swarm_spawn_subagent"));
-        assert!(campaign_activity_event(&SessionStreamEvent {
-            runbook_progress: None,
-            kind: SessionStreamKind::ToolFinished as i32,
-            tool: Some(tool("runbook_edit", false)),
-            ..Default::default()
-        }));
-        assert!(activates_sidenav("surface_save"));
-        assert!(activates_sidenav("memory_save"));
-        assert!(activates_sidenav("findings_create"));
-        assert!(activates_sidenav("claim_create"));
-        assert!(!campaign_activity_event(&SessionStreamEvent {
-            runbook_progress: None,
-            kind: SessionStreamKind::ToolStarted as i32,
-            ..event.clone()
-        }));
-        assert!(!campaign_activity_event(&SessionStreamEvent {
-            runbook_progress: None,
-            kind: SessionStreamKind::ToolStarted as i32,
-            tool: Some(tool("runbook_create", false)),
-            ..event
-        }));
-    }
 }

@@ -9,14 +9,13 @@ use rune::{
 use rune_kit::{Markdown, MarkdownStyle};
 
 use crate::{
-    Provider, SelectionMenu, State, ThemeStyle, catalog_index, effective_model_method, form_button,
+    Provider, SelectionMenu, State, ThemeStyle, catalog_index, effective_model_method,
     icons::{
-        ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, CHEVRON_UP, PEN,
-        REPEAT, STOP, TARGET, TERMINAL, WRENCH,
+        ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, REPEAT, STOP, TARGET,
+        TERMINAL, WRENCH,
     },
-    in_place_menu, input_history, load_tool_detail_page, modal_dialog, selection_button,
-    settings_form_card, start_session_turn, toggle_selection_menu, toggle_tool_detail, ui_font,
-    workspace_creation::row_with_control,
+    in_place_menu, input_history, load_tool_detail_page, start_session_turn, toggle_selection_menu,
+    toggle_tool_detail, ui_font,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,17 +23,6 @@ pub(crate) struct ModelSelection {
     pub(crate) provider: Provider,
     pub(crate) method: AuthMethod,
     pub(crate) id: String,
-}
-
-pub(crate) struct SwarmEditor {
-    pub(crate) role: beale_swarms::ProfileId,
-    pub(crate) models: Vec<ModelSelection>,
-    pub(crate) model_menu: Option<SwarmModelMenu>,
-}
-
-pub(crate) struct SwarmModelMenu {
-    provider: Option<ModelSelection>,
-    navigation: ModelMenuNavigation,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -413,14 +401,12 @@ fn options(state: &State, section: MenuSection) -> Vec<MenuOption> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ModelMenuTarget {
     Composer,
-    Swarm,
 }
 
 impl ModelMenuTarget {
     fn prefix(self) -> &'static str {
         match self {
             Self::Composer => "composer",
-            Self::Swarm => "swarm-editor",
         }
     }
 
@@ -429,7 +415,6 @@ impl ModelMenuTarget {
             Self::Composer => state
                 .composer_menu_open
                 .then_some(&state.composer_menu_navigation),
-            Self::Swarm => Some(&state.swarm_editor.as_ref()?.model_menu.as_ref()?.navigation),
         }
     }
 
@@ -438,39 +423,18 @@ impl ModelMenuTarget {
             Self::Composer => state
                 .composer_menu_open
                 .then_some(&mut state.composer_menu_navigation),
-            Self::Swarm => Some(&mut state.swarm_editor.as_mut()?.model_menu.as_mut()?.navigation),
         }
     }
 
     fn options(self, state: &State, section: MenuSection) -> Vec<MenuOption> {
         match self {
             Self::Composer => options(state, section),
-            Self::Swarm => {
-                let editor = state.swarm_editor.as_ref().expect("menu requires editor");
-                let provider = editor
-                    .model_menu
-                    .as_ref()
-                    .and_then(|menu| menu.provider.as_ref());
-                let choices = choices(state);
-                match section {
-                    MenuSection::Provider => provider_options(state, &choices, provider),
-                    MenuSection::Model => {
-                        model_options(choices, provider, |model| editor.models.contains(model))
-                    }
-                    MenuSection::Effort => Vec::new(),
-                }
-            }
         }
     }
 
     fn close(self, state: &mut State) {
         match self {
             Self::Composer => state.composer_menu_open = false,
-            Self::Swarm => {
-                if let Some(editor) = &mut state.swarm_editor {
-                    editor.model_menu = None;
-                }
-            }
         }
     }
 
@@ -507,54 +471,12 @@ impl ModelMenuTarget {
             return;
         };
         match option.choice {
-            MenuChoice::Model(selection) if self == Self::Swarm => {
-                let editor = state.swarm_editor.as_mut().expect("menu requires editor");
-                if section == MenuSection::Provider {
-                    editor.model_menu.as_mut().expect("menu is open").provider = Some(selection);
-                    self.set_section(state, MenuSection::Model);
-                } else if editor.role.is_top_level() {
-                    editor.models.clear();
-                    editor.models.push(selection);
-                    self.close(state);
-                } else if let Some(index) = editor.models.iter().position(|item| *item == selection)
-                {
-                    if editor.models.len() > 1 {
-                        editor.models.remove(index);
-                    }
-                } else if editor.models.len() < editor.role.max_models() {
-                    editor.models.push(selection);
-                }
-                if section == MenuSection::Model {
-                    let editor = state.swarm_editor.as_ref().expect("menu requires editor");
-                    let role = editor.role;
-                    let models = editor.models.clone();
-                    if Some(role) == beale_swarms::entry_role(&state.new_research_swarm_id)
-                        || (state.new_research_swarm_id.is_empty()
-                            && role == beale_swarms::ProfileId::Leader)
-                    {
-                        state.new_research_model = models.first().cloned();
-                    }
-                    state.new_research_swarm_models.insert(role, models);
-                }
-                return;
-            }
             MenuChoice::Model(selection) => {
                 state.new_research_model = Some(selection.clone());
-                if let Some(models) = state
-                    .new_research_swarm_models
-                    .get_mut(&beale_swarms::ProfileId::Leader)
-                {
-                    models.retain(|item| *item != selection);
-                    models.insert(0, selection);
-                    models.truncate(beale_swarms::ProfileId::Leader.max_models());
-                }
             }
             MenuChoice::Effort(effort) => state.new_research_effort = effort,
             MenuChoice::RetryModels(provider, method) => {
                 crate::start_model_list(state, provider, method);
-                if self == Self::Swarm {
-                    return;
-                }
             }
             MenuChoice::LoadingModels => return,
         }
@@ -581,7 +503,6 @@ impl ModelMenuTarget {
                 state,
                 match section {
                     MenuSection::Provider => MenuSection::Model,
-                    MenuSection::Model if self == Self::Swarm => MenuSection::Model,
                     MenuSection::Model | MenuSection::Effort => MenuSection::Effort,
                 },
             ),
@@ -615,51 +536,8 @@ pub(crate) fn toggle_menu(state: &mut State) {
     ModelMenuTarget::Composer.reset_cursor(state, section);
 }
 
-fn toggle_swarm_model_menu(state: &mut State) {
-    let Some(editor) = state.swarm_editor.as_ref() else {
-        return;
-    };
-    if editor.model_menu.is_some() {
-        ModelMenuTarget::Swarm.close(state);
-        return;
-    }
-    let available = choices(state);
-    let provider = editor
-        .models
-        .iter()
-        .find(|model| {
-            available
-                .iter()
-                .any(|choice| same_model_provider(&choice.selection, model))
-        })
-        .cloned()
-        .or_else(|| {
-            selected(state, &available)
-                .or(available.first())
-                .map(|choice| choice.selection.clone())
-        });
-    let section = if provider.is_some() {
-        MenuSection::Model
-    } else {
-        MenuSection::Provider
-    };
-    let editor = state.swarm_editor.as_mut().expect("editor is open");
-    editor.model_menu = Some(SwarmModelMenu {
-        provider,
-        navigation: ModelMenuNavigation {
-            section,
-            ..Default::default()
-        },
-    });
-    ModelMenuTarget::Swarm.reset_cursor(state, section);
-}
-
 pub(crate) fn menu_key(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool {
     ModelMenuTarget::Composer.key(state, event)
-}
-
-pub(crate) fn swarm_model_menu_key(state: &mut State, event: &KeyEvent) -> bool {
-    ModelMenuTarget::Swarm.key(state, event)
 }
 
 fn section_row(
@@ -696,9 +574,6 @@ fn section_row(
         .hover(theme.color("#424242"))
         .on_hover(move |state: &mut State| target.set_section(state, section))
         .on_press(move |state: &mut State| target.set_section(state, section));
-    if target == ModelMenuTarget::Swarm {
-        section_row = section_row.child(icon(&CHEVRON_LEFT, 13.0).color(theme.color("#969696")));
-    }
     section_row = section_row
         .child(
             text(label)
@@ -726,22 +601,10 @@ pub(crate) fn model_menu(state: &State, theme: ThemeStyle<'_>) -> El {
 
 fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'_>) -> El {
     let prefix = target.prefix();
-    let is_swarm = target == ModelMenuTarget::Swarm;
+
     let navigation = target.navigation(state).expect("menu is open");
     let choices = choices(state);
-    let (provider_name, model_name, multiple_models) = if is_swarm {
-        let editor = state.swarm_editor.as_ref().expect("menu requires editor");
-        let provider_name = editor
-            .model_menu
-            .as_ref()
-            .and_then(|menu| menu.provider.as_ref())
-            .map_or("None", |choice| provider_label(state, choice));
-        (
-            provider_name,
-            swarm_editor_model_label(editor, &choices),
-            !editor.role.is_top_level(),
-        )
-    } else {
+    let (provider_name, model_name, multiple_models) = {
         let selected = selected(state, &choices);
         let provider_name = selected.map_or_else(
             || state.lead_provider.map_or("None", Provider::name),
@@ -753,11 +616,7 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
     let mut main = col()
         .key(format!("{prefix}-model-main"))
         .role("menu")
-        .label(if is_swarm {
-            "Swarm node model settings"
-        } else {
-            "Lead model settings"
-        })
+        .label("Lead model settings")
         .w(250.0)
         .padding(8.0)
         .gap(2.0)
@@ -777,7 +636,7 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
             navigation.section == MenuSection::Model,
             theme,
         ));
-    if !is_swarm {
+    {
         main = main.child(section_row(
             target,
             MenuSection::Effort,
@@ -789,22 +648,10 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
     }
     let main = in_place_menu::popup_surface(main, theme.color("#242424"));
     let options = target.options(state, navigation.section);
-    let menu_height = if is_swarm { 236.0 } else { 300.0 };
+    let menu_height = { 300.0 };
     let height = (options.len() as f32 * 36.0 + 12.0).min(menu_height);
     let mut list = col().w_full().gap(2.0);
-    if is_swarm && options.is_empty() {
-        list = list.child(
-            text(if navigation.section == MenuSection::Model {
-                "Choose a provider to see its models."
-            } else {
-                "Connect a provider to choose models for this role."
-            })
-            .padding(8.0)
-            .wrap()
-            .font(ui_font(13.0, 400.0))
-            .color(theme.color("#aaaaaa")),
-        );
-    }
+
     let role = if multiple_models && navigation.section == MenuSection::Model {
         "menuitemcheckbox"
     } else {
@@ -856,7 +703,7 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
                 MenuSection::Effort => "Effort options",
             })
             .w(230.0)
-            .h(if is_swarm { height.max(66.0) } else { height })
+            .h(height)
             .min_h(0.0)
             .padding(6.0)
             .child(
@@ -872,22 +719,7 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
             ),
         theme.color("#242424"),
     );
-    let (anchor, side, align, gap) = if is_swarm {
-        (
-            format!(
-                "swarm-editor-model-control-{}",
-                state
-                    .swarm_editor
-                    .as_ref()
-                    .expect("menu requires editor")
-                    .role
-                    .id()
-            ),
-            Side::Bottom,
-            Align::End,
-            4.0,
-        )
-    } else {
+    let (anchor, side, align, gap) = {
         (
             "new-research-model-control".to_owned(),
             Side::Top,
@@ -898,11 +730,7 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
     let menu = row()
         .key(format!("{prefix}-model-menu"))
         .w(486.0)
-        .h(if is_swarm {
-            height.max(86.0)
-        } else {
-            menu_height
-        })
+        .h(menu_height)
         .min_h(0.0)
         .gap(6.0)
         .anchored_fit(anchor, side, align, gap)
@@ -917,11 +745,7 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
                 );
             }
         });
-    if is_swarm {
-        menu.child(submenu.self_start()).child(main.self_start())
-    } else {
-        menu.child(main.self_end()).child(submenu.self_end())
-    }
+    menu.child(main.self_end()).child(submenu.self_end())
 }
 
 fn is_web_link(destination: &str) -> bool {
@@ -996,356 +820,6 @@ fn transcript_markdown_sized(
         .render(&style)
 }
 
-fn role_models(state: &State, role: beale_swarms::ProfileId) -> Vec<ModelSelection> {
-    let mut models: Vec<_> = state
-        .new_research_swarm_models
-        .get(&role)
-        .cloned()
-        .map(|models| {
-            let available = choices(state);
-            models
-                .into_iter()
-                .filter(|model| available.iter().any(|choice| choice.selection == *model))
-                .collect()
-        })
-        .unwrap_or_else(|| selected_model(state).into_iter().collect());
-    if role.is_top_level() {
-        models.truncate(role.max_models());
-    }
-    models
-}
-
-pub(crate) fn swarm_model_config(state: &State) -> Vec<beale_contracts::v1::SwarmNodeModel> {
-    beale_swarms::swarm_definition(&state.new_research_swarm_id)
-        .unwrap_or_else(|| std::sync::Arc::clone(&beale_swarms::BASIC_SWARM))
-        .nodes
-        .iter()
-        .flat_map(|role| {
-            role_models(state, *role)
-                .into_iter()
-                .map(|model| beale_contracts::v1::SwarmNodeModel {
-                    node_id: role.id().to_owned(),
-                    provider: model.provider.id() as i32,
-                    method: model.method as i32,
-                    model: model.id,
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect()
-}
-
-#[cfg(test)]
-pub(crate) fn swarm_model_label(state: &State, role: beale_swarms::ProfileId) -> String {
-    let models = role_models(state, role);
-    let choices = choices(state);
-    let name = models.first().map_or("No model", |selection| {
-        choices
-            .iter()
-            .find(|choice| choice.selection == *selection)
-            .map_or(selection.id.as_str(), |choice| choice.name.as_str())
-    });
-    let extra = models.len().saturating_sub(1);
-    if extra > 0 {
-        format!("{name} + {extra}")
-    } else {
-        name.to_owned()
-    }
-}
-
-fn open_swarm_profile(state: &mut State, role: beale_swarms::ProfileId) {
-    if state
-        .swarm_editor
-        .as_ref()
-        .is_some_and(|editor| editor.role == role && editor.model_menu.is_some())
-    {
-        ModelMenuTarget::Swarm.close(state);
-        return;
-    }
-    state.swarm_editor = Some(SwarmEditor {
-        role,
-        models: role_models(state, role),
-        model_menu: None,
-    });
-    toggle_swarm_model_menu(state);
-}
-
-fn swarm_profiles(state: &State, top_level: bool) -> Vec<beale_swarms::ProfileId> {
-    beale_swarms::swarm_definition(&state.new_research_swarm_id)
-        .map_or_else(
-            || vec![beale_swarms::ProfileId::Leader],
-            |swarm| swarm.nodes.to_vec(),
-        )
-        .into_iter()
-        .filter(|role| {
-            if top_level {
-                role.role() == beale_contracts::swarms::Role::Deputy
-            } else {
-                role.role() == beale_contracts::swarms::Role::Worker
-            }
-        })
-        .collect()
-}
-
-fn model_summary(state: &State, roles: &[beale_swarms::ProfileId], theme: ThemeStyle<'_>) -> El {
-    let mut models = Vec::new();
-    for model in roles.iter().flat_map(|role| role_models(state, *role)) {
-        if !models.contains(&model) {
-            models.push(model);
-        }
-    }
-    let count = models.len();
-    let label = match count {
-        0 if roles.is_empty() => "No subagents".to_owned(),
-        0 => "Choose models".to_owned(),
-        1 => choices(state)
-            .iter()
-            .find(|choice| choice.selection == models[0])
-            .map_or_else(|| models[0].id.clone(), |choice| choice.name.clone()),
-        _ => format!("{count} models selected"),
-    };
-    let mut summary = row().min_w(0.0).center_y().gap(7.0);
-    if count == 1 {
-        summary = summary.child(
-            icon(models[0].provider.logo(), 15.0)
-                .key("new-research-single-model-provider")
-                .color(theme.color("#b8b8b8")),
-        );
-    }
-    summary.child(
-        text(label)
-            .min_w(0.0)
-            .fade_truncate()
-            .font(ui_font(13.0, 450.0))
-            .color(theme.color("#bdbdbd")),
-    )
-}
-
-fn model_group_control(state: &State, top_level: bool, theme: ThemeStyle<'_>) -> El {
-    let roles = swarm_profiles(state, top_level);
-    if let (true, [role]) = (top_level, roles.as_slice()) {
-        return swarm_model_control(state, *role, theme);
-    }
-    let key = if top_level {
-        "new-scan-deputies-edit"
-    } else {
-        "new-scan-workers-edit"
-    };
-    let title = if top_level {
-        "Edit deputies"
-    } else {
-        "Edit workers"
-    };
-    let mut edit = el()
-        .key(key)
-        .role("button")
-        .label(title)
-        .size(32.0, 32.0)
-        .center()
-        .radius(8.0)
-        .hover(theme.color("#303030"))
-        .child(icon(&PEN, 16.0).color(theme.color("#bdbdbd")));
-    if !roles.is_empty() {
-        edit = edit.on_press(move |state: &mut State| {
-            state.swarm_models_group = Some(top_level);
-        });
-    } else {
-        edit = edit.opacity(0.45);
-    }
-    row()
-        .min_w(0.0)
-        .center_y()
-        .gap(8.0)
-        .child(model_summary(state, &roles, theme))
-        .child(edit)
-}
-
-fn close_swarm_models_group(state: &mut State) {
-    state.swarm_editor = None;
-    state.swarm_models_group = None;
-}
-
-fn swarm_model_control(state: &State, role: beale_swarms::ProfileId, theme: ThemeStyle<'_>) -> El {
-    let models = role_models(state, role);
-    let selected = models.first();
-    let label = match models.as_slice() {
-        [] => "Choose models".to_owned(),
-        [_] => choices(state)
-            .iter()
-            .find(|choice| choice.selection == models[0])
-            .map_or_else(|| models[0].id.clone(), |choice| choice.name.clone()),
-        _ => format!("{} models selected", models.len()),
-    };
-    let open = state
-        .swarm_editor
-        .as_ref()
-        .is_some_and(|editor| editor.role == role && editor.model_menu.is_some());
-    row()
-        .key(format!("swarm-editor-model-control-{}", role.id()))
-        .role("button")
-        .label(format!("Choose {} models", role.label()))
-        .h(crate::design::CONTROL_HEIGHT)
-        .min_w(0.0)
-        .max_w(220.0)
-        .px(12.0)
-        .center_y()
-        .gap(6.0)
-        .radius(8.0)
-        .continuous_corners()
-        .fill(if open {
-            theme.color("#303030")
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(1.0, theme.color("#2c2c2c"))
-        .hover(theme.color("#414141"))
-        .on_press(move |state: &mut State| open_swarm_profile(state, role))
-        .child(if models.len() == 1 {
-            icon(selected.expect("one model").provider.logo(), 15.0).color(theme.color("#b8b8b8"))
-        } else {
-            el().size(15.0, 15.0)
-        })
-        .child(
-            text(label)
-                .min_w(0.0)
-                .fade_truncate()
-                .font(ui_font(13.0, 550.0))
-                .color(theme.color("#eeeeee")),
-        )
-        .child(
-            icon(if open { &CHEVRON_UP } else { &CHEVRON_DOWN }, 13.0)
-                .color(theme.color("#b8b8b8")),
-        )
-}
-
-pub(crate) fn swarm_models_group_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
-    let top_level = state
-        .swarm_models_group
-        .expect("group dialog requires a selection");
-    let rows = swarm_profiles(state, top_level).into_iter().map(|role| {
-        let purpose = if role == beale_swarms::ProfileId::Leader {
-            "Leads the session and coordinates specialist tasks."
-        } else if role.is_top_level() {
-            role.instruction()
-                .split_once(". ")
-                .map_or(role.instruction(), |(first, _)| first)
-        } else {
-            role.spawn_when()
-        };
-        row_with_control(
-            role.label(),
-            purpose,
-            swarm_model_control(state, role, theme),
-            theme,
-        )
-        .key(format!("new-research-swarm-node-{}", role.id()))
-    });
-    modal_dialog::render(
-        modal_dialog::DialogSpec {
-            key: "swarm-models-group-dialog",
-            title: if top_level { "Deputies" } else { "Workers" },
-            width: 620.0,
-            focus_return: if top_level {
-                "new-scan-deputies-edit"
-            } else {
-                "new-scan-workers-edit"
-            },
-        },
-        settings_form_card(rows, theme),
-        row()
-            .w_full()
-            .child(el().grow(1.0))
-            .child(form_button("Done", theme).on_press(close_swarm_models_group)),
-        theme,
-        close_swarm_models_group,
-    )
-}
-
-fn swarm_profile_form(state: &State, theme: ThemeStyle<'_>, available_width: f32) -> El {
-    let selected = !state.new_research_swarm_id.is_empty();
-    let active = state.selection_menu == Some(SelectionMenu::SessionSwarm);
-    let selected_swarm = beale_swarms::swarm_definition(&state.new_research_swarm_id);
-    let label = selected_swarm
-        .as_ref()
-        .map_or("No Subagents", |swarm| swarm.name.as_str());
-    let swarm = selection_button(
-        label,
-        active,
-        |state: &mut State| toggle_selection_menu(state, SelectionMenu::SessionSwarm),
-        theme,
-    )
-    .key("new-research-swarm-control")
-    .role("button")
-    .label(format!("Session swarm: {label}"));
-    let mut rows = vec![
-        row_with_control("Swarm", "Choose the session workflow.", swarm, theme)
-            .key("new-scan-swarm-row"),
-    ];
-    rows.push(
-        row_with_control(
-            "Leader",
-            "Leads the session and coordinates specialist tasks.",
-            swarm_model_control(state, beale_swarms::ProfileId::Leader, theme),
-            theme,
-        )
-        .key("new-scan-leader-row"),
-    );
-    rows.push(
-        row()
-            .w_full()
-            .py(14.0)
-            .child(
-                text("Subagents")
-                    .font(ui_font(14.0, 600.0))
-                    .color(theme.color("#eeeeee")),
-            )
-            .key("new-scan-subagents-heading"),
-    );
-    rows.push(
-        row_with_control(
-            "Deputies",
-            "Coordinate assigned work and delegate specialist tasks.",
-            model_group_control(state, true, theme),
-            theme,
-        )
-        .key("new-scan-deputies-row"),
-    );
-    rows.push(
-        row_with_control(
-            "Workers",
-            "Carry out specialist tasks delegated by deputies.",
-            model_group_control(state, false, theme),
-            theme,
-        )
-        .key("new-scan-workers-row"),
-    );
-
-    settings_form_card(rows, theme)
-        .w(available_width.clamp(180.0, 640.0))
-        .self_center()
-        .key(if !selected {
-            "new-research-no-swarm"
-        } else if state.new_research_swarm_id == beale_swarms::BASIC_ID {
-            "new-research-basic-swarm"
-        } else {
-            "new-research-workflow-swarm"
-        })
-}
-
-fn swarm_editor_model_label(editor: &SwarmEditor, model_choices: &[ModelChoice]) -> String {
-    match editor.models.as_slice() {
-        [] => "Choose models".to_owned(),
-        [selection] => model_choices
-            .iter()
-            .find(|choice| choice.selection == *selection)
-            .map_or_else(|| "Choose models".to_owned(), |choice| choice.name.clone()),
-        models => format!("{} models selected", models.len()),
-    }
-}
-
-pub(crate) fn swarm_editor_model_menu(state: &State, theme: ThemeStyle<'_>) -> El {
-    render_model_menu(state, ModelMenuTarget::Swarm, theme)
-}
-
 fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f32) -> El {
     let workspace_name = state
         .selected_research_workspace()
@@ -1392,7 +866,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 .color(theme.color("#eeeeee")),
         )
         .child(workspace);
-    let mut content = col()
+    let content = col()
         .key("new-research-setup")
         .w_full()
         .max_w(750.0)
@@ -1400,24 +874,16 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
         .gap(28.0)
         .px(20.0)
         .child(heading);
-    if crate::extensions_view::swarms_enabled(state) {
-        content = content.child(swarm_profile_form(state, theme, _available_width));
-    }
+
     col()
-        .key("new-research-swarm-scroll")
+        .key("new-research-setup-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(
-            col()
-                .w_full()
-                .min_h(0.0)
-                .py(28.0)
-                .child(content.child(crate::swarm_controls::new_scan(state, theme))),
-        )
+        .child(col().w_full().min_h(0.0).py(28.0).child(content))
 }
 
 pub(crate) fn transcript_message(
@@ -1543,13 +1009,6 @@ fn tool_series_kind(tool: &SessionToolSummary) -> Option<&'static str> {
         "runbook_edit" => Some("runbook_edit"),
         "runbook_run" => Some("runbook_run"),
         "runbook_status" => Some("runbook_status"),
-        "swarm_spawn_subagent" => Some("swarm_spawn_subagent"),
-        "swarm_list_subagents" => Some("swarm_list_subagents"),
-        "swarm_message_subagent" => Some("swarm_message_subagent"),
-        "swarm_message_parent" => Some("swarm_message_parent"),
-        "swarm_stop_subagent" => Some("swarm_stop_subagent"),
-        "swarm_handoff" => Some("swarm_handoff"),
-        "swarm_materialize_artifact" => Some("swarm_materialize_artifact"),
         "agent_feedback" => Some("agent_feedback"),
         "goal_status" => Some("goal_status"),
         _ => None,
@@ -1578,82 +1037,7 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
         return summary_detail_value(&tool.summary, "Goal status: ")
             .map_or_else(|| verb.to_owned(), |status| format!("{verb} as {status}"));
     }
-    let swarm_label = match tool.name.as_str() {
-        "swarm_spawn_subagent" => {
-            let verb = if active { "Spawning" } else { "Spawned" };
-            if let Some(role) = summary_detail_value(&tool.summary, "Swarm spawn role: ") {
-                Some(format!("{verb} {role} subagent"))
-            } else {
-                let count = summary_detail_value(&tool.summary, "Swarm spawn count: ")
-                    .and_then(|value| value.parse::<usize>().ok());
-                Some(match count {
-                    Some(1) => format!("{verb} a subagent"),
-                    Some(count) => format!("{verb} {count} subagents"),
-                    None => format!("{verb} a subagent"),
-                })
-            }
-        }
-        "swarm_message_parent" => Some(match summary_detail_value(&tool.summary, "Hand off to ") {
-            Some(role) if active => format!("Handing off to {role}"),
-            Some(role) => format!("Handed off to {role}"),
-            None if active => "Messaging parent".to_owned(),
-            None => "Messaged parent".to_owned(),
-        }),
-        "swarm_materialize_artifact" => {
-            let verb = if active {
-                "Materializing"
-            } else {
-                "Materialized"
-            };
-            Some(
-                summary_detail_value(&tool.summary, "Materialize ")
-                    .filter(|path| *path != "artifact")
-                    .map_or_else(
-                        || format!("{verb} an artifact"),
-                        |path| format!("{verb} {path}"),
-                    ),
-            )
-        }
-        "swarm_handoff" => {
-            let action = summary_detail_value(&tool.summary, "Swarm handoff action: ");
-            let (present, past) = match action {
-                Some("forward") => ("Forwarding", "Forwarded"),
-                Some("complete") => ("Completing", "Completed"),
-                Some("block") => ("Blocking", "Blocked"),
-                Some("cancel") => ("Canceling", "Canceled"),
-                _ => ("Updating", "Updated"),
-            };
-            Some(format!("{} a handoff", if active { present } else { past }))
-        }
-        "swarm_list_subagents" => Some(
-            if active {
-                "Checking subagents"
-            } else {
-                "Checked subagents"
-            }
-            .to_owned(),
-        ),
-        "swarm_message_subagent" => Some(
-            if active {
-                "Sending message to a subagent"
-            } else {
-                "Sent message to a subagent"
-            }
-            .to_owned(),
-        ),
-        "swarm_stop_subagent" => Some(
-            if active {
-                "Stopping a subagent"
-            } else {
-                "Stopped a subagent"
-            }
-            .to_owned(),
-        ),
-        _ => None,
-    };
-    if let Some(label) = swarm_label {
-        return label;
-    }
+
     if let Some((kind, value)) = webfetch_input(tool) {
         return match (kind, active) {
             ("webfetch.query", true) => format!("Web searching \"{value}\""),
@@ -1870,15 +1254,6 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                 "runbook_edit" => ("Editing", "Edited", "runbook", "runbooks"),
                 "runbook_run" => ("Running", "Ran", "runbook", "runbooks"),
                 "runbook_status" => ("Checking", "Checked", "runbook", "runbooks"),
-                "swarm_spawn_subagent" => ("Spawning", "Spawned", "subagent", "subagents"),
-                "swarm_list_subagents" => ("Checking", "Checked", "subagent", "subagents"),
-                "swarm_message_subagent" => ("Sending", "Sent", "message", "messages"),
-                "swarm_message_parent" => ("Messaging", "Messaged", "parent", "times"),
-                "swarm_stop_subagent" => ("Stopping", "Stopped", "subagent", "subagents"),
-                "swarm_handoff" => ("Updating", "Updated", "handoff", "handoffs"),
-                "swarm_materialize_artifact" => {
-                    ("Materializing", "Materialized", "artifact", "artifacts")
-                }
                 "agent_feedback" => ("Providing", "Provided", "feedback", "feedback"),
                 "goal_status" => ("Marking", "Marked", "status", "times"),
                 _ => unreachable!("only supported tools can form a series"),
@@ -1889,26 +1264,7 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
             } else {
                 verb.to_lowercase()
             };
-            if name == "swarm_spawn_subagent" {
-                let per_call: Vec<_> = tools
-                    .iter()
-                    .filter(|tool| tool.name == name)
-                    .filter_map(|tool| {
-                        if summary_detail_value(&tool.summary, "Swarm spawn role: ").is_some() {
-                            return Some(1);
-                        }
-                        summary_detail_value(&tool.summary, "Swarm spawn count: ")
-                            .and_then(|value| value.parse::<usize>().ok())
-                    })
-                    .collect();
-                match (per_call.len() == count, per_call.iter().sum::<usize>()) {
-                    (true, 1) => format!("{verb} a subagent"),
-                    (true, total) => format!("{verb} {total} subagents"),
-                    _ => format!("{verb} subagents"),
-                }
-            } else if name == "swarm_list_subagents" {
-                format!("{verb} subagents")
-            } else if name == "agent_feedback" {
+            if name == "agent_feedback" {
                 format!("{verb} agent feedback")
             } else if name == "goal_status" {
                 if count == 1 {
@@ -1924,20 +1280,6 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                     }
                 } else {
                     format!("{verb} goal status {count} times")
-                }
-            } else if name == "swarm_message_subagent" {
-                if count == 1 {
-                    format!("{verb} a message to a subagent")
-                } else if active {
-                    format!("{verb} {count} subagent messages")
-                } else {
-                    format!("{verb} {count} messages to subagents")
-                }
-            } else if name == "swarm_message_parent" {
-                if count == 1 {
-                    format!("{verb} parent")
-                } else {
-                    format!("{verb} parent {count} times")
                 }
             } else if count == 1
                 && matches!(
@@ -2509,9 +1851,8 @@ fn ribbon_status_dot(key: &'static str, theme: ThemeStyle<'_>) -> El {
         .fill(theme.color("#72b783"))
 }
 
-pub(crate) fn show_composer_model_selector(state: &State) -> bool {
-    !crate::extensions_view::swarms_enabled(state)
-        && (!state.auth_loaded || has_configured_provider(state))
+pub(crate) fn show_composer_model_selector(_state: &State) -> bool {
+    true
 }
 
 fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
@@ -2619,13 +1960,10 @@ fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
 
 fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -> El {
     let has_text = !state.new_research_prompt.text.trim().is_empty();
-    // A message typed while a Swarm runs is queued for its leader; with an
-    // empty composer the button stops the scan.
-    let attach = has_text && crate::swarm_attach_available(state);
-    let sending = !state.session_busy || attach;
+
+    let sending = !state.session_busy;
     let available = has_workspaces && has_text && sending;
-    let can_stop =
-        !attach && state.session_busy && state.session_stop_id.is_some() && !state.session_stopping;
+    let can_stop = state.session_busy && state.session_stop_id.is_some() && !state.session_stopping;
     let mut button = el()
         .key(if sending {
             "new-research-send"
@@ -2633,9 +1971,7 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
             "new-research-stop"
         })
         .role("button")
-        .label(if attach {
-            "Send message to the running Swarm"
-        } else if state.session_busy && state.session_stopping {
+        .label(if state.session_busy && state.session_stopping {
             "Stopping session"
         } else if state.session_busy {
             "Stop session"
@@ -2671,50 +2007,6 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
     button
 }
 
-/// The status line above a Swarm profile's transcript, and whether it reports
-/// a problem. Running profiles show their activity in the header instead.
-fn profile_status_text(
-    status: Option<crate::sessions::ProfileStatus>,
-) -> Option<(&'static str, bool)> {
-    use crate::sessions::ProfileStatus;
-    match status? {
-        ProfileStatus::Queued => Some(("A handoff is queued for this agent.", false)),
-        ProfileStatus::Blocked => Some((
-            "This agent is blocked and cannot continue. Its partial results are retained.",
-            true,
-        )),
-        ProfileStatus::Stopped => Some(("This agent was stopped.", false)),
-        ProfileStatus::Active | ProfileStatus::Completed => None,
-    }
-}
-
-/// Up to four handoffs addressed to `role`: open ones (pending or assigned)
-/// first, newest first within each group. The host lists handoffs newest last.
-fn recent_handoffs<'a>(
-    handoffs: &'a [beale_contracts::v1::SessionSwarmHandoff],
-    role: &str,
-) -> Vec<&'a beale_contracts::v1::SessionSwarmHandoff> {
-    let mut items: Vec<_> = handoffs
-        .iter()
-        .rev()
-        .filter(|item| item.to_role == role)
-        .collect();
-    items.sort_by_key(|item| !matches!(item.status.as_str(), "pending" | "assigned"));
-    items.truncate(4);
-    items
-}
-
-/// The sender and status line of a handoff. The host leaves the sender empty
-/// when it no longer knows the sending agent.
-fn handoff_heading(item: &beale_contracts::v1::SessionSwarmHandoff) -> String {
-    if item.from_role.is_empty() {
-        return format!("From an unknown sender · {}", item.status);
-    }
-    let source = beale_swarms::ProfileId::from_id(&item.from_role)
-        .map_or_else(|| item.from_role.clone(), |role| role.label().to_owned());
-    format!("From {source} · {}", item.status)
-}
-
 pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32) -> El {
     let has_workspaces = !state.workspaces.is_empty();
     let no_workspaces = state.workspace_list_loaded && !has_workspaces;
@@ -2731,19 +2023,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
             .px(7.0)
             .py(5.0)
             .color(theme.color("#eeeeee"))
-            .placeholder(
-                if state
-                    .active_session
-                    .as_ref()
-                    .is_some_and(|detail| crate::sessions::swarm_definition(detail).is_some())
-                {
-                    beale_swarms::ProfileId::from_id(&state.session_agent_role)
-                        .map_or("Research with Beale", |role| role.label())
-                } else {
-                    "Research with Beale"
-                },
-                theme.color("#888888"),
-            )
+            .placeholder("Research with Beale", theme.color("#888888"))
             .on_edit(|state: &mut State| &mut state.new_research_prompt)
             .on_input_change(|state: &mut State, _| state.session_input_history.reset())
             .on_input_key(composer_history_key)
@@ -2957,55 +2237,8 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .px(14.0)
         .pt(22.0)
         .pb(24.0);
-    let swarm_id = state
-        .active_session
-        .as_ref()
-        .map_or(state.new_research_swarm_id.as_str(), |detail| {
-            detail.swarm_id.as_str()
-        });
-    let peer_graph = state.active_session.is_some()
-        && crate::research_header::swarm_definition(state, swarm_id).is_some();
-    let selected_role = crate::research_header::selected_role(state, swarm_id);
-    let visible_role =
-        |role: &str| !peer_graph || role == selected_role || role == "main" || role.is_empty();
+
     if let Some(detail) = &state.active_session {
-        transcript = transcript.child(crate::swarm_controls::session(
-            detail,
-            crate::swarm_ending(state),
-            theme,
-        ));
-        if peer_graph {
-            if let Some((status_text, problem)) =
-                profile_status_text(crate::sessions::profile_status(detail, &selected_role))
-            {
-                transcript = transcript.child(
-                    text(status_text)
-                        .key("session-agent-status")
-                        .font(ui_font(12.0, 450.0))
-                        .color(theme.color(if problem { "#e07676" } else { "#969696" })),
-                );
-            }
-            for (index, item) in recent_handoffs(&detail.swarm_handoffs, &selected_role)
-                .into_iter()
-                .enumerate()
-            {
-                transcript = transcript.child(
-                    text(format!("{}\n{}", handoff_heading(item), item.task))
-                        .key(format!("session-handoff-{index}"))
-                        .font(ui_font(12.0, 450.0))
-                        .color(theme.color("#b8b8b8"))
-                        .wrap(),
-                );
-            }
-        }
-        if let Some(graph) = crate::sessions::swarm_definition(detail) {
-            transcript = transcript.child(
-                text(graph.name.clone())
-                    .key("session-swarm-label")
-                    .font(ui_font(12.0, 500.0))
-                    .color(theme.color("#969696")),
-            );
-        }
         if detail.first_turn_number > 1 {
             transcript = transcript.child(
                 text(format!(
@@ -3020,24 +2253,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         }
         for (index, message) in detail.messages.iter().enumerate() {
             let user = message.role == SessionRole::User as i32;
-            if peer_graph && !visible_role(&message.agent_role) {
-                continue;
-            }
-            let own_activity = message
-                .tools
-                .iter()
-                .any(|tool| visible_role(&tool.agent_role))
-                || message
-                    .reasoning_summaries
-                    .iter()
-                    .any(|item| visible_role(&item.agent_role))
-                || message
-                    .commentary
-                    .iter()
-                    .any(|item| visible_role(&item.agent_role));
-            if peer_graph && !user && !own_activity && message.agent_role != selected_role {
-                continue;
-            }
+
             if !user {
                 let expanded = state.session_work_expanded.contains(&index);
                 transcript = transcript.child(work_header(
@@ -3048,12 +2264,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                     expanded,
                     theme,
                 ));
-                if expanded
-                    && !message
-                        .reasoning_summaries
-                        .iter()
-                        .any(|item| visible_role(&item.agent_role))
-                {
+                if expanded && message.reasoning_summaries.is_empty() {
                     transcript = transcript.child(transcript_reasoning(
                         "No reasoning summary was received for this turn.".to_owned(),
                         format!("session-reasoning-unavailable-{index}"),
@@ -3070,9 +2281,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                             summary.after_tool_count as usize == position
                         }) {
                             if let Some((summary_index, summary)) = summaries.next() {
-                                if !visible_role(&summary.agent_role) {
-                                    continue;
-                                }
                                 transcript = transcript.child(transcript_reasoning(
                                     summary.text.clone(),
                                     format!("session-reasoning-{index}-{summary_index}"),
@@ -3086,9 +2294,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                             .is_some_and(|(_, item)| item.after_tool_count as usize == position)
                         {
                             if let Some((commentary_index, item)) = commentary.next() {
-                                if !visible_role(&item.agent_role) {
-                                    continue;
-                                }
                                 transcript = transcript.child(transcript_message(
                                     format!("session-commentary-{index}-{commentary_index}"),
                                     item.text.clone(),
@@ -3100,14 +2305,12 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                         }
                         if position >= grouped_through
                             && let Some(tool) = message.tools.get(position)
-                            && visible_role(&tool.agent_role)
                         {
                             let mut end = position + 1;
                             if series_tool(tool) {
                                 while let Some(next) = message.tools.get(end) {
                                     if !series_tool(next)
                                         || next.agent_role != tool.agent_role
-                                        || !visible_role(&next.agent_role)
                                         || message
                                             .reasoning_summaries
                                             .iter()
@@ -3130,7 +2333,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                     }
                 }
             }
-            if user || !peer_graph || message.agent_role == selected_role {
+            {
                 transcript = transcript.child(transcript_message(
                     format!("session-message-{index}"),
                     message.text.clone(),
@@ -3180,9 +2383,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
             }
         }
     }
-    if let Some(prompt) = &state.session_pending_prompt
-        && (!peer_graph || state.session_pending_role == selected_role)
-    {
+    if let Some(prompt) = &state.session_pending_prompt {
         transcript = transcript.child(transcript_message(
             "session-pending-message".to_owned(),
             prompt.clone(),
@@ -3192,9 +2393,10 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         ));
     }
     let role_busy = state.session_role_busy();
-    let role_live_events = state.session_live_events.iter().any(|event| {
-        event.subagent_id.is_empty() && (!peer_graph || event.agent_role == selected_role)
-    });
+    let role_live_events = state
+        .session_live_events
+        .iter()
+        .any(|event| event.subagent_id.is_empty());
     let role_working = role_busy || (state.session_busy && role_live_events);
     if role_busy || role_live_events {
         transcript = transcript.child(work_header(
@@ -3230,9 +2432,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                 if !event.subagent_id.is_empty() {
                     continue;
                 }
-                if peer_graph && !event.agent_role.is_empty() && event.agent_role != selected_role {
-                    continue;
-                }
+
                 match SessionStreamKind::try_from(event.kind) {
                     Ok(SessionStreamKind::ReasoningDelta) => {
                         transcript = transcript.child(transcript_reasoning(
@@ -3342,105 +2542,6 @@ mod tests {
     use crate::{AuthStatus, Provider, State, view, visual_preview};
     use beale_contracts::v1::{CustomProvider, ModelEntry, SessionToolSummary};
     use rune::{Env, Runtime, TextEdit};
-
-    #[test]
-    fn swarm_profile_status_and_handoffs_follow_host_vocabulary_and_recency() {
-        use beale_contracts::v1::{SessionSwarmAgent, SessionSwarmHandoff};
-        let agent = |id: &str, status: &str| SessionSwarmAgent {
-            id: id.into(),
-            parent_id: String::new(),
-            agent_kind: "deputy".into(),
-            role: "discovery".into(),
-            status: status.into(),
-        };
-        let handoff = |id: &str, from: &str, status: &str| SessionSwarmHandoff {
-            id: id.into(),
-            from_role: from.into(),
-            to_role: "discovery".into(),
-            task: format!("Synthetic task {id}"),
-            status: status.into(),
-        };
-        let texts = |agents: Vec<SessionSwarmAgent>, handoffs: Vec<SessionSwarmHandoff>| {
-            let mut state = visual_preview::fixture("graph-session");
-            let detail = state.active_session.as_mut().unwrap();
-            detail.swarm_agents = agents;
-            detail.swarm_handoffs = handoffs;
-            let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
-            runtime.frame(0.0);
-            let mut texts = std::collections::BTreeMap::new();
-            for item in runtime.elements() {
-                if let (Some(key), Some(text)) = (item.key, item.text)
-                    && (key == "session-agent-status" || key.starts_with("session-handoff-"))
-                {
-                    texts.insert(key, text);
-                }
-            }
-            texts
-        };
-        // Host states replace the old "failed"/"idle" vocabulary; a blocked
-        // agent is reported unless another agent of the profile is active.
-        let blocked = texts(
-            vec![
-                agent("agent-example-1", "completed"),
-                agent("agent-example-2", "blocked"),
-            ],
-            Vec::new(),
-        );
-        assert!(
-            blocked["session-agent-status"].contains("blocked"),
-            "{blocked:?}"
-        );
-        let active = texts(
-            vec![
-                agent("agent-example-1", "blocked"),
-                agent("agent-example-2", "running"),
-            ],
-            Vec::new(),
-        );
-        assert!(!active.contains_key("session-agent-status"), "{active:?}");
-        let queued = texts(vec![agent("agent-example-1", "queued")], Vec::new());
-        assert!(queued["session-agent-status"].contains("queued"));
-        let stopped = texts(vec![agent("agent-example-1", "stopped")], Vec::new());
-        assert!(stopped["session-agent-status"].contains("stopped"));
-        for quiet in ["completed", "failed", "idle"] {
-            assert!(
-                !texts(vec![agent("agent-example-1", quiet)], Vec::new())
-                    .contains_key("session-agent-status"),
-                "{quiet}"
-            );
-        }
-        // Newest last from the host: open handoffs first, then the newest
-        // closed ones, and an unknown sender reads as such.
-        let handoffs = texts(
-            Vec::new(),
-            vec![
-                handoff("handoff-example-1", "lead", "pending"),
-                handoff("handoff-example-2", "lead", "completed"),
-                handoff("handoff-example-3", "lead", "canceled"),
-                handoff("handoff-example-4", "lead", "completed"),
-                handoff("handoff-example-5", "lead", "blocked"),
-                handoff("handoff-example-6", "", "assigned"),
-            ],
-        );
-        let order: Vec<_> = (0..5)
-            .filter_map(|index| handoffs.get(&format!("session-handoff-{index}")))
-            .map(|text| text.lines().last().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            order,
-            [
-                "Synthetic task handoff-example-6",
-                "Synthetic task handoff-example-1",
-                "Synthetic task handoff-example-5",
-                "Synthetic task handoff-example-4",
-            ]
-        );
-        assert!(
-            handoffs["session-handoff-0"].starts_with("From an unknown sender · assigned"),
-            "{handoffs:?}"
-        );
-        assert!(!handoffs.values().any(|text| text.contains("From  ·")));
-    }
 
     #[test]
     fn collapsed_work_shows_only_the_agent_final_message() {
@@ -3971,132 +3072,6 @@ mod tests {
             ..prefixed
         };
         assert_eq!(tool_single_label(&old, false), "Read a runbook");
-    }
-
-    #[test]
-    fn swarm_series_labels_match_host_tool_summaries() {
-        let edit = SessionToolSummary {
-            name: "edit".to_owned(),
-            summary: "Edit example.txt".to_owned(),
-            ..Default::default()
-        };
-        for (name, summary, active, past, active_plural, past_plural, joined) in [
-            (
-                "swarm_list_subagents",
-                "List subagents",
-                "Checking subagents",
-                "Checked subagents",
-                "Checking subagents",
-                "Checked subagents",
-                "Checked subagents, edited a file",
-            ),
-            (
-                "swarm_message_subagent",
-                "Message subagent",
-                "Sending message to a subagent",
-                "Sent message to a subagent",
-                "Sending 2 subagent messages",
-                "Sent 2 messages to subagents",
-                "Sent a message to a subagent, edited a file",
-            ),
-            (
-                "swarm_stop_subagent",
-                "Stop subagent",
-                "Stopping a subagent",
-                "Stopped a subagent",
-                "Stopping 2 subagents",
-                "Stopped 2 subagents",
-                "Stopped a subagent, edited a file",
-            ),
-            (
-                "swarm_handoff",
-                "Swarm handoff action: complete",
-                "Completing a handoff",
-                "Completed a handoff",
-                "Updating 2 handoffs",
-                "Updated 2 handoffs",
-                "Updated a handoff, edited a file",
-            ),
-            (
-                "swarm_message_parent",
-                "Hand off to validation_system",
-                "Handing off to validation_system",
-                "Handed off to validation_system",
-                "Messaging parent 2 times",
-                "Messaged parent 2 times",
-                "Messaged parent, edited a file",
-            ),
-            (
-                "swarm_materialize_artifact",
-                "Materialize received/example.txt",
-                "Materializing received/example.txt",
-                "Materialized received/example.txt",
-                "Materializing 2 artifacts",
-                "Materialized 2 artifacts",
-                "Materialized an artifact, edited a file",
-            ),
-        ] {
-            let tool = SessionToolSummary {
-                name: name.to_owned(),
-                summary: summary.to_owned(),
-                ..Default::default()
-            };
-            assert_eq!(tool_single_label(&tool, true), active, "{name}");
-            assert_eq!(tool_single_label(&tool, false), past, "{name}");
-            assert_eq!(
-                combined_tool_series_label(&[&tool, &tool], true),
-                active_plural,
-                "{name}"
-            );
-            assert_eq!(
-                combined_tool_series_label(&[&tool, &tool], false),
-                past_plural,
-                "{name}"
-            );
-            assert_eq!(
-                combined_tool_series_label(&[&tool, &edit], false),
-                joined,
-                "{name}"
-            );
-        }
-        let spawn = SessionToolSummary {
-            name: "swarm_spawn_subagent".to_owned(),
-            summary: "Swarm spawn role: investigator".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(
-            tool_single_label(&spawn, true),
-            "Spawning investigator subagent"
-        );
-        assert_eq!(
-            tool_single_label(&spawn, false),
-            "Spawned investigator subagent"
-        );
-        assert_eq!(
-            combined_tool_series_label(&[&spawn, &spawn], false),
-            "Spawned 2 subagents"
-        );
-        assert_eq!(
-            combined_tool_series_label(&[&spawn, &edit], false),
-            "Spawned a subagent, edited a file"
-        );
-        let unknown = SessionToolSummary {
-            summary: "Run tool".to_owned(),
-            ..spawn
-        };
-        assert_eq!(
-            combined_tool_series_label(&[&unknown, &unknown], false),
-            "Spawned subagents"
-        );
-        let prefixed = SessionToolSummary {
-            name: "swarm_spawn_subagent".to_owned(),
-            summary: "Discovery: Swarm spawn role: mapper".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(
-            tool_single_label(&prefixed, false),
-            "Spawned mapper subagent"
-        );
     }
 
     #[test]

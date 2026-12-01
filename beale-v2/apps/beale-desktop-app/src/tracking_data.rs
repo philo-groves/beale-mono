@@ -24,8 +24,7 @@ impl AgentFilter {
     }
 
     pub(crate) fn accepts(self, role: &str) -> bool {
-        let top_level = role == "main"
-            || beale_swarms::ProfileId::from_id(role).is_some_and(|role| role.is_top_level());
+        let top_level = role == "main";
         match self {
             Self::All => true,
             Self::Main => top_level,
@@ -166,23 +165,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peer_roles_are_top_level_for_usage_filters() {
-        for role in [
-            "main",
-            "discovery_harness",
-            "validation_system",
-            "discovery",
-            "validation",
-            "reporter",
-            "patch_generation",
-        ] {
-            assert!(AgentFilter::Main.accepts(role));
-            assert!(!AgentFilter::Subagents.accepts(role));
-        }
-        for role in ["scout", "reviewer", "prover"] {
-            assert!(!AgentFilter::Main.accepts(role));
-            assert!(AgentFilter::Subagents.accepts(role));
-        }
+    fn main_and_child_roles_have_distinct_usage_filters() {
+        assert!(AgentFilter::Main.accepts("main"));
+        assert!(!AgentFilter::Subagents.accepts("main"));
+        assert!(!AgentFilter::Main.accepts("example-specialist"));
+        assert!(AgentFilter::Subagents.accepts("example-specialist"));
+        assert!(!AgentFilter::Subagents.accepts(""));
     }
 
     fn day(at: u64, role: &str) -> TrackingModelDay {

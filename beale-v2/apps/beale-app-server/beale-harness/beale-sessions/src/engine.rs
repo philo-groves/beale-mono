@@ -18,33 +18,20 @@ pub(crate) enum TurnError {
     NotFound,
     /// The session is busy or changed, a required feature is off, or history is full.
     Conflict,
-    /// The saved configuration cannot execute in this build.
-    UnsupportedSwarm,
     /// The provider failed before any activity could be saved.
     Provider,
     /// Host storage or another internal operation failed.
     Internal,
-    /// Saving an executed local turn failed; never replay its side effects.
-    Checkpoint,
-    /// Recovery after tool activity exhausted; the partial turn is saved.
-    RecoveryExhausted,
-    /// Auto-Review was unavailable after accepted tool activity. The turn is
-    /// saved with the review-unavailable answer; replaying its input could
-    /// repeat accepted side effects, so the scheduler finishes it instead.
-    ReviewUnavailableAfterActivity,
 }
 
 impl TurnError {
     pub(crate) fn status(self) -> StatusCode {
         match self {
             TurnError::Invalid => StatusCode::BAD_REQUEST,
-            TurnError::UnsupportedSwarm => StatusCode::NOT_IMPLEMENTED,
             TurnError::NotFound => StatusCode::NOT_FOUND,
             TurnError::Conflict => StatusCode::CONFLICT,
-            TurnError::Provider
-            | TurnError::RecoveryExhausted
-            | TurnError::ReviewUnavailableAfterActivity => StatusCode::BAD_GATEWAY,
-            TurnError::Internal | TurnError::Checkpoint => StatusCode::INTERNAL_SERVER_ERROR,
+            TurnError::Provider => StatusCode::BAD_GATEWAY,
+            TurnError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -52,43 +39,20 @@ impl TurnError {
     pub(crate) fn message(self) -> &'static str {
         match self {
             TurnError::Invalid => "The session request is invalid.",
-            TurnError::UnsupportedSwarm => {
-                "This build cannot execute this Swarm configuration. It cannot run as an ordinary local scan."
-            }
             TurnError::NotFound => "Workspace or session is unavailable.",
             TurnError::Conflict => "Session changed or reached its turn limit.",
             TurnError::Provider => "The provider could not complete this turn.",
-            TurnError::RecoveryExhausted => {
-                "Provider recovery exhausted; accepted activity is retained."
-            }
-            TurnError::ReviewUnavailableAfterActivity => {
-                "Auto-Review was unavailable; accepted activity is retained."
-            }
             TurnError::Internal => "Session request failed.",
-            TurnError::Checkpoint => "The completed turn could not be saved after bounded retries.",
         }
     }
 }
 
-/// Retry the same atomic persistence operation, never model inference or tools.
-/// Ordinary turns keep their existing single-attempt error contract.
+/// Save one atomic turn without replaying model inference or tools.
 pub(crate) async fn save_checkpoint<T>(
-    local: bool,
-    mut save: impl FnMut() -> anyhow::Result<T>,
+    save: impl FnOnce() -> anyhow::Result<T>,
 ) -> Result<T, TurnError> {
-    let attempts = if local { 3 } else { 1 };
-    for attempt in 0..attempts {
-        match save() {
-            Ok(value) => return Ok(value),
-            Err(error) => beale_host_log::error!("session checkpoint save failed: {error:#}"),
-        }
-        if attempt + 1 < attempts {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-    }
-    Err(if local {
-        TurnError::Checkpoint
-    } else {
+    save().map_err(|error| {
+        beale_host_log::error!("session checkpoint save failed: {error:#}");
         TurnError::Internal
     })
 }
@@ -163,14 +127,6 @@ pub(crate) async fn run_turn(
     progress: Option<mpsc::Sender<SessionStreamEvent>>,
     stop: Option<watch::Receiver<bool>>,
 ) -> Result<SessionDetail, TurnError> {
-    #[cfg(feature = "swarms")]
-    if super::hierarchy::applies(&state.db, &request)? {
-        return super::hierarchy::run(state, request, progress, stop).await;
-    }
-    if request.max_concurrent_workers > 64 {
-        return Err(TurnError::Invalid);
-    }
-
     let lock = if request.session_id.is_empty() {
         Arc::new(Mutex::new(()))
     } else {
@@ -186,7 +142,6 @@ pub(crate) async fn run_turn(
             automatic,
             &lock,
             stop.clone(),
-            None,
         )
         .await?;
         if let Some(goal) = &detail.goal
@@ -226,9 +181,7 @@ pub(crate) async fn run_turn(
             request.goal_max_turns = 0;
             request.goal_max_duration_minutes = 0;
             request.repeat_preset.clear();
-            request.swarm_id.clear();
-            request.swarm_models.clear();
-            request.swarm_node_concurrency.clear();
+
             automatic = true;
             continue;
         }
@@ -245,9 +198,9 @@ pub(super) struct ValidatedRequest {
 }
 
 /// Checks the request shape and resolves its provider, credential method, and
-/// reasoning effort. Host-dependent checks (workspace, graph feature scope,
+/// reasoning effort. Host-dependent checks (workspace, feature scope,
 /// saved session) follow separately.
-#[cfg(any(test, feature = "swarms"))]
+#[cfg(test)]
 pub(super) fn validate_request(
     request: &SubmitSessionTurnRequest,
 ) -> Result<ValidatedRequest, TurnError> {
@@ -258,45 +211,7 @@ fn validate_request_limit(
     request: &SubmitSessionTurnRequest,
     prompt_limit: usize,
 ) -> Result<ValidatedRequest, TurnError> {
-    if !request.swarm_pacing.is_empty() {
-        if !cfg!(feature = "swarms")
-            || request.swarm_id.is_empty() && request.session_id.is_empty()
-            || request.swarm_pacing.len() > 64
-        {
-            return Err(TurnError::Invalid);
-        }
-        #[cfg(feature = "swarms")]
-        for target in &request.swarm_pacing {
-            super::hierarchy::pacing_target(target)?;
-        }
-    }
-    if request.swarm_retention.as_ref().is_some_and(|p| {
-        !cfg!(feature = "swarms")
-            || request.swarm_id.is_empty() && request.session_id.is_empty()
-            || p.ended_scan_seconds > 365 * 86400
-            || p.storage_reserve_bytes > i64::MAX as u64
-    }) {
-        return Err(TurnError::Invalid);
-    }
-    if !request.swarm_destinations.is_empty() {
-        if !cfg!(feature = "swarms")
-            || request.session_id.is_empty() && request.swarm_id.is_empty()
-            || request.swarm_destinations.len() > 128
-        {
-            return Err(TurnError::Invalid);
-        }
-        let mut seen = std::collections::HashSet::new();
-        for destination in &request.swarm_destinations {
-            if !beale_contracts::swarms::valid_id(&destination.host_id)
-                || !beale_contracts::swarms::valid_id(&destination.configuration_id)
-                || !seen.insert((&destination.host_id, &destination.configuration_id))
-            {
-                return Err(TurnError::Invalid);
-            }
-        }
-    }
-    if request.max_concurrent_workers > 64
-        || request.prompt.trim().is_empty()
+    if request.prompt.trim().is_empty()
         || request.prompt.len() > prompt_limit
         || request.model.is_empty()
         || request.model.len() > 200
@@ -374,7 +289,6 @@ async fn assemble_extensions(
     workspace_id: &str,
     agent_files: &AgentFiles,
     dynamic: &DynamicFeatures<'_>,
-    saved_tools: Option<&[String]>,
 ) -> Result<Extensions, TurnError> {
     let _ = dynamic;
     let mut definitions = definitions();
@@ -396,13 +310,7 @@ async fn assemble_extensions(
             ),
 
             _ => (
-                match saved_tools {
-                    Some(names) => feature
-                        .tool_names
-                        .iter()
-                        .any(|name| names.iter().any(|saved| saved == name)),
-                    None => feature_applies(&state.db, feature.id, workspace_id)?,
-                },
+                feature_applies(&state.db, feature.id, workspace_id)?,
                 feature
                     .definitions
                     .map_or_else(Vec::new, |definitions| definitions()),
@@ -456,13 +364,7 @@ async fn assemble_extensions(
     if !callable_plugins.is_empty() {
         definitions.push(plugin_call_definition());
     }
-    if let Some(names) = saved_tools {
-        definitions.retain(|definition| {
-            definition["name"]
-                .as_str()
-                .is_some_and(|name| names.iter().any(|saved| saved == name))
-        });
-    }
+
     Ok(Extensions {
         definitions,
         entries,
@@ -478,15 +380,8 @@ pub(crate) async fn run_one_turn(
     automatic: bool,
     lock: &Arc<Mutex<()>>,
     mut stop: Option<watch::Receiver<bool>>,
-    local: Option<&beale_storage::swarm_state::LocalTurn>,
 ) -> Result<SessionDetail, TurnError> {
-    if local.is_none() {
-        ensure_local_execution(&state.db, &request)?;
-    }
-    let automatic = local.map_or(automatic, |turn| turn.operator_text.is_none());
-    let transcript_prompt = local
-        .map_or(request.prompt.as_str(), |turn| turn.transcript_prompt())
-        .to_owned();
+    let transcript_prompt = request.prompt.clone();
     let started = Instant::now();
     let _workspace_id = parse_id(&request.workspace_id)?;
     if !state.workspaces.contains(&request.workspace_id)? {
@@ -496,28 +391,10 @@ pub(crate) async fn run_one_turn(
         provider,
         mode,
         reasoning_effort,
-    } = validate_request_limit(&request, if local.is_some() { 262_144 } else { 16_384 })?;
-    validate_swarm_selection(
-        &state.db,
-        &request.swarm_id,
-        &request.swarm_models,
-        &request.swarm_node_concurrency,
-        &request.session_id,
-        &request.workspace_id,
-    )?;
+    } = validate_request_limit(&request, 16_384)?;
 
-    let (mut session, mut turns) = if request.session_id.is_empty()
-        || (local.is_some()
-            && state
-                .db
-                .session(&request.session_id)
-                .map_err(|_| TurnError::Internal)?
-                .is_none())
-    {
-        let id = match local {
-            Some(local) => parse_id(&local.session_id)?,
-            None => Uuid::new_v4(),
-        };
+    let (mut session, mut turns) = if request.session_id.is_empty() {
+        let id = Uuid::new_v4();
         register_session_lock(state, &id.to_string(), lock).await;
         let created_at_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -543,7 +420,7 @@ pub(crate) async fn run_one_turn(
         }
         (session, turns)
     };
-    if local.is_none() {
+    {
         session.agent_name = state
             .db
             .ensure_session_agent_name(&session.workspace_id, &session.id)
@@ -637,27 +514,9 @@ pub(crate) async fn run_one_turn(
         return Err(TurnError::Conflict);
     }
     let workspace = state.workspaces.directory(&request.workspace_id)?;
-    #[cfg(feature = "swarms")]
-    let workspace = match local {
-        Some(turn) => {
-            super::research_files::directory(state, turn, workspace).map_err(|error| {
-                beale_host_log::error!("Swarm workspace unavailable: {error:#}");
-                TurnError::Internal
-            })?
-        }
-        None => workspace,
-    };
+
     let workspace_details = state.workspaces.details_for_host(&request.workspace_id)?;
-    let saved_scan = local
-        .map(|local| {
-            beale_storage::swarm_state::SwarmStore::open(state.db.clone())
-                .and_then(|store| store.load(&local.scan_id, true))
-                .map_err(|_| TurnError::Internal)
-        })
-        .transpose()?;
-    let saved_tools = saved_scan
-        .as_ref()
-        .map(|saved| saved.config.enabled_tools.as_slice());
+
     let mut fleet_prompt_note = fleet_prompt_note(&state.db)?;
     // The VM inventory starts a PowerShell process; skip it unless some VM
     // setting can allow commands at all.
@@ -678,24 +537,16 @@ pub(crate) async fn run_one_turn(
         }
     }
     let surface_tools_enabled = surface_feature_enabled(&state.db, &request.workspace_id)?;
-    let memories_tools_enabled = match saved_tools {
-        Some(names) => names.iter().any(|name| name == "memory_query"),
-        None => memories_feature_enabled(&state.db, &request.workspace_id)?,
-    };
+    let memories_tools_enabled = memories_feature_enabled(&state.db, &request.workspace_id)?;
     #[cfg(not(feature = "memories"))]
     let _ = memories_tools_enabled;
 
-    let review_context = saved_scan
-        .as_ref()
-        .map(|saved| saved.config.authorized_scope.clone())
-        .unwrap_or_else(|| {
-            review_workspace_context(
-                &workspace_details.guidance,
-                &workspace_details.rules,
-                &workspace_details.surfaces,
-                surface_tools_enabled,
-            )
-        });
+    let review_context = review_workspace_context(
+        &workspace_details.guidance,
+        &workspace_details.rules,
+        &workspace_details.surfaces,
+        surface_tools_enabled,
+    );
 
     let mut input = input_messages(&messages);
     let reuse_prior_context = turns.last().is_some_and(|turn| {
@@ -705,12 +556,10 @@ pub(crate) async fn run_one_turn(
             && !turn.answer.starts_with(INTERRUPTED_ANSWER)
     });
 
-    let saved_context = retained_context(
-        &state.db,
-        &session.id,
-        local.map(|turn| turn.profile.as_str()),
-    )
-    .map_err(|_| TurnError::Internal)?;
+    let saved_context = state
+        .db
+        .provider_context(&session.id)
+        .map_err(|_| TurnError::Internal)?;
     let reuse_saved_context = provider == Provider::OpenAi && reuse_prior_context;
 
     if reuse_saved_context && let Some(saved) = saved_context {
@@ -742,10 +591,8 @@ pub(crate) async fn run_one_turn(
         TurnError::Internal
     })?);
     let redactor = Arc::new(tool_runtime::host_redactor(state));
-    // Swarm sessions add or remove role-owned tools after assembly.
-    #[cfg_attr(not(feature = "swarms"), allow(unused_mut))]
     let Extensions {
-        mut definitions,
+        definitions,
         entries: extension_entries,
 
         callable_plugins,
@@ -760,7 +607,6 @@ pub(crate) async fn run_one_turn(
 
             _marker: std::marker::PhantomData,
         },
-        saved_tools,
     )
     .await?;
     let catalog_section =
@@ -792,38 +638,20 @@ pub(crate) async fn run_one_turn(
         return Err(TurnError::Invalid);
     }
 
-    let active_model = SwarmNodeModel {
-        node_id: local.map_or_else(|| "main".to_owned(), |local| local.profile.clone()),
+    let active_model = SessionModel {
+        node_id: "main".to_owned(),
         provider: request.provider,
         method: request.method,
         model: request.model.clone(),
     };
-    // Swarm sessions resolve the active role's provider; the request's own
-    // provider and method were validated above for the entry role.
 
     #[allow(unused_mut)]
     let mut system = system;
-    if local.is_none() {
+    {
         system.push_str(&format!(
             "\n\nMain research agent name: {}. Session identity: {}. Use this stable name when identifying yourself as an author.",
             session.agent_name, session.id
         ));
-    }
-    #[cfg(feature = "swarms")]
-    if let Some(local) = local {
-        let saved = saved_scan.as_ref().ok_or(TurnError::Internal)?;
-        system.push_str(
-            &super::hierarchy::instructions(saved, &local.agent_id)
-                .map_err(|_| TurnError::Internal)?,
-        );
-        definitions.extend(beale_swarms::local::definitions(local.role));
-        if let Some(names) = &saved_tools {
-            definitions.retain(|definition| {
-                definition["name"]
-                    .as_str()
-                    .is_some_and(|name| names.iter().any(|saved| saved == name))
-            });
-        }
     }
 
     if provider != Provider::OpenAi {
@@ -831,15 +659,13 @@ pub(crate) async fn run_one_turn(
     }
     // The shared agent loop owns rounds, retries, call replay, and endings;
     // the engine ports stream progress and collect rows for one commit.
-    let loop_config =
-        beale_agent_loop::LoopConfig::session(local.is_some(), provider == Provider::Anthropic);
+    let loop_config = beale_agent_loop::LoopConfig::session(provider == Provider::Anthropic);
     let mut loop_state =
         beale_agent_loop::LoopState::new(beale_providers::message_format(provider, mode), input);
     let mut ports = ports::EnginePorts {
         state,
         workspace_id: &request.workspace_id,
         session_id: &session.id,
-        local,
         provider,
         mode,
         active_model: &active_model,
@@ -882,9 +708,7 @@ pub(crate) async fn run_one_turn(
     let mut answer = match finished {
         Ok(finished) => finished.answer,
         Err(beale_agent_loop::LoopError::Provider { message }) => {
-            if local.is_none()
-                && let Some(tx) = &progress
-            {
+            if let Some(tx) = &progress {
                 let _ = tx
                     .send(SessionStreamEvent {
                         turn_number: 0,
@@ -918,9 +742,6 @@ pub(crate) async fn run_one_turn(
                 keep_unsaved_usage(&state.db, &session.id, &model_usage);
                 return Err(TurnError::Internal);
             }
-            // Tools already ran, so replaying this input would repeat their
-            // side effects. Save the partial turn as interrupted instead; a
-            // Swarm turn then reports exhausted recovery below.
             beale_agent_loop::answers::interrupted(HOST_FAILURE_DETAIL)
         }
     };
@@ -928,9 +749,7 @@ pub(crate) async fn run_one_turn(
     // history boundary remains to check.
     if history_bytes.saturating_add(answer.len()) > MAX_HISTORY_BYTES {
         if tool_rows.is_empty() {
-            if local.is_none()
-                && let Some(tx) = &progress
-            {
+            if let Some(tx) = &progress {
                 let _ = tx
                     .send(SessionStreamEvent {
                         turn_number: 0,
@@ -1036,17 +855,11 @@ pub(crate) async fn run_one_turn(
 
     #[cfg(feature = "memories")]
     let memory_commit = memories_tools_enabled.then_some(beale_memories::QueueMemoryJobs);
-    let agent_role = local.map(|local| local.profile.as_str());
+    let agent_role = None;
 
-    save_checkpoint(local.is_some(), || {
-        let coordinator_commit = local
-            .filter(|turn| turn.role == beale_contracts::swarms::Role::Leader)
-            .map(beale_storage::swarm_state::CoordinatorTurnCommit);
+    save_checkpoint(|| {
         // Which extensions apply depends on the compiled features.
         let candidates: Vec<Option<&dyn beale_storage::TurnExtension>> = vec![
-            coordinator_commit
-                .as_ref()
-                .map(|commit| commit as &dyn beale_storage::TurnExtension),
             goal_commit
                 .as_ref()
                 .map(|commit| commit as &dyn beale_storage::TurnExtension),
@@ -1078,9 +891,7 @@ pub(crate) async fn run_one_turn(
             },
             (!repeat_preset.is_empty()).then_some((repeat_preset.as_str(), automation_options)),
             TurnMetadata {
-                model_prompt: local
-                    .filter(|turn| turn.operator_text.is_some())
-                    .map(|turn| turn.prompt.as_str()),
+                model_prompt: None,
                 provider_context_json: provider_context_json.as_deref(),
                 agent_role,
                 model_usage: Some(&model_usage),
@@ -1091,28 +902,8 @@ pub(crate) async fn run_one_turn(
     })
     .await?;
 
-    // A swarm turn with accepted tool activity cannot be replayed without
-    // repeating side effects. An interrupted one exhausts recovery; one that
-    // stopped because review was unavailable is finished by the scheduler so
-    // the hierarchy keeps running.
-    if local.is_some() && !tool_rows.is_empty() {
-        if latest.answer.starts_with(INTERRUPTED_ANSWER) {
-            return Err(TurnError::RecoveryExhausted);
-        }
-        if latest.answer.starts_with(REVIEW_UNAVAILABLE_ANSWER)
-            && tool_rows.iter().any(|row| !row.is_error)
-        {
-            return Err(TurnError::ReviewUnavailableAfterActivity);
-        }
-    }
     trim_recent_turns(&mut turns);
-    detail(&state.db, &session, &turns).map_err(|error| {
-        if local.is_some() {
-            TurnError::Checkpoint
-        } else {
-            error.into()
-        }
-    })
+    detail(&state.db, &session, &turns).map_err(|error| error.into())
 }
 
 /// Detail of the interrupted answer saved when a host operation failed after
@@ -1163,94 +954,16 @@ fn fleet_vm_may_run(db: &HostDatabase) -> Result<bool, TurnError> {
     .map_err(|_| TurnError::Internal)
 }
 
-pub(super) fn retained_context(
-    db: &HostDatabase,
-    session: &str,
-    profile: Option<&str>,
-) -> anyhow::Result<Option<String>> {
-    match profile {
-        Some(profile) => db.swarm_provider_context(session, profile),
-        None => db.provider_context(session),
-    }
+struct SessionModel {
+    node_id: String,
+    provider: i32,
+    method: i32,
+    model: String,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn retained_conversation_selects_the_saved_profile_without_ordinary_or_sibling_fallback() {
-        let root =
-            std::env::temp_dir().join(format!("beale-context-owner-example-{}", Uuid::new_v4()));
-        let db = HostDatabase::open(&root).unwrap();
-        db.replace_workspaces(&[beale_storage::WorkspaceRow {
-            id: "workspace-example".into(),
-            name: "Example".into(),
-            directory: root.join("workspace").to_string_lossy().into(),
-        }])
-        .unwrap();
-        let session = beale_storage::SessionRow {
-            agent_name: String::new(),
-            id: "session-example".into(),
-            workspace_id: "workspace-example".into(),
-            title: "Example".into(),
-            created_at_ms: 1,
-            last_message_at_ms: 1,
-        };
-        for (index, profile) in [None, Some("deputy-example"), Some("worker-example")]
-            .into_iter()
-            .enumerate()
-        {
-            let context =
-                json!([{"role":"assistant","content":profile.unwrap_or("ordinary-example")}])
-                    .to_string();
-            db.append_turn_with_metadata(
-                &session,
-                &beale_storage::TurnRow {
-                    number: index as i64 + 1,
-                    provider: ProviderId::Openai as i32,
-                    method: AuthMethod::ApiKey as i32,
-                    model: "example-model".into(),
-                    prompt: "Synthetic task".into(),
-                    answer: "Synthetic answer".into(),
-                    duration_ms: 0,
-                    internal_prompt: false,
-                },
-                index == 0,
-                beale_storage::TurnActivity {
-                    tools: &[],
-                    reasoning: &[],
-                    commentary: &[],
-                },
-                None,
-                beale_storage::TurnMetadata {
-                    provider_context_json: Some(&context),
-                    agent_role: profile,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-        for profile in [None, Some("deputy-example"), Some("worker-example")] {
-            let retained: Value = serde_json::from_str(
-                &retained_context(&db, "session-example", profile)
-                    .unwrap()
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                retained[0]["content"],
-                profile.unwrap_or("ordinary-example")
-            );
-        }
-        assert!(
-            retained_context(&db, "session-example", Some("new-independent-example"))
-                .unwrap()
-                .is_none()
-        );
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn saved_provider_context_is_bounded_after_compaction() {
@@ -1301,73 +1014,6 @@ mod tests {
         .unwrap();
         assert!(fleet_vm_may_run(&db).unwrap());
         drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(feature = "findings")]
-    #[tokio::test]
-    async fn saved_tool_set_survives_feature_changes_without_enabling_new_tools() {
-        let root =
-            std::env::temp_dir().join(format!("beale-saved-tools-example-{}", Uuid::new_v4()));
-        let state = build_state(
-            "token-example".into(),
-            WorkspaceStore::at(root.join("host")).unwrap(),
-        )
-        .unwrap();
-        let files = AgentFiles::new().unwrap();
-        let dynamic = DynamicFeatures {
-            fleet_note: None,
-            goal_active: false,
-            goal_section: None,
-            _marker: std::marker::PhantomData,
-        };
-        state
-            .db
-            .set_feature_enabled(beale_findings::FEATURE_ID, false)
-            .unwrap();
-        let saved = vec!["read".into(), "findings_create".into()];
-        let active =
-            assemble_extensions(&state, "workspace-example", &files, &dynamic, Some(&saved))
-                .await
-                .unwrap();
-        let names: Vec<_> = active
-            .definitions
-            .iter()
-            .map(|d| d["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, ["read", "findings_create"]);
-        state
-            .db
-            .set_feature_enabled(beale_findings::FEATURE_ID, true)
-            .unwrap();
-        state
-            .db
-            .set_extension_scope("feature", beale_findings::FEATURE_ID, true, &[])
-            .unwrap();
-        let limited = assemble_extensions(
-            &state,
-            "workspace-example",
-            &files,
-            &dynamic,
-            Some(&["read".into()]),
-        )
-        .await
-        .unwrap();
-        assert_eq!(limited.definitions.len(), 1);
-        assert_eq!(limited.definitions[0]["name"], "read");
-        let ordinary_files = AgentFiles::new().unwrap();
-        let ordinary =
-            assemble_extensions(&state, "workspace-example", &ordinary_files, &dynamic, None)
-                .await
-                .unwrap();
-        assert!(
-            ordinary
-                .definitions
-                .iter()
-                .any(|d| d["name"] == "findings_create")
-        );
-        drop(state);
-        drop(files);
         std::fs::remove_dir_all(root).unwrap();
     }
 

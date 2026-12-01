@@ -107,7 +107,7 @@ pub struct VirtualMachineSettings {
     pub all_workspaces: bool,
     pub workspace_ids: Vec<String>,
     pub can_run: bool,
-    pub used_for: beale_contracts::swarm_container::ComputeUsage,
+    pub used_for: beale_contracts::hive::ComputeUsage,
     pub allow_auto_scaling: bool,
 }
 
@@ -343,7 +343,7 @@ impl FleetStore for HostDatabase {
                 all_workspaces,
                 workspace_ids: ids.collect::<rusqlite::Result<Vec<_>>>()?,
                 can_run,
-                used_for: beale_contracts::swarm_container::ComputeUsage {
+                used_for: beale_contracts::hive::ComputeUsage {
                     discovery,
                     validation,
                 },
@@ -499,7 +499,7 @@ mod tests {
             all_workspaces: false,
             workspace_ids: vec![uuid::Uuid::nil().to_string()],
             can_run: true,
-            used_for: beale_contracts::swarm_container::ComputeUsage {
+            used_for: beale_contracts::hive::ComputeUsage {
                 discovery: false,
                 validation: true,
             },

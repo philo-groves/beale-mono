@@ -8,13 +8,12 @@ use axum::{
 };
 use beale_contracts::{
     hive::{self, GrantRequest, GrantResponse, JoinRequest, JoinResponse, Peer, PeersResponse},
-    swarm_host::{HOST_EXECUTION_PATH, HOST_EXECUTION_VERSION, HostExecutionDescriptor},
-    swarms::valid_id,
+    hive::{HOST_IDENTITY_PATH, HOST_IDENTITY_VERSION, HostIdentityDescriptor},
+    valid_id,
 };
 use beale_storage::{
     HostDatabase,
     fleet_coordination::{FleetCoordinationStore, FleetPeer},
-    fleet_executions::FleetExecutionStore,
     fleet_pairing::FleetPairingStore,
 };
 use reqwest::Client;
@@ -28,6 +27,7 @@ struct HiveState {
 
 pub(super) fn router(master: String, db: HostDatabase) -> Router {
     Router::new()
+        .route(HOST_IDENTITY_PATH, get(identity))
         .route(hive::PEERS_PATH, get(peers).post(register))
         .route(hive::PEER_PATH, axum::routing::delete(remove))
         .route(hive::JOIN_PATH, post(join))
@@ -64,7 +64,7 @@ fn host_member_authorized(state: &HiveState, headers: &HeaderMap) -> bool {
 }
 
 fn local_host_id(state: &HiveState) -> Result<String, StatusCode> {
-    FleetExecutionStore::open(state.db.clone())
+    FleetCoordinationStore::open(state.db.clone())
         .and_then(|store| store.host_id())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -92,7 +92,7 @@ async fn verify_peer(peer: &FleetPeer) -> Result<(), StatusCode> {
         .get(format!(
             "{}{}",
             peer.endpoint.trim_end_matches('/'),
-            HOST_EXECUTION_PATH
+            HOST_IDENTITY_PATH
         ))
         .bearer_auth(&peer.control_token)
         .send()
@@ -112,9 +112,9 @@ async fn verify_peer(peer: &FleetPeer) -> Result<(), StatusCode> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    let descriptor: HostExecutionDescriptor =
+    let descriptor: HostIdentityDescriptor =
         serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if descriptor.version != HOST_EXECUTION_VERSION || descriptor.host_id != peer.id {
+    if descriptor.version != HOST_IDENTITY_VERSION || descriptor.host_id != peer.id {
         return Err(StatusCode::BAD_GATEWAY);
     }
     Ok(())
@@ -257,6 +257,19 @@ async fn grant(
     }))
 }
 
+async fn identity(
+    State(state): State<HiveState>,
+    headers: HeaderMap,
+) -> Result<Json<HostIdentityDescriptor>, StatusCode> {
+    if !authorized(&state, &headers) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(Json(HostIdentityDescriptor {
+        version: HOST_IDENTITY_VERSION,
+        host_id: local_host_id(&state)?,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,6 +285,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn identity_route_requires_control_proof_and_preserves_host_identity() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "beale-hive-identity-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        let master = "a".repeat(64);
+        let store = FleetCoordinationStore::open(db.clone()).unwrap();
+        let expected = store.host_id().unwrap();
+        let app = router(master.clone(), db.clone());
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(HOST_IDENTITY_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(HOST_IDENTITY_PATH)
+                    .header(header::AUTHORIZATION, format!("Bearer {master}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        let identity: HostIdentityDescriptor = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(identity.version, HOST_IDENTITY_VERSION);
+        assert_eq!(identity.host_id, expected);
+        drop(store);
+        drop(db);
+        let reopened = HostDatabase::open(&root).unwrap();
+        assert_eq!(
+            FleetCoordinationStore::open(reopened.clone())
+                .unwrap()
+                .host_id()
+                .unwrap(),
+            expected
+        );
+        drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn roster_secrets_stay_local_and_only_host_members_can_grant_or_leave() {
         let root =
             std::env::temp_dir().join(format!("beale-hive-example-{}", uuid::Uuid::new_v4()));
@@ -281,9 +351,7 @@ mod tests {
         let client_token = "c".repeat(64);
         let peer_id = uuid::Uuid::new_v4().to_string();
         let store = FleetCoordinationStore::open(db.clone()).unwrap();
-        store
-            .save_local_endpoint("http://127.0.0.1:43831", &master)
-            .unwrap();
+
         store
             .save_peer(&FleetPeer {
                 id: peer_id.clone(),

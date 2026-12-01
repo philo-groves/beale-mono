@@ -8,15 +8,9 @@ use std::{
     time::Duration,
 };
 
-pub mod fleet_allocation;
 pub mod fleet_coordination;
-pub mod fleet_executions;
 pub mod fleet_pairing;
-pub mod provider_accounting;
 mod schema;
-pub mod swarm_files;
-pub mod swarm_state;
-pub mod worker_spool;
 /// The SQLite binding features use for their own tables and turn hooks.
 pub use rusqlite;
 pub use schema::{HOST_MIGRATIONS, HOST_OWNER};
@@ -309,7 +303,7 @@ fn valid_model_usage(item: &ModelUsageRow) -> bool {
     !item.agent_id.is_empty()
         && item.agent_id.len() <= 64
         && item.model.len() <= 200
-        && item.role.len() <= beale_contracts::swarms::MAX_ID_BYTES
+        && item.role.len() <= beale_contracts::MAX_ID_BYTES
         && item.duration_ms >= 0
         && item.observed_at_ms >= 0
         && item
@@ -608,8 +602,6 @@ impl HostDatabase {
         self.usage_totals_in(&[session_id], role)
     }
 
-    /// Totals across several sessions, such as a swarm scan and the private
-    /// sessions of its subagents.
     pub fn usage_totals_in(
         &self,
         session_ids: &[&str],
@@ -828,20 +820,6 @@ impl HostDatabase {
                     "SELECT context_json FROM session_provider_context
                      WHERE session_id = ?1 AND agent_role = ''",
                     [session_id],
-                    |row| row.get(0),
-                )
-                .optional()
-                .map_err(Into::into)
-        })
-    }
-
-    pub fn swarm_provider_context(&self, session_id: &str, role: &str) -> Result<Option<String>> {
-        self.with_connection(|connection| {
-            connection
-                .query_row(
-                    "SELECT context_json FROM session_provider_context
-                     WHERE session_id=?1 AND agent_role=?2",
-                    params![session_id, role],
                     |row| row.get(0),
                 )
                 .optional()
@@ -1154,41 +1132,23 @@ impl HostDatabase {
         })
     }
 
-    /// The newest `limit` unarchived sessions a client may list: outside
-    /// `excluded_workspace`, in a registered workspace, and, with
-    /// `exclude_swarm_children`, not a child session of a saved Swarm scan.
-    /// Filtering happens in one query before the limit, so hidden sessions
-    /// never crowd out listed ones.
     pub fn listed_sessions(
         &self,
         excluded_workspace: &str,
-        exclude_swarm_children: bool,
         limit: usize,
     ) -> Result<Vec<SessionRow>> {
         let limit = i64::try_from(limit)?;
         self.with_connection(|connection| {
-            let children = exclude_swarm_children
-                && connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_local')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?;
+
             // A child is an agent of some scan other than its own session.
-            let child_filter = if children {
-                "AND id NOT IN (SELECT json_extract(agent.value, '$.agent_id')
-                     FROM swarm_local, json_each(swarm_local.document, '$.controls') AS agent
-                     WHERE json_extract(agent.value, '$.agent_id') IS NOT NULL
-                       AND json_extract(agent.value, '$.agent_id') != swarm_local.scan_id)"
-            } else {
-                ""
-            };
-            let mut statement = connection.prepare(&format!(
+
+            let mut statement = connection.prepare(
                 "SELECT id, workspace_id, title, created_at_ms, last_message_at_ms,
                  COALESCE((SELECT name FROM workspace_agent_names WHERE session_id=sessions.id),'') FROM sessions
                  WHERE workspace_id != ?1 AND archived_at_ms IS NULL
-                   AND workspace_id IN (SELECT id FROM workspaces) {child_filter}
+                   AND workspace_id IN (SELECT id FROM workspaces)
                  ORDER BY created_at_ms DESC LIMIT ?2"
-            ))?;
+            )?;
             let rows = statement.query_map(params![excluded_workspace, limit], session_from_row)?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
                 .map_err(Into::into)
@@ -1340,47 +1300,6 @@ impl HostDatabase {
         })
     }
 
-    pub fn swarm_agent_turns(&self, session_id: &str, role: &str) -> Result<Vec<TurnRow>> {
-        self.with_connection(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT number,provider,method,model,prompt,answer,duration_ms,internal_prompt
-                 FROM (SELECT t.number,t.provider,t.method,t.model,t.prompt,t.answer,t.duration_ms,t.internal_prompt
-                       FROM session_turns t
-                       WHERE t.session_id=?1 AND t.agent_role=?2
-                       ORDER BY t.number DESC LIMIT 64)
-                 ORDER BY number",
-            )?;
-            statement.query_map(params![session_id,role], |row| Ok(TurnRow {
-                number: row.get(0)?, provider: row.get(1)?, method: row.get(2)?,
-                model: row.get(3)?, prompt: row.get(4)?, answer: row.get(5)?,
-                duration_ms: row.get(6)?, internal_prompt: row.get(7)?,
-            }))?.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
-        })
-    }
-
-    pub fn swarm_recent_turns(&self, session_id: &str) -> Result<Vec<TurnRow>> {
-        self.with_connection(|connection| {
-            let mut statement = connection.prepare(
-                "SELECT number,provider,method,model,prompt,answer,duration_ms,internal_prompt
-                 FROM (SELECT t.number,t.provider,t.method,t.model,t.prompt,t.answer,t.duration_ms,t.internal_prompt,
-                         ROW_NUMBER() OVER (PARTITION BY t.agent_role ORDER BY t.number DESC) AS role_ordinal
-                       FROM session_turns t
-                       WHERE t.session_id=?1 AND t.agent_role IS NOT NULL)
-                 WHERE role_ordinal<=2 ORDER BY number",
-            )?;
-            statement
-                .query_map([session_id], |row| {
-                    Ok(TurnRow {
-                        number: row.get(0)?, provider: row.get(1)?, method: row.get(2)?,
-                        model: row.get(3)?, prompt: row.get(4)?, answer: row.get(5)?,
-                        duration_ms: row.get(6)?, internal_prompt: row.get(7)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into)
-        })
-    }
-
     pub fn session_total_duration_ms(&self, id: &str) -> Result<u64> {
         self.with_connection(|connection| {
             let total: i64 = connection.query_row(
@@ -1414,7 +1333,7 @@ impl HostDatabase {
             connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM session_tool_calls
-                 WHERE session_id = ?1 AND (name IN ('swarm_spawn_subagent','runbook_run')
+                 WHERE session_id = ?1 AND (name = 'runbook_run'
                  OR (is_error = 0 AND name IN ('memory_create', 'memory_save', 'lead_create',
                      'finding_create', 'findings_create', 'claim_create', 'runbook_create', 'runbook_edit', 'surface_add', 'surface_save',
                      'surface_threat_model_edit'))))",
@@ -1752,9 +1671,8 @@ impl HostDatabase {
             "repeat requires a new session"
         );
         ensure!(
-            agent_role.is_none_or(
-                |role| !role.is_empty() && role.len() <= beale_contracts::swarms::MAX_ID_BYTES
-            ),
+            agent_role
+                .is_none_or(|role| !role.is_empty() && role.len() <= beale_contracts::MAX_ID_BYTES),
             "invalid agent role"
         );
         let automation_next = repeat_preset
@@ -1823,7 +1741,7 @@ impl HostDatabase {
             for child in child_turns {
                 ensure!(
                     !child.agent_id.is_empty() && child.agent_id.len() <= 64
-                        && child.role.len() <= beale_contracts::swarms::MAX_ID_BYTES && child.task.len() <= 16_384
+                        && child.role.len() <= beale_contracts::MAX_ID_BYTES && child.task.len() <= 16_384
                         && child.completed_at_ms >= 0,
                     "invalid child transcript"
                 );
@@ -2397,197 +2315,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn turn_extensions_commit_or_roll_back_with_the_turn() {
-        let root = root();
-        let db = HostDatabase::open(&root).unwrap();
-        db.migrate_schema("example", EXAMPLE_MIGRATIONS).unwrap();
-        let session = SessionRow {
-            agent_name: String::new(),
-            id: "session-example".to_owned(),
-            workspace_id: "workspace-example".to_owned(),
-            title: "Example".to_owned(),
-            created_at_ms: 1,
-            last_message_at_ms: 1,
-        };
-        let turn = TurnRow {
-            number: 1,
-            provider: 1,
-            method: 1,
-            model: "example-model".to_owned(),
-            prompt: "Example prompt".to_owned(),
-            answer: "Example answer".to_owned(),
-            duration_ms: 1,
-            internal_prompt: false,
-        };
-        let activity = || TurnActivity {
-            tools: &[],
-            reasoning: &[],
-            commentary: &[],
-        };
-        assert!(
-            db.append_turn_with_metadata(
-                &session,
-                &turn,
-                true,
-                activity(),
-                None,
-                TurnMetadata {
-                    extensions: &[&ExampleMarker("kept"), &ExampleMarker("reject")],
-                    ..TurnMetadata::default()
-                },
-            )
-            .is_err()
-        );
-        assert!(db.session(&session.id).unwrap().is_none());
-        assert!(example_markers(&db).is_empty());
-        db.append_turn_with_metadata(
-            &session,
-            &turn,
-            true,
-            activity(),
-            None,
-            TurnMetadata {
-                agent_role: Some("discovery"),
-                provider_context_json: Some("[]"),
-                extensions: &[&ExampleMarker("kept")],
-                ..TurnMetadata::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(example_markers(&db), ["kept"]);
-        assert_eq!(
-            db.swarm_agent_turns(&session.id, "discovery")
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            db.swarm_provider_context(&session.id, "discovery")
-                .unwrap()
-                .as_deref(),
-            Some("[]")
-        );
-        assert!(db.provider_context(&session.id).unwrap().is_none());
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-    }
     use super::*;
-
-    #[test]
-    fn long_swarm_turn_commits_usage_and_child_transcript_without_work_quota() {
-        let root = root();
-        let db = HostDatabase::open(&root).unwrap();
-        let session = SessionRow {
-            agent_name: String::new(),
-            id: "session-example".to_owned(),
-            workspace_id: "workspace-example".to_owned(),
-            title: "Example research".to_owned(),
-            created_at_ms: 1,
-            last_message_at_ms: 2,
-        };
-        let profile = "p".repeat(beale_contracts::swarms::MAX_ID_BYTES);
-        let usage = (0..513)
-            .map(|ordinal| ModelUsageRow {
-                agent_id: "scout-example".to_owned(),
-                role: profile.clone(),
-                provider: 1,
-                method: 1,
-                model: "example-model".to_owned(),
-                input_tokens: Some(100),
-                output_tokens: Some(10),
-                cache_read_tokens: None,
-                work_elapsed_ms: Some(ordinal * 1_000),
-                duration_ms: 100,
-                observed_at_ms: ordinal * 1_000 + 1,
-            })
-            .collect::<Vec<_>>();
-        let child = ChildTurnRow {
-            agent_id: "scout-example".to_owned(),
-            role: profile.clone(),
-            task: "Inspect a synthetic component".to_owned(),
-            result: "x".repeat(65_537),
-            is_error: false,
-            messages_json: serde_json::json!([{"role":"assistant","text":"x".repeat(1_048_577)}])
-                .to_string(),
-            reasoning_json: serde_json::json!(["x".repeat(131_073)]).to_string(),
-            completed_at_ms: 513_001,
-        };
-        db.append_turn_with_metadata(
-            &session,
-            &TurnRow {
-                number: 1,
-                provider: 1,
-                method: 1,
-                model: "example-model".to_owned(),
-                prompt: "Inspect the example".to_owned(),
-                answer: "Example result".to_owned(),
-                duration_ms: 513_001,
-                internal_prompt: false,
-            },
-            true,
-            TurnActivity {
-                tools: &[],
-                reasoning: &[],
-                commentary: &[],
-            },
-            None,
-            TurnMetadata {
-                agent_role: Some(&profile),
-                model_usage: Some(&usage),
-                child_turns: &[child],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(db.session_model_usage(&session.id).unwrap().len(), 513);
-        assert!(
-            db.session_model_usage(&session.id)
-                .unwrap()
-                .iter()
-                .all(|row| row.role == profile)
-        );
-        let mut invalid_usage = usage[0].clone();
-        invalid_usage.role.push('p');
-        assert!(
-            db.append_turn_with_metadata(
-                &session,
-                &TurnRow {
-                    number: 2,
-                    provider: 1,
-                    method: 1,
-                    model: "example-model".into(),
-                    prompt: "Example".into(),
-                    answer: "Example".into(),
-                    duration_ms: 0,
-                    internal_prompt: false,
-                },
-                false,
-                TurnActivity {
-                    tools: &[],
-                    reasoning: &[],
-                    commentary: &[]
-                },
-                None,
-                TurnMetadata {
-                    model_usage: Some(&[invalid_usage]),
-                    ..Default::default()
-                }
-            )
-            .is_err()
-        );
-        assert_eq!(db.session(&session.id).unwrap().unwrap().turns.len(), 1);
-        let saved: (i64, i64, i64) = db.with_connection(|connection| {
-            connection.query_row(
-                "SELECT length(result),length(messages_json),length(reasoning_json) FROM session_child_turns WHERE session_id=?1",
-                [&session.id],
-                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
-            ).map_err(Into::into)
-        }).unwrap();
-        assert!(saved.0 > 65_536 && saved.1 > 1_048_576 && saved.2 > 131_072);
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     #[test]
     fn tool_summaries_keep_the_latest_calls_of_a_long_turn() {
@@ -3169,8 +2897,6 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// Hidden sessions (removed workspaces, Swarm children, Quick Chats) are
-    /// filtered before the page limit, so they cannot crowd out listed ones.
     #[test]
     fn listed_sessions_and_archive_filter_before_the_limit() {
         let root = root();
@@ -3215,32 +2941,21 @@ mod tests {
         })
         .unwrap();
         let ids = |rows: Vec<SessionRow>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
-        // Without Swarm storage there are no children to exclude.
         assert_eq!(
-            ids(db.listed_sessions("internal:quick-chats", true, 3).unwrap()),
+            ids(db.listed_sessions("internal:quick-chats", 3).unwrap()),
             ["child-example", "scan-example", "listed-new"]
         );
-        db.with_connection(|connection| {
-            connection.execute_batch(
-                r#"CREATE TABLE swarm_local(scan_id TEXT PRIMARY KEY, document TEXT NOT NULL);
-                INSERT INTO swarm_local VALUES ('scan-example',
-                  '{"controls":[{"agent_id":"scan-example"},{"agent_id":"child-example"},{"other":1}]}');"#,
-            )?;
-            Ok(())
-        })
-        .unwrap();
+
         assert_eq!(
-            ids(db.listed_sessions("internal:quick-chats", true, 2).unwrap()),
-            ["scan-example", "listed-new"]
+            ids(db.listed_sessions("internal:quick-chats", 2).unwrap()),
+            ["child-example", "scan-example"]
         );
         assert_eq!(
-            ids(db
-                .listed_sessions("internal:quick-chats", true, 1024)
-                .unwrap()),
-            ["scan-example", "listed-new", "listed-old"]
+            ids(db.listed_sessions("internal:quick-chats", 1024).unwrap()),
+            ["child-example", "scan-example", "listed-new", "listed-old"]
         );
         assert_eq!(
-            db.listed_sessions("internal:quick-chats", false, 1024)
+            db.listed_sessions("internal:quick-chats", 1024)
                 .unwrap()
                 .len(),
             4

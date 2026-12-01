@@ -71,7 +71,7 @@ impl PluginRuntime {
     /// The callback commits synchronously and must not wait on an asynchronous lock.
     pub async fn call_tool_guarded(
         &self,
-        invocation: &beale_contracts::swarm_plugins::Invocation,
+        invocation: &beale_contracts::plugins::Invocation,
         workspace_id: &str,
         before_dispatch: impl FnOnce() -> Result<()>,
     ) -> Result<GuardedToolResult> {

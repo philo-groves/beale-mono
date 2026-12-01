@@ -3,7 +3,7 @@ use prost::Message;
 #[test]
 fn committed_and_live_turn_boundaries_roundtrip() {
     let event = SessionStreamEvent {
-        kind: SessionStreamKind::SwarmUpdated as i32,
+        kind: SessionStreamKind::TurnCompleted as i32,
         turn_number: 3,
         detail: Some(SessionDetail {
             committed_turn_number: 2,

@@ -515,19 +515,8 @@ pub async fn process_job(
         ],
     };
     let call = provider.infer(provider_id, mode, &inference, credentials);
-    let scan = beale_storage::provider_accounting::AccountingStore::open(host.clone())?
-        .scan_for_session(&job.session_id)?;
-    let response = if let Some(scan) = scan {
-        beale_providers::pacing::scope(
-            host.clone(),
-            &scan,
-            beale_contracts::pacing::CallClass::Supporting,
-            call,
-        )
-        .await?
-    } else {
-        call.await?
-    };
+
+    let response = call.await?;
     let response = response.trim();
     let response = response
         .strip_prefix("```json")

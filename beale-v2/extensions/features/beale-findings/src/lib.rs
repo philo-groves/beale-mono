@@ -15,7 +15,6 @@ use beale_contracts::findings::{
     Validated, Verification, VerificationRun,
 };
 use beale_storage::HostDatabase;
-pub mod assigned;
 mod store;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -56,7 +55,7 @@ const REJECT: &str = "findings_reject";
 pub const VERIFY: &str = "findings_verify";
 
 /// Fresh-process runs per verification; every run must satisfy the oracle.
-pub const VERIFY_RUNS: usize = beale_contracts::swarm_findings::VERIFY_RUNS as usize;
+pub const VERIFY_RUNS: usize = beale_contracts::findings::VERIFY_RUNS as usize;
 
 pub fn definitions() -> Vec<Value> {
     let attack_path_schema = json!({
@@ -220,7 +219,7 @@ pub struct VerifyRequest {
 
 impl VerifyRequest {
     pub fn parse(args: &Value) -> Result<Self> {
-        let command: beale_contracts::swarm_findings::Command = input(args.clone())?;
+        let command: beale_contracts::findings::Command = input(args.clone())?;
         command.validate().map_err(ToolError::invalid)?;
         Ok(Self {
             id: command.id,

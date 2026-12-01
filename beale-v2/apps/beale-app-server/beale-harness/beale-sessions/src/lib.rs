@@ -21,9 +21,8 @@ use beale_contracts::{
         ProviderId, ReasoningEffort, SessionCommentary, SessionDetail, SessionGoal, SessionMessage,
         SessionModelUsage, SessionReasoningSummary, SessionRole, SessionStreamEvent,
         SessionStreamKind, SessionSubagentDetail, SessionSubagentItem, SessionSubagentSummary,
-        SessionSummary, SessionSwarmConfig, SessionTokenUsage, SessionToolDetailPage,
-        SessionToolSummary, SessionUsageSnapshot, SubmitSessionTurnRequest, SurfaceScopeState,
-        SwarmNodeConcurrency, SwarmNodeModel, WorkspaceSurface,
+        SessionSummary, SessionTokenUsage, SessionToolDetailPage, SessionToolSummary,
+        SessionUsageSnapshot, SubmitSessionTurnRequest, SurfaceScopeState, WorkspaceSurface,
     },
 };
 
@@ -88,78 +87,15 @@ impl Drop for ActiveRunbookRun {
 
 use beale_workspaces::WorkspaceStore;
 mod automations;
-#[cfg(feature = "swarms")]
-pub mod distributed;
+
 pub mod features;
-#[cfg(feature = "swarms")]
-mod hierarchy;
+
 #[cfg(feature = "memories")]
 mod memory_worker;
-#[cfg(feature = "swarms")]
-mod research_files;
-#[cfg(feature = "swarms")]
-mod swarm_templates;
 
 /// Goal Mode state saved for a session; always empty without Goal Mode.
 fn saved_goal(db: &HostDatabase, session_id: &str) -> anyhow::Result<Option<GoalRow>> {
     db.goal(session_id)
-}
-
-fn is_swarm_child(db: &HostDatabase, id: &str) -> Result<bool, TurnError> {
-    db.with_connection(|c| {
-        let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='swarm_local')", [], |r| r.get(0))?;
-        if !exists { return Ok(false); }
-        Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM swarm_local, json_each(swarm_local.document,'$.controls') AS agent WHERE json_extract(agent.value,'$.agent_id')=?1 AND scan_id != ?1)", [id], |r| r.get(0))?)
-    }).map_err(|_| TurnError::Internal)
-}
-
-fn ensure_local_execution(
-    db: &HostDatabase,
-    request: &SubmitSessionTurnRequest,
-) -> Result<(), TurnError> {
-    if !request.swarm_destinations.is_empty()
-        || request.swarm_retention.is_some()
-        || !request.swarm_pacing.is_empty()
-    {
-        return Err(TurnError::Invalid);
-    }
-    if !request.swarm_id.is_empty() || !request.agent_role.is_empty() {
-        return Err(TurnError::UnsupportedSwarm);
-    }
-    if request.session_id.is_empty() {
-        return Ok(());
-    }
-    #[cfg(not(feature = "swarms"))]
-    if is_swarm_child(db, &request.session_id)? {
-        return Err(TurnError::UnsupportedSwarm);
-    }
-    #[cfg(feature = "swarms")]
-    if hierarchy::saved(db, &request.session_id) {
-        return Ok(());
-    }
-    let saved = db
-        .with_connection(|connection| {
-            for (table, column) in [("swarm_scans", "id"), ("session_graphs", "session_id")] {
-                let exists: bool = connection.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                    [table],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {column}=?1)");
-                    if connection.query_row(&sql, [&request.session_id], |r| r.get::<_, bool>(0))? {
-                        return Ok(true);
-                    }
-                }
-            }
-            Ok(false)
-        })
-        .map_err(|_| TurnError::Internal)?;
-    if saved {
-        Err(TurnError::UnsupportedSwarm)
-    } else {
-        Ok(())
-    }
 }
 
 /// Runbook counts and summaries for session detail; empty without Runbooks.
@@ -252,44 +188,8 @@ fn tool_summary(name: &str, arguments: &Value) -> String {
     if name == beale_webfetch::TOOL_NAME {
         return beale_webfetch::summary(arguments);
     }
-    if let Some(summary) = swarm_tool_summary(name, arguments) {
-        return summary;
-    }
-    base_tool_summary(name, arguments)
-}
 
-/// Short summaries for Swarm coordination tools, which clients turn into
-/// transcript labels ("Spawned investigator subagent", "Handed off to ...").
-fn swarm_tool_summary(name: &str, arguments: &Value) -> Option<String> {
-    let text = |pointer: &str| {
-        arguments
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .filter(|value| !value.is_empty())
-            .map(|value| value.chars().take(120).collect::<String>())
-    };
-    Some(match name {
-        "swarm_spawn_subagent" => text("/profile/id").map_or_else(
-            || "Spawn subagent".to_owned(),
-            |role| format!("Swarm spawn role: {role}"),
-        ),
-        "swarm_list_subagents" => "List subagents".to_owned(),
-        "swarm_message_subagent" => "Message subagent".to_owned(),
-        "swarm_stop_subagent" => "Stop subagent".to_owned(),
-        "swarm_handoff" => text("/action").map_or_else(
-            || "Update handoff".to_owned(),
-            |action| format!("Swarm handoff action: {action}"),
-        ),
-        "swarm_message_parent" => text("/handoff/to_profile").map_or_else(
-            || "Message parent".to_owned(),
-            |role| format!("Hand off to {role}"),
-        ),
-        "swarm_materialize_artifact" => text("/destination").map_or_else(
-            || "Materialize artifact".to_owned(),
-            |path| format!("Materialize {path}"),
-        ),
-        _ => return None,
-    })
+    base_tool_summary(name, arguments)
 }
 
 fn goal_status_summary(arguments: &Value) -> String {
@@ -483,8 +383,6 @@ mod system_prompt;
 mod tool_runtime;
 #[cfg(test)]
 use engine::goal_signal_for_answer;
-#[cfg(test)]
-use engine::reasoning_effort_name;
 use engine::{TurnError, run_turn, stop_requested, until_stopped};
 use http::{authorized, checked_body, response};
 
@@ -494,9 +392,7 @@ const MAX_HISTORY_BYTES: usize = 4_194_304;
 const TOOL_PAGE_BYTES: usize = 8_000;
 /// Entries returned by the session and archive lists: the newest ones.
 const MAX_LISTED_SESSIONS: usize = 1_024;
-// Swarm scheduling and history reconstruction recognize these exact saved
-// answers; every agent loop shares one definition.
-use beale_agent_loop::answers::{INTERRUPTED_ANSWER, REVIEW_UNAVAILABLE_ANSWER, STOPPED_ANSWER};
+use beale_agent_loop::answers::{INTERRUPTED_ANSWER, STOPPED_ANSWER};
 
 fn compact_openai_context(input: &[Value]) -> Vec<Value> {
     let start = input
@@ -528,34 +424,6 @@ fn close_unanswered_openai_calls(input: &mut Vec<Value>) {
     for id in missing {
         input.push(json!({"type":"function_call_output","call_id":id,
             "output":"Tool was not run because the turn ended before this call was processed."}));
-    }
-}
-
-fn validate_swarm_selection(
-    db: &HostDatabase,
-    swarm_id: &str,
-    swarm_models: &[SwarmNodeModel],
-    swarm_node_concurrency: &[SwarmNodeConcurrency],
-    session_id: &str,
-    workspace_id: &str,
-) -> Result<(), StatusCode> {
-    if swarm_id.is_empty() {
-        return if swarm_models.is_empty() && swarm_node_concurrency.is_empty() {
-            Ok(())
-        } else {
-            Err(StatusCode::BAD_REQUEST)
-        };
-    }
-
-    {
-        let _ = (
-            db,
-            swarm_models,
-            swarm_node_concurrency,
-            session_id,
-            workspace_id,
-        );
-        Err(StatusCode::BAD_REQUEST)
     }
 }
 
@@ -630,16 +498,6 @@ struct SessionState {
     session_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
 
     turn_stops: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
-    #[cfg(feature = "swarms")]
-    worker_recovery: Arc<std::sync::Mutex<Vec<distributed::WorkerRecovery>>>,
-    #[cfg(feature = "swarms")]
-    fleet_origin: Option<String>,
-    /// Running Swarm scans and their schedulers on this host.
-    #[cfg(feature = "swarms")]
-    swarm_scans: Arc<hierarchy::scheduler::Registry>,
-    /// Per-session measurement fixture; admission and reservations still use the ledger.
-    #[cfg(all(test, feature = "swarms"))]
-    test_native_capacity: Option<beale_contracts::swarm_allocation::Capacity>,
 }
 
 struct StoredSession {
@@ -685,12 +543,6 @@ pub struct SessionRuntime {
 }
 
 impl SessionRuntime {
-    #[cfg(feature = "swarms")]
-    pub fn with_fleet_origin(mut self, origin: String) -> anyhow::Result<Self> {
-        beale_contracts::swarm_host::validate_origin(&origin).map_err(anyhow::Error::msg)?;
-        self.state.fleet_origin = Some(origin);
-        Ok(self)
-    }
     pub fn new(
         token: String,
         workspaces: WorkspaceStore,
@@ -703,14 +555,6 @@ impl SessionRuntime {
 
     pub fn router(&self) -> Router {
         session_router(self.state.clone())
-    }
-
-    /// Only the scoped worker route, authorized by per-attempt worker
-    /// credentials. Serve it where local containers can connect; it carries
-    /// none of the host control API.
-    #[cfg(feature = "swarms")]
-    pub fn worker_router(&self) -> Router {
-        distributed::router().with_state(self.state.clone())
     }
 
     pub fn start_automation_scheduler(&self) -> tokio::task::JoinHandle<()> {
@@ -737,16 +581,8 @@ fn session_router(state: SessionState) -> Router {
     #[cfg(feature = "runbooks")]
     let router = router.route(runbooks::CELL_RUN_PATH, post(run_runbook_cell));
 
-    #[cfg(feature = "swarms")]
-    let router = router
-        .route(
-            beale_contracts::SWARM_TEMPLATES_PATH,
-            get(list_swarm_templates),
-        )
-        .route(beale_contracts::SESSION_SWARM_STOP_PATH, post(stop_swarm));
     let router = router.layer(DefaultBodyLimit::max(20_000));
-    #[cfg(feature = "swarms")]
-    let router = router.merge(distributed::router());
+
     router.with_state(state)
 }
 
@@ -777,14 +613,6 @@ fn build_state_with_runtime(
         session_locks: Arc::new(Mutex::new(HashMap::new())),
 
         turn_stops: Arc::new(Mutex::new(HashMap::new())),
-        #[cfg(feature = "swarms")]
-        worker_recovery: Arc::new(std::sync::Mutex::new(Vec::new())),
-        #[cfg(feature = "swarms")]
-        fleet_origin: None,
-        #[cfg(feature = "swarms")]
-        swarm_scans: Arc::default(),
-        #[cfg(all(test, feature = "swarms"))]
-        test_native_capacity: None,
     })
 }
 
@@ -847,14 +675,6 @@ fn load_persisted(
     db: &HostDatabase,
     id: Uuid,
 ) -> Result<(StoredSession, Vec<StoredTurn>), StatusCode> {
-    ensure_local_execution(
-        db,
-        &SubmitSessionTurnRequest {
-            session_id: id.to_string(),
-            ..Default::default()
-        },
-    )
-    .map_err(TurnError::status)?;
     let item = db
         .session(&id.to_string())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -936,76 +756,6 @@ fn summary(session: &StoredSession) -> SessionSummary {
     }
 }
 
-/// Usage, models, snapshots and duration attributed to one Swarm profile.
-#[cfg(feature = "swarms")]
-/// Usage for one profile across the scan session and the private sessions of
-/// every agent using that profile (subagent turns are saved under the agent's
-/// own id, the leader's under the scan id).
-pub(crate) fn role_metrics(
-    db: &HostDatabase,
-    session_ids: &[&str],
-    role: &str,
-) -> Result<beale_contracts::v1::SessionAgentMetrics, StatusCode> {
-    let count = |value| u64::try_from(value).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
-    let scoped_usage =
-        |totals: beale_storage::SessionUsageTotals| -> Result<SessionTokenUsage, StatusCode> {
-            Ok(SessionTokenUsage {
-                input_tokens: count(totals.input_tokens)?,
-                output_tokens: count(totals.output_tokens)?,
-                measured_calls: count(totals.measured_calls)?,
-                total_calls: count(totals.total_calls)?,
-                cache_read_tokens: count(totals.cache_read_tokens)?,
-                cache_input_tokens: count(totals.cache_input_tokens)?,
-                cache_measured_calls: count(totals.cache_measured_calls)?,
-            })
-        };
-    let totals = db
-        .usage_totals_in(session_ids, Some(role))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let models = db
-        .model_totals_in(session_ids, Some(role))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let snapshots = db
-        .usage_snapshots_in(session_ids, Some(role))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(beale_contracts::v1::SessionAgentMetrics {
-        role: role.to_owned(),
-        token_usage: Some(scoped_usage(totals)?),
-        model_usage: models
-            .into_iter()
-            .map(|item| {
-                Ok(SessionModelUsage {
-                    provider: item.provider,
-                    method: item.method,
-                    model: item.model,
-                    role: item.role,
-                    usage: Some(scoped_usage(item.totals)?),
-                })
-            })
-            .collect::<Result<_, StatusCode>>()?,
-        usage_snapshots: snapshots
-            .into_iter()
-            .map(|point| {
-                Ok(SessionUsageSnapshot {
-                    work_duration_ms: point.work_duration_ms,
-                    input_tokens: count(point.totals.input_tokens)?,
-                    output_tokens: count(point.totals.output_tokens)?,
-                    cache_read_tokens: count(point.totals.cache_read_tokens)?,
-                    cache_input_tokens: count(point.totals.cache_input_tokens)?,
-                    measured_calls: count(point.totals.measured_calls)?,
-                    total_calls: count(point.totals.total_calls)?,
-                    cache_measured_calls: count(point.totals.cache_measured_calls)?,
-                    main_usage: Some(scoped_usage(point.main_totals)?),
-                    subagent_usage: Some(scoped_usage(point.subagent_totals)?),
-                })
-            })
-            .collect::<Result<_, StatusCode>>()?,
-        duration_ms: db
-            .agent_duration_ms_in(session_ids, role)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    })
-}
-
 fn subagent_summary(row: &SessionChildSummaryRow) -> Result<SessionSubagentSummary, StatusCode> {
     Ok(SessionSubagentSummary {
         id: row.agent_id.clone(),
@@ -1027,8 +777,6 @@ fn detail(
         return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
     let first_turn = turns[0].number;
-    // Swarm agents, handoffs and per-profile metrics are filled in from the
-    // saved scan by `hierarchy::enrich`.
     let mut tools = db
         .tool_summaries_since(&session.id, first_turn)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1157,7 +905,6 @@ fn detail(
             })
         })
         .transpose()?;
-    let swarm_config = SessionSwarmConfig::default();
     let usage = db
         .session_usage_totals(&session.id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -1204,13 +951,7 @@ fn detail(
     let mut result = SessionDetail {
         committed_turn_number: u64::try_from(latest.number)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        pacing_warnings: beale_storage::provider_accounting::AccountingStore::open(db.clone())
-            .and_then(|s| s.warnings(&session.id))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        swarm_overview_json: String::new(),
         scoped_review_rules: Vec::new(),
-        swarm_agents: Vec::new(),
-        swarm_handoffs: Vec::new(),
         agent_metrics: Vec::new(),
         subagents: db
             .session_children(&session.id)
@@ -1227,11 +968,6 @@ fn detail(
         goal,
         first_turn_number: u64::try_from(first_turn)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        swarm_id: String::new(),
-        swarm_models: swarm_config.models,
-        swarm_node_concurrency: swarm_config.concurrency,
-        swarm_template_json: swarm_config.template_json,
-        max_concurrent_workers: swarm_config.max_concurrent_workers,
         total_duration_ms: db
             .session_total_duration_ms(&session.id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
@@ -1268,8 +1004,7 @@ fn detail(
         active_runbook_count,
         runbooks,
     };
-    #[cfg(feature = "swarms")]
-    hierarchy::enrich(db, &session.id, &mut result)?;
+
     Ok(result)
 }
 
@@ -1290,15 +1025,9 @@ async fn list(
     if !authorized(&headers, &state.token) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    // The newest sessions in registered workspaces, without Swarm child
-    // sessions, filtered in one query before the page bound.
     let rows = state
         .db
-        .listed_sessions(
-            quick_chat::WORKSPACE_ID,
-            cfg!(feature = "swarms"),
-            MAX_LISTED_SESSIONS,
-        )
+        .listed_sessions(quick_chat::WORKSPACE_ID, MAX_LISTED_SESSIONS)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1430,8 +1159,7 @@ async fn details(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let id = parse_id(&id)?;
-    beale_storage::provider_accounting::AccountingStore::open(state.db.clone())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
     let snapshot = state
         .db
         .read_snapshot()
@@ -1775,26 +1503,6 @@ async fn stop_turn(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Ends a saved Swarm scan, including one no client is attached to.
-#[cfg(feature = "swarms")]
-async fn stop_swarm(
-    State(state): State<SessionState>,
-    RoutePath(id): RoutePath<String>,
-    headers: HeaderMap,
-) -> Result<StatusCode, StatusCode> {
-    if !authorized(&headers, &state.token) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let id = parse_id(&id)?.to_string();
-    if !hierarchy::saved(&state.db, &id) {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    hierarchy::scheduler::stop_scan(&state, &id)
-        .await
-        .map_err(engine::TurnError::status)?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
 async fn stream_turn(
     State(state): State<SessionState>,
     headers: HeaderMap,
@@ -1889,23 +1597,6 @@ async fn stream_turn(
     ))
 }
 
-#[cfg(feature = "swarms")]
-async fn list_swarm_templates(
-    State(state): State<SessionState>,
-    headers: HeaderMap,
-) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    if !authorized(&headers, &state.token) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    let response = beale_contracts::v1::ListSwarmTemplatesResponse {
-        templates: swarm_templates::load(state.workspaces.root()),
-    };
-    Ok((
-        [(header::CONTENT_TYPE, beale_contracts::PROTOBUF_CONTENT_TYPE)],
-        response.encode_to_vec(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1913,139 +1604,6 @@ mod tests {
     use axum::{body::Body, http::Request};
     use beale_fleet::FleetStore;
 
-    #[cfg(feature = "swarms")]
-    #[tokio::test]
-    async fn swarm_template_route_requires_auth_and_has_no_graph_alias() {
-        use tower::ServiceExt;
-        let root = std::env::temp_dir().join(format!("beale-swarm-route-test-{}", Uuid::new_v4()));
-        let app = router(
-            "example-token".into(),
-            WorkspaceStore::at(root.clone()).unwrap(),
-        )
-        .unwrap();
-        for (path, token, status) in [
-            (
-                beale_contracts::SWARM_TEMPLATES_PATH,
-                "wrong",
-                StatusCode::UNAUTHORIZED,
-            ),
-            (
-                "/v1/graphs/templates",
-                "example-token",
-                StatusCode::NOT_FOUND,
-            ),
-            (
-                beale_contracts::SWARM_TEMPLATES_PATH,
-                "example-token",
-                StatusCode::OK,
-            ),
-        ] {
-            let reply = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(path)
-                        .header("authorization", format!("Bearer {token}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(reply.status(), status);
-            if status == StatusCode::OK {
-                let bytes = to_bytes(reply.into_body(), 65536).await.unwrap();
-                assert!(
-                    beale_contracts::v1::ListSwarmTemplatesResponse::decode(bytes)
-                        .unwrap()
-                        .templates
-                        .is_empty()
-                );
-            }
-        }
-        drop(app);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn unsupported_hierarchy_never_falls_back_to_local_or_rewrites_saved_state() {
-        let root =
-            std::env::temp_dir().join(format!("beale-swarm-boundary-test-{}", Uuid::new_v4()));
-        let db = HostDatabase::open(&root).unwrap();
-        assert!(ensure_local_execution(&db, &SubmitSessionTurnRequest::default()).is_ok());
-        for request in [
-            SubmitSessionTurnRequest {
-                swarm_destinations: vec![beale_contracts::v1::SwarmDestination {
-                    host_id: "host-example".into(),
-                    configuration_id: "image-example".into(),
-                }],
-                ..Default::default()
-            },
-            SubmitSessionTurnRequest {
-                swarm_retention: Some(beale_contracts::v1::SwarmRetentionPolicy {
-                    ended_scan_seconds: 604800,
-                    storage_reserve_bytes: beale_contracts::swarm_allocation::STORAGE_RESERVE,
-                }),
-                ..Default::default()
-            },
-        ] {
-            assert_eq!(
-                ensure_local_execution(&db, &request),
-                Err(TurnError::Invalid)
-            );
-            assert!(engine::validate_request(&request).is_err());
-        }
-        for request in [
-            SubmitSessionTurnRequest {
-                swarm_id: "basic".into(),
-                ..Default::default()
-            },
-            SubmitSessionTurnRequest {
-                agent_role: "discovery".into(),
-                ..Default::default()
-            },
-        ] {
-            assert_eq!(
-                ensure_local_execution(&db, &request),
-                Err(TurnError::UnsupportedSwarm)
-            );
-        }
-        // Detection rejects retired development state without interpreting or migrating it.
-        db.with_connection(|c| {c.execute_batch("CREATE TABLE session_graphs(session_id TEXT PRIMARY KEY, document TEXT); INSERT INTO session_graphs VALUES('session-example','synthetic-unchanged-state');")?;Ok(())}).unwrap();
-        let request = SubmitSessionTurnRequest {
-            session_id: "session-example".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            ensure_local_execution(&db, &request),
-            Err(TurnError::UnsupportedSwarm)
-        );
-        db.with_connection(|c| {
-            assert_eq!(
-                c.query_row("SELECT document FROM session_graphs", [], |r| r
-                    .get::<_, String>(0))?,
-                "synthetic-unchanged-state"
-            );
-            Ok(())
-        })
-        .unwrap();
-        db.with_connection(|c|{c.execute_batch("CREATE TABLE swarm_scans(id TEXT PRIMARY KEY,document TEXT);INSERT INTO swarm_scans VALUES('saved-swarm-example','synthetic-snapshot');")?;Ok(())}).unwrap();
-        assert_eq!(
-            ensure_local_execution(
-                &db,
-                &SubmitSessionTurnRequest {
-                    session_id: "saved-swarm-example".into(),
-                    ..Default::default()
-                }
-            ),
-            Err(TurnError::UnsupportedSwarm)
-        );
-        assert_eq!(
-            TurnError::UnsupportedSwarm.status(),
-            StatusCode::NOT_IMPLEMENTED
-        );
-        drop(db);
-        let _ = std::fs::remove_dir_all(root);
-    }
     #[cfg(any(feature = "agent-feedback", feature = "webfetch"))]
     use beale_storage::WorkspaceRow;
 
@@ -2213,76 +1771,6 @@ mod tests {
         let result = until_stopped(std::future::pending::<()>(), &mut stop).await;
         assert!(result.is_none());
         assert!(stop_requested(&stop));
-    }
-
-    #[test]
-    fn swarm_tool_summaries_name_roles_actions_and_paths() {
-        assert_eq!(
-            tool_summary(
-                "swarm_spawn_subagent",
-                &json!({"profile":{"id":"investigator","revision":1}})
-            ),
-            "Swarm spawn role: investigator"
-        );
-        assert_eq!(
-            tool_summary("swarm_handoff", &json!({"action":"complete","id":"h"})),
-            "Swarm handoff action: complete"
-        );
-        assert_eq!(
-            tool_summary(
-                "swarm_message_parent",
-                &json!({"message":"m","handoff":{"to_profile":"validation_system"}})
-            ),
-            "Hand off to validation_system"
-        );
-        assert_eq!(
-            tool_summary(
-                "swarm_message_parent",
-                &json!({"message":"m","handoff":null})
-            ),
-            "Message parent"
-        );
-        assert_eq!(
-            tool_summary(
-                "swarm_materialize_artifact",
-                &json!({"artifact":"a","destination":"received/example.txt"})
-            ),
-            "Materialize received/example.txt"
-        );
-        assert_eq!(tool_summary("read", &json!({"path":"x"})), "Read x");
-    }
-
-    #[cfg(feature = "swarms")]
-    #[tokio::test]
-    async fn swarm_stop_requires_auth_and_a_saved_scan() {
-        let root =
-            std::env::temp_dir().join(format!("beale-swarm-stop-example-{}", Uuid::new_v4()));
-        let state = build_state(
-            "example-token".to_owned(),
-            WorkspaceStore::at(root.clone()).unwrap(),
-        )
-        .unwrap();
-        let app = Router::new()
-            .route(beale_contracts::SESSION_SWARM_STOP_PATH, post(stop_swarm))
-            .with_state(state);
-        let path =
-            beale_contracts::SESSION_SWARM_STOP_PATH.replace("{id}", &Uuid::new_v4().to_string());
-        for (auth, expected) in [
-            (None, StatusCode::UNAUTHORIZED),
-            (Some("Bearer example-token"), StatusCode::NOT_FOUND),
-        ] {
-            let mut request = Request::builder().method("POST").uri(&path);
-            if let Some(auth) = auth {
-                request = request.header("authorization", auth);
-            }
-            let response = app
-                .clone()
-                .oneshot(request.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected);
-        }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -2496,7 +1984,7 @@ mod tests {
         feature = "findings",
         feature = "memories",
         feature = "runbooks",
-        feature = "swarms"
+        feature = "webfetch"
     ))]
     #[test]
     fn built_in_tool_counts_include_optional_features() {
@@ -2510,9 +1998,8 @@ mod tests {
             + beale_agent_feedback::TOOL_COUNT as usize
             + beale_webfetch::TOOL_COUNT as usize
             + beale_fleet::TOOL_COUNT as usize
-            + beale_swarms::TOOL_COUNT as usize
             + beale_goals::TOOL_COUNT as usize;
-        assert_eq!(all, 35);
+        assert_eq!(all, 28);
     }
 
     #[test]
@@ -2557,7 +2044,7 @@ mod tests {
         // Sessions batch only for the Anthropic provider; the API key route
         // uses the Anthropic message format.
         let format = beale_providers::message_format(Provider::Anthropic, AuthMode::ApiKey);
-        let config = beale_agent_loop::LoopConfig::session(true, true);
+        let config = beale_agent_loop::LoopConfig::session(true);
         for (id, output) in [("tool-one", "Example one"), ("tool-two", "Example two")] {
             beale_agent_loop::append_tool_result(
                 format,
@@ -2576,62 +2063,8 @@ mod tests {
     }
 
     #[test]
-    fn session_effort_contract_rejects_unknown_values() {
-        let request = SubmitSessionTurnRequest {
-            swarm_destinations: vec![],
-            swarm_retention: None,
-            swarm_pacing: Vec::new(),
-            max_concurrent_workers: 0,
-            workspace_id: Uuid::new_v4().to_string(),
-            session_id: String::new(),
-            provider: ProviderId::Openai as i32,
-            method: AuthMethod::Subscription as i32,
-            model: "model-example".to_owned(),
-            prompt: "Example prompt".to_owned(),
-            reasoning_effort: ReasoningEffort::High as i32,
-            goal_mode: false,
-            goal_max_turns: 0,
-            goal_max_duration_minutes: 0,
-            repeat_preset: String::new(),
-            swarm_id: "basic".to_owned(),
-            swarm_models: vec![SwarmNodeModel {
-                node_id: "scout".to_owned(),
-                provider: ProviderId::Openai as i32,
-                method: AuthMethod::Subscription as i32,
-                model: "model-example".to_owned(),
-            }],
-            swarm_node_concurrency: vec![SwarmNodeConcurrency {
-                node_id: "main".to_owned(),
-                max_concurrent: 1,
-            }],
-            agent_role: "main".to_owned(),
-        };
-        let decoded = SubmitSessionTurnRequest::decode(request.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(decoded.swarm_id, "basic");
-        assert_eq!(decoded.agent_role, "main");
-        assert_eq!(decoded.swarm_models, request.swarm_models);
-        assert_eq!(
-            decoded.swarm_node_concurrency,
-            request.swarm_node_concurrency
-        );
-        assert_eq!(
-            reasoning_effort_name(decoded.reasoning_effort),
-            Ok(Some("high"))
-        );
-        assert_eq!(
-            reasoning_effort_name(ReasoningEffort::Unspecified as i32),
-            Ok(None)
-        );
-        assert_eq!(reasoning_effort_name(99), Err(TurnError::Invalid));
-    }
-
-    #[test]
     fn goal_contract_round_trips_as_an_opt_in() {
         let request = SubmitSessionTurnRequest {
-            swarm_destinations: vec![],
-            swarm_retention: None,
-            swarm_pacing: Vec::new(),
-            max_concurrent_workers: 0,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,
@@ -2643,9 +2076,6 @@ mod tests {
             goal_max_turns: 12,
             goal_max_duration_minutes: 45,
             repeat_preset: String::new(),
-            swarm_id: String::new(),
-            swarm_models: vec![],
-            swarm_node_concurrency: vec![],
             agent_role: String::new(),
         };
         let decoded = SubmitSessionTurnRequest::decode(request.encode_to_vec().as_slice()).unwrap();
@@ -3250,10 +2680,6 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         let request = SubmitSessionTurnRequest {
-            swarm_destinations: vec![],
-            swarm_retention: None,
-            swarm_pacing: Vec::new(),
-            max_concurrent_workers: 0,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,
@@ -3265,9 +2691,6 @@ mod tests {
             goal_max_turns: 0,
             goal_max_duration_minutes: 0,
             repeat_preset: String::new(),
-            swarm_id: String::new(),
-            swarm_models: vec![],
-            swarm_node_concurrency: vec![],
             agent_role: String::new(),
         };
         let payload = request.encode_to_vec();
@@ -3788,10 +3211,6 @@ mod tests {
         )
         .unwrap();
         let request = SubmitSessionTurnRequest {
-            swarm_destinations: vec![],
-            swarm_retention: None,
-            swarm_pacing: Vec::new(),
-            max_concurrent_workers: 0,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,
@@ -3803,9 +3222,6 @@ mod tests {
             goal_max_turns: 0,
             goal_max_duration_minutes: 0,
             repeat_preset: String::new(),
-            swarm_id: String::new(),
-            swarm_models: vec![],
-            swarm_node_concurrency: vec![],
             agent_role: String::new(),
         };
         let request = Request::builder()
@@ -3908,6 +3324,3 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
-
-#[cfg(all(test, feature = "swarms"))]
-mod hierarchy_tests;

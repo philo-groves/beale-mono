@@ -20,11 +20,8 @@ use serde_json::{Value, json};
 pub use store::{
     MIGRATIONS, RunbookRunRow, RunbookStore, STARTUP, SessionRunbookRow, migrate, transaction_store,
 };
-pub mod assigned;
 mod execution;
-pub use execution::{
-    RunOutput, run_document, run_selected_cell, run_worker_cell, validate_worker_languages,
-};
+pub use execution::{RunOutput, run_document, run_selected_cell};
 
 pub const FEATURE_ID: &str = "beale-runbooks";
 pub const FEATURE_NAME: &str = "Runbooks";
