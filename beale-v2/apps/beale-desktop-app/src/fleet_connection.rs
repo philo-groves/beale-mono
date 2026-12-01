@@ -452,9 +452,9 @@ fn peer_ip(status: &TailnetStatus, host: &str) -> Result<IpAddr, String> {
                 .eq_ignore_ascii_case(host)
         })
         .ok_or("App server is not a Tailscale peer.")?;
-    if !peer.online {
-        return Err("App server is offline on Tailscale.".to_owned());
-    }
+    // Tailscale's Online flag can lag behind peer reachability. Keep the
+    // same-tailnet identity and pinned address checks, then let the HTTPS
+    // request establish whether the app server is actually reachable.
     peer.ips
         .iter()
         .find_map(|value| value.parse().ok())
@@ -2178,6 +2178,17 @@ mod tests {
         );
         assert!(peer_ip(&status, "remote.other.ts.net").is_err());
         assert!(peer_ip(&status, "missing.example.ts.net").is_err());
+    }
+
+    #[test]
+    fn peer_check_allows_a_stale_offline_flag_for_the_https_probe() {
+        let status: TailnetStatus = serde_json::from_str(r#"{"BackendState":"Running","Self":{"DNSName":"local.example.ts.net."},"Peer":{"one":{"DNSName":"remote.example.ts.net.","Online":false,"TailscaleIPs":["192.0.2.10"]}}}"#).unwrap();
+        assert_eq!(
+            peer_ip(&status, "remote.example.ts.net")
+                .unwrap()
+                .to_string(),
+            "192.0.2.10"
+        );
     }
 
     #[test]

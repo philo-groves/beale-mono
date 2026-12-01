@@ -48,6 +48,8 @@
 
 #### Fixed
 
+- V2 Hive probes a saved app server over HTTPS even when Tailscale's peer status has a stale offline flag. Same-tailnet identity and peer address checks still apply.
+
 - V2 pairing QR setup replaces a stale Tailscale Serve mapping to an unreachable loopback listener on Beale's selected HTTPS port. Live listeners, non-loopback proxies, and ports with additional routes remain protected.
 
 - V2 opening the app-server tray or Desktop pairing QR configures its Tailscale Serve HTTPS link when the port is free. The tray reports link readiness, and Tailscale Import explains an unreachable link. Existing Serve routes are preserved.
