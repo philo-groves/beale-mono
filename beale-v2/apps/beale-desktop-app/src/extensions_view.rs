@@ -20,7 +20,7 @@ use std::{collections::HashSet, net::SocketAddr};
 use crate::{
     AUTH_HANDLE, ConnectionStatus, PrimaryView, SelectionMenu, State, ThemeStyle, ViewLocation,
     connection, form_button,
-    form_controls::toggle_button,
+    form_controls::{icon_action_button, toggle_button},
     icons::{
         CHEVRON_DOWN, CHEVRON_UP, EXTENSION_DEVICE, EXTENSION_FLAG, FEATURES, FLEET_APPLE,
         FLEET_VIRTUAL_MACHINE, FLEET_WINDOWS, INFO, PLUGIN_META, PLUGINS, PLUS, RESEARCH_KITS,
@@ -1709,6 +1709,16 @@ fn plugin_card(
             }
         });
     }
+    let info = icon_action_button(
+        format!("plugin-manifest-{}", plugin.name),
+        format!("View {} plugin manifest", plugin.display_name()),
+        &INFO,
+        theme,
+    )
+    .on_press({
+        let id = plugin.name.clone();
+        move |state: &mut State| start_manifest(state, id.clone())
+    });
     col()
         .key(format!("plugin-item-{}", plugin.name))
         .w_full()
@@ -1718,7 +1728,6 @@ fn plugin_card(
         .pb(14.0)
         .radius(crate::design::CARD_RADIUS)
         .continuous_corners()
-        .fill(theme.color("#191919"))
         .border(1.0, theme.color("#2a2a2a"))
         .child(
             row()
@@ -1733,11 +1742,12 @@ fn plugin_card(
                         ui_font(16.0, 600.0),
                         theme.color("#f2f2f2"),
                         2,
-                        text_width - CARD_MARK_WIDTH,
+                        (text_width - CARD_MARK_WIDTH - 40.0).max(1.0),
                     )
                     .grow(1.0)
                     .min_w(0.0),
-                ),
+                )
+                .child(info),
         )
         .child(
             crate::design::faded_lines(
@@ -1772,24 +1782,7 @@ fn plugin_card(
                 } else {
                     el().size(0.0, 0.0)
                 })
-                .child(el().grow(1.0))
-                .child(
-                    el().key(format!("plugin-manifest-{}", plugin.name))
-                        .role("button")
-                        .label(format!("View {} plugin manifest", plugin.display_name()))
-                        .help("View plugin manifest")
-                        .size(26.0, 26.0)
-                        .mr(-5.0)
-                        .center()
-                        .radius(8.0)
-                        .continuous_corners()
-                        .hover(theme.color("#303030"))
-                        .on_press({
-                            let name = plugin.name.clone();
-                            move |state: &mut State| start_manifest(state, name.clone())
-                        })
-                        .child(icon(&INFO, 17.0).color(theme.color("#bdbdbd"))),
-                ),
+                .child(el().grow(1.0)),
         )
 }
 
@@ -1945,6 +1938,16 @@ fn feature_card(
             start_feature_toggle(state, id.clone(), next_enabled);
         });
     }
+    let info = icon_action_button(
+        format!("feature-details-{}", feature.id),
+        format!("View {} feature details", feature.name),
+        &INFO,
+        theme,
+    )
+    .on_press({
+        let id = feature.id.clone();
+        move |state: &mut State| start_feature_details(state, id.clone())
+    });
     col()
         .key(format!("feature-item-{}", feature.id))
         .w_full()
@@ -1954,7 +1957,6 @@ fn feature_card(
         .pb(14.0)
         .radius(crate::design::CARD_RADIUS)
         .continuous_corners()
-        .fill(theme.color("#191919"))
         .border(1.0, theme.color("#2a2a2a"))
         .child(
             row()
@@ -1969,11 +1971,12 @@ fn feature_card(
                         ui_font(16.0, 600.0),
                         theme.color("#f2f2f2"),
                         2,
-                        text_width - CARD_MARK_WIDTH,
+                        (text_width - CARD_MARK_WIDTH - 40.0).max(1.0),
                     )
                     .grow(1.0)
                     .min_w(0.0),
-                ),
+                )
+                .child(info),
         )
         .child(
             crate::design::faded_lines(
@@ -2011,24 +2014,7 @@ fn feature_card(
                 } else {
                     el().size(0.0, 0.0)
                 })
-                .child(el().grow(1.0))
-                .child(
-                    el().key(format!("feature-details-{}", feature.id))
-                        .role("button")
-                        .label(format!("View {} feature details", feature.name))
-                        .help("View feature details")
-                        .size(26.0, 26.0)
-                        .mr(-5.0)
-                        .center()
-                        .radius(8.0)
-                        .continuous_corners()
-                        .hover(theme.color("#303030"))
-                        .on_press({
-                            let id = feature.id.clone();
-                            move |state: &mut State| start_feature_details(state, id.clone())
-                        })
-                        .child(icon(&INFO, 17.0).color(theme.color("#bdbdbd"))),
-                ),
+                .child(el().grow(1.0)),
         )
 }
 
@@ -2132,7 +2118,6 @@ fn research_kits(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> Vec<E
             .pb(14.0)
             .radius(crate::design::CARD_RADIUS)
             .continuous_corners()
-            .fill(theme.color("#191919"))
             .border(1.0, theme.color("#2a2a2a"))
             .child(
                 row()

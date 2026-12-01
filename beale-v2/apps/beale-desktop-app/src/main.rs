@@ -19,6 +19,8 @@ mod fleet_connection;
 mod fleet_view;
 mod form_controls;
 mod grid_background;
+mod hive_inventory;
+mod hive_inventory_view;
 mod home_sidebar;
 mod home_view;
 mod icons;
@@ -247,10 +249,14 @@ enum SelectionMenu {
     Repeat,
     ResearchWorkspace,
     ResearchWorkspaceHeading,
+    ResearchCompute(new_research::ComputePurpose),
     QuickChatWorkspace,
     HomeCollection,
     AutomationList,
     FleetAdd,
+    ClusterMembers(hive_inventory_view::ClusterMemberField),
+    ClusterUsage,
+    Container(hive_inventory_view::ContainerField),
     ResearchKit,
     SurfaceFilter,
     SurfaceKind,
@@ -264,8 +270,8 @@ enum SelectionMenu {
     FeatureWorkspaces {
         index: usize,
     },
-    VirtualMachineWorkspaces {
-        index: usize,
+    ClusterWorkspaces {
+        id: uuid::Uuid,
     },
     SourcePriority {
         provider: Provider,
@@ -630,6 +636,7 @@ struct State {
     new_research_prompt: TextEdit,
     session_input_history: input_history::InputHistory,
     new_research_workspace_id: Option<String>,
+    new_research_compute: [Option<uuid::Uuid>; 2],
     research_workspace_view: Option<(uuid::Uuid, workspace_view::WorkspaceTab)>,
     new_research_model: Option<new_research::ModelSelection>,
     new_research_effort: new_research::Effort,
@@ -918,6 +925,7 @@ impl Default for State {
             new_research_prompt: TextEdit::new(""),
             session_input_history: input_history::InputHistory::default(),
             new_research_workspace_id: None,
+            new_research_compute: [None; 2],
             research_workspace_view: None,
             new_research_model: None,
             new_research_effort: new_research::Effort::default(),
@@ -1328,6 +1336,10 @@ impl State {
                 }
                 self.primary_view = PrimaryView::NewResearch;
                 self.research_workspace_view = research_header::workspace(self);
+                if AUTH_HANDLE.get().is_some() {
+                    self.fleet.inventory_view.load();
+                }
+                new_research::reconcile_compute_selections(self);
             }
             ViewLocation::WorkspaceCreation(tab) => {
                 self.primary_view = PrimaryView::WorkspaceCreation;
@@ -1420,6 +1432,8 @@ impl State {
         self.feature_details_generation = self.feature_details_generation.wrapping_add(1);
         self.selection_menu = None;
         self.composer_menu_open = false;
+        hive_inventory_view::close(self);
+        fleet_view::close_edit_vm(self);
         self.color_picker = None;
         self.permission_edit_id = None;
         self.permission_creating = false;
@@ -1565,6 +1579,7 @@ impl State {
             self.new_research_prompt.clear();
         }
         self.new_research_workspace_id = Some(workspace_id);
+        new_research::reconcile_compute_selections(self);
     }
 
     fn finish_session_turn(&mut self, generation: u64, result: Result<SessionDetail, String>) {
@@ -2000,6 +2015,7 @@ impl State {
                     self.workspaces.push(summary);
                 }
                 self.workspace_list_loaded = true;
+                new_research::reconcile_compute_selections(self);
                 self.workspace_list_error.clear();
                 if self.primary_view == PrimaryView::WorkspaceCreation {
                     self.leave_workspace_creation();
@@ -2063,6 +2079,7 @@ impl State {
                         .map(|item| item.id.clone());
                 }
                 self.workspace_list_loaded = true;
+                new_research::reconcile_compute_selections(self);
                 self.workspace_list_error.clear();
             }
             Err(error) => {
@@ -3494,6 +3511,12 @@ fn start_model_save(
 
 fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu::MenuItem> {
     match menu {
+        SelectionMenu::ResearchCompute(purpose) => new_research::compute_menu_items(state, purpose),
+        SelectionMenu::ClusterUsage => hive_inventory_view::cluster_usage_items(state),
+        SelectionMenu::ClusterMembers(field) => {
+            hive_inventory_view::cluster_member_items(state, field)
+        }
+        SelectionMenu::Container(field) => hive_inventory_view::container_menu_items(state, field),
         SelectionMenu::HomeCollection => home_sidebar::HomeCollection::ALL
             .into_iter()
             .map(|collection| in_place_menu::MenuItem {
@@ -3636,8 +3659,8 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
         SelectionMenu::PluginWorkspaces { .. } | SelectionMenu::FeatureWorkspaces { .. } => {
             extensions_view::workspace_scope_items(state, menu)
         }
-        SelectionMenu::VirtualMachineWorkspaces { index } => {
-            fleet_view::vm_workspace_scope_items(state, index)
+        SelectionMenu::ClusterWorkspaces { id } => {
+            hive_inventory_view::cluster_workspace_items(state, id)
         }
         SelectionMenu::SourcePriority { provider } => {
             let status = &state.auth_status[provider.index()];
@@ -3692,14 +3715,18 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
 
 fn selection_menu_anchor(menu: SelectionMenu) -> String {
     match menu {
+        SelectionMenu::ResearchCompute(purpose) => purpose.key(),
         SelectionMenu::PluginWorkspaces { index } => return format!("plugin-scope-{index}"),
         SelectionMenu::FeatureWorkspaces { index } => return format!("feature-scope-{index}"),
-        SelectionMenu::VirtualMachineWorkspaces { index } => {
-            return format!("fleet-vm-scope-{index}");
+        SelectionMenu::ClusterWorkspaces { id } => {
+            return hive_inventory_view::cluster_scope_key(id);
         }
         SelectionMenu::HomeCollection => "home-collection-control",
         SelectionMenu::AutomationList => "automations-list-control",
         SelectionMenu::FleetAdd => "fleet-add-server",
+        SelectionMenu::ClusterMembers(field) => field.key(),
+        SelectionMenu::ClusterUsage => "hive-cluster-used-for",
+        SelectionMenu::Container(field) => field.key(),
         SelectionMenu::ResearchKit => "workspace-research-kit-control",
         SelectionMenu::SurfaceFilter => "workspace-surface-filter-control",
         SelectionMenu::Repeat => "new-research-repeat-control",
@@ -3751,6 +3778,7 @@ fn toggle_selection_menu(state: &mut State, menu: SelectionMenu) {
             | SelectionMenu::Repeat
             | SelectionMenu::ResearchWorkspace
             | SelectionMenu::ResearchWorkspaceHeading
+            | SelectionMenu::ResearchCompute(_)
             | SelectionMenu::QuickChatWorkspace
             | SelectionMenu::HomeCollection
             | SelectionMenu::AutomationList
@@ -3774,7 +3802,9 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
         menu,
         SelectionMenu::PluginWorkspaces { .. }
             | SelectionMenu::FeatureWorkspaces { .. }
-            | SelectionMenu::VirtualMachineWorkspaces { .. }
+            | SelectionMenu::ClusterWorkspaces { .. }
+            | SelectionMenu::ClusterMembers(_)
+            | SelectionMenu::ClusterUsage
     ) && !(menu == SelectionMenu::SurfaceFilter && value == "show_out_of_scope")
     {
         state.selection_menu = None;
@@ -3801,6 +3831,13 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
             "tailscale" => fleet_view::start_import(state),
             _ => {}
         },
+        SelectionMenu::ClusterMembers(_) => {
+            hive_inventory_view::toggle_cluster_member(state, &value)
+        }
+        SelectionMenu::ClusterUsage => hive_inventory_view::toggle_cluster_usage(state, &value),
+        SelectionMenu::Container(field) => {
+            hive_inventory_view::select_container_field(state, field, value)
+        }
         SelectionMenu::ResearchKit => {
             if let Some(kit) = workspace_creation::ResearchKit::ALL
                 .into_iter()
@@ -3821,6 +3858,10 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
         SelectionMenu::GoalMode => state.new_research_goal_mode = !state.new_research_goal_mode,
         SelectionMenu::ResearchWorkspace | SelectionMenu::ResearchWorkspaceHeading => {
             state.new_research_workspace_id = Some(value);
+            new_research::reconcile_compute_selections(state);
+        }
+        SelectionMenu::ResearchCompute(purpose) => {
+            new_research::select_compute_cluster(state, purpose, &value);
         }
         SelectionMenu::QuickChatWorkspace => {
             state.quick_chat_workspace_id = if value.is_empty() { None } else { Some(value) };
@@ -3877,8 +3918,8 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
                 extensions_view::start_workspace_scope_save(state, menu, all, ids);
             }
         }
-        SelectionMenu::VirtualMachineWorkspaces { index } => {
-            fleet_view::select_vm_workspace_scope(state, index, &value);
+        SelectionMenu::ClusterWorkspaces { id } => {
+            hive_inventory_view::select_cluster_workspace_scope(state, id, &value);
         }
         SelectionMenu::SourcePriority { provider } => {
             let method = if value == "api-key" {
@@ -6788,6 +6829,16 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             window = window.child(layer);
         }
     }
+    if state.primary_view == PrimaryView::Fleet && state.fleet.editing_vm.is_some() {
+        for layer in fleet_view::edit_vm_dialog(state, theme) {
+            window = window.child(layer);
+        }
+    }
+    if state.primary_view == PrimaryView::Fleet && state.fleet.inventory_view.is_editing() {
+        for layer in hive_inventory_view::dialog(state, theme) {
+            window = window.child(layer);
+        }
+    }
     if state.primary_view == PrimaryView::Fleet && state.fleet.import_dialog_open {
         for layer in fleet_view::import_dialog(state, theme) {
             window = window.child(layer);
@@ -6808,12 +6859,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         && state.fleet.resource_type_open
     {
         window = window.child(fleet_view::compute_type_menu(state, theme));
-    }
-    if state.primary_view == PrimaryView::Fleet
-        && state.fleet.add_resource_dialog_open
-        && state.fleet.usage_menu_open
-    {
-        window = window.child(fleet_view::compute_usage_menu(state, theme));
     }
     if state.primary_view == PrimaryView::Fleet
         && state.fleet.add_resource_dialog_open
@@ -6857,6 +6902,16 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 state.primary_view == PrimaryView::Fleet
                     && state.fleet_section == fleet_view::FleetSection::AppServers
             }
+            SelectionMenu::ClusterMembers(_) | SelectionMenu::ClusterUsage => {
+                state.primary_view == PrimaryView::Fleet
+                    && state.fleet_section == fleet_view::FleetSection::Clusters
+                    && state.fleet.inventory_view.is_editing()
+            }
+            SelectionMenu::Container(_) => {
+                state.primary_view == PrimaryView::Fleet
+                    && state.fleet_section == fleet_view::FleetSection::VirtualMachines
+                    && state.fleet.inventory_view.is_editing()
+            }
             SelectionMenu::GoalMode => {
                 state.primary_view == PrimaryView::NewResearch
                     && extensions_view::goal_mode_enabled(state)
@@ -6864,7 +6919,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             SelectionMenu::Repeat | SelectionMenu::ResearchWorkspace => {
                 state.primary_view == PrimaryView::NewResearch
             }
-            SelectionMenu::ResearchWorkspaceHeading => {
+            SelectionMenu::ResearchWorkspaceHeading | SelectionMenu::ResearchCompute(_) => {
                 state.primary_view == PrimaryView::NewResearch && state.active_session.is_none()
             }
             SelectionMenu::QuickChatWorkspace => {
@@ -6891,10 +6946,10 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                         .get(index)
                         .is_some_and(|feature| feature.enabled)
             }
-            SelectionMenu::VirtualMachineWorkspaces { index } => {
+            SelectionMenu::ClusterWorkspaces { id } => {
                 state.primary_view == PrimaryView::Fleet
-                    && state.fleet_section == fleet_view::FleetSection::VirtualMachines
-                    && state.fleet.vm_scope_enabled(index)
+                    && state.fleet_section == fleet_view::FleetSection::Clusters
+                    && hive_inventory_view::cluster_scope(state, id).is_some()
             }
             _ => {
                 state.primary_view == PrimaryView::Settings
@@ -6919,11 +6974,15 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::HomeCollection => ("Sidebar collection", 170.0),
                     SelectionMenu::AutomationList => ("Automation list", 170.0),
                     SelectionMenu::FleetAdd => ("Add App Server", 240.0),
+                    SelectionMenu::ClusterMembers(field) => (field.label(), 300.0),
+                    SelectionMenu::ClusterUsage => ("Used For", 220.0),
+                    SelectionMenu::Container(field) => (field.label(), 220.0),
                     SelectionMenu::ResearchKit => ("Research Kit", 170.0),
                     SelectionMenu::Repeat => ("Repeat schedule", 190.0),
                     SelectionMenu::GoalMode => ("Goal Mode", 150.0),
                     SelectionMenu::ResearchWorkspace => ("Workspace", 280.0),
                     SelectionMenu::ResearchWorkspaceHeading => ("Workspace", 280.0),
+                    SelectionMenu::ResearchCompute(purpose) => (purpose.label(), 280.0),
                     SelectionMenu::QuickChatWorkspace => ("Quick Chat workspace", 280.0),
                     SelectionMenu::SurfaceKind => ("Surface Type", 178.0),
                     SelectionMenu::WorkspaceSurfaceKind => ("Surface Type", 178.0),
@@ -6933,7 +6992,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::TextSize => ("Text Size", 178.0),
                     SelectionMenu::PluginWorkspaces { .. }
                     | SelectionMenu::FeatureWorkspaces { .. }
-                    | SelectionMenu::VirtualMachineWorkspaces { .. } => ("Workspaces", 240.0),
+                    | SelectionMenu::ClusterWorkspaces { .. } => ("Workspaces", 240.0),
                     SelectionMenu::SourcePriority { .. } => ("Source Priority", 178.0),
                     SelectionMenu::Model { .. } => ("Choose model", 380.0),
                 };

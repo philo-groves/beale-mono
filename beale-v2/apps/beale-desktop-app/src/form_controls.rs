@@ -1,6 +1,38 @@
-use rune::{El, Icon, el, icon, row};
+use rune::{El, Icon, TextEdit, el, icon, row};
 
 use crate::ThemeStyle;
+
+pub(crate) fn parse_max_concurrent_agents(edit: &TextEdit) -> Result<u32, &'static str> {
+    edit.text
+        .parse::<u32>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or("Max Concurrent Agents must be a whole number from 1 to 4294967295.")
+}
+
+/// Stored resource preference; admission control does not enforce it yet.
+pub(crate) fn max_concurrent_agents_field(
+    edit: &TextEdit,
+    key: &'static str,
+    theme: ThemeStyle<'_>,
+    accessor: fn(&mut crate::State) -> &mut TextEdit,
+) -> El {
+    crate::workspace_creation::row_with_control(
+        "Max Concurrent Agents",
+        "Maximum number of agents that can use this resource at once.",
+        crate::workspace_creation::field(edit, key, "1", theme, accessor)
+            .label("Max Concurrent Agents")
+            .on_input_change(move |state: &mut crate::State, _| {
+                let edit = accessor(state);
+                let digits: String = edit.text.chars().filter(char::is_ascii_digit).collect();
+                let normalized = digits.trim_start_matches('0');
+                if normalized != edit.text {
+                    edit.replace_text(normalized.to_owned());
+                }
+            }),
+        theme,
+    )
+}
 
 pub(crate) fn icon_action_button(
     key: impl Into<String>,
@@ -19,6 +51,33 @@ pub(crate) fn icon_action_button(
         .continuous_corners()
         .hover(theme.color("#303030"))
         .child(icon(glyph, 16.0).color(theme.color("#bdbdbd")))
+}
+
+pub(crate) fn checkbox(
+    key: &'static str,
+    label: &'static str,
+    checked: bool,
+    theme: ThemeStyle<'_>,
+) -> El {
+    row()
+        .key(key)
+        .role("checkbox")
+        .checked(checked)
+        .label(label)
+        .size(22.0, 22.0)
+        .center()
+        .radius(5.0)
+        .border(
+            1.0,
+            theme.color(if checked { "#c8c8c8" } else { "#555555" }),
+        )
+        .fill(theme.color(if checked { "#353535" } else { "#282828" }))
+        .hover(theme.color("#414141"))
+        .child(if checked {
+            icon(&crate::icons::CHECK, 15.0).color(theme.color("#e2e2e2"))
+        } else {
+            el()
+        })
 }
 
 pub(crate) fn toggle_button(

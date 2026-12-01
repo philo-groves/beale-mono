@@ -55,15 +55,14 @@ fn parse_hyper_v(bytes: &[u8]) -> Result<Vec<FleetVirtualMachine>, ()> {
             name: row.name,
             provider: "Hyper-V".to_owned(),
             state: state.to_owned(),
+            max_concurrent_agents: 1,
             generation: row.generation,
             enabled: true,
             all_workspaces: true,
             workspace_ids: Vec::new(),
-            can_run: false,
             registered: false,
             used_for_discovery: true,
             used_for_validation: true,
-            allow_auto_scaling: false,
         });
     }
     machines.sort_by(|left, right| left.name.cmp(&right.name).then(left.id.cmp(&right.id)));
@@ -126,41 +125,6 @@ pub(crate) async fn inventory() -> Result<Vec<FleetVirtualMachine>, ()> {
     parse_tart(&output.stdout)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) async fn tart_running(name: &str) -> bool {
-    use std::time::Duration;
-    use tokio::{process::Command, time::timeout};
-    let Ok(Ok(output)) = timeout(
-        Duration::from_secs(15),
-        Command::new("tart")
-            .args(["list", "--format", "json"])
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    else {
-        return false;
-    };
-    if !output.status.success() || output.stdout.len() > 131_072 {
-        return false;
-    }
-    serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
-        .ok()
-        .is_some_and(|rows| {
-            rows.iter().any(|row| {
-                row.get("Name")
-                    .or_else(|| row.get("name"))
-                    .and_then(|value| value.as_str())
-                    == Some(name)
-                    && row
-                        .get("Running")
-                        .or_else(|| row.get("running"))
-                        .and_then(|value| value.as_bool())
-                        == Some(true)
-            })
-        })
-}
-
 #[cfg(any(target_os = "macos", test))]
 fn parse_tart(bytes: &[u8]) -> Result<Vec<FleetVirtualMachine>, ()> {
     let rows: Vec<serde_json::Value> = serde_json::from_slice(bytes).map_err(|_| ())?;
@@ -176,7 +140,7 @@ fn parse_tart(bytes: &[u8]) -> Result<Vec<FleetVirtualMachine>, ()> {
         else {
             return Err(());
         };
-        if !valid_tart_name(name) || managed_tart_clone_name(name) {
+        if !valid_tart_name(name) {
             continue;
         }
         let running = row
@@ -189,15 +153,14 @@ fn parse_tart(bytes: &[u8]) -> Result<Vec<FleetVirtualMachine>, ()> {
             name: name.to_owned(),
             provider: "Tart".to_owned(),
             state: if running { "Running" } else { "Off" }.to_owned(),
+            max_concurrent_agents: 1,
             generation: 0,
             enabled: true,
             all_workspaces: true,
             workspace_ids: Vec::new(),
-            can_run: false,
             registered: false,
             used_for_discovery: true,
             used_for_validation: true,
-            allow_auto_scaling: false,
         });
     }
     machines.sort_by(|left, right| left.name.cmp(&right.name));
@@ -213,12 +176,6 @@ pub(crate) fn valid_tart_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
         && !name.starts_with('-')
         && !name.starts_with('.')
-}
-
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn managed_tart_clone_name(name: &str) -> bool {
-    name.strip_prefix("beale-")
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -256,9 +213,12 @@ mod tests {
     #[test]
     fn parses_tart_inventory_without_shell_metacharacters() {
         let machines = parse_tart(br#"[{"Name":"example-vm","Running":false},{"Name":"beale-00000000-0000-4000-8000-000000000001","Running":true}]"#).unwrap();
-        assert_eq!(machines.len(), 1);
-        assert_eq!(machines[0].id, "tart:example-vm");
+        assert_eq!(machines.len(), 2);
+        assert_eq!(machines[1].id, "tart:example-vm");
+        assert_eq!(
+            machines[0].id,
+            "tart:beale-00000000-0000-4000-8000-000000000001"
+        );
         assert!(!valid_tart_name("bad;name"));
-        assert!(!managed_tart_clone_name("beale-example"));
     }
 }

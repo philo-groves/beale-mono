@@ -1,31 +1,34 @@
 use crate::design::{FadeText, SIDENAV_ACTIVE_FOREGROUND};
-use beale_contracts::hive::ComputeUsage;
-use beale_contracts::v1::{FleetPairingAdminAction, FleetPairingStatus};
+use beale_contracts::v1::{FleetPairingAdminAction, FleetPairingStatus, FleetSystemResources};
 use qrcodegen::{QrCode, QrCodeEcc};
 use rune::{Color, El, Icon, Pixels, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 
 use crate::{
     AUTH_HANDLE, ConnectionStatus, PrimaryView, SelectionMenu, State, ThemeStyle, ViewLocation,
-    extensions_view::{workspace_scope_button, workspace_scope_label},
     fleet_connection::{
-        self, FleetServer, Mutation, MutationResult, ResearchToolHost, ResearchToolMutation,
-        TailnetDevice, VirtualMachineItem, VirtualMachineMutation,
+        self, FleetServer, Mutation, MutationResult, TailnetDevice, VirtualMachineItem,
+        VirtualMachineMutation,
     },
     form_button,
-    form_controls::toggle_button,
+    form_controls::{
+        icon_action_button, max_concurrent_agents_field, parse_max_concurrent_agents, toggle_button,
+    },
+    hive_inventory::{Container, ContainerEngine, LOCAL_HOST, Member, MemberId},
+    hive_inventory_view::{self, InventoryView},
     icons::{
-        CHECK, CHEVRON_DOWN, CHEVRON_UP, FLEET, FLEET_APPLE, FLEET_LINUX, FLEET_QR,
-        FLEET_VIRTUAL_MACHINE, FLEET_WINDOWS, INFO, PLUS, VM_RUN, VM_RUN_FILLED, WRENCH,
+        CHEVRON_DOWN, CHEVRON_UP, DOCKER, FLEET, FLEET_APPLE, FLEET_LINUX, FLEET_QR,
+        FLEET_VIRTUAL_MACHINE, FLEET_WINDOWS, PEN, PLUS, PODMAN,
     },
     modal_dialog, ui_font,
+    workspace_creation::{field, row_with_control},
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FleetSection {
-    #[default]
     AppServers,
     VirtualMachines,
-    ResearchTools,
+    #[default]
+    Clusters,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -74,14 +77,12 @@ impl FleetTab {
         match self {
             Self::All => match section {
                 FleetSection::AppServers => "All App Servers",
-                FleetSection::VirtualMachines => "All Compute Resources",
-                FleetSection::ResearchTools => "All Research Tools",
+                FleetSection::VirtualMachines => "All Virtualization",
+                FleetSection::Clusters => "All Clusters",
             },
-            Self::Available if section == FleetSection::ResearchTools => "Recommended",
-            Self::Enabled if section == FleetSection::ResearchTools => "Priority",
             Self::Available if section == FleetSection::VirtualMachines => "VMs",
             Self::Available => "Available",
-            Self::Enabled if section == FleetSection::VirtualMachines => "Enabled",
+            Self::Enabled if section == FleetSection::VirtualMachines => "Containers",
             Self::Enabled => "Enabled",
         }
     }
@@ -98,29 +99,24 @@ impl FleetTab {
 pub(crate) struct FleetState {
     pub(crate) tab: FleetTab,
     tabs: [FleetTab; 3],
+    pub(crate) inventory_view: InventoryView,
     local: FleetServer,
     servers: Vec<FleetServer>,
     virtual_machines: Vec<VirtualMachineItem>,
     pub(crate) add_resource_dialog_open: bool,
+    pub(crate) editing_vm: Option<(String, String)>,
     pub(crate) resource_type: ComputeResourceType,
     pub(crate) resource_type_open: bool,
-    pub(crate) resource_usage: ComputeUsage,
-    pub(crate) allow_auto_scaling: bool,
+    vm_enabled: bool,
+    max_concurrent_agents: TextEdit,
     guest_username: TextEdit,
     guest_password: TextEdit,
-    pub(crate) usage_menu_open: bool,
     pub(crate) vm_menu_open: bool,
     selected_vm: Option<(String, String)>,
     vm_loading: bool,
     vm_busy: bool,
     vm_error: String,
     vm_generation: u64,
-    tool_hosts: Vec<ResearchToolHost>,
-    selected_tool_host_id: String,
-    tools_loading: bool,
-    tools_busy: bool,
-    tools_error: String,
-    tools_generation: u64,
     loading: bool,
     busy: bool,
     error: String,
@@ -158,29 +154,24 @@ impl Default for FleetState {
         Self {
             tab: FleetTab::All,
             tabs: [FleetTab::All; 3],
+            inventory_view: InventoryView::default(),
             local: fleet_connection::local_placeholder(),
             servers: Vec::new(),
             virtual_machines: Vec::new(),
             add_resource_dialog_open: false,
+            editing_vm: None,
             resource_type: ComputeResourceType::HyperV,
             resource_type_open: false,
-            resource_usage: ComputeUsage::default(),
-            allow_auto_scaling: false,
+            vm_enabled: true,
+            max_concurrent_agents: TextEdit::new("1"),
             guest_username: TextEdit::new(""),
             guest_password: TextEdit::new("").secure(),
-            usage_menu_open: false,
             vm_menu_open: false,
             selected_vm: None,
             vm_loading: false,
             vm_busy: false,
             vm_error: String::new(),
             vm_generation: 0,
-            tool_hosts: Vec::new(),
-            selected_tool_host_id: "local".to_owned(),
-            tools_loading: false,
-            tools_busy: false,
-            tools_error: String::new(),
-            tools_generation: 0,
             loading: false,
             busy: false,
             error: String::new(),
@@ -216,21 +207,21 @@ impl Default for FleetState {
 }
 
 impl FleetSection {
-    const ALL: [Self; 3] = [Self::AppServers, Self::VirtualMachines, Self::ResearchTools];
+    const ALL: [Self; 3] = [Self::Clusters, Self::AppServers, Self::VirtualMachines];
 
     fn index(self) -> usize {
         match self {
             Self::AppServers => 0,
             Self::VirtualMachines => 1,
-            Self::ResearchTools => 2,
+            Self::Clusters => 2,
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::AppServers => "App Servers",
-            Self::VirtualMachines => "Compute Resources",
-            Self::ResearchTools => "Research Tools",
+            Self::VirtualMachines => "Virtualization",
+            Self::Clusters => "Clusters",
         }
     }
 
@@ -238,7 +229,7 @@ impl FleetSection {
         match self {
             Self::AppServers => "fleet-app-servers",
             Self::VirtualMachines => "fleet-virtual-machines",
-            Self::ResearchTools => "fleet-research-tools",
+            Self::Clusters => "fleet-clusters",
         }
     }
 
@@ -246,12 +237,112 @@ impl FleetSection {
         match self {
             Self::AppServers => &FLEET,
             Self::VirtualMachines => &FLEET_VIRTUAL_MACHINE,
-            Self::ResearchTools => &WRENCH,
+            Self::Clusters => &crate::icons::WORKSPACE_SURFACES,
         }
     }
 }
 
 impl FleetState {
+    pub(crate) fn cluster_resources<'a>(
+        &self,
+        server_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Option<FleetSystemResources> {
+        let mut seen = std::collections::HashSet::new();
+        let mut total = FleetSystemResources::default();
+        let (mut cpu_known, mut memory_known, mut disk_known) = (true, true, true);
+        for id in server_ids {
+            if !seen.insert(id) {
+                continue;
+            }
+            let server = if id == LOCAL_HOST {
+                &self.local
+            } else {
+                self.servers.iter().find(|server| server.id == id)?
+            };
+            let resources = server.resources.as_ref()?;
+            cpu_known &= resources.cpu_logical_cores != 0;
+            memory_known &= resources.memory_total_bytes != 0;
+            disk_known &= resources.disk_total_bytes != 0;
+            total.cpu_logical_cores = total
+                .cpu_logical_cores
+                .checked_add(resources.cpu_logical_cores)?;
+            total.memory_total_bytes = total
+                .memory_total_bytes
+                .checked_add(resources.memory_total_bytes)?;
+            total.memory_available_bytes = total
+                .memory_available_bytes
+                .checked_add(resources.memory_available_bytes)?;
+            total.disk_total_bytes = total
+                .disk_total_bytes
+                .checked_add(resources.disk_total_bytes)?;
+            total.disk_available_bytes = total
+                .disk_available_bytes
+                .checked_add(resources.disk_available_bytes)?;
+        }
+        if seen.is_empty() {
+            return None;
+        }
+        if !cpu_known {
+            total.cpu_logical_cores = 0;
+        }
+        if !memory_known {
+            total.memory_total_bytes = 0;
+        }
+        if !disk_known {
+            total.disk_total_bytes = 0;
+        }
+        Some(total)
+    }
+
+    pub(crate) fn inventory_members(&self) -> Vec<Member> {
+        let mut members = vec![Member {
+            id: MemberId::Server {
+                id: LOCAL_HOST.into(),
+            },
+            label: "Local app server".into(),
+        }];
+        members.extend(self.servers.iter().map(|server| Member {
+            id: MemberId::Server {
+                id: server.id.clone(),
+            },
+            label: server_name(server).to_owned(),
+        }));
+        members.extend(
+            self.virtual_machines
+                .iter()
+                .filter(|item| item.machine.registered)
+                .map(|item| Member {
+                    id: MemberId::Vm {
+                        host: item.host_id.clone(),
+                        id: item.machine.id.clone(),
+                    },
+                    label: format!("{} · {}", item.machine.name, item.host_name),
+                }),
+        );
+        members.extend(
+            self.inventory_view
+                .inventory
+                .containers
+                .iter()
+                .map(|item| Member {
+                    id: MemberId::Container { id: item.id },
+                    label: item.name.clone(),
+                }),
+        );
+        members
+    }
+
+    pub(crate) fn container_host_name(&self, host: &str) -> &str {
+        if host == LOCAL_HOST {
+            "Local app server"
+        } else {
+            self.servers
+                .iter()
+                .find(|server| server.id == host)
+                .map_or("Unavailable app server", server_name)
+        }
+    }
+
     fn displayed_local_server(&self, connection: &ConnectionStatus) -> FleetServer {
         let mut local = self.local.clone();
         local.condition = match *connection {
@@ -307,35 +398,6 @@ impl FleetState {
                 ..Default::default()
             },
         });
-        self.tool_hosts.push(ResearchToolHost {
-            id: "local".into(),
-            name: "Example research host".into(),
-            tools: beale_contracts::research_tools::CATALOG
-                .iter()
-                .filter(|tool| {
-                    beale_contracts::research_tools::available_on(tool.id, std::env::consts::OS)
-                })
-                .map(|tool| beale_contracts::v1::FleetResearchTool {
-                    id: tool.id.into(),
-                    name: tool.name.into(),
-                    category: tool.category.into(),
-                    description: tool.description.into(),
-                    preference: if tool.id == "ripgrep" {
-                        1
-                    } else if tool.id == "ghidra" {
-                        2
-                    } else {
-                        0
-                    },
-                })
-                .collect(),
-        });
-    }
-
-    pub(crate) fn vm_scope_enabled(&self, index: usize) -> bool {
-        self.virtual_machines
-            .get(index)
-            .is_some_and(|item| item.machine.enabled)
     }
 
     pub(crate) fn tab_for(&self, section: FleetSection) -> FleetTab {
@@ -400,24 +462,25 @@ pub(crate) fn sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
 
 pub(crate) fn start_load(state: &mut State) {
     if state.primary_view == PrimaryView::Fleet
-        && state.fleet_section == FleetSection::ResearchTools
+        && matches!(
+            state.fleet_section,
+            FleetSection::VirtualMachines | FleetSection::Clusters
+        )
     {
-        start_research_tools_load(state);
-        return;
-    }
-    if state.primary_view == PrimaryView::Fleet
-        && state.fleet_section == FleetSection::VirtualMachines
-    {
-        // Periodic and navigation loads never queue a back-to-back re-run.
-
+        if AUTH_HANDLE.get().is_some() {
+            state.fleet.inventory_view.load();
+        }
         start_virtual_machine_load(state);
         return;
     }
-    if state.primary_view != PrimaryView::Fleet
-        || state.fleet_section != FleetSection::AppServers
-        || state.fleet.loading
-        || state.fleet.busy
-    {
+    if state.primary_view != PrimaryView::Fleet || state.fleet_section != FleetSection::AppServers {
+        return;
+    }
+    start_server_load(state);
+}
+
+fn start_server_load(state: &mut State) {
+    if state.fleet.loading || state.fleet.busy {
         return;
     }
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
@@ -518,73 +581,11 @@ fn start_virtual_machine_load(state: &mut State) {
                 }
                 Err(_) => state.fleet.vm_error = "Could not initialize VM inventory.".to_owned(),
             }
-        });
-    });
-}
-
-fn start_research_tools_load(state: &mut State) {
-    if state.fleet.tools_loading || state.fleet.tools_busy {
-        return;
-    }
-    let Some(handle) = AUTH_HANDLE.get().cloned() else {
-        return;
-    };
-    state.fleet.tools_loading = true;
-    state.fleet.tools_generation = state.fleet.tools_generation.wrapping_add(1);
-    let generation = state.fleet.tools_generation;
-    std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map(|runtime| runtime.block_on(fleet_connection::load_research_tools()));
-        handle.update(move |state, _| {
-            if state.fleet.tools_generation != generation {
-                return;
-            }
-            state.fleet.tools_loading = false;
-            match result {
-                Ok(snapshot) => {
-                    state.fleet.tool_hosts = snapshot.hosts;
-                    state.fleet.tools_error = snapshot.error;
-                    if !state
-                        .fleet
-                        .tool_hosts
-                        .iter()
-                        .any(|host| host.id == state.fleet.selected_tool_host_id)
-                        && let Some(host) = state.fleet.tool_hosts.first()
-                    {
-                        state.fleet.selected_tool_host_id = host.id.clone();
-                    }
-                }
-                Err(_) => {
-                    state.fleet.tools_error = "Could not initialize research tools.".to_owned()
-                }
-            }
-        });
-    });
-}
-
-fn start_research_tool_mutation(state: &mut State, action: ResearchToolMutation) {
-    if state.fleet.tools_busy {
-        return;
-    }
-    let Some(handle) = AUTH_HANDLE.get().cloned() else {
-        state.fleet.tools_error = "Desktop is not ready.".to_owned();
-        return;
-    };
-    state.fleet.tools_busy = true;
-    state.fleet.tools_error.clear();
-    std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| "Could not initialize research tool settings.".to_owned())
-            .and_then(|runtime| runtime.block_on(fleet_connection::mutate_research_tool(action)));
-        handle.update(move |state, _| {
-            state.fleet.tools_busy = false;
-            match result {
-                Ok(()) => start_research_tools_load(state),
-                Err(error) => state.fleet.tools_error = error,
+            // VM discovery replaces the saved server roster; refresh its live resource reports next.
+            if state.primary_view == PrimaryView::Fleet
+                && state.fleet_section == FleetSection::Clusters
+            {
+                start_server_load(state);
             }
         });
     });
@@ -600,6 +601,11 @@ fn start_virtual_machine_mutation(state: &mut State, action: VirtualMachineMutat
     };
     state.fleet.vm_busy = true;
     state.fleet.vm_error.clear();
+    let edit = state
+        .fleet
+        .editing_vm
+        .clone()
+        .filter(|(host, id)| host == &action.host_id && id == &action.id);
     std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -609,7 +615,12 @@ fn start_virtual_machine_mutation(state: &mut State, action: VirtualMachineMutat
         handle.update(move |state, _| {
             state.fleet.vm_busy = false;
             match result {
-                Ok(()) => start_virtual_machine_load(state),
+                Ok(()) => {
+                    if edit.is_some() && state.fleet.editing_vm == edit {
+                        close_edit_vm(state);
+                    }
+                    start_virtual_machine_load(state);
+                }
                 Err(error) => state.fleet.vm_error = error,
             }
         });
@@ -623,82 +634,12 @@ fn virtual_machine_mutation(item: &VirtualMachineItem) -> VirtualMachineMutation
         enabled: item.machine.enabled,
         all_workspaces: item.machine.all_workspaces,
         workspace_ids: item.machine.workspace_ids.clone(),
-        can_run: item.machine.can_run,
         used_for_discovery: item.machine.used_for_discovery,
         used_for_validation: item.machine.used_for_validation,
-        allow_auto_scaling: item.machine.allow_auto_scaling,
+        max_concurrent_agents: item.machine.max_concurrent_agents.max(1),
         guest_username: String::new(),
         guest_password: String::new(),
     }
-}
-
-pub(crate) fn vm_workspace_scope_items(
-    state: &State,
-    index: usize,
-) -> Vec<crate::in_place_menu::MenuItem> {
-    let Some(item) = state
-        .fleet
-        .virtual_machines
-        .get(index)
-        .filter(|item| item.machine.enabled)
-    else {
-        return Vec::new();
-    };
-    std::iter::once(crate::in_place_menu::MenuItem {
-        value: String::new(),
-        label: "All Workspaces".to_owned(),
-        detail: None,
-        selected: item.machine.all_workspaces,
-    })
-    .chain(
-        state
-            .workspaces
-            .iter()
-            .map(|workspace| crate::in_place_menu::MenuItem {
-                value: workspace.id.clone(),
-                label: workspace.name.clone(),
-                detail: None,
-                selected: item.machine.workspace_ids.contains(&workspace.id),
-            }),
-    )
-    .collect()
-}
-
-pub(crate) fn select_vm_workspace_scope(state: &mut State, index: usize, value: &str) {
-    let Some(item) = state
-        .fleet
-        .virtual_machines
-        .get(index)
-        .filter(|item| item.machine.enabled)
-    else {
-        return;
-    };
-    let (all_workspaces, workspace_ids) = if value.is_empty() {
-        (true, Vec::new())
-    } else {
-        if !state
-            .workspaces
-            .iter()
-            .any(|workspace| workspace.id == value)
-        {
-            return;
-        }
-        let mut ids = if item.machine.all_workspaces {
-            Vec::new()
-        } else {
-            item.machine.workspace_ids.clone()
-        };
-        if let Some(position) = ids.iter().position(|id| id == value) {
-            ids.remove(position);
-        } else {
-            ids.push(value.to_owned());
-        }
-        (false, ids)
-    };
-    let mut action = virtual_machine_mutation(item);
-    action.all_workspaces = all_workspaces;
-    action.workspace_ids = workspace_ids;
-    start_virtual_machine_mutation(state, action);
 }
 
 fn start_mutation(state: &mut State, action: Mutation) {
@@ -1065,13 +1006,11 @@ fn tab_button(
     theme: ThemeStyle<'_>,
 ) -> El {
     let glyph = match (tab, section) {
-        (FleetTab::All, _) => section.glyph(),
+        (FleetTab::All, _) | (_, FleetSection::Clusters) => section.glyph(),
         (FleetTab::Available, FleetSection::VirtualMachines) => &FLEET_VIRTUAL_MACHINE,
-        (FleetTab::Enabled, FleetSection::VirtualMachines) => &crate::icons::PACKAGE,
+        (FleetTab::Enabled, FleetSection::VirtualMachines) => &DOCKER,
         (FleetTab::Available, FleetSection::AppServers) => &PLUS,
         (FleetTab::Enabled, FleetSection::AppServers) => &crate::icons::CHECK,
-        (FleetTab::Available, FleetSection::ResearchTools) => &FLEET,
-        (FleetTab::Enabled, FleetSection::ResearchTools) => &FLEET_VIRTUAL_MACHINE,
     };
     let label = tab.label(section);
     let button = if compact {
@@ -1084,11 +1023,12 @@ fn tab_button(
     })
 }
 
-fn stat_row(label: &'static str, value: String, theme: ThemeStyle<'_>) -> El {
+pub(crate) fn stat_row(label: &'static str, value: String, theme: ThemeStyle<'_>) -> El {
     row()
         .w_full()
         .h(32.0)
         .center_y()
+        .gap(8.0)
         .child(
             text(label)
                 .grow(1.0)
@@ -1096,19 +1036,38 @@ fn stat_row(label: &'static str, value: String, theme: ThemeStyle<'_>) -> El {
                 .color(theme.color("#969696")),
         )
         .child(
-            text(value)
+            text(value.clone())
+                .shrink()
+                .fade_truncate()
+                .help_when_truncated(value)
                 .font(ui_font(13.0, 500.0))
                 .color(theme.color("#f2f2f2")),
         )
 }
 
-fn stat_block(rows: impl IntoIterator<Item = El>, theme: ThemeStyle<'_>) -> El {
+fn auto_scaling_stat(enabled: bool, theme: ThemeStyle<'_>) -> El {
+    stat_row(
+        "Auto-Scaling",
+        if enabled { "On" } else { "Off" }.to_owned(),
+        theme,
+    )
+}
+
+pub(crate) fn stat_block(
+    rows: impl IntoIterator<Item = El>,
+    theme: ThemeStyle<'_>,
+    has_footer: bool,
+) -> El {
     let divider = || el().w_full().h(1.0).fill(theme.color("#303030"));
     let mut block = col().w_full().mt(12.0).child(divider());
     for row in rows {
         block = block.child(row);
     }
-    block.child(divider())
+    block = block.child(el().grow(1.0));
+    if has_footer {
+        block = block.child(divider());
+    }
+    block
 }
 
 fn server_name(server: &FleetServer) -> &str {
@@ -1154,8 +1113,8 @@ fn resource_size(bytes: u64) -> String {
     }
 }
 
-fn resource_values(server: &FleetServer, detailed: bool) -> [String; 3] {
-    let Some(resources) = &server.resources else {
+fn resource_values(resources: Option<&FleetSystemResources>, detailed: bool) -> [String; 3] {
+    let Some(resources) = resources else {
         return std::array::from_fn(|_| "Unavailable".to_owned());
     };
     let cpu = if resources.cpu_logical_cores == 0 {
@@ -1173,7 +1132,7 @@ fn resource_values(server: &FleetServer, detailed: bool) -> [String; 3] {
                 resource_size(total)
             )
         } else {
-            resource_size(total)
+            format!("{} ({})", resource_size(total), resource_size(available))
         }
     };
     [
@@ -1183,6 +1142,18 @@ fn resource_values(server: &FleetServer, detailed: bool) -> [String; 3] {
             resources.memory_available_bytes,
         ),
         size(resources.disk_total_bytes, resources.disk_available_bytes),
+    ]
+}
+
+pub(crate) fn resource_rows(
+    resources: Option<&FleetSystemResources>,
+    theme: ThemeStyle<'_>,
+) -> [El; 3] {
+    let [cpu, memory, disk] = resource_values(resources, false);
+    [
+        stat_row("CPU", cpu, theme),
+        stat_row("Memory (Available)", memory, theme),
+        stat_row("Disk (Available)", disk, theme),
     ]
 }
 
@@ -1213,7 +1184,6 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
     let id = server.id.clone();
     let enabled = server.enabled;
     let display_name = server.display_name.clone();
-    let [cpu, memory, disk] = resource_values(server, false);
     let (status_color, contract_label) = server_card_status(server);
     let toggle = if is_local {
         text("Local")
@@ -1242,6 +1212,17 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
         toggle
     };
     let details_id = server.id.clone();
+    let mut edit = icon_action_button(
+        format!("fleet-server-edit-{details_id}"),
+        format!("Edit {}", server_name(server)),
+        &PEN,
+        theme,
+    );
+    if state.fleet.busy {
+        edit = edit.focusable(false).opacity(0.5);
+    } else {
+        edit = edit.on_press(move |state| open_server_edit(state, &details_id));
+    }
     col()
         .key(format!("fleet-server-card-{}", server.id))
         .w_full()
@@ -1269,7 +1250,7 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
                             ui_font(16.0, 600.0),
                             theme.color("#f2f2f2"),
                             2,
-                            text_width - CARD_MARK_WIDTH,
+                            (text_width - CARD_MARK_WIDTH - 40.0).max(1.0),
                         ))
                         .child(
                             row()
@@ -1293,15 +1274,13 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
                                         .fade_truncate(),
                                 ),
                         ),
-                ),
+                )
+                .child(edit),
         )
         .child(stat_block(
-            [
-                stat_row("CPU", cpu, theme),
-                stat_row("Memory", memory, theme),
-                stat_row("Disk", disk, theme),
-            ],
+            resource_rows(server.resources.as_ref(), theme),
             theme,
+            true,
         ))
         .child(
             row()
@@ -1324,69 +1303,49 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
                         .child(icon(&FLEET_QR, 17.0).color(theme.color("#bdbdbd")))
                 } else {
                     el().size(0.0, 0.0)
-                })
-                .child(
-                    el().key(format!("fleet-server-details-{}", server.id))
-                        .role("button")
-                        .label(format!("View {} app-server details", server_name(server)))
-                        .help("View app-server details")
-                        .size(26.0, 26.0)
-                        .mr(-5.0)
-                        .center()
-                        .radius(8.0)
-                        .continuous_corners()
-                        .hover(theme.color("#303030"))
-                        .on_press(move |state: &mut State| {
-                            if let Some(server) = state
-                                .fleet
-                                .servers
-                                .iter()
-                                .find(|server| server.id == details_id)
-                                .or_else(|| (details_id == "local").then_some(&state.fleet.local))
-                            {
-                                state.fleet.details_name_edit = TextEdit::new(&server.display_name);
-                                state.fleet.details_id = Some(details_id.clone());
-                                state.fleet.remove_confirm = false;
-                            }
-                        })
-                        .child(icon(&INFO, 17.0).color(theme.color("#bdbdbd"))),
-                ),
+                }),
         )
 }
 
-fn vm_run_button(
-    index: usize,
-    item: &VirtualMachineItem,
-    state: &State,
+fn virtualization_card(
+    name: &str,
+    mark: El,
+    stats: impl IntoIterator<Item = El>,
+    edit: El,
+    text_width: f32,
     theme: ThemeStyle<'_>,
 ) -> El {
-    let active = item.machine.can_run;
-    let mut button = el()
-        .key(format!("fleet-vm-run-{index}"))
-        .role("button")
-        .label(format!(
-            "{} Can Run allowance: {}",
-            item.machine.name,
-            if active { "On" } else { "Off" }
-        ))
-        .help(format!("Can Run: {}", if active { "On" } else { "Off" }))
-        .size(26.0, 26.0)
-        .center()
-        .radius(8.0)
+    col()
+        .w_full()
+        .min_w(0.0)
+        .min_h(170.0)
+        .px(12.0)
+        .pt(16.0)
+        .pb(14.0)
+        .radius(crate::design::CARD_RADIUS)
         .continuous_corners()
-        .hover(theme.color("#303030"))
+        .border(1.0, theme.color("#2a2a2a"))
         .child(
-            icon(if active { &VM_RUN_FILLED } else { &VM_RUN }, 17.0)
-                .color(theme.color(if active { "#f2f2f2" } else { "#bdbdbd" })),
-        );
-    if !state.fleet.vm_busy {
-        let mut action = virtual_machine_mutation(item);
-        action.can_run = !active;
-        button = button.on_press(move |state: &mut State| {
-            start_virtual_machine_mutation(state, action.clone());
-        });
-    }
-    button
+            row()
+                .w_full()
+                .min_h(40.0)
+                .gap(10.0)
+                .center_y()
+                .child(mark)
+                .child(
+                    crate::design::faded_lines(
+                        name,
+                        ui_font(16.0, 600.0),
+                        theme.color("#f2f2f2"),
+                        2,
+                        (text_width - CARD_MARK_WIDTH - 40.0).max(1.0),
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(edit),
+        )
+        .child(stat_block(stats, theme, false).grow(1.0))
 }
 
 fn virtual_machine_card(
@@ -1396,154 +1355,270 @@ fn virtual_machine_card(
     text_width: f32,
     theme: ThemeStyle<'_>,
 ) -> El {
-    let enabled = item.machine.enabled;
-    let mut toggle = toggle_button(
-        format!("fleet-vm-toggle-{index}"),
-        format!("{} virtual machine", item.machine.name),
-        enabled,
-        !state.fleet.vm_busy,
+    let host_id = item.host_id.clone();
+    let vm_id = item.machine.id.clone();
+    let mut edit = icon_action_button(
+        format!("fleet-vm-edit-{host_id}-{vm_id}"),
+        format!("Edit {}", item.machine.name),
+        &PEN,
         theme,
     );
-    if !state.fleet.vm_busy {
-        let mut action = virtual_machine_mutation(item);
-        action.enabled = !enabled;
-        toggle = toggle.on_press(move |state: &mut State| {
-            start_virtual_machine_mutation(state, action.clone());
-        });
+    if state.fleet.vm_busy {
+        edit = edit.focusable(false).opacity(0.5);
+    } else {
+        edit = edit.on_press(move |state| open_edit_vm(state, &host_id, &vm_id));
     }
-    let footer = row()
-        .w_full()
-        .pt(12.0)
-        .center_y()
-        .child(toggle)
-        .child(if enabled {
-            let menu = SelectionMenu::VirtualMachineWorkspaces { index };
-            workspace_scope_button(
-                workspace_scope_label(
-                    state,
-                    item.machine.all_workspaces,
-                    &item.machine.workspace_ids,
-                ),
-                state.selection_menu == Some(menu),
-                move |state| crate::toggle_selection_menu(state, menu),
-                theme,
-            )
-            .key(format!("fleet-vm-scope-{index}"))
-            .ml(5.0)
-            .min_w(0.0)
-            .max_w(140.0)
-        } else {
-            el().size(0.0, 0.0)
-        })
-        .child(el().grow(1.0))
-        .child(vm_run_button(index, item, state, theme).mr(-5.0));
-    col()
-        .key(format!(
-            "fleet-vm-card-{}-{}",
-            item.host_id, item.machine.id
-        ))
-        .w_full()
-        .min_w(0.0)
-        .min_h(170.0)
-        .px(12.0)
-        .pt(16.0)
-        .pb(14.0)
-        .radius(crate::design::CARD_RADIUS)
-        .continuous_corners()
-        .fill(theme.color("#191919"))
-        .border(1.0, theme.color("#2a2a2a"))
+    let tart = item.machine.provider == "Tart";
+    let mark = el()
+        .size(40.0, 40.0)
+        .center()
         .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    el().size(40.0, 40.0)
-                        .center()
-                        .child(
-                            icon(
-                                if item.machine.provider == "Tart" {
-                                    &FLEET_VIRTUAL_MACHINE
-                                } else {
-                                    &FLEET_WINDOWS
-                                },
-                                28.0,
-                            )
-                            .color(theme.color(
-                                if item.machine.provider == "Tart" {
-                                    "#c8c8c8"
-                                } else {
-                                    "#0078d4"
-                                },
-                            )),
-                        )
-                        .child(
-                            el().key(format!("fleet-vm-badge-{index}"))
-                                .absolute(18.0, 27.0)
-                                .size(22.0, 13.0)
-                                .center()
-                                .radius(6.5)
-                                .continuous_corners()
-                                .fill(theme.color("#242424"))
-                                .fill(theme.color("#191919"))
-                                .border(1.0, theme.color("#2a2a2a"))
-                                .child(
-                                    text("VM")
-                                        .font(ui_font(9.0, 650.0))
-                                        .color(theme.color("#f2f2f2")),
-                                ),
-                        ),
-                )
-                .child(
-                    crate::design::faded_lines(
-                        item.machine.name.clone(),
-                        ui_font(16.0, 600.0),
-                        theme.color("#f2f2f2"),
-                        2,
-                        text_width - CARD_MARK_WIDTH,
-                    )
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
+            icon(
+                if tart {
+                    &FLEET_VIRTUAL_MACHINE
+                } else {
+                    &FLEET_WINDOWS
+                },
+                28.0,
+            )
+            .color(theme.color(if tart { "#c8c8c8" } else { "#0078d4" })),
         )
-        .child(stat_block(
-            [
-                stat_row("Host", item.host_name.clone(), theme),
-                stat_row("Status", item.machine.state.clone(), theme),
-                stat_row("Source", item.machine.provider.clone(), theme),
-                stat_row(
-                    "Generation",
-                    if item.machine.provider == "Tart" {
-                        "—".to_owned()
-                    } else {
-                        item.machine.generation.to_string()
-                    },
-                    theme,
+        .child(
+            el().key(format!("fleet-vm-badge-{index}"))
+                .absolute(18.0, 27.0)
+                .size(22.0, 13.0)
+                .center()
+                .radius(6.5)
+                .continuous_corners()
+                .fill(theme.color("#191919"))
+                .border(1.0, theme.color("#2a2a2a"))
+                .child(
+                    text("VM")
+                        .font(ui_font(9.0, 650.0))
+                        .color(theme.color("#f2f2f2")),
                 ),
-                stat_row(
-                    "Auto-Scaling",
-                    if item.machine.allow_auto_scaling {
-                        "On"
-                    } else {
-                        "Off"
-                    }
-                    .to_owned(),
-                    theme,
-                ),
-            ],
+        );
+    let stats = [
+        stat_row("Host", item.host_name.clone(), theme),
+        stat_row("Source", item.machine.provider.clone(), theme),
+        stat_row(
+            "Generation",
+            if tart {
+                "—".to_owned()
+            } else {
+                item.machine.generation.to_string()
+            },
             theme,
-        ))
-        .child(footer)
+        ),
+        stat_row(
+            "Max Concurrent Agents",
+            item.machine.max_concurrent_agents.max(1).to_string(),
+            theme,
+        )
+        .key(format!("fleet-vm-max-agents-{index}")),
+    ];
+    virtualization_card(&item.machine.name, mark, stats, edit, text_width, theme).key(format!(
+        "fleet-vm-card-{}-{}",
+        item.host_id, item.machine.id
+    ))
+}
+
+fn container_card(item: &Container, state: &State, text_width: f32, theme: ThemeStyle<'_>) -> El {
+    let id = item.id;
+    let (glyph, color) = match item.engine {
+        ContainerEngine::Docker => (&DOCKER, "#019bc6"),
+        ContainerEngine::Podman => (&PODMAN, "#892ca0"),
+    };
+    let mark = el()
+        .size(40.0, 40.0)
+        .center()
+        .child(icon(glyph, 40.0).color(theme.color(color)));
+    let stats = [
+        stat_row(
+            "Host",
+            state.fleet.container_host_name(&item.host).to_owned(),
+            theme,
+        ),
+        stat_row("Engine", item.engine.label().to_owned(), theme),
+        stat_row("Image", item.image.clone(), theme),
+        stat_row(
+            "Max Concurrent Agents",
+            item.max_concurrent_agents.to_string(),
+            theme,
+        )
+        .key(format!("hive-container-max-agents-{id}")),
+        auto_scaling_stat(item.allow_auto_scaling, theme),
+    ];
+    let edit = icon_action_button(
+        format!("hive-container-edit-{id}"),
+        format!("Edit {}", item.name),
+        &PEN,
+        theme,
+    )
+    .on_press(move |s: &mut State| s.fleet.inventory_view.start_container(Some(id)));
+    virtualization_card(&item.name, mark, stats, edit, text_width, theme)
+        .key(format!("hive-container-{id}"))
+}
+
+fn open_add_vm(state: &mut State) {
+    state.fleet.max_concurrent_agents = TextEdit::new("1");
+    state.fleet.add_resource_dialog_open = true;
+    state.fleet.resource_type = ComputeResourceType::HyperV;
+    state.fleet.resource_type_open = false;
+    state.fleet.guest_username.clear();
+    state.fleet.guest_password.clear();
+    state.fleet.vm_menu_open = false;
+    state.fleet.selected_vm = None;
+    start_virtual_machine_load(state);
 }
 
 fn close_add_compute_resource(state: &mut State) {
     if !state.fleet.vm_busy {
         state.fleet.add_resource_dialog_open = false;
         state.fleet.resource_type_open = false;
-        state.fleet.usage_menu_open = false;
         state.fleet.vm_menu_open = false;
         state.fleet.guest_password.clear();
     }
+}
+
+fn open_edit_vm(state: &mut State, host_id: &str, vm_id: &str) {
+    let Some(item) = state.fleet.virtual_machines.iter().find(|item| {
+        item.host_id == host_id && item.machine.id == vm_id && item.machine.registered
+    }) else {
+        return;
+    };
+    state.fleet.editing_vm = Some((host_id.to_owned(), vm_id.to_owned()));
+    state.fleet.vm_enabled = item.machine.enabled;
+    state.fleet.max_concurrent_agents =
+        TextEdit::new(item.machine.max_concurrent_agents.max(1).to_string());
+    state.fleet.guest_username.clear();
+    state.fleet.guest_password.clear();
+    state.fleet.vm_error.clear();
+}
+
+pub(crate) fn close_edit_vm(state: &mut State) {
+    if !state.fleet.vm_busy && state.fleet.editing_vm.take().is_some() {
+        state.fleet.guest_username.clear();
+        state.fleet.guest_password.clear();
+    }
+}
+
+fn edited_vm(state: &State) -> Option<&VirtualMachineItem> {
+    let (host, id) = state.fleet.editing_vm.as_ref()?;
+    state
+        .fleet
+        .virtual_machines
+        .iter()
+        .find(|item| &item.host_id == host && &item.machine.id == id && item.machine.registered)
+}
+
+fn vm_edit_action(state: &State) -> Result<VirtualMachineMutation, &'static str> {
+    let item = edited_vm(state).ok_or("This virtual machine is no longer available.")?;
+    let mut action = virtual_machine_mutation(item);
+    action.enabled = state.fleet.vm_enabled;
+    action.max_concurrent_agents = parse_max_concurrent_agents(&state.fleet.max_concurrent_agents)?;
+    if item.machine.provider == "Hyper-V" {
+        let username = &state.fleet.guest_username.text;
+        let password = &state.fleet.guest_password.text;
+        if username.is_empty() != password.is_empty() {
+            return Err(
+                "Enter both guest credential fields or leave both blank to use saved credentials.",
+            );
+        }
+        action.guest_username.clone_from(username);
+        action.guest_password.clone_from(password);
+    }
+    Ok(action)
+}
+
+fn save_vm_edit(state: &mut State) {
+    if state.fleet.vm_busy || state.fleet.vm_loading {
+        return;
+    }
+    match vm_edit_action(state) {
+        Ok(action) => {
+            start_virtual_machine_mutation(state, action);
+            state.fleet.guest_password.clear();
+        }
+        Err(message) => state.fleet.vm_error = message.to_owned(),
+    }
+}
+
+pub(crate) fn edit_vm_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
+    let mut body = col().w_full().gap(12.0);
+    let mut actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(el().grow(1.0))
+        .child(form_button("Cancel", theme).on_press(close_edit_vm));
+    if let Some(item) = edited_vm(state) {
+        let mut rows = vec![
+            stat_row("Virtual Machine", item.machine.name.clone(), theme),
+            stat_row("Host", item.host_name.clone(), theme),
+        ];
+        let mut enabled = toggle_button(
+            "fleet-edit-vm-enabled",
+            "Enable virtual machine",
+            state.fleet.vm_enabled,
+            !state.fleet.vm_busy,
+            theme,
+        );
+        if !state.fleet.vm_busy {
+            enabled = enabled
+                .on_press(|state: &mut State| state.fleet.vm_enabled = !state.fleet.vm_enabled);
+        }
+        rows.push(crate::workspace_creation::row_with_control(
+            "Enabled",
+            "Make this registered VM available for guest commands.",
+            enabled,
+            theme,
+        ));
+        if item.machine.provider == "Hyper-V" {
+            rows.extend(hyperv_guest_fields(state, theme));
+        } else {
+            rows.push(
+                text("Start this VM in Tart and configure Tart Guest Agent for guest commands.")
+                    .wrap(),
+            );
+        }
+        rows.push(vm_max_concurrent_agents_field(state, theme));
+        body = body.child(crate::settings_form_card(rows, theme));
+        if !state.fleet.vm_busy
+            && !state.fleet.vm_loading
+            && (state.fleet.vm_enabled != item.machine.enabled
+                || state.fleet.max_concurrent_agents.text
+                    != item.machine.max_concurrent_agents.max(1).to_string()
+                || !state.fleet.guest_username.text.is_empty()
+                || !state.fleet.guest_password.text.is_empty())
+        {
+            actions = actions.child(
+                form_button("Save", theme)
+                    .key("fleet-edit-vm-save")
+                    .on_press(save_vm_edit),
+            );
+        }
+    } else {
+        body = body.child(text("This virtual machine is no longer available.").wrap());
+    }
+    if !state.fleet.vm_error.is_empty() {
+        body = body.child(
+            text(state.fleet.vm_error.clone())
+                .color(theme.color("#e07676"))
+                .wrap(),
+        );
+    }
+    modal_dialog::render(
+        modal_dialog::DialogSpec {
+            key: "fleet-edit-vm-dialog",
+            title: "Edit VM",
+            width: 640.0,
+            focus_return: "fleet-add-compute-resource",
+        },
+        body,
+        actions,
+        theme,
+        close_edit_vm,
+    )
 }
 
 fn unregistered_machines(state: &State) -> Vec<&VirtualMachineItem> {
@@ -1578,10 +1653,16 @@ fn add_selected_virtual_machine(state: &mut State) {
         state.fleet.vm_error = "Selected virtual machine is no longer available.".into();
         return;
     };
+    let max_concurrent_agents =
+        match parse_max_concurrent_agents(&state.fleet.max_concurrent_agents) {
+            Ok(value) => value,
+            Err(message) => {
+                state.fleet.vm_error = message.to_owned();
+                return;
+            }
+        };
     let mut action = virtual_machine_mutation(item);
-    action.used_for_discovery = state.fleet.resource_usage.discovery;
-    action.used_for_validation = state.fleet.resource_usage.validation;
-    action.allow_auto_scaling = state.fleet.allow_auto_scaling;
+    action.max_concurrent_agents = max_concurrent_agents;
     action.guest_username = state.fleet.guest_username.text.clone();
     action.guest_password = state.fleet.guest_password.text.clone();
     start_virtual_machine_mutation(state, action);
@@ -1591,12 +1672,54 @@ fn add_selected_virtual_machine(state: &mut State) {
     }
 }
 
+fn vm_max_concurrent_agents_field(state: &State, theme: ThemeStyle<'_>) -> El {
+    max_concurrent_agents_field(
+        &state.fleet.max_concurrent_agents,
+        "fleet-vm-max-concurrent-agents",
+        theme,
+        |state| &mut state.fleet.max_concurrent_agents,
+    )
+}
+
+fn hyperv_guest_fields(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
+    [
+        crate::workspace_creation::row_with_control(
+            "Guest Username",
+            "Optional Windows account for PowerShell Direct. Leave both fields blank to keep saved credentials or use configured SSH.",
+            crate::workspace_creation::field(
+                &state.fleet.guest_username,
+                "fleet-compute-guest-username",
+                "Guest username",
+                theme,
+                |state| &mut state.fleet.guest_username,
+            ),
+            theme,
+        ),
+        crate::workspace_creation::row_with_control(
+            "Guest Password",
+            "Stored on the owning app server for guest commands.",
+            text_input(&state.fleet.guest_password, ui_font(14.0, 400.0))
+                .key("fleet-compute-guest-password")
+                .secure()
+                .single_line()
+                .w(180.0)
+                .h(32.0)
+                .px(10.0)
+                .radius(8.0)
+                .fill(theme.color("#282828"))
+                .color(theme.color("#e2e2e2"))
+                .on_edit(|state: &mut State| &mut state.fleet.guest_password),
+            theme,
+        ),
+    ]
+}
+
 pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let selected_type = state.fleet.resource_type;
     let mut type_selector = row()
         .key("fleet-compute-type-select")
         .role("button")
-        .label(format!("Compute Type: {}", selected_type.label()))
+        .label(format!("Management Tool: {}", selected_type.label()))
         .w(selected_type.selector_width())
         .h(32.0)
         .px(10.0)
@@ -1638,153 +1761,19 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
     {
         type_selector = type_selector.on_press(|state: &mut State| {
             state.fleet.vm_menu_open = false;
-            state.fleet.usage_menu_open = false;
             state.fleet.resource_type_open = !state.fleet.resource_type_open;
         });
     }
-    let usage = state.fleet.resource_usage;
-    let usage_label = match (usage.discovery, usage.validation) {
-        (true, true) => "Discovery, Validation",
-        (true, false) => "Discovery",
-        (false, true) => "Validation",
-        (false, false) => "Choose uses",
-    };
-    let mut usage_selector = row()
-        .key("fleet-compute-used-for-select")
-        .role("button")
-        .label(format!("Used For: {usage_label}"))
-        .w(
-            (rune::text::measure(usage_label, &[], ui_font(14.0, 400.0), None).0 + 48.0)
-                .ceil()
-                .clamp(120.0, 240.0),
-        )
-        .h(32.0)
-        .px(10.0)
-        .center_y()
-        .gap(8.0)
-        .radius(8.0)
-        .continuous_corners()
-        .fill(theme.color("#282828"))
-        .border(1.0, theme.color("#383838"))
-        .hover(theme.color("#414141"))
-        .child(
-            text(usage_label)
-                .grow(1.0)
-                .font(ui_font(14.0, 400.0))
-                .color(theme.color("#e2e2e2")),
-        )
-        .child(
-            icon(
-                if state.fleet.usage_menu_open {
-                    &CHEVRON_UP
-                } else {
-                    &CHEVRON_DOWN
-                },
-                13.0,
-            )
-            .color(theme.color("#b8b8b8")),
-        );
-    if state.fleet.vm_busy {
-        usage_selector = usage_selector.focusable(false).opacity(0.5);
-    } else {
-        usage_selector = usage_selector.on_press(|state: &mut State| {
-            state.fleet.resource_type_open = false;
-            state.fleet.vm_menu_open = false;
-            state.fleet.usage_menu_open = !state.fleet.usage_menu_open;
-        });
-    }
-    let mut rows = vec![
-        crate::workspace_creation::row_with_control(
-            "Compute Type",
-            "Select how the resource runs.",
-            type_selector,
-            theme,
-        ),
-        crate::workspace_creation::row_with_control(
-            "Used For",
-            "Choose Discovery, Validation, or both.",
-            usage_selector,
-            theme,
-        ),
-    ];
-    let scaling_description = match selected_type {
-        ComputeResourceType::HyperV => {
-            "Clone this VM with Export-VM and Import-VM as needed. This may use significant time, storage, and memory."
-        }
-        ComputeResourceType::Tart => "Clone this Tart VM when work needs another instance.",
-    };
-    let scaling_checked = state.fleet.allow_auto_scaling;
-    let mut scaling_control = row()
-        .key("fleet-compute-auto-scaling")
-        .role("checkbox")
-        .checked(scaling_checked)
-        .label("Allow Auto-Scaling")
-        .size(22.0, 22.0)
-        .center()
-        .radius(5.0)
-        .border(
-            1.0,
-            theme.color(if scaling_checked {
-                "#c8c8c8"
-            } else {
-                "#555555"
-            }),
-        )
-        .fill(theme.color(if scaling_checked {
-            "#353535"
-        } else {
-            "#282828"
-        }))
-        .hover(theme.color("#414141"))
-        .child(if scaling_checked {
-            icon(&crate::icons::CHECK, 15.0).color(theme.color("#e2e2e2"))
-        } else {
-            el()
-        });
-    if state.fleet.vm_busy {
-        scaling_control = scaling_control.focusable(false).opacity(0.5);
-    } else {
-        scaling_control = scaling_control.on_press(|state: &mut State| {
-            state.fleet.allow_auto_scaling = !state.fleet.allow_auto_scaling;
-        });
-    }
-    rows.push(crate::workspace_creation::row_with_control(
-        "Allow Auto-Scaling",
-        scaling_description,
-        scaling_control,
+    let mut rows = vec![crate::workspace_creation::row_with_control(
+        "Management Tool",
+        "Select the software that manages the virtual machine.",
+        type_selector,
         theme,
-    ));
+    )];
     match selected_type {
         ComputeResourceType::HyperV | ComputeResourceType::Tart => {
-            if selected_type == ComputeResourceType::HyperV && state.fleet.allow_auto_scaling {
-                rows.push(crate::workspace_creation::row_with_control(
-                    "Guest Username",
-                    "Windows guest account used by PowerShell Direct for cloned VMs.",
-                    crate::workspace_creation::field(
-                        &state.fleet.guest_username,
-                        "fleet-compute-guest-username",
-                        "Guest username",
-                        theme,
-                        |state| &mut state.fleet.guest_username,
-                    ),
-                    theme,
-                ));
-                rows.push(crate::workspace_creation::row_with_control(
-                    "Guest Password",
-                    "Stored on the app server and used only for cloned VM commands.",
-                    text_input(&state.fleet.guest_password, ui_font(14.0, 400.0))
-                        .key("fleet-compute-guest-password")
-                        .secure()
-                        .single_line()
-                        .w(180.0)
-                        .h(32.0)
-                        .px(10.0)
-                        .radius(8.0)
-                        .fill(theme.color("#282828"))
-                        .color(theme.color("#e2e2e2"))
-                        .on_edit(|state: &mut State| &mut state.fleet.guest_password),
-                    theme,
-                ));
+            if selected_type == ComputeResourceType::HyperV {
+                rows.extend(hyperv_guest_fields(state, theme));
             }
             let choices = unregistered_machines(state);
             let label = if let Some(item) = choices.iter().find(|item| {
@@ -1844,19 +1833,20 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
             }
             rows.push(crate::workspace_creation::row_with_control(
                 "Virtual Machine",
-                "Choose a discovered virtual machine. Run access stays off until enabled on its resource card.",
+                "Choose a VM you have set up. Start it in its management tool before running guest commands.",
                 selection,
                 theme,
             ));
-            if !state.fleet.vm_error.is_empty() {
-                rows.push(text(state.fleet.vm_error.clone()).color(theme.color("#e07676")));
-            }
         }
     }
-    let body = col()
+    rows.push(vm_max_concurrent_agents_field(state, theme));
+    let mut body = col()
         .w_full()
         .gap(12.0)
         .child(crate::settings_form_card(rows, theme));
+    if !state.fleet.vm_error.is_empty() {
+        body = body.child(text(state.fleet.vm_error.clone()).color(theme.color("#e07676")));
+    }
     let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
         form_button("Cancel", theme)
             .key("fleet-compute-cancel")
@@ -1871,7 +1861,7 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
                 }) =>
             {
                 actions.child(
-                    form_button("Add Compute Resource", theme)
+                    form_button("Add VM", theme)
                         .key("fleet-compute-save")
                         .on_press(add_selected_virtual_machine),
                 )
@@ -1882,7 +1872,7 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
     modal_dialog::render(
         modal_dialog::DialogSpec {
             key: "fleet-add-compute-dialog",
-            title: "Add Compute Resource",
+            title: "Add VM",
             width: 640.0,
             focus_return: "fleet-add-compute-resource",
         },
@@ -1898,7 +1888,7 @@ pub(crate) fn compute_type_menu(state: &State, theme: ThemeStyle<'_>) -> El {
     crate::in_place_menu::panel(
         "fleet-compute-type-select".to_owned(),
         crate::in_place_menu::MenuSpec {
-            title: "Compute Type",
+            title: "Management Tool",
             width: selected_type.menu_width(),
             item_help: None,
         },
@@ -1924,12 +1914,10 @@ pub(crate) fn compute_type_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                     .find(|kind| kind.label() == value)
                 {
                     state.fleet.resource_type = kind;
-                    state.fleet.allow_auto_scaling = false;
                     state.fleet.guest_username.clear();
                     state.fleet.guest_password.clear();
                     state.fleet.selected_vm = None;
                     state.fleet.resource_type_open = false;
-                    state.fleet.usage_menu_open = false;
                     state.fleet.vm_menu_open = false;
                 }
             },
@@ -1937,50 +1925,6 @@ pub(crate) fn compute_type_menu(state: &State, theme: ThemeStyle<'_>) -> El {
     )
     .modal(true, |state: &mut State| {
         state.fleet.resource_type_open = false
-    })
-}
-
-pub(crate) fn compute_usage_menu(state: &State, theme: ThemeStyle<'_>) -> El {
-    let usage = state.fleet.resource_usage;
-    crate::in_place_menu::panel(
-        "fleet-compute-used-for-select".to_owned(),
-        crate::in_place_menu::MenuSpec {
-            title: "Used For",
-            width: 180.0,
-            item_help: None,
-        },
-        0,
-        [
-            ("discovery", "Discovery", usage.discovery),
-            ("validation", "Validation", usage.validation),
-        ]
-        .into_iter()
-        .map(|(value, label, selected)| crate::in_place_menu::MenuItem {
-            value: value.to_owned(),
-            label: label.to_owned(),
-            detail: None,
-            selected,
-        })
-        .collect(),
-        theme,
-        (
-            |_state: &mut State, _index| {},
-            |state: &mut State, value, _tx| {
-                let usage = &mut state.fleet.resource_usage;
-                match value.as_str() {
-                    "discovery" if !usage.discovery || usage.validation => {
-                        usage.discovery = !usage.discovery;
-                    }
-                    "validation" if !usage.validation || usage.discovery => {
-                        usage.validation = !usage.validation;
-                    }
-                    _ => {}
-                }
-            },
-        ),
-    )
-    .modal(true, |state: &mut State| {
-        state.fleet.usage_menu_open = false
     })
 }
 
@@ -2033,17 +1977,53 @@ pub(crate) fn virtual_machine_menu(state: &State, theme: ThemeStyle<'_>) -> El {
 
 pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> Vec<El> {
     let section = state.fleet_section;
+    if section == FleetSection::Clusters {
+        return hive_inventory_view::clusters(state, theme, fleet_columns(page_width));
+    }
+    let containers_tab =
+        section == FleetSection::VirtualMachines && state.fleet.tab == FleetTab::Enabled;
+    type AddAction = (&'static str, &'static str, &'static str, fn(&mut State));
+    let add_actions: [Option<AddAction>; 2] = match section {
+        FleetSection::AppServers => [
+            Some((
+                "fleet-add-server",
+                "Add App Server",
+                "Add an app server",
+                |state| {
+                    crate::toggle_selection_menu(state, SelectionMenu::FleetAdd);
+                },
+            )),
+            None,
+        ],
+        FleetSection::VirtualMachines => [
+            (!containers_tab).then_some((
+                "fleet-add-compute-resource",
+                "Add VM",
+                "Add VM",
+                open_add_vm,
+            )),
+            (state.fleet.tab != FleetTab::Available).then_some((
+                "hive-add-container",
+                "Add Container",
+                "Add Container",
+                |state| state.fleet.inventory_view.start_container(None),
+            )),
+        ],
+        FleetSection::Clusters => [None, None],
+    };
+    let action_count = add_actions.iter().flatten().count();
+    let action_gap = 8.0;
+    let action_width = |label: &str| crate::design::segmented_tab_width(label, true);
+    let add_width = add_actions
+        .iter()
+        .flatten()
+        .map(|(_, label, _, _)| action_width(label))
+        .sum::<f32>()
+        + action_gap * action_count.saturating_sub(1) as f32;
     let tab_widths =
         FleetTab::ALL.map(|tab| crate::design::segmented_tab_width(tab.label(section), true));
     let labeled_width = crate::design::segmented_group_width(&tab_widths);
-    let add_width = match section {
-        FleetSection::AppServers => crate::design::segmented_tab_width("Add App Server", true),
-        FleetSection::VirtualMachines => {
-            crate::design::segmented_tab_width("Add Compute Resource", true)
-        }
-        FleetSection::ResearchTools => 0.0,
-    };
-    let add_gap = if add_width > 0.0 { 12.0 } else { 0.0 };
+    let add_gap = if action_count > 0 { 12.0 } else { 0.0 };
     let compact = page_width
         < crate::titled_view_tabs_width(section.label(), labeled_width) + add_gap + add_width;
     let displayed_width = if compact {
@@ -2053,13 +2033,9 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
     };
     let title_tabs_wrap =
         page_width < crate::titled_view_tabs_width(section.label(), displayed_width);
-    let add_wraps = section != FleetSection::ResearchTools
+    let add_wraps = action_count > 0
         && page_width
-            < crate::titled_view_tabs_width(
-                section.label(),
-                crate::design::segmented_group_width(&[crate::design::CONTROL_HEIGHT; 3]),
-            ) + add_gap
-                + add_width;
+            < crate::titled_view_tabs_width(section.label(), displayed_width) + add_gap + add_width;
     let mut tabs = crate::design::segmented_control(theme)
         .key("fleet-view-tabs")
         .label("Hive views");
@@ -2081,65 +2057,39 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
         crate::titled_view_tabs(section.label(), tabs, theme)
     };
     let mut header = row().w_full().center_y().gap(12.0).child(title_tabs);
-    if section == FleetSection::AppServers {
-        let add = crate::workspace_view::header_add_button(
-            "fleet-add-server",
-            "Add App Server",
-            "Add an app server",
-            add_width,
-            theme,
-            |state: &mut State| {
-                crate::toggle_selection_menu(state, crate::SelectionMenu::FleetAdd);
-            },
-            true,
-        );
-        if add_wraps {
-            header = col()
-                .w_full()
-                .gap(8.0)
-                .child(header)
-                .child(row().w_full().child(el().grow(1.0)).child(add));
-        } else {
-            header = header.child(add);
-        }
-    }
-    if section == FleetSection::VirtualMachines {
-        let add = crate::workspace_view::header_add_button(
-            "fleet-add-compute-resource",
-            "Add Compute Resource",
-            "Add Compute Resource",
-            add_width,
-            theme,
-            |s: &mut State| {
-                s.fleet.add_resource_dialog_open = true;
-                s.fleet.resource_type = ComputeResourceType::HyperV;
-                s.fleet.resource_type_open = false;
-                s.fleet.resource_usage = ComputeUsage::default();
-                s.fleet.allow_auto_scaling = false;
-                s.fleet.guest_username.clear();
-                s.fleet.guest_password.clear();
-                s.fleet.usage_menu_open = false;
-                s.fleet.vm_menu_open = false;
-                s.fleet.selected_vm = None;
-                start_virtual_machine_load(s);
-            },
-            true,
-        );
+    if action_count > 0 {
+        let actions = row()
+            .gap(action_gap)
+            .children(
+                add_actions
+                    .into_iter()
+                    .flatten()
+                    .map(|(key, label, help, action)| {
+                        crate::workspace_view::header_add_button(
+                            key,
+                            label,
+                            help,
+                            action_width(label),
+                            theme,
+                            action,
+                            true,
+                        )
+                    }),
+            );
         header = if add_wraps {
             col()
                 .w_full()
                 .gap(8.0)
                 .child(header)
-                .child(row().w_full().child(el().grow(1.0)).child(add))
+                .child(row().w_full().child(el().grow(1.0)).child(actions))
         } else {
-            header.child(add)
+            header.child(actions)
         };
     }
     let mut content = vec![header];
 
-    if section == FleetSection::ResearchTools {
-        content.extend(render_research_tools(state, theme));
-        return content;
+    if section == FleetSection::VirtualMachines {
+        content.extend(hive_inventory_view::load_error(state, theme));
     }
     if !state.fleet.error.is_empty() {
         content.push(
@@ -2150,7 +2100,10 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
                 .color(theme.color("#e07676")),
         );
     }
-    if section == FleetSection::VirtualMachines && !state.fleet.vm_error.is_empty() {
+    if section == FleetSection::VirtualMachines
+        && !containers_tab
+        && !state.fleet.vm_error.is_empty()
+    {
         content.push(
             text(state.fleet.vm_error.clone())
                 .key("fleet-vm-error")
@@ -2188,19 +2141,22 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
             cards = cards.child(server_card(server, state, text_width, theme));
         }
     }
-    if section == FleetSection::VirtualMachines {
+    if section == FleetSection::VirtualMachines && !containers_tab {
         for (index, item) in state
             .fleet
             .virtual_machines
             .iter()
             .enumerate()
-            .filter(|(_, item)| {
-                item.machine.registered
-                    && (state.fleet.tab != FleetTab::Enabled || item.machine.enabled)
-            })
+            .filter(|(_, item)| item.machine.registered)
         {
             count += 1;
             cards = cards.child(virtual_machine_card(index, item, state, text_width, theme));
+        }
+    }
+    if section == FleetSection::VirtualMachines && state.fleet.tab != FleetTab::Available {
+        for container in &state.fleet.inventory_view.inventory.containers {
+            count += 1;
+            cards = cards.child(container_card(container, state, text_width, theme));
         }
     }
     if count == 0 {
@@ -2212,11 +2168,11 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
             (FleetSection::AppServers, FleetTab::Available) => "No app servers available.",
             (FleetSection::AppServers, FleetTab::Enabled) => "No app servers enabled.",
             (FleetSection::VirtualMachines, FleetTab::Available) => "No virtual machines added.",
-            (FleetSection::VirtualMachines, FleetTab::Enabled) => "No virtual machines enabled.",
-            (FleetSection::VirtualMachines, _) => {
-                "No compute resources. Use Add Compute Resource to get started."
+            (FleetSection::VirtualMachines, FleetTab::Enabled) => "No containers added.",
+            (FleetSection::VirtualMachines, FleetTab::All) => {
+                "No virtual machines or containers added."
             }
-            (FleetSection::ResearchTools, _) => "No research tools available.",
+            (FleetSection::Clusters, _) => unreachable!(),
         };
         cards = cards.child(
             text(empty)
@@ -2225,192 +2181,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
         );
     }
     content.push(cards);
-    content
-}
-
-fn research_tool_permission_button(
-    key: String,
-    label: &'static str,
-    selected: bool,
-    enabled: bool,
-    action: ResearchToolMutation,
-    theme: ThemeStyle<'_>,
-) -> El {
-    let mut button = el()
-        .focusable(enabled)
-        .key(key)
-        .role("radio")
-        .label(format!(
-            "{label} for {}: {}",
-            action.id,
-            if selected { "selected" } else { "not selected" }
-        ))
-        .size(104.0, 36.0)
-        .center()
-        .radius(8.0)
-        .hover(theme.color("#303030"))
-        .child(
-            el().size(22.0, 22.0)
-                .center()
-                .radius(6.0)
-                .continuous_corners()
-                .fill(theme.color(if selected { "#3c513d" } else { "#242424" }))
-                .border(
-                    1.0,
-                    theme.color(if selected { "#3c513d" } else { "#696969" }),
-                )
-                .child(if selected {
-                    icon(&CHECK, 15.0).color(theme.color("#d8efd7"))
-                } else {
-                    el().size(0.0, 0.0)
-                }),
-        );
-    if enabled {
-        button = button
-            .on_press(move |state: &mut State| start_research_tool_mutation(state, action.clone()));
-    }
-    button
-}
-
-fn render_research_tools(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
-    let mut content = Vec::new();
-    if !state.fleet.tools_error.is_empty() {
-        content.push(
-            text(state.fleet.tools_error.clone())
-                .key("fleet-research-tools-error")
-                .mt(10.0)
-                .font(ui_font(13.0, 400.0))
-                .color(theme.color("#e07676")),
-        );
-    }
-    let mut hosts = row()
-        .key("fleet-research-tool-hosts")
-        .w_full()
-        .mt(14.0)
-        .gaps(8.0, 8.0);
-    for host in &state.fleet.tool_hosts {
-        let id = host.id.clone();
-        let active = id == state.fleet.selected_tool_host_id;
-        hosts = hosts.child(
-            el().key(format!("fleet-research-tool-host-{id}"))
-                .role("button")
-                .label(host.name.clone())
-                .h(32.0)
-                .px(12.0)
-                .center()
-                .radius(16.0)
-                .fill(theme.color(if active { "#353535" } else { "#222222" }))
-                .hover(theme.color("#393939"))
-                .on_press(move |state: &mut State| state.fleet.selected_tool_host_id = id.clone())
-                .child(
-                    text(host.name.clone())
-                        .font(ui_font(13.0, if active { 550.0 } else { 400.0 }))
-                        .color(theme.color(if active { "#f2f2f2" } else { "#bdbdbd" })),
-                ),
-        );
-    }
-    content.push(hosts);
-    let Some(host) = state
-        .fleet
-        .tool_hosts
-        .iter()
-        .find(|host| host.id == state.fleet.selected_tool_host_id)
-    else {
-        content.push(
-            text(if state.fleet.tools_loading {
-                "Loading research tools…"
-            } else {
-                "No app-server research tools are available."
-            })
-            .mt(18.0)
-            .font(ui_font(14.0, 400.0))
-            .color(theme.color("#969696")),
-        );
-        return content;
-    };
-    let divider = || el().w_full().h(1.0).fill(theme.color("#303030"));
-    let header_font = ui_font(12.5, 500.0);
-    let header_color = theme.color("#969696");
-    let headers = row()
-        .w_full()
-        .h(34.0)
-        .px(12.0)
-        .center_y()
-        .gap(12.0)
-        .child(text("Tool").grow(1.0).font(header_font).color(header_color))
-        .children(
-            ["Allow", "Recommend", "Priority"]
-                .into_iter()
-                .map(|label| text(label).w(104.0).font(header_font).color(header_color)),
-        );
-    content.push(text("Guidance for local and remote execution. Allow: may install/use. Recommend: preferred but optional. Priority: top choice for a relevant task. Platform relevance follows the execution environment.").w_full().wrap().font(ui_font(13.0,400.0)).color(header_color));
-    let mut tools = col()
-        .key("fleet-research-tool-list")
-        .w_full()
-        .mt(16.0)
-        .child(headers)
-        .child(divider());
-    let visible_tools = host.tools.iter().filter(|tool| match state.fleet.tab {
-        FleetTab::All => true,
-        FleetTab::Available => tool.preference == 1,
-        FleetTab::Enabled => tool.preference == 2,
-    });
-    let mut visible_count = 0;
-    for tool in visible_tools {
-        visible_count += 1;
-        let buttons = row().gap(8.0).children(
-            ["Allow", "Recommend", "Priority"]
-                .into_iter()
-                .enumerate()
-                .map(|(value, label)| {
-                    research_tool_permission_button(
-                        format!("fleet-tool-preference-{}-{}-{value}", host.id, tool.id),
-                        label,
-                        tool.preference == value as i32,
-                        !state.fleet.tools_busy,
-                        ResearchToolMutation {
-                            host_id: host.id.clone(),
-                            id: tool.id.clone(),
-                            preference: value as i32,
-                        },
-                        theme,
-                    )
-                }),
-        );
-        tools = tools
-            .child(
-                row()
-                    .key(format!("fleet-tool-row-{}-{}", host.id, tool.id))
-                    .w_full()
-                    .h(54.0)
-                    .px(12.0)
-                    .center_y()
-                    .gap(12.0)
-                    .child(
-                        text(tool.name.clone())
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .font(ui_font(14.0, 550.0))
-                            .color(theme.color("#f2f2f2")),
-                    )
-                    .child(buttons),
-            )
-            .child(divider());
-    }
-    if visible_count == 0 {
-        let message = match state.fleet.tab {
-            FleetTab::All => "No research tools available on this app server.",
-            FleetTab::Available => "No research tools recommended on this app server.",
-            FleetTab::Enabled => "No priority research tools on this app server.",
-        };
-        tools = tools.child(
-            text(message)
-                .mt(14.0)
-                .font(ui_font(14.0, 400.0))
-                .color(theme.color("#969696")),
-        );
-    }
-    content.push(tools);
     content
 }
 
@@ -2457,17 +2227,60 @@ fn close_connect(state: &mut State) {
 }
 
 pub(crate) fn connect_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
-    let body = col().w_full().gap(12.0)
-        .child(input_field("Tailscale HTTPS URL", "fleet-endpoint-input", &state.fleet.endpoint_edit, false,
-            |state| &mut state.fleet.endpoint_edit, theme))
-        .child(input_field("Authenticator Code", "fleet-token-input", &state.fleet.code_edit, false,
-            |state| &mut state.fleet.code_edit, theme))
-        .child(input_field("Display Name (optional)", "fleet-name-input", &state.fleet.display_name_edit, false,
-            |state| &mut state.fleet.display_name_edit, theme))
-        .child(text("Enter the current six-digit code from the authenticator entry shown by the remote app server's QR code. Both hosts must be on the same Tailscale network.")
-            .font(ui_font(13.0, 400.0)).color(theme.color("#969696")).wrap())
-        .child(text(state.fleet.error.clone()).font(ui_font(13.0, 400.0)).color(theme.color("#e07676")));
-    let mut actions = row().w_full().child(el().grow(1.0)).child(
+    let rows = [
+        row_with_control(
+            "Tailscale HTTPS URL",
+            "The app server’s HTTPS address on your Tailscale network.",
+            field(
+                &state.fleet.endpoint_edit,
+                "fleet-endpoint-input",
+                "https://server.example.ts.net",
+                theme,
+                |state| &mut state.fleet.endpoint_edit,
+            )
+            .label("Tailscale HTTPS URL"),
+            theme,
+        ),
+        row_with_control(
+            "Authenticator Code",
+            "The current six-digit code for the remote app server.",
+            field(
+                &state.fleet.code_edit,
+                "fleet-token-input",
+                "Six-digit code",
+                theme,
+                |state| &mut state.fleet.code_edit,
+            )
+            .label("Authenticator Code"),
+            theme,
+        ),
+        row_with_control(
+            "Display Name (optional)",
+            "A name for this app server on this Desktop.",
+            field(
+                &state.fleet.display_name_edit,
+                "fleet-name-input",
+                "Display name",
+                theme,
+                |state| &mut state.fleet.display_name_edit,
+            )
+            .label("Display Name"),
+            theme,
+        ),
+    ];
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(crate::settings_form_card(rows, theme));
+    if !state.fleet.error.is_empty() {
+        body = body.child(
+            text(state.fleet.error.clone())
+                .font(ui_font(13.0, 400.0))
+                .color(theme.color("#e07676"))
+                .wrap(),
+        );
+    }
+    let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
         form_button("Cancel", theme)
             .key("fleet-connect-cancel")
             .on_press(close_connect),
@@ -2494,8 +2307,8 @@ pub(crate) fn connect_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     modal_dialog::render(
         modal_dialog::DialogSpec {
             key: "fleet-connect-dialog",
-            title: "Add an App Server",
-            width: 520.0,
+            title: "Add App Server",
+            width: 640.0,
             focus_return: "fleet-add-server",
         },
         body,
@@ -2726,6 +2539,23 @@ fn close_details(state: &mut State) {
     state.fleet.error.clear();
 }
 
+fn open_server_edit(state: &mut State, id: &str) {
+    if state.fleet.busy {
+        return;
+    }
+    let server = if id == LOCAL_HOST {
+        Some(&state.fleet.local)
+    } else {
+        state.fleet.servers.iter().find(|server| server.id == id)
+    };
+    if let Some(server) = server {
+        state.fleet.details_name_edit = TextEdit::new(&server.display_name);
+        state.fleet.details_id = Some(id.to_owned());
+        state.fleet.remove_confirm = false;
+        state.fleet.error.clear();
+    }
+}
+
 pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let local = state.fleet.displayed_local_server(&state.connection);
     let server = state.fleet.details_id.as_ref().and_then(|id| {
@@ -2737,73 +2567,61 @@ pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     });
     let mut body = col().w_full().gap(12.0);
     if let Some(server) = server {
-        let [cpu, memory, disk] = resource_values(server, true);
+        let [cpu, memory, disk] = resource_values(server.resources.as_ref(), true);
         body = body
-            .child(input_field(
-                "Display Name (optional)",
-                "fleet-details-name-input",
-                &state.fleet.details_name_edit,
-                false,
-                |state| &mut state.fleet.details_name_edit,
+            .child(crate::settings_form_card(
+                [row_with_control(
+                    "Display Name (optional)",
+                    "A name for this app server on this Desktop.",
+                    field(
+                        &state.fleet.details_name_edit,
+                        "fleet-details-name-input",
+                        "Display name",
+                        theme,
+                        |state| &mut state.fleet.details_name_edit,
+                    )
+                    .label("Display Name"),
+                    theme,
+                )],
                 theme,
             ))
-            .child(stat_row("Host PC", server.host_name.clone(), theme))
-            .child(stat_row(
-                "Tailscale Link",
-                if server.endpoint.is_empty() {
-                    "Unavailable".to_owned()
-                } else {
-                    server.endpoint.clone()
-                },
+            .child(crate::settings_form_card(
+                [
+                    stat_row("Host PC", server.host_name.clone(), theme),
+                    stat_row(
+                        "Tailscale Link",
+                        if server.endpoint.is_empty() {
+                            "Unavailable".to_owned()
+                        } else {
+                            server.endpoint.clone()
+                        },
+                        theme,
+                    ),
+                    stat_row("OS", server.os_name.clone(), theme),
+                    stat_row("CPU", cpu, theme),
+                    stat_row("Memory", memory, theme),
+                    stat_row("Disk", disk, theme),
+                    stat_row(
+                        "Contract",
+                        contract_version(server).unwrap_or_else(|| "Unavailable".to_owned()),
+                        theme,
+                    ),
+                    stat_row("Condition", server.condition.clone(), theme),
+                ],
                 theme,
-            ))
-            .child(stat_row("OS", server.os_name.clone(), theme))
-            .child(stat_row("CPU", cpu, theme))
-            .child(stat_row("Memory", memory, theme))
-            .child(stat_row("Disk", disk, theme))
-            .child(stat_row(
-                "Allowed Tools",
-                if server.allowed_research_tools.is_empty() {
-                    "None".to_owned()
-                } else {
-                    server.allowed_research_tools.len().to_string()
-                },
-                theme,
-            ))
-            .child(stat_row(
-                "Contract",
-                contract_version(server).unwrap_or_else(|| "Unavailable".to_owned()),
-                theme,
-            ))
-            .child(stat_row("Condition", server.condition.clone(), theme))
-            .child(
+            ));
+        if !server.condition_detail.is_empty() {
+            body = body.child(
                 text(server.condition_detail.clone())
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#969696"))
                     .wrap(),
             );
-        if !server.allowed_research_tools.is_empty() {
-            let allowed = server
-                .allowed_research_tools
-                .iter()
-                .map(|tool| {
-                    let where_allowed = match tool.preference {
-                        1 => "Recommend",
-                        2 => "Priority",
-                        _ => "Allow",
-                    };
-                    format!("{} ({where_allowed})", tool.name)
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            body = body.child(
-                text(allowed)
-                    .font(ui_font(13.0, 400.0))
-                    .color(theme.color("#bdbdbd"))
-                    .wrap(),
-            );
         }
+    } else {
+        body = body.child(text("This app server is no longer available.").wrap());
     }
+
     if state.fleet.remove_confirm {
         body = body.child(
             text("Remove this saved app-server connection?")
@@ -2845,13 +2663,13 @@ pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             );
         }
         actions = actions.child(el().grow(1.0)).child(
-            form_button("Close", theme)
+            form_button("Cancel", theme)
                 .key("fleet-details-close")
                 .on_press(close_details),
         );
         if !state.fleet.busy {
             actions = actions.child(
-                form_button("Save Name", theme)
+                form_button("Save", theme)
                     .key("fleet-details-save")
                     .on_press(|state: &mut State| {
                         if let Some(id) = state.fleet.details_id.clone() {
@@ -2880,8 +2698,8 @@ pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     modal_dialog::render(
         modal_dialog::DialogSpec {
             key: "fleet-details-dialog",
-            title: "App Server Details",
-            width: 520.0,
+            title: "Edit App Server",
+            width: 640.0,
             focus_return: "fleet-app-servers",
         },
         body,
@@ -2974,6 +2792,299 @@ pub(crate) fn qr_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{view, visual_preview};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn server_card_opens_header_edit_for_local_and_remote_servers() {
+        for remote in [false, true] {
+            let mut state = visual_preview::fixture("fleet");
+            let id = if remote {
+                let mut server = state.fleet.local.clone();
+                server.id = "example-remote".into();
+                server.display_name = "Example Remote".into();
+                state.fleet.servers.push(server);
+                "example-remote"
+            } else {
+                LOCAL_HOST
+            };
+            let mut runtime = Runtime::new(state, view, (1000.0, 650.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let (x, y) = runtime.find(&format!("fleet-server-edit-{id}")).unwrap();
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(3.0);
+            assert_eq!(runtime.state.fleet.details_id.as_deref(), Some(id));
+            assert_eq!(
+                runtime.state.fleet.details_name_edit.text,
+                if remote {
+                    "Example Remote"
+                } else {
+                    "Example research host"
+                }
+            );
+            assert!(runtime.find("fleet-details-name-input").is_some());
+            assert!(runtime.find("fleet-details-save").is_some());
+            assert_eq!(runtime.find("fleet-remove").is_some(), remote);
+        }
+    }
+
+    #[test]
+    fn manual_add_fields_remain_accessible() {
+        for width in [840.0, 1280.0] {
+            let mut runtime = Runtime::new(
+                visual_preview::fixture("fleet"),
+                view,
+                (width, 650.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let (x, y) = runtime.find("fleet-add-server").unwrap();
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(1.0);
+            let (x, y) = runtime.find("selection-menu-item-0").unwrap();
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(2.0);
+            assert!(runtime.find("fleet-connect-dialog").is_some());
+            let (url_x, url_y) = runtime.find("fleet-endpoint-input").unwrap();
+            let (code_x, code_y) = runtime.find("fleet-token-input").unwrap();
+            let (name_x, name_y) = runtime.find("fleet-name-input").unwrap();
+            assert!(url_y < code_y && code_y < name_y);
+            assert!((url_x - code_x).abs() < 1.0 && (code_x - name_x).abs() < 1.0);
+            assert!(runtime.find("fleet-connect-save").is_some());
+            let (x, y) = runtime.find("fleet-connect-cancel").unwrap();
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(3.0);
+        }
+    }
+
+    #[test]
+    fn cluster_resources_sum_distinct_members_and_keep_missing_reports_explicit() {
+        const GIB: u64 = 1 << 30;
+        let mut fleet = FleetState::default();
+        fleet.local.resources = Some(FleetSystemResources {
+            cpu_logical_cores: 8,
+            memory_total_bytes: 32 * GIB,
+            memory_available_bytes: 16 * GIB,
+            disk_total_bytes: 512 * GIB,
+            disk_available_bytes: 256 * GIB,
+        });
+        let mut remote = fleet.local.clone();
+        remote.id = "example-remote".into();
+        remote.resources = Some(FleetSystemResources {
+            cpu_logical_cores: 4,
+            memory_total_bytes: 16 * GIB,
+            memory_available_bytes: 4 * GIB,
+            disk_total_bytes: 1024 * GIB,
+            disk_available_bytes: 512 * GIB,
+        });
+        fleet.servers.push(remote);
+        assert_eq!(fleet.cluster_resources([LOCAL_HOST]), fleet.local.resources);
+        let total = fleet
+            .cluster_resources([LOCAL_HOST, "example-remote", LOCAL_HOST])
+            .unwrap();
+        assert_eq!(
+            resource_values(Some(&total), false),
+            [
+                "12 logical cores",
+                "48.0 GiB (20.0 GiB)",
+                "1.5 TiB (768.0 GiB)",
+            ]
+        );
+        assert!(fleet.cluster_resources([]).is_none());
+        assert!(
+            fleet
+                .cluster_resources([LOCAL_HOST, "example-missing"])
+                .is_none()
+        );
+        let resources = fleet.servers[0].resources.as_mut().unwrap();
+        resources.memory_total_bytes = 0;
+        resources.memory_available_bytes = 0;
+        resources.disk_available_bytes = 0;
+        let total = fleet
+            .cluster_resources([LOCAL_HOST, "example-remote"])
+            .unwrap();
+        assert_eq!(
+            resource_values(Some(&total), false),
+            ["12 logical cores", "Unavailable", "1.5 TiB (256.0 GiB)",]
+        );
+        fleet.servers[0]
+            .resources
+            .as_mut()
+            .unwrap()
+            .cpu_logical_cores = u32::MAX;
+        assert!(
+            fleet
+                .cluster_resources([LOCAL_HOST, "example-remote"])
+                .is_none()
+        );
+        fleet.servers[0].resources = None;
+        assert!(
+            fleet
+                .cluster_resources([LOCAL_HOST, "example-remote"])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn vm_edit_updates_guest_credentials_and_preserves_saved_settings() {
+        let state = visual_preview::fixture("vms");
+        let item = &state.fleet.virtual_machines[0];
+        let key = format!("fleet-vm-edit-{}-{}", item.host_id, item.machine.id);
+        let mut runtime = Runtime::new(state, view, (840.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find(&key).unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.find("fleet-edit-vm-dialog").is_some());
+        assert!(runtime.find("fleet-vm-max-concurrent-agents").is_some());
+        assert_eq!(runtime.state.fleet.max_concurrent_agents.text, "1");
+        assert!(runtime.find("fleet-edit-vm-auto-scaling").is_none());
+        assert!(
+            vm_edit_action(&runtime.state)
+                .unwrap()
+                .guest_password
+                .is_empty()
+        );
+        runtime.state.fleet.guest_username.text = "ExampleUser".into();
+        assert!(vm_edit_action(&runtime.state).is_err());
+        runtime.state.fleet.guest_password.text = "example-password".into();
+        let updated = vm_edit_action(&runtime.state).unwrap();
+        let item = edited_vm(&runtime.state).unwrap();
+        assert_eq!(updated.guest_username, "ExampleUser");
+        assert_eq!(updated.guest_password, "example-password");
+        assert_eq!(updated.enabled, item.machine.enabled);
+        assert_eq!(updated.all_workspaces, item.machine.all_workspaces);
+        assert_eq!(updated.workspace_ids, item.machine.workspace_ids);
+        let was_enabled = item.machine.enabled;
+        let (x, y) = runtime.find("fleet-edit-vm-enabled").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0);
+        let updated = vm_edit_action(&runtime.state).unwrap();
+        assert_eq!(updated.enabled, !was_enabled);
+        assert_eq!(updated.max_concurrent_agents, 1);
+        assert_eq!(
+            updated.workspace_ids,
+            edited_vm(&runtime.state).unwrap().machine.workspace_ids
+        );
+        let mut runtime = Runtime::new(runtime.state, view, (840.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("fleet-edit-vm-save").is_some());
+    }
+
+    #[test]
+    fn vm_agent_limit_loads_saves_and_preserves_other_mutations_for_both_providers() {
+        for provider in ["Hyper-V", "Tart"] {
+            let mut state = visual_preview::fixture("vms");
+            let item = &mut state.fleet.virtual_machines[0];
+            item.machine.provider = provider.into();
+            item.machine.max_concurrent_agents = 4;
+            let host = item.host_id.clone();
+            let id = item.machine.id.clone();
+            assert_eq!(virtual_machine_mutation(item).max_concurrent_agents, 4);
+            open_edit_vm(&mut state, &host, &id);
+            assert_eq!(state.fleet.max_concurrent_agents.text, "4");
+            state
+                .fleet
+                .max_concurrent_agents
+                .replace_text("6".to_owned());
+            let action = vm_edit_action(&state).unwrap();
+            assert_eq!(action.max_concurrent_agents, 6);
+            assert!(action.guest_username.is_empty());
+            let mut runtime = Runtime::new(state, view, (840.0, 800.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            assert!(runtime.find("fleet-edit-vm-save").is_some());
+            runtime
+                .state
+                .fleet
+                .max_concurrent_agents
+                .replace_text("0".to_owned());
+            assert!(vm_edit_action(&runtime.state).is_err());
+            runtime
+                .state
+                .fleet
+                .max_concurrent_agents
+                .replace_text("4294967296".to_owned());
+            assert!(vm_edit_action(&runtime.state).is_err());
+        }
+    }
+
+    #[test]
+    fn virtualization_cards_align_their_actions_and_keep_container_editing() {
+        let state = visual_preview::fixture("vms");
+        let id = state.fleet.inventory_view.inventory.containers[0].id;
+        let edit_key = format!("hive-container-edit-{id}");
+        let vm = &state.fleet.virtual_machines[0];
+        let vm_edit_key = format!("fleet-vm-edit-{}-{}", vm.host_id, vm.machine.id);
+        let mut runtime = Runtime::new(state, view, (1000.0, 650.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (_, vm_y) = runtime.find(&vm_edit_key).unwrap();
+        let (edit_x, edit_y) = runtime.find(&edit_key).unwrap();
+        assert!(
+            (vm_y - edit_y).abs() < 1.0,
+            "header edit centers differ: {vm_y} and {edit_y}"
+        );
+        assert!(runtime.find("fleet-vm-toggle-0").is_none());
+        assert!(runtime.find("fleet-vm-scope-0").is_none());
+        let (_, vm_limit_y) = runtime.find("fleet-vm-max-agents-0").unwrap();
+        let (_, container_limit_y) = runtime
+            .find(&format!("hive-container-max-agents-{id}"))
+            .unwrap();
+        assert!(vm_y < vm_limit_y);
+        assert!(edit_y < container_limit_y);
+        runtime.pointer_down(edit_x, edit_y);
+        runtime.pointer_up(edit_x, edit_y);
+        runtime.frame(1.0);
+        assert!(runtime.find("hive-container-image").is_some());
+    }
+
+    #[test]
+    fn virtualization_actions_follow_the_selected_tab() {
+        for width in [840.0, 1280.0] {
+            let mut runtime = Runtime::new(
+                visual_preview::fixture("vms"),
+                view,
+                (width, 650.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let (vm_x, vm_y) = runtime.find("fleet-add-compute-resource").unwrap();
+            let (container_x, container_y) = runtime.find("hive-add-container").unwrap();
+            assert!(vm_x < container_x && (vm_y - container_y).abs() < 1.0);
+            assert!(runtime.find("fleet-vm-toggle-0").is_none());
+            assert!(runtime.find("fleet-vm-max-agents-0").is_some());
+            assert!(runtime.find("fleet-vm-run-0").is_none());
+
+            runtime.pointer_down(vm_x, vm_y);
+            runtime.pointer_up(vm_x, vm_y);
+            runtime.frame(0.0);
+            let (_, tool_y) = runtime.find("fleet-compute-type-select").unwrap();
+            let (_, machine_y) = runtime.find("fleet-compute-vm-select").unwrap();
+            assert!(runtime.find("fleet-compute-auto-scaling").is_none());
+            assert!(runtime.find("fleet-vm-max-concurrent-agents").is_some());
+            assert_eq!(runtime.state.fleet.max_concurrent_agents.text, "1");
+            assert!(tool_y < machine_y);
+            assert!(runtime.find("fleet-compute-guest-username").is_some());
+            assert!(runtime.find("fleet-compute-used-for-select").is_none());
+
+            for (tab, has_vm, has_container) in [
+                (FleetTab::Available, true, false),
+                (FleetTab::Enabled, false, true),
+            ] {
+                let mut state = visual_preview::fixture("vms");
+                state.fleet.select_tab(FleetSection::VirtualMachines, tab);
+                let mut runtime = Runtime::new(state, view, (width, 650.0), Env::new(true, 1.0));
+                runtime.frame(0.0);
+                assert_eq!(runtime.find("fleet-add-compute-resource").is_some(), has_vm);
+                assert_eq!(runtime.find("hive-add-container").is_some(), has_container);
+            }
+        }
+    }
 
     #[test]
     fn server_card_shows_reported_contract_and_connection_suffixes() {

@@ -11,7 +11,7 @@ use beale_storage::{
 use std::collections::HashSet;
 
 /// Ordered schema versions for this feature's tables.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
 
 const V1: &str = "
 CREATE TABLE fleet_totp_secret (
@@ -78,6 +78,15 @@ const V6: &str = "CREATE TABLE fleet_vm_clones (
     UNIQUE(source_vm_id, session_id, agent_id)
 );";
 
+const V7: &str = "ALTER TABLE fleet_vm_settings DROP COLUMN can_run;";
+
+// Keep legacy clone ownership records for operator reconciliation; no VM is deleted.
+const V8: &str = "ALTER TABLE fleet_vm_settings DROP COLUMN allow_auto_scaling;";
+
+const V9: &str = "ALTER TABLE fleet_vm_settings ADD COLUMN max_concurrent_agents INTEGER NOT NULL DEFAULT 1 CHECK(max_concurrent_agents BETWEEN 1 AND 4294967295);";
+
+const V10: &str = "DROP TABLE fleet_research_tool_settings;";
+
 /// Creates or upgrades this feature's tables.
 pub fn migrate(db: &HostDatabase) -> Result<()> {
     db.migrate_schema(crate::FEATURE_ID, MIGRATIONS)?;
@@ -106,9 +115,8 @@ pub struct VirtualMachineSettings {
     pub enabled: bool,
     pub all_workspaces: bool,
     pub workspace_ids: Vec<String>,
-    pub can_run: bool,
     pub used_for: beale_contracts::hive::ComputeUsage,
-    pub allow_auto_scaling: bool,
+    pub max_concurrent_agents: u32,
 }
 
 impl Default for VirtualMachineSettings {
@@ -118,9 +126,8 @@ impl Default for VirtualMachineSettings {
             enabled: true,
             all_workspaces: true,
             workspace_ids: Vec::new(),
-            can_run: false,
             used_for: Default::default(),
-            allow_auto_scaling: false,
+            max_concurrent_agents: 1,
         }
     }
 }
@@ -134,8 +141,6 @@ pub trait FleetStore {
     fn preferred_browser_id(&self) -> Result<Option<String>>;
     fn set_preferred_browser_id(&self, id: &str) -> Result<()>;
     fn set_browser_settings(&self, id: &str, settings: &BrowserSettings) -> Result<()>;
-    fn research_tool_settings(&self, id: &str) -> Result<i32>;
-    fn set_research_tool_settings(&self, id: &str, preference: i32) -> Result<()>;
     fn virtual_machine_settings(&self, id: &str) -> Result<VirtualMachineSettings>;
     fn set_virtual_machine_settings(
         &self,
@@ -284,50 +289,13 @@ impl FleetStore for HostDatabase {
         })
     }
 
-    fn research_tool_settings(&self, id: &str) -> Result<i32> {
-        self.with_connection(|connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT preference FROM fleet_research_tool_settings WHERE tool_id = ?1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .unwrap_or(0))
-        })
-    }
-
-    fn set_research_tool_settings(&self, id: &str, preference: i32) -> Result<()> {
-        ensure!(
-            !id.is_empty()
-                && id.len() <= 64
-                && id
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte == b'-'),
-            "invalid research tool id"
-        );
-        ensure!(
-            beale_contracts::v1::ResearchToolPreference::try_from(preference).is_ok(),
-            "invalid research tool preference"
-        );
-        self.with_connection(|connection| {
-            connection.execute(
-                "INSERT INTO fleet_research_tool_settings(tool_id, preference)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(tool_id) DO UPDATE SET preference = excluded.preference",
-                params![id, preference],
-            )?;
-            Ok(())
-        })
-    }
-
     fn virtual_machine_settings(&self, id: &str) -> Result<VirtualMachineSettings> {
         self.with_connection(|connection| {
-            let Some((enabled, all_workspaces, can_run, discovery, validation, allow_auto_scaling)) = connection
+            let Some((enabled, all_workspaces, discovery, validation, max_concurrent_agents)) = connection
                 .query_row(
-                    "SELECT enabled, all_workspaces, can_run, used_for_discovery, used_for_validation, allow_auto_scaling FROM fleet_vm_settings WHERE vm_id = ?1",
+                    "SELECT enabled, all_workspaces, used_for_discovery, used_for_validation, max_concurrent_agents FROM fleet_vm_settings WHERE vm_id = ?1",
                     [id],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
                 )
                 .optional()?
             else {
@@ -338,16 +306,15 @@ impl FleetStore for HostDatabase {
             )?;
             let ids = statement.query_map([id], |row| row.get(0))?;
             Ok(VirtualMachineSettings {
+                max_concurrent_agents,
                 registered: true,
                 enabled,
                 all_workspaces,
                 workspace_ids: ids.collect::<rusqlite::Result<Vec<_>>>()?,
-                can_run,
                 used_for: beale_contracts::hive::ComputeUsage {
                     discovery,
                     validation,
                 },
-                allow_auto_scaling,
             })
         })
     }
@@ -370,6 +337,10 @@ impl FleetStore for HostDatabase {
             "all-workspaces scope cannot include workspace ids"
         );
         ensure!(
+            settings.max_concurrent_agents > 0,
+            "Max Concurrent Agents must be positive"
+        );
+        ensure!(
             settings.used_for.discovery || settings.used_for.validation,
             "VM must be used for discovery or validation"
         );
@@ -383,22 +354,20 @@ impl FleetStore for HostDatabase {
         self.with_connection(|connection| {
             let transaction = connection.transaction()?;
             transaction.execute(
-                "INSERT INTO fleet_vm_settings(vm_id, enabled, all_workspaces, can_run, used_for_discovery, used_for_validation, allow_auto_scaling)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO fleet_vm_settings(vm_id, enabled, all_workspaces, used_for_discovery, used_for_validation, max_concurrent_agents)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(vm_id) DO UPDATE SET enabled = excluded.enabled,
                      all_workspaces = excluded.all_workspaces,
-                     can_run = excluded.can_run,
                      used_for_discovery = excluded.used_for_discovery,
                      used_for_validation = excluded.used_for_validation,
-                     allow_auto_scaling = excluded.allow_auto_scaling",
+                     max_concurrent_agents = excluded.max_concurrent_agents",
                 params![
                     id,
                     settings.enabled,
                     settings.all_workspaces,
-                    settings.can_run,
                     settings.used_for.discovery,
                     settings.used_for.validation,
-                    settings.allow_auto_scaling,
+                    settings.max_concurrent_agents,
                 ],
             )?;
             transaction.execute(
@@ -465,6 +434,34 @@ impl FleetStore for HostDatabase {
 mod tests {
     use super::*;
 
+    #[test]
+    fn research_tool_settings_are_removed_from_upgraded_and_fresh_databases() {
+        for upgrading in [false, true] {
+            let root = root();
+            let db = HostDatabase::open(&root).unwrap();
+            if upgrading {
+                db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..9])
+                    .unwrap();
+                db.with_connection(|connection| {
+                    connection.execute("INSERT INTO fleet_research_tool_settings(tool_id, preference) VALUES ('example-tool', 2)", [])?;
+                    Ok(())
+                }).unwrap();
+            }
+            migrate(&db).unwrap();
+            migrate(&db).unwrap();
+            let count: i64 = db.with_connection(|connection| {
+                Ok(connection.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'fleet_research_tool_settings'", [], |row| row.get(0))?)
+            }).unwrap();
+            assert_eq!(count, 0);
+            assert_eq!(
+                db.virtual_machine_settings("tart:example-vm").unwrap(),
+                VirtualMachineSettings::default()
+            );
+            drop(db);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     fn root() -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let nanos = std::time::SystemTime::now()
@@ -485,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_run_allowance_defaults_off_and_persists_changes() {
+    fn vm_registration_defaults_absent_and_persists_settings() {
         let root = root();
         let migrated = open(&root);
         let id = "hyper-v:00000000-0000-4000-8000-000000000001";
@@ -494,16 +491,15 @@ mod tests {
             VirtualMachineSettings::default()
         );
         let selected = VirtualMachineSettings {
+            max_concurrent_agents: 4,
             registered: true,
             enabled: false,
             all_workspaces: false,
             workspace_ids: vec![uuid::Uuid::nil().to_string()],
-            can_run: true,
             used_for: beale_contracts::hive::ComputeUsage {
                 discovery: false,
                 validation: true,
             },
-            allow_auto_scaling: true,
         };
         migrated
             .set_virtual_machine_settings(id, &selected)
@@ -516,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn vm_settings_migration_removes_clone_allowance_and_preserves_run() {
+    fn vm_settings_migration_removes_allowances_and_preserves_registration() {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         db.migrate_schema(crate::FEATURE_ID, &[V1]).unwrap();
@@ -536,16 +532,16 @@ mod tests {
         })
         .unwrap();
         migrate(&db).unwrap();
-        assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 6);
+        assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 10);
         let settings = db.virtual_machine_settings(id).unwrap();
-        assert!(settings.enabled && settings.can_run);
+        assert!(settings.enabled && settings.registered);
         assert_eq!(settings.used_for, Default::default());
         assert!(!settings.all_workspaces);
         assert_eq!(settings.workspace_ids, vec![workspace_id]);
         let clone_columns: i64 = db
             .with_connection(|connection| {
                 Ok(connection.query_row(
-                    "SELECT count(*) FROM pragma_table_info('fleet_vm_settings') WHERE name = 'can_clone'",
+                    "SELECT count(*) FROM pragma_table_info('fleet_vm_settings') WHERE name IN ('can_clone', 'can_run', 'allow_auto_scaling')",
                     [],
                     |row| row.get(0),
                 )?)
@@ -557,20 +553,98 @@ mod tests {
     }
 
     #[test]
-    fn research_tool_preferences_default_allow_and_survive_reopen() {
+    fn vm_migration_preserves_enabled_scope_for_both_old_run_and_scaling_values() {
         let root = root();
-        let db = open(&root);
-        assert_eq!(db.research_tool_settings("ripgrep").unwrap(), 0);
-        db.set_research_tool_settings("ripgrep", 1).unwrap();
-        db.set_research_tool_settings("ghidra", 2).unwrap();
-        assert!(db.set_research_tool_settings("ghidra", 3).is_err());
-        assert_eq!(db.research_tool_settings("ghidra").unwrap(), 2);
+        let db = HostDatabase::open(&root).unwrap();
+        db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..6])
+            .unwrap();
+        db.with_connection(|connection| {
+            for (id, enabled, can_run, scaling) in [("tart:example-a", true, false, true), ("tart:example-b", false, true, false)] {
+                connection.execute("INSERT INTO fleet_vm_settings(vm_id,enabled,all_workspaces,can_run,allow_auto_scaling,used_for_discovery,used_for_validation) VALUES(?1,?2,0,?3,?4,0,1)", params![id, enabled, can_run, scaling])?;
+                connection.execute("INSERT INTO fleet_vm_workspace_scope(vm_id,workspace_id) VALUES(?1,?2)", params![id, uuid::Uuid::nil().to_string()])?;
+            }
+            Ok(())
+        }).unwrap();
+        migrate(&db).unwrap();
         drop(db);
-        let reopened = open(&root);
-        assert_eq!(reopened.research_tool_settings("ripgrep").unwrap(), 1);
-        assert_eq!(reopened.research_tool_settings("ghidra").unwrap(), 2);
-        assert_eq!(reopened.research_tool_settings("jadx").unwrap(), 0);
-        drop(reopened);
+        let db = open(&root);
+        for (id, enabled) in [("tart:example-a", true), ("tart:example-b", false)] {
+            let settings = db.virtual_machine_settings(id).unwrap();
+            assert!(settings.registered);
+            assert_eq!(settings.enabled, enabled);
+            assert!(!settings.used_for.discovery);
+            assert!(settings.used_for.validation);
+            assert!(!settings.all_workspaces);
+            assert_eq!(settings.workspace_ids, [uuid::Uuid::nil().to_string()]);
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agent_limits_migrate_to_one_and_remain_independent_after_reopen() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..8])
+            .unwrap();
+        db.with_connection(|connection| {
+            for id in ["tart:example-a", "tart:example-b"] {
+                connection.execute(
+                    "INSERT INTO fleet_vm_settings(vm_id,enabled,all_workspaces) VALUES(?1,1,1)",
+                    [id],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        migrate(&db).unwrap();
+        let mut settings = db.virtual_machine_settings("tart:example-a").unwrap();
+        assert_eq!(settings.max_concurrent_agents, 1);
+        settings.max_concurrent_agents = 7;
+        db.set_virtual_machine_settings("tart:example-a", &settings)
+            .unwrap();
+        settings.max_concurrent_agents = 0;
+        assert!(
+            db.set_virtual_machine_settings("tart:example-a", &settings)
+                .is_err()
+        );
+        drop(db);
+        let db = open(&root);
+        assert_eq!(
+            db.virtual_machine_settings("tart:example-a")
+                .unwrap()
+                .max_concurrent_agents,
+            7
+        );
+        assert_eq!(
+            db.virtual_machine_settings("tart:example-b")
+                .unwrap()
+                .max_concurrent_agents,
+            1
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retiring_vm_scaling_retains_legacy_clone_records() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..7])
+            .unwrap();
+        db.with_connection(|connection| {
+            for state in ["preparing", "ready", "cleanup_pending"] {
+                connection.execute("INSERT INTO fleet_vm_clones(clone_key,source_vm_id,session_id,agent_id,clone_name,clone_vm_id,last_used_ms,state) VALUES (?1,'tart:example-base','example-session',?1,'beale-example-clone','example-clone',123,?1)", [state])?;
+            }
+            Ok(())
+        }).unwrap();
+        migrate(&db).unwrap();
+        migrate(&db).unwrap();
+        let count: i64 = db.with_connection(|connection| {
+            Ok(connection.query_row("SELECT count(*) FROM fleet_vm_clones WHERE source_vm_id='tart:example-base' AND clone_name='beale-example-clone' AND clone_vm_id='example-clone' AND last_used_ms=123 AND state=clone_key", [], |row| row.get(0))?)
+        }).unwrap();
+        assert_eq!(count, 3);
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 

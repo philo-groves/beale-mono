@@ -112,7 +112,6 @@ async fn serve() -> Result<()> {
     let tray_token = token.clone();
     let workspaces = beale_workspaces::WorkspaceStore::new()?;
     let db = beale_storage::HostDatabase::open(workspaces.root())?;
-    let execution_db = db.clone();
 
     beale_sessions::features::migrate(&db)?;
     beale_fleet::FleetCoordinationStore::open(db.clone())?;
@@ -162,9 +161,6 @@ async fn serve() -> Result<()> {
     let memory_worker = beale_sessions::start_memory_worker(workspaces.clone(), plugins.clone())?;
     let scheduler = sessions.start_automation_scheduler();
 
-    #[cfg(any(windows, target_os = "macos"))]
-    let vm_scaling_maintenance = beale_fleet::start_vm_scaling_maintenance(execution_db.clone());
-
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
             #[cfg(windows)]
@@ -177,8 +173,6 @@ async fn serve() -> Result<()> {
         })
         .await;
     scheduler.abort();
-    #[cfg(any(windows, target_os = "macos"))]
-    vm_scaling_maintenance.abort();
 
     #[cfg(feature = "memories")]
     memory_worker.abort();

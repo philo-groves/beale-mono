@@ -5,7 +5,6 @@ pub mod hive;
 pub mod inference;
 pub mod memories;
 pub mod plugins;
-pub mod research_tools;
 pub mod runbooks;
 pub mod workspace_logo;
 
@@ -1428,8 +1427,6 @@ pub mod v1 {
         pub protocol_minor: u32,
         #[prost(message, optional, tag = "7")]
         pub resources: Option<FleetSystemResources>,
-        #[prost(message, repeated, tag = "8")]
-        pub allowed_research_tools: Vec<FleetAllowedResearchTool>,
         #[prost(enumeration = "FleetCpuArchitecture", tag = "9")]
         pub cpu_architecture: i32,
     }
@@ -1440,16 +1437,6 @@ pub mod v1 {
         Unknown = 0,
         Amd64 = 1,
         Arm64 = 2,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct FleetAllowedResearchTool {
-        #[prost(string, tag = "1")]
-        pub id: String,
-        #[prost(string, tag = "2")]
-        pub name: String,
-        #[prost(enumeration = "ResearchToolPreference", tag = "5")]
-        pub preference: i32,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1608,16 +1595,14 @@ pub mod v1 {
         pub all_workspaces: bool,
         #[prost(string, repeated, tag = "8")]
         pub workspace_ids: Vec<String>,
-        #[prost(bool, tag = "9")]
-        pub can_run: bool,
         #[prost(bool, tag = "11")]
         pub registered: bool,
         #[prost(bool, tag = "12")]
         pub used_for_discovery: bool,
         #[prost(bool, tag = "13")]
         pub used_for_validation: bool,
-        #[prost(bool, tag = "14")]
-        pub allow_auto_scaling: bool,
+        #[prost(uint32, tag = "15")]
+        pub max_concurrent_agents: u32,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1636,80 +1621,17 @@ pub mod v1 {
         pub all_workspaces: bool,
         #[prost(string, repeated, tag = "4")]
         pub workspace_ids: Vec<String>,
-        #[prost(bool, tag = "5")]
-        pub can_run: bool,
         #[prost(bool, tag = "7")]
         pub used_for_discovery: bool,
         #[prost(bool, tag = "8")]
         pub used_for_validation: bool,
-        #[prost(bool, tag = "9")]
-        pub allow_auto_scaling: bool,
         #[prost(string, tag = "10")]
         pub guest_username: String,
         #[prost(string, tag = "11")]
         pub guest_password: String,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
-    #[repr(i32)]
-    pub enum ResearchToolPreference {
-        Allow = 0,
-        Recommend = 1,
-        Priority = 2,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct FleetResearchTool {
-        #[prost(string, tag = "1")]
-        pub id: String,
-        #[prost(string, tag = "2")]
-        pub name: String,
-        #[prost(string, tag = "3")]
-        pub category: String,
-        #[prost(string, tag = "4")]
-        pub description: String,
-        #[prost(enumeration = "ResearchToolPreference", tag = "8")]
-        pub preference: i32,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct FleetResearchToolsResponse {
-        #[prost(message, repeated, tag = "1")]
-        pub tools: Vec<FleetResearchTool>,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct FleetSetResearchToolSettingsRequest {
-        #[prost(string, tag = "1")]
-        pub id: String,
-        #[prost(enumeration = "ResearchToolPreference", tag = "5")]
-        pub preference: i32,
-    }
-}
-
-#[cfg(test)]
-mod fleet_allowed_tools_tests {
-    use super::v1::{FleetAllowedResearchTool, FleetAppServerDescriptor};
-    use prost::Message;
-
-    #[test]
-    fn descriptor_appends_allowed_tools_at_tag_eight() {
-        let allowed = FleetAllowedResearchTool {
-            id: "ripgrep".to_owned(),
-            name: "ripgrep".to_owned(),
-            preference: 1,
-        };
-        let encoded = allowed.encode_to_vec();
-        let mut bytes = vec![0x42, encoded.len() as u8];
-        bytes.extend(encoded);
-        let descriptor = FleetAppServerDescriptor::decode(bytes.as_slice()).unwrap();
-        assert_eq!(descriptor.allowed_research_tools, vec![allowed]);
-        assert_eq!(
-            FleetAppServerDescriptor::decode([].as_slice())
-                .unwrap()
-                .allowed_research_tools,
-            Vec::new()
-        );
+        /// Omission preserves a saved value, or defaults a new registration to 1.
+        #[prost(uint32, optional, tag = "12")]
+        pub max_concurrent_agents: Option<u32>,
     }
 }
 
@@ -1783,7 +1705,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 0;
+pub const PROTOCOL_MINOR: u32 = 4;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1843,8 +1765,6 @@ pub const FLEET_BROWSER_PREFERRED_PATH: &str = "/v1/fleet/browsers/preferred";
 pub const FLEET_BROWSER_REMOVE_PATH: &str = "/v1/fleet/browsers/remove";
 pub const FLEET_VIRTUAL_MACHINES_PATH: &str = "/v1/fleet/virtual-machines";
 pub const FLEET_VIRTUAL_MACHINE_SETTINGS_PATH: &str = "/v1/fleet/virtual-machines/settings";
-pub const FLEET_RESEARCH_TOOLS_PATH: &str = "/v1/fleet/research-tools";
-pub const FLEET_RESEARCH_TOOL_SETTINGS_PATH: &str = "/v1/fleet/research-tools/settings";
 pub const PLUGIN_INSTALL_PATH: &str = "/v1/plugins/install";
 pub const PLUGIN_UNINSTALL_PATH: &str = "/v1/plugins/uninstall";
 pub const PLUGIN_MANIFEST_PATH: &str = "/v1/plugins/manifest";
@@ -2038,4 +1958,63 @@ pub fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._:-".contains(&c))
+}
+
+#[cfg(test)]
+mod vm_contract_tests {
+    use super::v1::{FleetSetVirtualMachineSettingsRequest, FleetVirtualMachine};
+    use prost::Message;
+
+    #[test]
+    fn vm_agent_limit_preserves_optional_update_presence() {
+        for limit in [None, Some(0), Some(1), Some(7)] {
+            let request = FleetSetVirtualMachineSettingsRequest {
+                max_concurrent_agents: limit,
+                ..Default::default()
+            };
+            assert_eq!(
+                FleetSetVirtualMachineSettingsRequest::decode(request.encode_to_vec().as_slice())
+                    .unwrap(),
+                request
+            );
+        }
+        let machine = FleetVirtualMachine {
+            max_concurrent_agents: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            FleetVirtualMachine::decode(machine.encode_to_vec().as_slice()).unwrap(),
+            machine
+        );
+    }
+
+    #[test]
+    fn retired_vm_run_and_scaling_tags_are_ignored_and_never_emitted() {
+        let request = FleetSetVirtualMachineSettingsRequest {
+            id: "tart:example-base".into(),
+            enabled: true,
+            all_workspaces: true,
+            used_for_discovery: true,
+            used_for_validation: true,
+            ..Default::default()
+        };
+        let bytes = request.encode_to_vec();
+        let mut legacy = bytes.clone();
+        legacy.extend([0x28, 0x01, 0x48, 0x01]); // retired request can_run 5 and scaling 9
+        let decoded = FleetSetVirtualMachineSettingsRequest::decode(legacy.as_slice()).unwrap();
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.encode_to_vec(), bytes);
+        let machine = FleetVirtualMachine {
+            id: request.id,
+            registered: true,
+            enabled: true,
+            ..Default::default()
+        };
+        let bytes = machine.encode_to_vec();
+        let mut legacy = bytes.clone();
+        legacy.extend([0x48, 0x01, 0x70, 0x01]); // retired inventory can_run 9 and scaling 14
+        let decoded = FleetVirtualMachine::decode(legacy.as_slice()).unwrap();
+        assert_eq!(decoded, machine);
+        assert_eq!(decoded.encode_to_vec(), bytes);
+    }
 }

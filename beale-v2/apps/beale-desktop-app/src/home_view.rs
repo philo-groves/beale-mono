@@ -204,7 +204,6 @@ fn workspace_card(
             .gap(12.0)
             .radius(design::CARD_RADIUS)
             .continuous_corners()
-            .fill(theme.color("#191919"))
             .border(1.0, theme.color("#2a2a2a"))
             .hover(theme.color("#212121"))
             .on_press(move |s: &mut State| s.open_workspace(id))

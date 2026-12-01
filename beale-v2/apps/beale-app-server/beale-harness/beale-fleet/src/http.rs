@@ -9,15 +9,13 @@ use axum::{
 use beale_contracts::{
     FLEET_BROWSER_PREFERRED_PATH, FLEET_BROWSER_REMOVE_PATH, FLEET_BROWSER_SETTINGS_PATH,
     FLEET_BROWSERS_PATH, FLEET_DESCRIPTOR_PATH, FLEET_PAIR_PATH, FLEET_PAIRING_ADMIN_PATH,
-    FLEET_RESEARCH_TOOL_SETTINGS_PATH, FLEET_RESEARCH_TOOLS_PATH, FLEET_TOTP_PROVISION_PATH,
-    FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE,
-    PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
+    FLEET_TOTP_PROVISION_PATH, FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH,
+    PROTOBUF_CONTENT_TYPE, PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
     v1::{
         FleetAddBrowserRequest, FleetAppServerDescriptor, FleetBrowsersResponse, FleetPairedToken,
         FleetPairingAdminAction, FleetPairingAdminRequest, FleetPairingRequest,
         FleetPairingResponse, FleetPairingStatus, FleetRemoveBrowserRequest,
-        FleetResearchToolsResponse, FleetSetBrowserSettingsRequest,
-        FleetSetPreferredBrowserRequest, FleetSetResearchToolSettingsRequest,
+        FleetSetBrowserSettingsRequest, FleetSetPreferredBrowserRequest,
         FleetSetVirtualMachineSettingsRequest, FleetTotpProvisioningResponse, FleetVirtualMachine,
         FleetVirtualMachinesResponse,
     },
@@ -171,11 +169,6 @@ pub fn router(token: String, db: HostDatabase, data_root: PathBuf) -> Router {
         .route(FLEET_BROWSER_SETTINGS_PATH, post(set_browser_settings))
         .route(FLEET_BROWSER_PREFERRED_PATH, post(set_preferred_browser))
         .route(FLEET_VIRTUAL_MACHINES_PATH, get(list_virtual_machines))
-        .route(FLEET_RESEARCH_TOOLS_PATH, get(list_research_tools))
-        .route(
-            FLEET_RESEARCH_TOOL_SETTINGS_PATH,
-            post(set_research_tool_settings),
-        )
         .route(
             FLEET_VIRTUAL_MACHINE_SETTINGS_PATH,
             post(set_virtual_machine_settings),
@@ -207,41 +200,6 @@ fn protobuf_request(headers: &HeaderMap) -> Result<(), StatusCode> {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     Ok(())
-}
-
-async fn list_research_tools(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-) -> Result<([(header::HeaderName, &'static str); 1], Vec<u8>), StatusCode> {
-    require_fleet_access(&state, &headers)?;
-    let tools =
-        crate::research_tools::catalog(|id| state.db.research_tool_settings(id).map_err(|_| ()))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok((
-        [(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)],
-        FleetResearchToolsResponse { tools }.encode_to_vec(),
-    ))
-}
-
-async fn set_research_tool_settings(
-    State(state): State<HttpState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<StatusCode, StatusCode> {
-    require_fleet_access(&state, &headers)?;
-    protobuf_request(&headers)?;
-    let request =
-        FleetSetResearchToolSettingsRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if !crate::research_tools::contains(&request.id)
-        || beale_contracts::v1::ResearchToolPreference::try_from(request.preference).is_err()
-    {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    state
-        .db
-        .set_research_tool_settings(&request.id, request.preference)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_browsers(
@@ -297,11 +255,10 @@ async fn list_virtual_machines(
         machine.enabled = settings.enabled;
         machine.all_workspaces = settings.all_workspaces;
         machine.workspace_ids = settings.workspace_ids;
-        machine.can_run = settings.can_run;
         machine.registered = settings.registered;
+        machine.max_concurrent_agents = settings.max_concurrent_agents;
         machine.used_for_discovery = settings.used_for.discovery;
         machine.used_for_validation = settings.used_for.validation;
-        machine.allow_auto_scaling = settings.allow_auto_scaling;
     }
     let response = FleetVirtualMachinesResponse { virtual_machines };
     Ok((
@@ -354,6 +311,8 @@ fn valid_virtual_machine_settings_request(request: &FleetSetVirtualMachineSettin
             .all(|id| uuid::Uuid::parse_str(id).is_ok())
         && request.workspace_ids.iter().collect::<HashSet<_>>().len() == request.workspace_ids.len()
         && (request.used_for_discovery || request.used_for_validation)
+        && (hyper_v || request.guest_username.is_empty())
+        && request.max_concurrent_agents.is_none_or(|limit| limit > 0)
         && request.guest_username.len() <= 256
         && request.guest_password.len() <= 8192
         && (request.guest_username.is_empty() == request.guest_password.is_empty())
@@ -368,38 +327,38 @@ fn save_virtual_machine_settings(
     if !inventory.iter().any(|machine| machine.id == request.id) {
         return Err(StatusCode::NOT_FOUND);
     }
-    if request.allow_auto_scaling && request.id.starts_with("hyper-v:") {
-        if !request.guest_username.is_empty() {
-            credentials
-                .save_vm_guest_credential(
-                    &request.id,
-                    &VmGuestCredential {
-                        username: request.guest_username.clone(),
-                        password: request.guest_password.clone(),
-                    },
-                )
-                .map_err(|_| StatusCode::BAD_REQUEST)?;
-        } else if credentials
-            .load_vm_guest_credential(&request.id)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .is_none()
-        {
-            return Err(StatusCode::BAD_REQUEST);
+    let max_concurrent_agents = match request.max_concurrent_agents {
+        Some(limit) if limit > 0 => limit,
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => {
+            db.virtual_machine_settings(&request.id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .max_concurrent_agents
         }
+    };
+    if request.id.starts_with("hyper-v:") && !request.guest_username.is_empty() {
+        credentials
+            .save_vm_guest_credential(
+                &request.id,
+                &VmGuestCredential {
+                    username: request.guest_username.clone(),
+                    password: request.guest_password.clone(),
+                },
+            )
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
     }
     db.set_virtual_machine_settings(
         &request.id,
         &VirtualMachineSettings {
+            max_concurrent_agents,
             registered: true,
             enabled: request.enabled,
             all_workspaces: request.all_workspaces,
             workspace_ids: request.workspace_ids,
-            can_run: request.can_run,
             used_for: beale_contracts::hive::ComputeUsage {
                 discovery: request.used_for_discovery,
                 validation: request.used_for_validation,
             },
-            allow_auto_scaling: request.allow_auto_scaling,
         },
     )
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -775,8 +734,6 @@ async fn descriptor(
         },
         protocol_major: PROTOCOL_MAJOR,
         protocol_minor: PROTOCOL_MINOR,
-        allowed_research_tools: crate::research_tools::allowed_tools(&state.db)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         resources: tokio::task::spawn_blocking({
             let data_root = state.data_root.clone();
             move || crate::resources::snapshot(&data_root)
@@ -826,153 +783,34 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn research_tool_approvals_are_authenticated_and_catalog_bound() {
+    async fn removed_research_tool_routes_return_not_found() {
         let root =
-            std::env::temp_dir().join(format!("beale-tools-example-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("beale-retired-routes-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         crate::migrate(&db).unwrap();
-        let app = router("example-token".to_owned(), db.clone(), root.clone());
-        let request = |method: &str, path: &str, body: Vec<u8>, auth: bool| {
-            let mut builder = Request::builder()
+        let app = router("example-token".into(), db.clone(), root.clone());
+        for (method, path) in [
+            ("GET", "/v1/fleet/research-tools"),
+            ("POST", "/v1/fleet/research-tools/settings"),
+        ] {
+            let request = Request::builder()
                 .method(method)
                 .uri(path)
-                .header("content-type", PROTOBUF_CONTENT_TYPE);
-            if auth {
-                builder = builder.header("authorization", "Bearer example-token");
-            }
-            builder.body(Body::from(body)).unwrap()
-        };
-        assert_eq!(
-            app.clone()
-                .oneshot(request("GET", FLEET_RESEARCH_TOOLS_PATH, vec![], false))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            app.clone()
-                .oneshot(request("GET", FLEET_RESEARCH_TOOLS_PATH, vec![], true))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
-        let unknown = FleetSetResearchToolSettingsRequest {
-            id: "unknown".to_owned(),
-            preference: 2,
-        };
-        assert_eq!(
-            app.clone()
-                .oneshot(request(
-                    "POST",
-                    FLEET_RESEARCH_TOOL_SETTINGS_PATH,
-                    unknown.encode_to_vec(),
-                    true
-                ))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
-        let setting = FleetSetResearchToolSettingsRequest {
-            id: "subfinder".to_owned(),
-            preference: 2,
-        };
-        assert!(
-            crate::allowed_tools(&db)
-                .unwrap()
-                .iter()
-                .all(|t| t.preference == 0)
-        );
-        assert_eq!(
-            app.clone()
-                .oneshot(request(
-                    "POST",
-                    FLEET_RESEARCH_TOOL_SETTINGS_PATH,
-                    setting.encode_to_vec(),
-                    false
-                ))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
-        assert_eq!(
-            app.clone()
-                .oneshot(request(
-                    "POST",
-                    FLEET_RESEARCH_TOOL_SETTINGS_PATH,
-                    setting.encode_to_vec(),
-                    true
-                ))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NO_CONTENT
-        );
-        assert_eq!(
-            app.clone()
-                .oneshot(request(
-                    "POST",
-                    "/v1/fleet/research-tools/install",
-                    vec![],
-                    true
-                ))
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
-        let response = app
-            .oneshot(request("GET", FLEET_RESEARCH_TOOLS_PATH, vec![], true))
-            .await
-            .unwrap();
-        let bytes = axum::body::to_bytes(response.into_body(), 16_384)
-            .await
-            .unwrap();
-        let catalog = FleetResearchToolsResponse::decode(bytes).unwrap();
-        assert!(
-            catalog
-                .tools
-                .iter()
-                .any(|tool| tool.id == "subfinder" && tool.preference == 2)
-        );
-        for id in ["nmap", "httpx", "katana", "ffuf", "nuclei", "zap", "ghidra"] {
-            let tool = catalog.tools.iter().find(|tool| tool.id == id).unwrap();
-            assert!(tool.preference == 0, "{id}");
+                .header("authorization", "Bearer example-token")
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                StatusCode::NOT_FOUND
+            );
         }
-        for id in [
-            "jq",
-            "unfurl",
-            "syft",
-            "shellcheck",
-            "actionlint",
-            "lighthouse",
-            "html-validate",
-            "spectral",
-        ] {
-            assert!(!catalog.tools.iter().any(|tool| tool.id == id), "{id}");
-        }
-        let allowed = crate::allowed_tools(&db).unwrap();
-        assert_eq!(
-            allowed.len(),
-            beale_contracts::research_tools::CATALOG.len()
-        );
-        assert_eq!(
-            allowed
-                .iter()
-                .find(|t| t.id == "subfinder")
-                .unwrap()
-                .preference,
-            2
-        );
+        drop(app);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn virtual_machine_settings_require_a_detected_id_and_persist_run_allowance() {
+    fn virtual_machine_settings_register_a_detected_id_without_a_run_allowance() {
         let root = std::env::temp_dir().join(format!("beale-vm-example-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         crate::migrate(&db).unwrap();
@@ -982,15 +820,14 @@ mod tests {
             name: "Example VM".to_owned(),
             provider: "Hyper-V".to_owned(),
             state: "Off".to_owned(),
+            max_concurrent_agents: 1,
             generation: 2,
             enabled: true,
             all_workspaces: true,
             workspace_ids: Vec::new(),
-            can_run: false,
             registered: false,
             used_for_discovery: true,
             used_for_validation: true,
-            allow_auto_scaling: false,
         }];
         assert_eq!(
             db.virtual_machine_settings(&id).unwrap(),
@@ -1001,10 +838,9 @@ mod tests {
             enabled: true,
             all_workspaces: false,
             workspace_ids: vec![uuid::Uuid::nil().to_string()],
-            can_run: true,
             used_for_discovery: true,
             used_for_validation: false,
-            allow_auto_scaling: true,
+            max_concurrent_agents: Some(3),
             guest_username: "ExampleUser".into(),
             guest_password: "example-password".into(),
         };
@@ -1014,6 +850,15 @@ mod tests {
             save_virtual_machine_settings(&db, &credentials, &[], request.clone()),
             Err(StatusCode::NOT_FOUND)
         );
+        let mut ssh_registration = request.clone();
+        ssh_registration.max_concurrent_agents = None;
+        ssh_registration.guest_username.clear();
+        ssh_registration.guest_password.clear();
+        assert_eq!(
+            save_virtual_machine_settings(&db, &credentials, &inventory, ssh_registration),
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert!(credentials.load_vm_guest_credential(&id).unwrap().is_none());
         assert_eq!(
             save_virtual_machine_settings(&db, &credentials, &inventory, request.clone()),
             Ok(StatusCode::NO_CONTENT)
@@ -1026,6 +871,50 @@ mod tests {
                 .username,
             "ExampleUser"
         );
+        assert_eq!(
+            db.virtual_machine_settings(&id)
+                .unwrap()
+                .max_concurrent_agents,
+            3
+        );
+        let mut without_credentials = request.clone();
+        without_credentials.max_concurrent_agents = None;
+        without_credentials.guest_username.clear();
+        without_credentials.guest_password.clear();
+        assert!(valid_virtual_machine_settings_request(&without_credentials));
+        assert_eq!(
+            save_virtual_machine_settings(&db, &credentials, &inventory, without_credentials),
+            Ok(StatusCode::NO_CONTENT)
+        );
+        assert_eq!(
+            credentials
+                .load_vm_guest_credential(&id)
+                .unwrap()
+                .unwrap()
+                .username,
+            "ExampleUser"
+        );
+        assert_eq!(
+            db.virtual_machine_settings(&id)
+                .unwrap()
+                .max_concurrent_agents,
+            3
+        );
+        let mut invalid_limit = request.clone();
+        invalid_limit.max_concurrent_agents = Some(0);
+        assert!(!valid_virtual_machine_settings_request(&invalid_limit));
+        assert_eq!(
+            save_virtual_machine_settings(&db, &credentials, &inventory, invalid_limit),
+            Err(StatusCode::BAD_REQUEST)
+        );
+        let mut partial_credentials = request.clone();
+        partial_credentials.guest_password.clear();
+        assert!(!valid_virtual_machine_settings_request(
+            &partial_credentials
+        ));
+        let mut tart_credentials = request.clone();
+        tart_credentials.id = "tart:example-vm".into();
+        assert!(!valid_virtual_machine_settings_request(&tart_credentials));
         let mut invalid = request.clone();
         invalid.workspace_ids.push(uuid::Uuid::nil().to_string());
         assert!(!valid_virtual_machine_settings_request(&invalid));
@@ -1037,7 +926,8 @@ mod tests {
         crate::migrate(&reopened).unwrap();
         let saved = reopened.virtual_machine_settings(&id).unwrap();
         assert!(saved.registered);
-        assert!(saved.enabled && saved.can_run);
+        assert!(saved.enabled);
+        assert_eq!(saved.max_concurrent_agents, 3);
         assert!(!saved.all_workspaces);
         assert_eq!(saved.workspace_ids, request.workspace_ids);
         assert!(saved.used_for.discovery);
@@ -1508,8 +1398,6 @@ mod tests {
             StatusCode::OK
         );
         assert!(db.fleet_totp_secret().unwrap().is_some());
-        db.set_research_tool_settings("ripgrep", 1).unwrap();
-        db.set_research_tool_settings("ghidra", 2).unwrap();
         let response = app.clone().oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let descriptor = FleetAppServerDescriptor::decode(
@@ -1531,28 +1419,6 @@ mod tests {
             }
         );
         assert_eq!(descriptor.protocol_minor, PROTOCOL_MINOR);
-        assert_eq!(
-            descriptor.allowed_research_tools.len(),
-            beale_contracts::research_tools::CATALOG.len()
-        );
-        assert_eq!(
-            descriptor
-                .allowed_research_tools
-                .iter()
-                .find(|t| t.id == "ripgrep")
-                .unwrap()
-                .preference,
-            1
-        );
-        assert_eq!(
-            descriptor
-                .allowed_research_tools
-                .iter()
-                .find(|t| t.id == "ghidra")
-                .unwrap()
-                .preference,
-            2
-        );
         let resources = descriptor.resources.expect("host resources");
         assert!(resources.cpu_logical_cores > 0);
         assert!(resources.memory_total_bytes > 0);
@@ -1711,7 +1577,6 @@ mod tests {
         for path in [
             FLEET_DESCRIPTOR_PATH,
             FLEET_BROWSERS_PATH,
-            FLEET_RESEARCH_TOOLS_PATH,
             HOST_IDENTITY_PATH,
         ] {
             assert_eq!(

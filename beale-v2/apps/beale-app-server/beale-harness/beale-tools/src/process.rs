@@ -61,6 +61,8 @@ const ALLOWED: &[&str] = &[
     "SYSTEMROOT",
     "WINDIR",
     "COMSPEC",
+    // Hyper-V cmdlets use this to resolve their default local host.
+    "COMPUTERNAME",
     "PATHEXT",
     "SYSTEMDRIVE",
     "PROGRAMFILES",
@@ -395,9 +397,14 @@ mod tests {
     #[test]
     fn windows_names_match_case_insensitively() {
         let env = tool_environment_from(
-            vars(&[("Path", "C:\\Windows"), ("SystemRoot", "C:\\Windows")]),
+            vars(&[
+                ("Path", "C:\\Windows"),
+                ("SystemRoot", "C:\\Windows"),
+                ("ComputerName", "EXAMPLE-HOST"),
+                ("BEALE_VM_GUEST_PASSWORD", "example-password"),
+            ]),
             None,
         );
-        assert_eq!(names(&env), ["Path", "SystemRoot"]);
+        assert_eq!(names(&env), ["Path", "SystemRoot", "ComputerName"]);
     }
 }

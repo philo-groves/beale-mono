@@ -667,13 +667,32 @@ pub(crate) fn fixture(variant: &str) -> State {
                 _ => extensions_view::ExtensionSection::Features,
             };
         }
-        "fleet" | "vms" | "research-tools" => {
+        "fleet" | "vms" | "containers" | "clusters" => {
             s.primary_view = PrimaryView::Fleet;
             s.fleet_section = match name {
-                "vms" => fleet_view::FleetSection::VirtualMachines,
-                "research-tools" => fleet_view::FleetSection::ResearchTools,
+                "vms" | "containers" => fleet_view::FleetSection::VirtualMachines,
+                "clusters" => fleet_view::FleetSection::Clusters,
                 _ => fleet_view::FleetSection::AppServers,
             };
+            if name == "containers" {
+                s.fleet
+                    .select_tab(s.fleet_section, fleet_view::FleetTab::Enabled);
+            }
+            if matches!(name, "vms" | "containers") {
+                s.fleet
+                    .inventory_view
+                    .inventory
+                    .containers
+                    .push(hive_inventory::Container {
+                        id: uuid::Uuid::from_u128(1),
+                        name: "Example Container".to_owned(),
+                        engine: hive_inventory::ContainerEngine::Docker,
+                        host: hive_inventory::LOCAL_HOST.to_owned(),
+                        image: "registry.example.test/containers/example:stable".to_owned(),
+                        allow_auto_scaling: true,
+                        max_concurrent_agents: 1,
+                    });
+            }
         }
         "automations" => {
             s.primary_view = PrimaryView::Automations;
@@ -1118,14 +1137,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         });
     }
     if variant.ends_with("-logo") {
-        let side = beale_contracts::workspace_logo::SIDE;
-        let mut logo = vec![0; beale_contracts::workspace_logo::BYTE_LEN];
-        for y in 8..side - 8 {
-            for x in 8..side - 8 {
-                let offset = ((y * side + x) * 4) as usize;
-                logo[offset..offset + 4].copy_from_slice(&[80, 160, 240, 255]);
-            }
-        }
+        let logo = [80, 160, 240, 255].repeat(beale_contracts::workspace_logo::BYTE_LEN / 4);
         s.workspaces[0].logo_rgba = logo.clone();
         s.workspace_logo_edit = logo.clone();
         if let Some(summary) = s

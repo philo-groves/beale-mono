@@ -1,4 +1,4 @@
-//! Operator-configured OpenSSH execution in discovered Windows Hyper-V guests.
+//! Execution in running, operator-managed Hyper-V and Tart guests.
 
 #[cfg(any(windows, target_os = "macos", test))]
 use anyhow::ensure;
@@ -43,9 +43,9 @@ fn permitted(
     workspace_id: &str,
 ) -> bool {
     matches!(machine.provider.as_str(), "Hyper-V" | "Tart")
-        && (machine.state == "Running" || settings.allow_auto_scaling && machine.state == "Off")
+        && machine.state == "Running"
         && settings.enabled
-        && settings.can_run
+        && settings.registered
         && (settings.all_workspaces || settings.workspace_ids.iter().any(|id| id == workspace_id))
 }
 
@@ -59,14 +59,9 @@ pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Resul
         let settings = db.virtual_machine_settings(&machine.id)?;
         if permitted(&machine, &settings, workspace_id) {
             lines.push(format!(
-                "- {} (machine: `{}`{})",
+                "- {} (machine: `{}`)",
                 serde_json::to_string(&machine.name)?,
-                machine.id,
-                if settings.allow_auto_scaling {
-                    "; per-agent clones enabled"
-                } else {
-                    ""
-                }
+                machine.id
             ));
         }
     }
@@ -74,9 +69,9 @@ pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Resul
         return Ok(None);
     }
     let note = if cfg!(windows) {
-        "Approved Hyper-V guests for this workspace. Use the optional `machine` argument of `powershell` with an ID above. Clones use PowerShell Direct; unscaled guests use operator-configured OpenSSH."
+        "Approved Hyper-V guests for this workspace. Use the optional `machine` argument of `powershell` with an ID above. Guests use saved PowerShell Direct credentials or operator-configured OpenSSH. VMs are started and managed by the operator."
     } else {
-        "Approved Tart guests for this workspace. Use the optional `machine` argument of `bash` with an ID above. Tart Guest Agent executes guest commands."
+        "Approved Tart guests for this workspace. Use the optional `machine` argument of `bash` with an ID above. Tart Guest Agent executes guest commands. VMs are started and managed by the operator."
     };
     Ok(Some(format!(
         "{note}\n{}\nOmit `machine` for host execution. Host workspace files are not automatically present in guests.",
@@ -84,15 +79,12 @@ pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Resul
     )))
 }
 
-/// Rechecks discovery, state, Can Run, and workspace scope on every call.
+/// Rechecks discovery, state, registration, and workspace scope on every call.
 #[cfg(windows)]
-#[allow(clippy::too_many_arguments)]
 pub async fn run_machine_command(
     db: &HostDatabase,
     workspace_id: &str,
     machine_id: &str,
-    session_id: &str,
-    agent_id: &str,
     command: &str,
     workspace: &std::path::Path,
     timeout_seconds: u64,
@@ -122,12 +114,15 @@ pub async fn run_machine_command(
         permitted(machine, &settings, workspace_id),
         "Hive machine is not running or allowed in this workspace"
     );
-    if settings.allow_auto_scaling {
-        return crate::vm_scaling::run_command(
-            db,
+    let credentials = beale_providers::CredentialStore::new()
+        .map_err(|_| anyhow::anyhow!("VM guest credentials unavailable"))?;
+    let guest = credentials
+        .load_vm_guest_credential(machine_id)
+        .map_err(|_| anyhow::anyhow!("VM guest credentials unavailable"))?;
+    if let Some(guest) = guest {
+        return crate::hyperv_execution::run_command(
             machine_id,
-            session_id,
-            agent_id,
+            &guest,
             command,
             workspace,
             timeout_seconds,
@@ -182,8 +177,6 @@ pub async fn run_machine_command(
     db: &HostDatabase,
     workspace_id: &str,
     machine_id: &str,
-    session_id: &str,
-    agent_id: &str,
     command: &str,
     workspace: &std::path::Path,
     timeout_seconds: u64,
@@ -210,17 +203,20 @@ pub async fn run_machine_command(
         permitted(machine, &settings, workspace_id),
         "Hive machine is not running or allowed in this workspace"
     );
-    crate::tart_scaling::run_command(
-        db,
-        machine_id,
-        session_id,
-        agent_id,
-        command,
-        workspace,
-        timeout_seconds,
-        settings.allow_auto_scaling,
-    )
-    .await
+    let name = machine_id
+        .strip_prefix("tart:")
+        .ok_or_else(|| anyhow::anyhow!("invalid Tart machine"))?;
+    ensure!(
+        virtual_machines::valid_tart_name(name),
+        "invalid Tart machine"
+    );
+    let mut process = beale_tools::process::contained_command("tart");
+    process.args(["exec", name, "/bin/bash", "-lc", command]);
+    beale_tools::run_contained_process(process, workspace, timeout_seconds)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("Tart guest command failed or timed out; the command was not retried")
+        })
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
@@ -228,8 +224,6 @@ pub async fn run_machine_command(
     _db: &HostDatabase,
     _workspace_id: &str,
     _machine_id: &str,
-    _session_id: &str,
-    _agent_id: &str,
     _command: &str,
     _workspace: &std::path::Path,
     _timeout_seconds: u64,
@@ -257,26 +251,25 @@ mod tests {
     }
 
     #[test]
-    fn permission_requires_running_state_run_allowance_and_workspace_scope() {
+    fn execution_requires_registration_enabled_state_and_workspace_scope() {
         let machine = FleetVirtualMachine {
             id: "hyper-v:00000000-0000-4000-8000-000000000001".to_owned(),
             name: "Example VM".to_owned(),
             provider: "Hyper-V".to_owned(),
             state: "Running".to_owned(),
+            max_concurrent_agents: 1,
             generation: 2,
             enabled: true,
             all_workspaces: true,
             workspace_ids: Vec::new(),
-            can_run: false,
             registered: false,
             used_for_discovery: true,
             used_for_validation: true,
-            allow_auto_scaling: false,
         };
         let workspace_id = uuid::Uuid::nil().to_string();
         let mut settings = VirtualMachineSettings::default();
         assert!(!permitted(&machine, &settings, &workspace_id));
-        settings.can_run = true;
+        settings.registered = true;
         assert!(permitted(&machine, &settings, &workspace_id));
         settings.all_workspaces = false;
         assert!(!permitted(&machine, &settings, &workspace_id));
@@ -287,6 +280,10 @@ mod tests {
         settings.enabled = true;
         let mut off = machine.clone();
         off.state = "Off".to_owned();
+        assert!(!permitted(&off, &settings, &workspace_id));
+        off.state = "Saved".to_owned();
+        assert!(!permitted(&off, &settings, &workspace_id));
+        settings.registered = false;
         assert!(!permitted(&off, &settings, &workspace_id));
     }
 

@@ -2,20 +2,16 @@
 //! with the trusted leader for host-owned execution; provider credentials stay local.
 
 use beale_contracts::{
-    FLEET_DESCRIPTOR_PATH, FLEET_PAIR_PATH, FLEET_PAIRING_ADMIN_PATH,
-    FLEET_RESEARCH_TOOL_SETTINGS_PATH, FLEET_RESEARCH_TOOLS_PATH, FLEET_TOTP_PROVISION_PATH,
+    FLEET_DESCRIPTOR_PATH, FLEET_PAIR_PATH, FLEET_PAIRING_ADMIN_PATH, FLEET_TOTP_PROVISION_PATH,
     FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
     hive::{self, GrantRequest, GrantResponse, JoinRequest, JoinResponse, Peer, PeersResponse},
     hive::{HOST_IDENTITY_PATH, HOST_IDENTITY_VERSION, HostIdentityDescriptor},
-    research_tools::CATALOG,
     v1::{
-        FleetAllowedResearchTool, FleetAppServerDescriptor, FleetCpuArchitecture,
-        FleetPairingAdminAction, FleetPairingAdminRequest, FleetPairingRequest,
-        FleetPairingResponse, FleetPairingStatus, FleetResearchTool, FleetResearchToolsResponse,
-        FleetSetResearchToolSettingsRequest, FleetSetVirtualMachineSettingsRequest,
-        FleetSystemResources, FleetTotpProvisioningResponse, FleetVirtualMachine,
-        FleetVirtualMachinesResponse,
+        FleetAppServerDescriptor, FleetCpuArchitecture, FleetPairingAdminAction,
+        FleetPairingAdminRequest, FleetPairingRequest, FleetPairingResponse, FleetPairingStatus,
+        FleetSetVirtualMachineSettingsRequest, FleetSystemResources, FleetTotpProvisioningResponse,
+        FleetVirtualMachine, FleetVirtualMachinesResponse,
     },
 };
 use futures_util::future::join_all;
@@ -55,8 +51,6 @@ pub(crate) struct FleetServer {
     pub(crate) condition_detail: String,
     #[serde(skip)]
     pub(crate) resources: Option<FleetSystemResources>,
-    #[serde(skip)]
-    pub(crate) allowed_research_tools: Vec<FleetAllowedResearchTool>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,35 +81,15 @@ pub(crate) struct VirtualMachineSnapshot {
 }
 
 #[derive(Clone)]
-pub(crate) struct ResearchToolHost {
-    pub(crate) id: String,
-    pub(crate) name: String,
-    pub(crate) tools: Vec<FleetResearchTool>,
-}
-
-pub(crate) struct ResearchToolsSnapshot {
-    pub(crate) hosts: Vec<ResearchToolHost>,
-    pub(crate) error: String,
-}
-
-#[derive(Clone)]
-pub(crate) struct ResearchToolMutation {
-    pub(crate) host_id: String,
-    pub(crate) id: String,
-    pub(crate) preference: i32,
-}
-
-#[derive(Clone)]
 pub(crate) struct VirtualMachineMutation {
     pub(crate) host_id: String,
     pub(crate) id: String,
     pub(crate) enabled: bool,
     pub(crate) all_workspaces: bool,
     pub(crate) workspace_ids: Vec<String>,
-    pub(crate) can_run: bool,
     pub(crate) used_for_discovery: bool,
     pub(crate) used_for_validation: bool,
-    pub(crate) allow_auto_scaling: bool,
+    pub(crate) max_concurrent_agents: u32,
     pub(crate) guest_username: String,
     pub(crate) guest_password: String,
 }
@@ -905,19 +879,6 @@ fn valid_descriptor(descriptor: &FleetAppServerDescriptor) -> bool {
         && valid_text(&descriptor.os_vendor, 40)
         && FleetCpuArchitecture::try_from(descriptor.cpu_architecture).is_ok()
         && descriptor.resources.as_ref().is_none_or(valid_resources)
-        && descriptor.allowed_research_tools.len() <= CATALOG.len()
-        && descriptor.allowed_research_tools.iter().all(|tool| {
-            CATALOG.iter().any(|entry| entry.id == tool.id)
-                && valid_text(&tool.name, 80)
-                && beale_contracts::v1::ResearchToolPreference::try_from(tool.preference).is_ok()
-        })
-        && descriptor
-            .allowed_research_tools
-            .iter()
-            .map(|tool| &tool.id)
-            .collect::<HashSet<_>>()
-            .len()
-            == descriptor.allowed_research_tools.len()
 }
 
 fn apply_descriptor(server: &mut FleetServer, descriptor: FleetAppServerDescriptor) -> bool {
@@ -936,7 +897,6 @@ fn apply_descriptor(server: &mut FleetServer, descriptor: FleetAppServerDescript
     server.protocol_major = descriptor.protocol_major;
     server.protocol_minor = descriptor.protocol_minor;
     server.resources = descriptor.resources;
-    server.allowed_research_tools = descriptor.allowed_research_tools;
     server.condition = "Online".to_owned();
     server.condition_detail = "Connected to a compatible app server.".to_owned();
     true
@@ -984,7 +944,6 @@ pub(crate) fn local_placeholder() -> FleetServer {
         condition: "Checking".to_owned(),
         condition_detail: "Local app-server connection.".to_owned(),
         resources: None,
-        allowed_research_tools: Vec::new(),
     }
 }
 
@@ -1287,7 +1246,6 @@ fn server_from_peer(peer: Peer) -> Option<FleetServer> {
         condition: "Checking".to_owned(),
         condition_detail: String::new(),
         resources: None,
-        allowed_research_tools: Vec::new(),
     })
 }
 
@@ -1712,121 +1670,6 @@ pub(crate) async fn load_virtual_machines() -> VirtualMachineSnapshot {
     }
 }
 
-async fn fetch_research_tools(
-    client: &Client,
-    base: &str,
-    token: &str,
-) -> Result<Vec<FleetResearchTool>, String> {
-    let response = client
-        .get(format!("{base}{FLEET_RESEARCH_TOOLS_PATH}"))
-        .bearer_auth(token)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|_| "Could not reach app-server research tools.".to_owned())?;
-    if !response.status().is_success()
-        || response
-            .headers()
-            .get(CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            != Some(PROTOBUF_CONTENT_TYPE)
-    {
-        return Err("App-server research tools are unavailable.".to_owned());
-    }
-    let response = FleetResearchToolsResponse::decode(read_bounded(response).await?.as_slice())
-        .map_err(|_| "Invalid app-server research tools.".to_owned())?;
-    if response.tools.len() > 64
-        || response.tools.iter().any(|tool| {
-            !valid_text(&tool.id, 64)
-                || !valid_text(&tool.name, 80)
-                || !valid_text(&tool.category, 40)
-                || !valid_text(&tool.description, 200)
-        })
-        || response
-            .tools
-            .iter()
-            .map(|tool| &tool.id)
-            .collect::<HashSet<_>>()
-            .len()
-            != response.tools.len()
-    {
-        return Err("Invalid app-server research tools.".to_owned());
-    }
-    Ok(response.tools)
-}
-
-pub(crate) async fn load_research_tools() -> ResearchToolsSnapshot {
-    let mut hosts = Vec::new();
-    let mut errors = Vec::new();
-    let mut targets = vec![("local".to_owned(), "Local App Server".to_owned())];
-    match read_saved() {
-        Ok(saved) => {
-            if !saved.local_display_name.is_empty() {
-                targets[0].1 = saved.local_display_name;
-            }
-            targets.extend(
-                saved
-                    .servers
-                    .into_iter()
-                    .filter(|server| server.enabled)
-                    .map(|server| {
-                        let name = if server.display_name.is_empty() {
-                            server.host_name
-                        } else {
-                            server.display_name
-                        };
-                        (server.id, name)
-                    }),
-            );
-        }
-        Err(error) => errors.push(error),
-    }
-    let results = join_all(targets.into_iter().map(|(id, name)| async move {
-        let result = async {
-            let (client, base, token) = fleet_client(&id).await?;
-            fetch_research_tools(&client, &base, &token).await
-        }
-        .await;
-        (id, name, result)
-    }))
-    .await;
-    for (id, name, result) in results {
-        match result {
-            Ok(tools) => hosts.push(ResearchToolHost { id, name, tools }),
-            Err(_) => errors.push(format!("Research tools unavailable on {name}.")),
-        }
-    }
-    ResearchToolsSnapshot {
-        hosts,
-        error: errors.join(" "),
-    }
-}
-
-pub(crate) async fn mutate_research_tool(action: ResearchToolMutation) -> Result<(), String> {
-    let (client, base, token) = fleet_client(&action.host_id).await?;
-    let request = FleetSetResearchToolSettingsRequest {
-        id: action.id,
-        preference: action.preference,
-    };
-    let response = client
-        .post(format!("{base}{FLEET_RESEARCH_TOOL_SETTINGS_PATH}"))
-        .bearer_auth(token)
-        .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
-        .timeout(Duration::from_secs(15))
-        .body(request.encode_to_vec())
-        .send()
-        .await
-        .map_err(|_| "Could not reach app-server research tool settings.".to_owned())?;
-    match response.status() {
-        reqwest::StatusCode::NO_CONTENT => Ok(()),
-        reqwest::StatusCode::BAD_REQUEST => Err("Research tool is unavailable.".to_owned()),
-        reqwest::StatusCode::FORBIDDEN => {
-            Err("Hive is disabled on the selected app server.".to_owned())
-        }
-        _ => Err("Could not update research tool settings.".to_owned()),
-    }
-}
-
 pub(crate) async fn mutate_virtual_machine(action: VirtualMachineMutation) -> Result<(), String> {
     let (client, base, token) = fleet_client(&action.host_id).await?;
     let request = FleetSetVirtualMachineSettingsRequest {
@@ -1834,10 +1677,9 @@ pub(crate) async fn mutate_virtual_machine(action: VirtualMachineMutation) -> Re
         enabled: action.enabled,
         all_workspaces: action.all_workspaces,
         workspace_ids: action.workspace_ids,
-        can_run: action.can_run,
         used_for_discovery: action.used_for_discovery,
         used_for_validation: action.used_for_validation,
-        allow_auto_scaling: action.allow_auto_scaling,
+        max_concurrent_agents: Some(action.max_concurrent_agents),
         guest_username: action.guest_username,
         guest_password: action.guest_password,
     };
@@ -1852,7 +1694,9 @@ pub(crate) async fn mutate_virtual_machine(action: VirtualMachineMutation) -> Re
         .map_err(|_| "Could not reach app-server VM settings.".to_owned())?;
     match response.status() {
         reqwest::StatusCode::NO_CONTENT => Ok(()),
-        reqwest::StatusCode::BAD_REQUEST => Err("Invalid VM workspace selection.".to_owned()),
+        reqwest::StatusCode::BAD_REQUEST => {
+            Err("The app server rejected the VM settings.".to_owned())
+        }
         reqwest::StatusCode::NOT_FOUND => Err("Virtual machine is no longer available.".to_owned()),
         reqwest::StatusCode::FORBIDDEN => {
             Err("Hive is disabled on the selected app server.".to_owned())
@@ -1911,7 +1755,6 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                 condition: "Checking".to_owned(),
                 condition_detail: String::new(),
                 resources: None,
-                allowed_research_tools: Vec::new(),
             };
             probe(&mut server, &status).await?;
             if let Some(existing) = saved.servers.iter_mut().find(|entry| entry.id == server.id) {
@@ -2234,7 +2077,6 @@ mod tests {
                 disk_total_bytes: 512 * 1024 * 1024 * 1024,
                 disk_available_bytes: 256 * 1024 * 1024 * 1024,
             }),
-            allowed_research_tools: Vec::new(),
         };
         let mut second = server.clone();
         second.id = uuid::Uuid::new_v4().to_string();
@@ -2252,7 +2094,6 @@ mod tests {
         .unwrap();
         let saved = read_at(&path).unwrap();
         assert_eq!(saved.servers.len(), 2);
-        assert!(saved.servers[0].allowed_research_tools.is_empty());
         assert_eq!(saved.local_display_name, "My desktop");
         assert_eq!(saved.servers[1].display_name, "Lab server");
         assert_eq!(saved.servers[0].condition, "Checking");
@@ -2319,7 +2160,6 @@ mod tests {
                 disk_total_bytes: 512 * 1024 * 1024 * 1024,
                 disk_available_bytes: 256 * 1024 * 1024 * 1024,
             }),
-            allowed_research_tools: Vec::new(),
         };
         assert!(valid_descriptor(&descriptor));
         descriptor.cpu_architecture = 99;
@@ -2338,33 +2178,5 @@ mod tests {
         descriptor.resources.as_mut().unwrap().cpu_logical_cores = 65_537;
         assert!(!valid_descriptor(&descriptor));
         descriptor.resources.as_mut().unwrap().cpu_logical_cores = 8;
-        descriptor
-            .allowed_research_tools
-            .push(FleetAllowedResearchTool {
-                id: "ripgrep".to_owned(),
-                name: "ripgrep".to_owned(),
-                preference: 1,
-            });
-        assert!(valid_descriptor(&descriptor));
-        descriptor.allowed_research_tools[0].preference = 99;
-        assert!(!valid_descriptor(&descriptor));
-        descriptor.allowed_research_tools[0].preference = 2;
-        assert!(valid_descriptor(&descriptor));
-        descriptor
-            .allowed_research_tools
-            .push(descriptor.allowed_research_tools[0].clone());
-        assert!(!valid_descriptor(&descriptor));
-        descriptor.allowed_research_tools.pop();
-        descriptor.allowed_research_tools[0].id = "unknown".to_owned();
-        assert!(!valid_descriptor(&descriptor));
-        descriptor.allowed_research_tools = CATALOG
-            .iter()
-            .map(|tool| FleetAllowedResearchTool {
-                id: tool.id.to_owned(),
-                name: tool.name.to_owned(),
-                preference: 2,
-            })
-            .collect();
-        assert!(valid_descriptor(&descriptor));
     }
 }

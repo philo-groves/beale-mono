@@ -6,6 +6,8 @@
 
 #### Removed
 
+- Removed v2 Research Tools end to end: Hive UI and Tools card metrics, catalog, preferences, API routes, descriptor metadata, and prompt guidance. Protocol 3.4 removes its contracts and Hive migration 10 drops the settings table; update Desktop and app servers together. Server editing and VM execution are retained.
+
 - Removed the v2 Swarms feature, templates, compute selection, and swarm session controls.
 
 #### Added
@@ -23,6 +25,50 @@
 - V2 adds a globally enabled HackerOne Research Kit in Extensions and New Workspace, with streamed import and model review progress in the workspace quick chat.
 
 #### Changed
+
+- V2 Features and Plugins cards move their info buttons to the top-right header, matching Hive card actions.
+
+- V2 Features, Plugins, and Research Kits cards use transparent backgrounds with their existing borders.
+
+- V2 App Server cards use a top-right pencil in place of the footer details button. Manual Add and Edit App Server use the shared settings-form layout.
+
+- V2 Hive defaults to Clusters and lists it first in the sidenav. Cluster cards show Members above Used For.
+
+- V2 Cluster cards show Used For and a single Members total in place of separate app-server, VM, and container counts.
+
+- V2 Cluster cards add CPU, Memory (Available), and Disk (Available), summed across distinct app-server members. Local Only uses the local server report; missing resource reports show Unavailable instead of partial totals.
+
+- V2 App Server cards label Memory and Disk as Available and show each total followed by available capacity in parentheses.
+
+- V2 cluster forms add a saved Used For multi-select below Name. Discovery and Validation control visibility in the matching New Research compute list alongside workspace scope. Existing and new clusters default to both; Local Only remains available in both lists.
+
+- V2 New Research connects Discovery Compute and Validation Compute to saved clusters filtered by the selected workspace. Local Only is always available; each dropdown keeps its own draft choice and falls back to Local Only if unavailable. Execution routing remains unchanged.
+
+- V2 Local Only is always enabled for All Workspaces. Its cluster card shows a fixed label, and prior saved workspace restrictions for Local Only are ignored. Custom cluster selections remain editable.
+
+- V2 Cluster cards show app-server, VM, and container counts between separators and move editing to a top-right pencil icon. Virtualization cards remove the lower metrics separator now that their footers are gone.
+
+- V2 VM and container cards show Max Concurrent Agents and move edit icons to the top right, removing their footers. Edit VM includes the enabled toggle. Cluster cards save workspace selections in Desktop inventory, defaulting to All Workspaces; existing VM scopes and session routing remain unchanged.
+
+- V2 container cards use MIT-licensed Devicon Docker or Podman vector marks according to their selected engine. The Containers tab uses the Docker mark in place of the package icon.
+
+- V2 container forms place Engine before an operating-system image dropdown. Docker and Podman offer Ubuntu, Debian, Alpine Linux, Fedora, and Other; Other reveals Image Name and preserves saved custom references.
+
+- V2 VM and container add/edit forms save Max Concurrent Agents per resource, defaulting existing and new resources to 1. VM values persist on the owning app server through Hive migration 9 and protocol 3.3; container values remain in Desktop inventory. Concurrency limits are not enforced yet.
+
+- V2 workspace logos render with slightly rounded corners in navigation, cards, and logo previews.
+
+- V2 Cluster and Container modals use the shared settings form layout. Clusters offer separate multi-select dropdowns for app servers, virtual machines, and containers.
+
+- V2 Virtualization and Home workspace cards use transparent backgrounds with rounded borders. VM and container cards share the same header and detail-row layout.
+
+- V2 Virtualization drops the Status row from VM cards. Container forms save an Auto-Scaling preference and cards display it. Existing containers default to Off.
+
+- V2 VM and container cards use pencil icons to open their edit forms. Edit VM updates Hyper-V guest credentials.
+
+- V2 Hive shows both add actions in All Virtualization and the matching action on each resource tab. Add VM uses Management Tool and optional Hyper-V guest credentials. Virtualization removes the Used For selector and Can Run card control.
+
+- V2 Hive separates VM and container inventory into Virtualization and adds editable inventory groups under Clusters. New Research restores the original compute form layout and shows Local Only for discovery and validation.
 
 - V2 Hive app-server cards have transparent backgrounds and retain their rounded borders. A status dot and contract version sit beneath the name beside the OS logo, and CPU, memory, and disk share one stats section.
 
@@ -53,6 +99,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Hive removes the hidden Can Run gate. Registered, enabled, running VMs are available within their saved workspace scope. VM capacity is operator-managed, while container scaling preferences remain available. Protocol 3.2 retires VM run-allowance and scaling fields; update Desktop and app servers together.
 
 - V2 Hive probes a saved app server over HTTPS even when Tailscale's peer status has a stale offline flag. Same-tailnet identity and peer address checks still apply.
 
@@ -548,6 +596,10 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 Windows tool subprocesses preserve `COMPUTERNAME`, which Hyper-V cmdlets require to resolve the local host. Guest credentials and provider secrets remain filtered from inherited environments.
+
+- V2 VM execution uses existing running Hyper-V and Tart guests. Automatic VM cloning, booting, and cleanup are removed. Hive migrations 7 and 8 retire Can Run and VM scaling preferences while preserving registration, scope, usage, and legacy clone records. Existing VMs and partial exports are left for operator management; saved Hyper-V credentials support direct guest execution.
 
 - V2 Fleet maintenance skips Docker capacity probes when no container allocation is queued, so an optional Docker daemon's absence does not log startup preparation errors. Queued container work still reports unavailable capacity.
 - V2 Swarms initialize replacement Docker instances from the saved scan snapshot after retention cleanup, while preserving existing and restored private workspaces.

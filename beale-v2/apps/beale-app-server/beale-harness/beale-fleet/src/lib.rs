@@ -9,20 +9,12 @@ pub use store::{
 };
 mod hive_http;
 mod http;
-mod research_tools;
-mod resources;
-#[cfg(target_os = "macos")]
-mod tart_scaling;
-mod virtual_machines;
 #[cfg(windows)]
-mod vm_scaling;
+mod hyperv_execution;
+mod resources;
+mod virtual_machines;
 pub use execution::{machine_prompt_note, run_machine_command};
 pub use http::router;
-pub use research_tools::{allowed_tools, prompt_note, prompt_note_for_os};
-#[cfg(target_os = "macos")]
-pub use tart_scaling::start_maintenance as start_vm_scaling_maintenance;
-#[cfg(windows)]
-pub use vm_scaling::start_maintenance as start_vm_scaling_maintenance;
 
 pub const FEATURE_ID: &str = "fleet";
 pub const FEATURE_NAME: &str = "Hive";
@@ -36,7 +28,7 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     name: FEATURE_NAME,
     description: FEATURE_DESCRIPTION,
     prompt_extension: PROMPT_EXTENSION,
-    use_case: "Use approved research tools and running Hyper-V guests where allowed.",
+    use_case: "Use registered, enabled, running VMs within their workspace scope.",
     tool_names: &[],
     definitions: None,
     review: beale_feature_api::ToolReview::Exempt,
@@ -44,4 +36,5 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     migrations: MIGRATIONS,
     startup: &[],
 };
-pub const PROMPT_EXTENSION: &str = "Allowed research tools are listed in the active session only when at least one is approved locally or in VMs.";
+pub const PROMPT_EXTENSION: &str =
+    "Available VM execution environments are listed in the active session.";

@@ -161,11 +161,6 @@ fn webfetch_feature_enabled(db: &HostDatabase, workspace_id: &str) -> Result<boo
     feature_applies(db, beale_webfetch::FEATURE_ID, workspace_id)
 }
 
-fn fleet_prompt_note(db: &HostDatabase) -> Result<Option<String>, StatusCode> {
-    let allowed = beale_fleet::allowed_tools(db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(beale_fleet::prompt_note(&allowed))
-}
-
 #[cfg(feature = "webfetch")]
 async fn execute_webfetch(
     db: &HostDatabase,
@@ -1602,33 +1597,10 @@ mod tests {
     use super::*;
     use axum::body::to_bytes;
     use axum::{body::Body, http::Request};
-    use beale_fleet::FleetStore;
 
     #[cfg(any(feature = "agent-feedback", feature = "webfetch"))]
     use beale_storage::WorkspaceRow;
 
-    #[test]
-    fn fleet_prompt_lists_only_allowed_tools() {
-        let root =
-            std::env::temp_dir().join(format!("beale-fleet-prompt-example-{}", Uuid::new_v4()));
-        let db = HostDatabase::open(&root).unwrap();
-        crate::features::migrate(&db).unwrap();
-        assert!(
-            fleet_prompt_note(&db)
-                .unwrap()
-                .unwrap()
-                .contains("Allow: may install/use")
-        );
-        db.set_research_tool_settings("ripgrep", 1).unwrap();
-        assert!(
-            fleet_prompt_note(&db)
-                .unwrap()
-                .unwrap()
-                .contains("ripgrep (Recommend: preferred, optional)")
-        );
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-    }
     use prost::Message;
     use tower::ServiceExt;
 

@@ -81,12 +81,6 @@ pub(crate) static VM_RUN: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M6 3.5 20 12 6 20.5Z"/>"#,
 };
 
-pub(crate) static VM_RUN_FILLED: Icon = Icon {
-    name: "beale-vm-run-filled",
-    view: 24.0,
-    body: r#"<path fill="currentColor" d="M6 3.5 20 12 6 20.5Z"/>"#,
-};
-
 pub(crate) static FOLDER_OPEN: Icon = Icon {
     name: "lucide-folder-open",
     view: 24.0,
@@ -423,27 +417,39 @@ pub(crate) static SETTINGS_FILLED: Icon = Icon {
     body: r#"<path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.321-1.915zM15 12a3 3 0 1 0-6 0 3 3 0 0 0 6 0z" fill="currentColor" fill-rule="evenodd"/>"#,
 };
 
-// Original package geometry, distributed under this repository's license.
-pub(crate) static PACKAGE: Icon = Icon {
-    name: "beale-package",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" d="M3 6 12 2 21 6v12l-9 4-9-4V6Zm0 0 9 4 9-4M12 10v12M7.5 4 16.5 8v5"/>"#,
+// Devicon Docker vector, MIT. See assets/fleet-logos/DEVICON-LICENSE and SOURCES.md.
+pub(crate) static DOCKER: Icon = Icon {
+    name: "devicon-docker",
+    view: 128.0,
+    body: include_str!("../assets/fleet-logos/docker.svg"),
 };
 
-// Tabler brand-docker, MIT. See TABLER-LICENSE; upstream tabler/tabler-icons.
+// Devicon Podman vector, MIT. See assets/fleet-logos/DEVICON-LICENSE and SOURCES.md.
+pub(crate) static PODMAN: Icon = Icon {
+    name: "devicon-podman",
+    view: 128.0,
+    body: include_str!("../assets/fleet-logos/podman.svg"),
+};
 
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOMATION_ACTIVE, AUTOMATION_SCHEDULE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED, FILTER,
-        FINDINGS, FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HIVE, HOME_FILLED, PLUGIN_META, RUNBOOK,
-        SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING,
-        WORKSPACE_SURFACES,
+        AUTOMATION_ACTIVE, AUTOMATION_SCHEDULE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED, DOCKER,
+        FILTER, FINDINGS, FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HIVE, HOME_FILLED, PLUGIN_META,
+        PODMAN, RUNBOOK, SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED,
+        TRACKING, WORKSPACE_SURFACES,
     };
 
     #[test]
     fn vendor_svgs_rasterize_in_rune() {
-        for mark in [&FLEET_APPLE, &FLEET_WINDOWS, &FLEET_LINUX, &PLUGIN_META] {
+        for mark in [
+            &FLEET_APPLE,
+            &FLEET_WINDOWS,
+            &FLEET_LINUX,
+            &PLUGIN_META,
+            &DOCKER,
+            &PODMAN,
+        ] {
             let coverage = rune::text::icon_coverage(mark, 32);
             assert!(
                 coverage.iter().filter(|&&pixel| pixel > 0).count() > 40,

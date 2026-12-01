@@ -41,7 +41,7 @@ pub(crate) fn preview(bytes: &[u8], size: f32, color: Color) -> El {
         cache.push_back((bytes.to_vec(), pixels.clone()));
         pixels
     });
-    el().size(size, size).pixels(&pixels)
+    el().size(size, size).radius(size * 0.16).pixels(&pixels)
 }
 
 fn load(path: &Path) -> Result<Vec<u8>, &'static str> {

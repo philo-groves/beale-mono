@@ -25,6 +25,111 @@ pub(crate) struct ModelSelection {
     pub(crate) id: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComputePurpose {
+    Discovery,
+    Validation,
+}
+
+impl ComputePurpose {
+    const ALL: [Self; 2] = [Self::Discovery, Self::Validation];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Discovery => 0,
+            Self::Validation => 1,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Discovery => "Discovery Compute",
+            Self::Validation => "Validation Compute",
+        }
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Discovery => "new-research-discovery-compute",
+            Self::Validation => "new-research-validation-compute",
+        }
+    }
+}
+
+fn available_compute_clusters(
+    state: &State,
+    purpose: ComputePurpose,
+) -> impl Iterator<Item = &crate::hive_inventory::Cluster> {
+    let workspace = state.selected_research_workspace();
+    state
+        .fleet
+        .inventory_view
+        .inventory
+        .clusters
+        .iter()
+        .filter(move |cluster| match purpose {
+            ComputePurpose::Discovery => cluster.used_for.discovery,
+            ComputePurpose::Validation => cluster.used_for.validation,
+        })
+        .filter(move |cluster| {
+            workspace.is_some_and(|workspace| {
+                cluster.workspace_scope.all_workspaces
+                    || cluster
+                        .workspace_scope
+                        .workspace_ids
+                        .contains(&workspace.id)
+            })
+        })
+}
+
+fn selected_compute_cluster(
+    state: &State,
+    purpose: ComputePurpose,
+) -> Option<&crate::hive_inventory::Cluster> {
+    let id = state.new_research_compute[purpose.index()]?;
+    available_compute_clusters(state, purpose).find(|cluster| cluster.id == id)
+}
+
+pub(crate) fn reconcile_compute_selections(state: &mut State) {
+    for purpose in ComputePurpose::ALL {
+        state.new_research_compute[purpose.index()] =
+            selected_compute_cluster(state, purpose).map(|cluster| cluster.id);
+    }
+}
+
+pub(crate) fn compute_menu_items(
+    state: &State,
+    purpose: ComputePurpose,
+) -> Vec<in_place_menu::MenuItem> {
+    let selected = selected_compute_cluster(state, purpose).map(|cluster| cluster.id);
+    std::iter::once(in_place_menu::MenuItem {
+        value: String::new(),
+        label: crate::hive_inventory::LOCAL_ONLY.into(),
+        detail: None,
+        selected: selected.is_none(),
+    })
+    .chain(
+        available_compute_clusters(state, purpose).map(|cluster| in_place_menu::MenuItem {
+            value: cluster.id.to_string(),
+            label: cluster.name.clone(),
+            detail: None,
+            selected: selected == Some(cluster.id),
+        }),
+    )
+    .collect()
+}
+
+pub(crate) fn select_compute_cluster(state: &mut State, purpose: ComputePurpose, value: &str) {
+    reconcile_compute_selections(state);
+    if value.is_empty() {
+        state.new_research_compute[purpose.index()] = None;
+    } else if let Ok(id) = uuid::Uuid::parse_str(value)
+        && available_compute_clusters(state, purpose).any(|cluster| cluster.id == id)
+    {
+        state.new_research_compute[purpose.index()] = Some(id);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum Effort {
     Off,
@@ -866,14 +971,44 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 .color(theme.color("#eeeeee")),
         )
         .child(workspace);
-    let content = col()
+    let compute_rows = ComputePurpose::ALL.map(|purpose| {
+        let menu = SelectionMenu::ResearchCompute(purpose);
+        let name = selected_compute_cluster(state, purpose)
+            .map_or(crate::hive_inventory::LOCAL_ONLY, |cluster| {
+                cluster.name.as_str()
+            });
+        let selection = crate::selection_button(
+            name,
+            state.selection_menu == Some(menu),
+            move |state| toggle_selection_menu(state, menu),
+            theme,
+        )
+        .key(purpose.key())
+        .role("button")
+        .label(format!("{}: {name}", purpose.label()));
+        crate::workspace_creation::row_with_control(
+            purpose.label(),
+            "Choose a cluster available to the selected workspace.",
+            selection,
+            theme,
+        )
+    });
+    let compute = crate::settings_form_card(compute_rows, theme)
+        .key("new-research-compute")
+        .max_w(640.0)
+        .self_center();
+    let mut content = col()
         .key("new-research-setup")
         .w_full()
         .max_w(750.0)
         .self_center()
         .gap(28.0)
         .px(20.0)
-        .child(heading);
+        .child(heading)
+        .child(compute);
+    if let Some(error) = crate::hive_inventory_view::load_error(state, theme) {
+        content = content.child(error);
+    }
 
     col()
         .key("new-research-setup-scroll")
@@ -2535,13 +2670,189 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
 #[cfg(test)]
 mod tests {
     use super::{
-        MenuSection, choices, combined_tool_series_label, has_configured_provider, is_web_link,
-        normalize_goal_limit, options, selected_model, series_tool, tool_single_label,
-        work_duration,
+        ComputePurpose, MenuSection, choices, combined_tool_series_label, compute_menu_items,
+        has_configured_provider, is_web_link, normalize_goal_limit, options,
+        reconcile_compute_selections, select_compute_cluster, selected_model, series_tool,
+        tool_single_label, work_duration,
     };
     use crate::{AuthStatus, Provider, State, view, visual_preview};
     use beale_contracts::v1::{CustomProvider, ModelEntry, SessionToolSummary};
     use rune::{Env, Runtime, TextEdit};
+
+    fn compute_fixture() -> State {
+        use crate::hive_inventory::{Cluster, Member, MemberId, WorkspaceScope};
+        let mut state = visual_preview::fixture("research");
+        let workspace = state.workspaces[0].id.clone();
+        let other = state.workspaces[1].id.clone();
+        state.fleet.inventory_view.inventory.clusters = [
+            ("Example Shared", true, vec![]),
+            ("Example Selected", false, vec![workspace]),
+            ("Example Other", false, vec![other]),
+            ("Example Disabled", false, vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, (name, all_workspaces, workspace_ids))| Cluster {
+            used_for: crate::hive_inventory::ClusterUsage::default(),
+            id: uuid::Uuid::from_u128(index as u128 + 1),
+            name: name.into(),
+            members: vec![Member {
+                id: MemberId::Server { id: "local".into() },
+                label: "Example Server".into(),
+            }],
+            workspace_scope: WorkspaceScope {
+                all_workspaces,
+                workspace_ids,
+            },
+        })
+        .collect();
+        state
+    }
+
+    #[test]
+    fn compute_choices_filter_workspace_and_recover_from_unavailable_selections() {
+        let mut state = compute_fixture();
+        let shared = state.fleet.inventory_view.inventory.clusters[0].id;
+        let scoped = state.fleet.inventory_view.inventory.clusters[1].id;
+        let unavailable = state.fleet.inventory_view.inventory.clusters[2].id;
+        for purpose in ComputePurpose::ALL {
+            let items = compute_menu_items(&state, purpose);
+            assert_eq!(
+                items
+                    .iter()
+                    .map(|item| item.label.as_str())
+                    .collect::<Vec<_>>(),
+                ["Local Only", "Example Shared", "Example Selected"]
+            );
+            assert!(items[0].selected);
+        }
+        select_compute_cluster(&mut state, ComputePurpose::Discovery, &shared.to_string());
+        select_compute_cluster(&mut state, ComputePurpose::Validation, &scoped.to_string());
+        select_compute_cluster(
+            &mut state,
+            ComputePurpose::Discovery,
+            &unavailable.to_string(),
+        );
+        select_compute_cluster(&mut state, ComputePurpose::Discovery, "invalid");
+        assert_eq!(state.new_research_compute, [Some(shared), Some(scoped)]);
+        let other = state.workspaces[1].id.clone();
+        state.start_new_research_in_workspace(other);
+        assert_eq!(state.new_research_compute, [Some(shared), None]);
+        let items = compute_menu_items(&state, ComputePurpose::Validation);
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Local Only", "Example Shared", "Example Other"]
+        );
+        state.fleet.inventory_view.inventory.clusters[0].name = "Example Renamed".into();
+        assert_eq!(
+            compute_menu_items(&state, ComputePurpose::Discovery)[1].label,
+            "Example Renamed"
+        );
+        state.fleet.inventory_view.inventory.clusters.remove(0);
+        reconcile_compute_selections(&mut state);
+        assert_eq!(state.new_research_compute, [None; 2]);
+        select_compute_cluster(
+            &mut state,
+            ComputePurpose::Discovery,
+            &unavailable.to_string(),
+        );
+        state.fleet.inventory_view.inventory.clusters[1]
+            .workspace_scope
+            .workspace_ids
+            .clear();
+        reconcile_compute_selections(&mut state);
+        assert_eq!(state.new_research_compute, [None; 2]);
+        state.workspaces.clear();
+        for purpose in ComputePurpose::ALL {
+            let items = compute_menu_items(&state, purpose);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].label, "Local Only");
+            assert!(items[0].selected);
+        }
+    }
+
+    #[test]
+    fn compute_choices_combine_cluster_usage_with_workspace_scope() {
+        for discovery in [false, true] {
+            for validation in [false, true] {
+                let mut state = compute_fixture();
+                let cluster = &mut state.fleet.inventory_view.inventory.clusters[1];
+                let id = cluster.id;
+                cluster.used_for = crate::hive_inventory::ClusterUsage {
+                    discovery,
+                    validation,
+                };
+                for (purpose, enabled) in [
+                    (ComputePurpose::Discovery, discovery),
+                    (ComputePurpose::Validation, validation),
+                ] {
+                    let choices = compute_menu_items(&state, purpose);
+                    assert_eq!(
+                        choices.iter().any(|item| item.value == id.to_string()),
+                        enabled
+                    );
+                    assert_eq!(choices[0].label, "Local Only");
+                    select_compute_cluster(&mut state, purpose, &id.to_string());
+                    assert_eq!(
+                        state.new_research_compute[purpose.index()],
+                        enabled.then_some(id)
+                    );
+                }
+                state.fleet.inventory_view.inventory.clusters[1].used_for =
+                    crate::hive_inventory::ClusterUsage {
+                        discovery: false,
+                        validation: false,
+                    };
+                reconcile_compute_selections(&mut state);
+                assert_eq!(state.new_research_compute, [None; 2]);
+                state.fleet.inventory_view.inventory.clusters[1].used_for =
+                    crate::hive_inventory::ClusterUsage::default();
+                let other = state.workspaces[1].id.clone();
+                state.start_new_research_in_workspace(other);
+                for purpose in ComputePurpose::ALL {
+                    assert!(
+                        !compute_menu_items(&state, purpose)
+                            .iter()
+                            .any(|item| item.value == id.to_string())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compute_dropdowns_select_independent_clusters_and_local_only() {
+        for width in [840.0, 1280.0] {
+            let state = compute_fixture();
+            let shared = state.fleet.inventory_view.inventory.clusters[0].id;
+            let scoped = state.fleet.inventory_view.inventory.clusters[1].id;
+            let mut runtime = Runtime::new(state, view, (width, 720.0), Env::new(true, 1.0));
+            for (purpose, item, expected) in [
+                (ComputePurpose::Discovery, 1, [Some(shared), None]),
+                (ComputePurpose::Validation, 2, [Some(shared), Some(scoped)]),
+                (ComputePurpose::Discovery, 0, [None, Some(scoped)]),
+            ] {
+                runtime.frame(0.0);
+                let (x, y) = runtime.find(purpose.key()).unwrap();
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(1.0);
+                assert!(runtime.find("selection-menu-item-3").is_none());
+                let (x, y) = runtime
+                    .find(&format!("selection-menu-item-{item}"))
+                    .unwrap();
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                runtime.frame(2.0);
+                assert!(runtime.state.selection_menu.is_none());
+                assert_eq!(runtime.state.new_research_compute, expected);
+                assert!(compute_menu_items(&runtime.state, purpose)[item].selected);
+            }
+        }
+    }
 
     #[test]
     fn collapsed_work_shows_only_the_agent_final_message() {

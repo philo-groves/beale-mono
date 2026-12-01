@@ -372,8 +372,6 @@ impl ToolRuntime<'_> {
                         &self.state.db,
                         self.workspace_id,
                         machine,
-                        self.session_id,
-                        self.agent_id,
                         command,
                         self.workspace,
                         timeout_seconds,

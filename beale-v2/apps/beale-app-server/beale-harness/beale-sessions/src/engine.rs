@@ -517,25 +517,15 @@ pub(crate) async fn run_one_turn(
 
     let workspace_details = state.workspaces.details_for_host(&request.workspace_id)?;
 
-    let mut fleet_prompt_note = fleet_prompt_note(&state.db)?;
     // The VM inventory starts a PowerShell process; skip it unless some VM
     // setting can allow commands at all.
-    let machine_note = if fleet_vm_may_run(&state.db)? {
+    let fleet_prompt_note = if fleet_vm_may_run(&state.db)? {
         beale_fleet::machine_prompt_note(&state.db, &request.workspace_id)
             .await
             .map_err(|_| TurnError::Internal)?
     } else {
         None
     };
-    if let Some(machines) = machine_note {
-        match &mut fleet_prompt_note {
-            Some(note) => {
-                note.push_str("\n\n");
-                note.push_str(&machines);
-            }
-            None => fleet_prompt_note = Some(machines),
-        }
-    }
     let surface_tools_enabled = surface_feature_enabled(&state.db, &request.workspace_id)?;
     let memories_tools_enabled = memories_feature_enabled(&state.db, &request.workspace_id)?;
     #[cfg(not(feature = "memories"))]
@@ -932,9 +922,7 @@ fn keep_unsaved_usage(db: &HostDatabase, session_id: &str, usage: &[ModelUsageRo
     }
 }
 
-/// Whether any Fleet VM setting allows commands. Settings default to not
-/// runnable, so without such a row no VM can appear in the prompt and the
-/// Hyper-V inventory is not needed.
+/// Inventory is needed only when at least one registered VM is enabled.
 fn fleet_vm_may_run(db: &HostDatabase) -> Result<bool, TurnError> {
     db.with_connection(|connection| {
         let exists: bool = connection.query_row(
@@ -946,7 +934,7 @@ fn fleet_vm_may_run(db: &HostDatabase) -> Result<bool, TurnError> {
             return Ok(false);
         }
         Ok(connection.query_row(
-            "SELECT EXISTS(SELECT 1 FROM fleet_vm_settings WHERE enabled = 1 AND can_run = 1)",
+            "SELECT EXISTS(SELECT 1 FROM fleet_vm_settings WHERE enabled = 1)",
             [],
             |row| row.get(0),
         )?)
@@ -989,16 +977,16 @@ mod tests {
     }
 
     #[test]
-    fn fleet_vm_inventory_is_needed_only_when_a_vm_can_run() {
+    fn fleet_vm_inventory_is_needed_only_when_a_registered_vm_is_enabled() {
         let root = std::env::temp_dir().join(format!("beale-vm-gate-example-{}", Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         assert!(!fleet_vm_may_run(&db).unwrap());
         db.with_connection(|connection| {
             connection.execute_batch(
                 "CREATE TABLE fleet_vm_settings (vm_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL,
-                     all_workspaces INTEGER NOT NULL, can_run INTEGER NOT NULL, can_clone INTEGER NOT NULL);
-                 INSERT INTO fleet_vm_settings VALUES ('hyper-v:example-a', 1, 1, 0, 0);
-                 INSERT INTO fleet_vm_settings VALUES ('hyper-v:example-b', 0, 1, 1, 0);",
+                     all_workspaces INTEGER NOT NULL);
+                 INSERT INTO fleet_vm_settings VALUES ('hyper-v:example-a', 0, 1);
+                 INSERT INTO fleet_vm_settings VALUES ('hyper-v:example-b', 0, 1);",
             )?;
             Ok(())
         })
@@ -1006,7 +994,7 @@ mod tests {
         assert!(!fleet_vm_may_run(&db).unwrap());
         db.with_connection(|connection| {
             connection.execute(
-                "UPDATE fleet_vm_settings SET can_run = 1 WHERE vm_id = 'hyper-v:example-a'",
+                "UPDATE fleet_vm_settings SET enabled = 1 WHERE vm_id = 'hyper-v:example-a'",
                 [],
             )?;
             Ok(())

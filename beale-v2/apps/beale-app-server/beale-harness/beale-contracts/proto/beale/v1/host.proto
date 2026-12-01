@@ -878,7 +878,7 @@ message FleetAppServerDescriptor {
   uint32 protocol_major = 5;
   uint32 protocol_minor = 6;
   FleetSystemResources resources = 7;
-  repeated FleetAllowedResearchTool allowed_research_tools = 8;
+  reserved 8;
   FleetCpuArchitecture cpu_architecture = 9;
   reserved 10;
 }
@@ -889,12 +889,6 @@ enum FleetCpuArchitecture {
   FLEET_CPU_ARCHITECTURE_ARM64 = 2;
 }
 
-message FleetAllowedResearchTool {
-  string id = 1;
-  string name = 2;
-  reserved 3, 4;
-  ResearchToolPreference preference = 5;
-}
 
 message FleetSystemResources {
   uint32 cpu_logical_cores = 1;
@@ -992,12 +986,14 @@ message FleetVirtualMachine {
   bool enabled = 6;
   bool all_workspaces = 7;
   repeated string workspace_ids = 8;
-  bool can_run = 9;
-  reserved 10;
+  reserved 9, 10;
+  reserved "can_run";
   bool registered = 11;
   bool used_for_discovery = 12;
   bool used_for_validation = 13;
-  bool allow_auto_scaling = 14;
+  reserved 14;
+  reserved "allow_auto_scaling";
+  uint32 max_concurrent_agents = 15;
 }
 
 message FleetVirtualMachinesResponse {
@@ -1009,37 +1005,14 @@ message FleetSetVirtualMachineSettingsRequest {
   bool enabled = 2;
   bool all_workspaces = 3;
   repeated string workspace_ids = 4;
-  bool can_run = 5;
-  reserved 6;
+  reserved 5, 6;
+  reserved "can_run";
   bool used_for_discovery = 7;
   bool used_for_validation = 8;
-  bool allow_auto_scaling = 9;
+  reserved 9;
+  reserved "allow_auto_scaling";
   string guest_username = 10;
   string guest_password = 11;
-}
-
-message FleetResearchTool {
-  string id = 1;
-  string name = 2;
-  string category = 3;
-  string description = 4;
-  reserved 5, 6;
-  ResearchToolPreference preference = 8;
-  reserved 7;
-}
-
-message FleetResearchToolsResponse {
-  repeated FleetResearchTool tools = 1;
-}
-
-message FleetSetResearchToolSettingsRequest {
-  string id = 1;
-  reserved 2, 3;
-  ResearchToolPreference preference = 5;
-}
-
-enum ResearchToolPreference {
-  RESEARCH_TOOL_PREFERENCE_ALLOW = 0;
-  RESEARCH_TOOL_PREFERENCE_RECOMMEND = 1;
-  RESEARCH_TOOL_PREFERENCE_PRIORITY = 2;
+  // Omission preserves a saved value, or defaults a new registration to 1.
+  optional uint32 max_concurrent_agents = 12;
 }
