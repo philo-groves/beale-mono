@@ -41,13 +41,10 @@ fn authorized(state: &HiveState, headers: &HeaderMap) -> bool {
 }
 
 fn member_id(state: &HiveState, headers: &HeaderMap) -> Option<String> {
-    let Some(token) = headers
+    let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-    else {
-        return None;
-    };
+        .and_then(|value| value.strip_prefix("Bearer "))?;
     FleetPairingStore::open(state.db.clone())
         .and_then(|store| store.label(token))
         .ok()
@@ -55,7 +52,7 @@ fn member_id(state: &HiveState, headers: &HeaderMap) -> Option<String> {
         .and_then(|label| label.strip_prefix("peer:").map(str::to_owned))
         .filter(|id| {
             FleetCoordinationStore::open(state.db.clone())
-                .and_then(|store| store.peer(&id))
+                .and_then(|store| store.peer(id))
                 .ok()
                 .flatten()
                 .is_some_and(|peer| peer.enabled)

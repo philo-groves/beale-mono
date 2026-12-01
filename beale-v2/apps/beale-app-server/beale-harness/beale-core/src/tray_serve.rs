@@ -54,26 +54,84 @@ fn self_dns_name(status: &Value) -> Result<&str, String> {
     Ok(dns)
 }
 
-fn serve_status(config: &Value, host: &str, port: u16, target: &str) -> Result<bool, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum ServeStatus {
+    Missing,
+    Current,
+    StaleLoopback(SocketAddr),
+}
+
+fn loopback_proxy(value: &str) -> Option<SocketAddr> {
+    let addr: SocketAddr = value
+        .strip_prefix("http://")?
+        .trim_end_matches('/')
+        .parse()
+        .ok()?;
+    addr.ip().is_loopback().then_some(addr)
+}
+
+async fn stale_listener_unreachable(addr: SocketAddr) -> bool {
+    match timeout(Duration::from_secs(1), tokio::net::TcpStream::connect(addr)).await {
+        Ok(Ok(_)) => false,
+        Ok(Err(error)) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+        ),
+        Err(_) => true,
+    }
+}
+
+fn serve_status(
+    config: &Value,
+    host: &str,
+    port: u16,
+    target: &str,
+) -> Result<ServeStatus, String> {
     let port_key = port.to_string();
     let web_key = format!("{host}:{port}");
     let tcp = config.get("TCP").and_then(|tcp| tcp.get(&port_key));
     let web = config.get("Web").and_then(|web| web.get(&web_key));
     if tcp.is_none() && web.is_none() {
-        return Ok(false);
+        return Ok(ServeStatus::Missing);
     }
-    if tcp
+    let https = tcp
         .and_then(|entry| entry.get("HTTPS"))
         .and_then(Value::as_bool)
-        == Some(true)
-        && web
-            .and_then(|entry| entry.get("Handlers"))
-            .and_then(|handlers| handlers.get("/"))
-            .and_then(|handler| handler.get("Proxy"))
-            .and_then(Value::as_str)
-            == Some(target)
-    {
-        return Ok(true);
+        == Some(true);
+    let handlers = web
+        .and_then(|entry| entry.get("Handlers"))
+        .and_then(Value::as_object);
+    let proxy = handlers
+        .and_then(|handlers| handlers.get("/"))
+        .and_then(|handler| handler.get("Proxy"))
+        .and_then(Value::as_str);
+    let sole_port_route = config
+        .get("Web")
+        .and_then(Value::as_object)
+        .is_some_and(|routes| {
+            routes
+                .keys()
+                .filter(|key| {
+                    key.rsplit_once(':')
+                        .is_some_and(|(_, value)| value == port_key)
+                })
+                .count()
+                == 1
+        })
+        && tcp
+            .and_then(Value::as_object)
+            .is_some_and(|entry| entry.len() == 1);
+    if https {
+        if let (Some(proxy), Some(desired)) = (proxy, loopback_proxy(target)) {
+            if loopback_proxy(proxy) == Some(desired) {
+                return Ok(ServeStatus::Current);
+            }
+            if sole_port_route && handlers.is_some_and(|handlers| handlers.len() == 1) {
+                if let Some(old) = loopback_proxy(proxy) {
+                    return Ok(ServeStatus::StaleLoopback(old));
+                }
+            }
+        }
     }
     Err("This Tailscale HTTPS port is already used by another service.".to_owned())
 }
@@ -113,12 +171,18 @@ pub(super) async fn ensure(addr: SocketAddr) -> Result<u16, String> {
         .map_err(|_| "Tailscale status is invalid.".to_owned())?;
     let host = self_dns_name(&status)?;
     let target = format!("http://{addr}");
-    if serve_status(&read_serve_config(&command).await?, host, port, &target)? {
-        return Ok(port);
+    match serve_status(&read_serve_config(&command).await?, host, port, &target)? {
+        ServeStatus::Current => return Ok(port),
+        ServeStatus::StaleLoopback(old) if !stale_listener_unreachable(old).await => {
+            return Err("This Tailscale HTTPS port is already used by another service.".to_owned());
+        }
+        ServeStatus::Missing | ServeStatus::StaleLoopback(_) => {}
     }
     let https = format!("--https={port}");
     command_output(&command, &["serve", "--bg", &https, &target], 15).await?;
-    if serve_status(&read_serve_config(&command).await?, host, port, &target)? {
+    if serve_status(&read_serve_config(&command).await?, host, port, &target)?
+        == ServeStatus::Current
+    {
         Ok(port)
     } else {
         Err("Tailscale Serve did not retain the app-server link.".to_owned())
@@ -133,13 +197,22 @@ mod tests {
     fn status_recognizes_matching_proxy_and_preserves_other_services() {
         let host = "node.example.ts.net";
         let target = "http://127.0.0.1:43831";
-        assert!(!serve_status(&serde_json::json!({}), host, 43832, target).unwrap());
+        assert_eq!(
+            serve_status(&serde_json::json!({}), host, 43832, target).unwrap(),
+            ServeStatus::Missing
+        );
         let own = serde_json::json!({
             "TCP": {"43832": {"HTTPS": true}},
             "Web": {"node.example.ts.net:43832": {"Handlers": {"/": {"Proxy": target}}}}
         });
-        assert!(serve_status(&own, host, 43832, target).unwrap());
-        assert!(serve_status(&own, host, 43832, "http://127.0.0.1:49999").is_err());
+        assert_eq!(
+            serve_status(&own, host, 43832, target).unwrap(),
+            ServeStatus::Current
+        );
+        assert_eq!(
+            serve_status(&own, host, 43832, "http://127.0.0.1:49999").unwrap(),
+            ServeStatus::StaleLoopback("127.0.0.1:43831".parse().unwrap())
+        );
         assert!(
             serve_status(
                 &serde_json::json!({"TCP": {"43832": {"HTTPS": true}}}),
@@ -149,6 +222,38 @@ mod tests {
             )
             .is_err()
         );
+        let extra_path = serde_json::json!({
+            "TCP": {"43832": {"HTTPS": true}},
+            "Web": {"node.example.ts.net:43832": {"Handlers": {
+                "/": {"Proxy": "http://127.0.0.1:49999"},
+                "/other": {"Proxy": "http://127.0.0.1:50000"}
+            }}}
+        });
+        assert!(serve_status(&extra_path, host, 43832, target).is_err());
+        let extra_host = serde_json::json!({
+            "TCP": {"43832": {"HTTPS": true}},
+            "Web": {
+                "node.example.ts.net:43832": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:49999"}}},
+                "other.example.ts.net:43832": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:50000"}}}
+            }
+        });
+        assert!(serve_status(&extra_host, host, 43832, target).is_err());
+        let remote = serde_json::json!({
+            "TCP": {"43832": {"HTTPS": true}},
+            "Web": {"node.example.ts.net:43832": {"Handlers": {
+                "/": {"Proxy": "http://192.0.2.10:49999"}
+            }}}
+        });
+        assert!(serve_status(&remote, host, 43832, target).is_err());
+    }
+
+    #[tokio::test]
+    async fn stale_mapping_requires_unreachable_listener() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        assert!(!stale_listener_unreachable(addr).await);
+        drop(listener);
+        assert!(stale_listener_unreachable(addr).await);
     }
 
     #[test]

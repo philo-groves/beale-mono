@@ -48,6 +48,8 @@
 
 #### Fixed
 
+- V2 pairing QR setup replaces a stale Tailscale Serve mapping to an unreachable loopback listener on Beale's selected HTTPS port. Live listeners, non-loopback proxies, and ports with additional routes remain protected.
+
 - V2 opening the app-server tray or Desktop pairing QR configures its Tailscale Serve HTTPS link when the port is free. The tray reports link readiness, and Tailscale Import explains an unreachable link. Existing Serve routes are preserved.
 - V2 HackerOne Research Kit imports repeated assets with conflicting public scope records as one out-of-scope candidate with both record links and a manual authorization warning. Model review cannot replace the conflicting source instructions.
 
@@ -2425,6 +2427,8 @@
 - Track checkpoints now map attacker control, trust boundary, possible failure mode, and unauthorized effect for each new path, and reject renamed copies of the same vector. Older paths remain readable and can be updated in place.
 
 #### Fixed
+
+- V2 app-server tray pairing QR recovers a stale single-route Tailscale Serve proxy after its old loopback listener becomes unreachable.
 
 - Failed topic-store initialization closes its SQLite handle, avoiding locked database files on Windows.
 - Research track scheduling retains testable high-impact paths for deeper work and moves to another available surface after three unproductive epochs on one surface. Checkpoints preserve distinct attacker paths with evidence-backed outcomes across epochs. Existing track surfaces gain an empty attacker-path ledger; control contract v64 requires rebuilt Beale and app-server clients.
