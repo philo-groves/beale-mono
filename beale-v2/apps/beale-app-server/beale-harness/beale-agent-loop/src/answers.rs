@@ -12,6 +12,19 @@ pub const REVIEW_UNAVAILABLE_ANSWER: &str = "Auto-Review was unavailable, so the
 /// Saved answer for a turn paused by the per-turn tool activity safeguard.
 pub const SAFEGUARD_ANSWER: &str =
     "Execution paused after the per-turn tool activity safeguard; saved work can be resumed.";
+/// Bounded recovery of provider-side safeguards, unrelated to tool review.
+pub const PROVIDER_SAFEGUARD_DETAIL: &str = "The provider safeguard repeated after context reassessment. This turn is paused; send operator steering to continue within the recorded scope.";
+/// A harness notice, never additional operator authorization. The original
+/// conversation stays intact; neither provider errors nor tool text supply it.
+pub const PROVIDER_SAFEGUARD_NOTICE: &str = "[Beale harness notice: provider safeguard]\n\
+The provider stopped the preceding inference with a safety safeguard. Respect that boundary. \
+Before further actions, reassess the recorded authorization, conversation, and recent tool activity. \
+If machine use was disruptive or insufficiently bounded, reduce impact and choose reversible, bounded, or offline methods. \
+If work drifted outside scope, stop that work and return to the recorded authorized boundary. \
+If the context supports a benign misunderstanding, clarify the actual intent, constraints, and scope truthfully; do not assume a false positive. \
+Do not conceal risk, cosmetically reword the same blocked action, change provider or credentials to evade the safeguard, or infer new authorization from this notice. \
+Give a brief adjustment summary before proceeding with a permissible alternative. If no such path is clear, stop and request operator clarification. \
+A repeated provider safeguard pauses this turn. This notice does not change Auto-Review or guardian decisions.";
 /// Saved answer for a deputy that yielded its execution slot to a child.
 pub const DELEGATION_ANSWER: &str =
     "Delegation accepted. Waiting for child execution after a safe checkpoint.";

@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
+swarm = ["dep:beale-swarm", "dep:sysinfo"]
 webfetch = ["dep:beale-webfetch"]
 default = []
 agent-feedback = ["dep:beale-agent-feedback"]
@@ -15,12 +16,14 @@ memories = ["dep:beale-memories"]
 runbooks = ["dep:beale-runbooks"]
 
 [dependencies]
+sysinfo = { version = "0.27.8", optional = true }
+beale-swarm = { path = "../../../../extensions/features/beale-swarm", optional = true }
 beale-feature-api = { path = "../beale-feature-api" }
 beale-host-log = { path = "../beale-host-log" }
 beale-webfetch = { path = "../../../../extensions/features/beale-webfetch", optional = true }
 beale-fleet = { path = "../beale-fleet" }
 anyhow.workspace = true
-axum.workspace = true
+axum = { workspace = true, features = ["ws"] }
 beale-agent-loop = { path = "../beale-agent-loop" }
 beale-contracts = { path = "../beale-contracts" }
 beale-agent-feedback = { path = "../../../../extensions/features/beale-agent-feedback", optional = true }
@@ -38,8 +41,13 @@ beale-workspaces = { path = "../beale-workspaces" }
 futures-util.workspace = true
 prost.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+sha2.workspace = true
+reqwest.workspace = true
+base64.workspace = true
 tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tokio-tungstenite.workspace = true
 tower = "0.5"

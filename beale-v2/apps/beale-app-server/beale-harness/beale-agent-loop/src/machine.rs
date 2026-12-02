@@ -3,108 +3,14 @@
 //! access, tool execution, persistence, and stop/yield signals through
 //! [`AgentPorts`]; the loop owns the shared policy.
 use crate::{answers, policy::*};
-use beale_contracts::inference::{InferenceCall, InferenceUsage, MessageFormat};
-use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use beale_contracts::inference::MessageFormat;
+use beale_contracts::inference::{InferenceCall, InferenceUsage};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{future::Future, time::Duration};
 use uuid::Uuid;
 
-/// A provider tool call awaiting execution, with stable identities for the
-/// host's review and outcome records.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PendingCall {
-    pub call: InferenceCall,
-    pub review_id: String,
-    pub publish_id: String,
-}
-
-impl PendingCall {
-    fn new(call: InferenceCall) -> Self {
-        Self {
-            call,
-            review_id: Uuid::new_v4().to_string(),
-            publish_id: Uuid::new_v4().to_string(),
-        }
-    }
-}
-
-/// Why a turn ended.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Ending {
-    /// The model gave its answer.
-    #[default]
-    Answer,
-    Stopped,
-    Safeguard,
-    Yielded,
-    ReviewUnavailable,
-    /// The provider or its tool calls failed after tools ran.
-    Interrupted,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
-pub enum Phase {
-    Infer {
-        operation_id: String,
-    },
-    Tools {
-        calls: Vec<PendingCall>,
-        /// Batched Anthropic results not yet sent in this round.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        batch: Vec<Value>,
-        /// Conversation length before this round's provider output. Context
-        /// compaction keeps everything after it exact.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prior_input_len: Option<usize>,
-    },
-    Done {
-        operation_id: String,
-        answer: String,
-        #[serde(default)]
-        ending: Ending,
-    },
-}
-
-/// The durable state of one turn. A host can serialize it after any
-/// transition and continue later from exactly that point.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LoopState {
-    pub format: MessageFormat,
-    pub input: Vec<Value>,
-    pub provider_failures: u32,
-    pub executed_calls: u32,
-    pub replayed_calls: u32,
-    pub completed: BTreeMap<String, CompletedCall>,
-    pub phase: Phase,
-}
-
-impl LoopState {
-    pub fn new(format: MessageFormat, input: Vec<Value>) -> Self {
-        Self {
-            format,
-            input,
-            provider_failures: 0,
-            executed_calls: 0,
-            replayed_calls: 0,
-            completed: BTreeMap::new(),
-            phase: Phase::Infer {
-                operation_id: Uuid::new_v4().to_string(),
-            },
-        }
-    }
-
-    fn finish(&mut self, ending: Ending, answer: String) {
-        self.phase = Phase::Done {
-            operation_id: Uuid::new_v4().to_string(),
-            answer,
-            ending,
-        };
-    }
-}
+pub use beale_contracts::agent_state::{Ending, LoopState, PendingCall, Phase};
 
 /// Behavior that differs between hosts. The presets reproduce each host's
 /// established behavior.
@@ -138,14 +44,14 @@ impl LoopConfig {
     pub fn session(batch_results: bool) -> Self {
         Self {
             retry: RetryPolicy {
-                attempts: 2,
-                recovering_attempts: 3,
-                retry_any_error_while_recovering: true,
+                attempts: u32::MAX,
+                recovering_attempts: u32::MAX,
+                retry_any_error_while_recovering: false,
                 retry_empty_while_recovering: true,
                 delay: Duration::from_millis(500),
             },
             recovery_after_activity: false,
-            dedupe: false,
+            dedupe: true,
             max_tool_activity: None,
             batch_results,
             assistant_text_fallback: false,
@@ -157,7 +63,7 @@ impl LoopConfig {
 }
 
 /// One provider step.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelStep {
     pub text: String,
     pub calls: Vec<InferenceCall>,
@@ -166,10 +72,15 @@ pub struct ModelStep {
     pub usage: Option<InferenceUsage>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum InferOutcome {
     Completed(ModelStep),
-    Failed { retryable: bool, message: String },
+    /// Explicit provider safeguard, separate from transport failures or review.
+    Safeguard,
+    Failed {
+        retryable: bool,
+        message: String,
+    },
     Stopped,
 }
 
@@ -235,6 +146,18 @@ pub trait AgentPorts: Send {
         call: &PendingCall,
         arguments: Option<&Value>,
     ) -> impl Future<Output = anyhow::Result<ToolOutcome>> + Send;
+
+    /// Recover an already dispatched call before applying Stop. This must not
+    /// start a new effect. Unknown dispatched work must return an error, not
+    /// `None`; otherwise Stop could incorrectly describe it as never run.
+    fn recover_tool(
+        &mut self,
+        state: &LoopState,
+        call: &PendingCall,
+    ) -> impl Future<Output = anyhow::Result<Option<ToolOutcome>>> + Send {
+        let _ = (state, call);
+        std::future::ready(Ok(None))
+    }
 
     /// Called after every transition is applied to `state`.
     fn checkpoint(
@@ -354,6 +277,26 @@ async fn infer_step<P: AgentPorts>(
         InferOutcome::Stopped => {
             state.finish(Ending::Stopped, answers::STOPPED_ANSWER.into());
         }
+        InferOutcome::Safeguard => {
+            if ports.stop_requested() {
+                state.finish(Ending::Stopped, answers::STOPPED_ANSWER.into());
+            } else if state.safeguard_recoveries > 0 {
+                state.finish(
+                    Ending::Interrupted,
+                    answers::interrupted(answers::PROVIDER_SAFEGUARD_DETAIL),
+                );
+            } else {
+                state.safeguard_recoveries = 1;
+                state.provider_failures = 0;
+                state.input.push(json!({
+                    "role": "user",
+                    "content": answers::PROVIDER_SAFEGUARD_NOTICE,
+                }));
+                state.phase = Phase::Infer {
+                    operation_id: Uuid::new_v4().to_string(),
+                };
+            }
+        }
         InferOutcome::Failed { retryable, message } => {
             state.provider_failures = state.provider_failures.saturating_add(1);
             if config
@@ -446,7 +389,23 @@ async fn retry_step<P: AgentPorts>(
         .checkpoint(state, Checkpoint::Inference { operation_id })
         .await?;
     if !config.retry.delay.is_zero() {
-        tokio::time::sleep(config.retry.delay).await;
+        // Retain the exact conversation through an outage. Bound the delay,
+        // not the number of transient failures, and keep Stop responsive.
+        let delay = config
+            .retry
+            .delay
+            .saturating_mul(1u32 << state.provider_failures.saturating_sub(1).min(6))
+            .min(Duration::from_secs(30));
+        let deadline = tokio::time::Instant::now() + delay;
+        while tokio::time::Instant::now() < deadline {
+            if ports.stop_requested() {
+                break;
+            }
+            tokio::time::sleep_until(
+                deadline.min(tokio::time::Instant::now() + Duration::from_millis(100)),
+            )
+            .await;
+        }
     }
     Ok(false)
 }
@@ -463,12 +422,19 @@ async fn tool_step<P: AgentPorts>(
         .first()
         .cloned()
         .ok_or_else(|| LoopError::Port(anyhow::anyhow!("tool phase has no pending call")))?;
-    if ports.stop_requested() {
+    let recovered = ports.recover_tool(state, &pending).await?;
+    if recovered.is_none() && ports.stop_requested() {
         // Keep the round's provider output and every result already given,
         // and answer the calls that will not run. A saved conversation then
         // records exactly which calls executed before the stop.
         close_remaining_calls(state, config, STOPPED_CALL_OUTPUT);
         end_round(state, Ending::Stopped, answers::STOPPED_ANSWER.into());
+        ports.checkpoint(state, Checkpoint::Transition).await?;
+        return Ok(true);
+    }
+    if recovered.is_none() && ports.yield_requested()? {
+        close_remaining_calls(state, config, "Tool was not run because the agent yielded.");
+        end_round(state, Ending::Yielded, answers::DELEGATION_ANSWER.into());
         ports.checkpoint(state, Checkpoint::Transition).await?;
         return Ok(true);
     }
@@ -515,7 +481,10 @@ async fn tool_step<P: AgentPorts>(
             Replay::Execute => {}
         }
     }
-    let outcome = ports.run_tool(state, &pending, arguments.as_ref()).await?;
+    let outcome = match recovered {
+        Some(outcome) => outcome,
+        None => ports.run_tool(state, &pending, arguments.as_ref()).await?,
+    };
     append_result(state, config, &pending.call.id, &outcome.model_output);
     state.executed_calls = state.executed_calls.saturating_add(1);
     if config.dedupe {

@@ -27,13 +27,14 @@ struct FeatureSpec {
 }
 
 /// Catalog display order; features missing from this build are skipped.
-const CATALOG_ORDER: [&str; 6] = [
+const CATALOG_ORDER: [&str; 7] = [
     "webfetch",
     "beale-agent-feedback",
     "surfaces",
     "beale-findings",
     "beale-memories",
     "beale-runbooks",
+    "beale-swarm",
 ];
 
 /// The host catalog, read from each compiled feature's descriptor.

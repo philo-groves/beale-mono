@@ -117,7 +117,9 @@ fn auth_mode(subscription: bool, api_key: bool, priority: &str) -> Option<AuthMo
     }
 }
 
-async fn default_model(state: &SessionState) -> Result<(Provider, AuthMode, String), StatusCode> {
+pub(crate) async fn default_model(
+    state: &SessionState,
+) -> Result<(Provider, AuthMode, String), StatusCode> {
     let preferred = state
         .credentials
         .load_lead_provider()

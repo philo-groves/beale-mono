@@ -1,0 +1,1490 @@
+use super::*;
+
+#[tokio::test]
+async fn safeguard_receipt_replays_after_restart_but_cannot_retry_unchanged_input() {
+    let mut f = Fixture::new(FakeBackend {
+        safeguard: true,
+        ..Default::default()
+    });
+    let inference = f.infer();
+    assert_eq!(
+        f.call(inference.clone()).await,
+        Response::Inference(InferenceResult::Safeguard)
+    );
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert_eq!(
+        f.call(inference.clone()).await,
+        Response::Inference(InferenceResult::Safeguard)
+    );
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    let mut retry = inference;
+    if let Request::Infer(operation) = &mut retry {
+        operation.payload.attempt += 1;
+    }
+    assert!(matches!(f.call(retry).await, Response::Error { .. }));
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn host_restart_recovers_interrupted_inference_without_replaying_tools() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let inference = f.infer();
+    assert!(matches!(
+        f.proxy
+            .journal
+            .begin(
+                &f.principal,
+                context(&inference).unwrap(),
+                &inference,
+                now()
+            )
+            .unwrap(),
+        Begin::New(..)
+    ));
+    let Response::Execute(execution) = f.call(f.tool()).await else {
+        panic!("expected dispatch");
+    };
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert!(matches!(
+        f.call(inference.clone()).await,
+        Response::Inference(InferenceResult::Failed {
+            retryable: true,
+            ..
+        })
+    ));
+    let mut next = inference;
+    if let Request::Infer(operation) = &mut next {
+        operation.context.operation_id = "infer-recovered".into();
+    }
+    assert!(matches!(
+        f.call(next).await,
+        Response::Inference(InferenceResult::Completed { .. })
+    ));
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    error(&f.call(f.tool()).await, ErrorCode::Indeterminate);
+    assert!(!execution.payload.execution_id.is_empty());
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[test]
+fn reconnect_renews_expiry_and_retains_retryable_scoped_credential() {
+    let f = Fixture::new(FakeBackend::default());
+    let old_expiry = f.principal.expires;
+    let renewed_at = old_expiry - 60_000;
+    let (renewed, token) = f.proxy.journal.connect(&f.reconnect, renewed_at).unwrap();
+    assert_eq!(token, f.reconnect);
+    assert!(renewed.expires > old_expiry);
+    assert!(f.proxy.journal.principal(&f.principal, renewed_at).is_err());
+    f.proxy.journal.principal(&renewed, old_expiry + 1).unwrap();
+    f.cleanup();
+}
+
+#[test]
+fn replacement_that_dies_before_hello_can_be_replaced_again() {
+    let f = Fixture::new(FakeBackend::default());
+    let first = f
+        .proxy
+        .journal
+        .replace_process(
+            ProcessReplacement {
+                runner_id: &f.principal.runner_id,
+                resource_id: "resource-example",
+                previous_instance: "instance-example",
+                replacement_instance: "instance-pending",
+                endpoint: "ws://runner.example.test/v1/runners/connect",
+            },
+            now(),
+        )
+        .unwrap();
+    let second = f
+        .proxy
+        .journal
+        .replace_process(
+            ProcessReplacement {
+                runner_id: &f.principal.runner_id,
+                resource_id: "resource-example",
+                previous_instance: "instance-pending",
+                replacement_instance: "instance-next",
+                endpoint: "ws://runner.example.test/v1/runners/connect",
+            },
+            now(),
+        )
+        .unwrap();
+    assert!(
+        f.proxy
+            .journal
+            .connect(&first.enrollment_token, now())
+            .is_err()
+    );
+    let (principal, _) = f
+        .proxy
+        .journal
+        .connect(&second.enrollment_token, now())
+        .unwrap();
+    let mut hello = hello();
+    hello.instance_id = "instance-next".into();
+    f.proxy.journal.hello(&principal, &hello).unwrap();
+    assert_eq!(
+        f.proxy
+            .journal
+            .assignments(&principal.runner_id, now())
+            .unwrap()[0]
+            .lease
+            .epoch,
+        3
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn lost_execute_response_replays_instruction_without_creating_an_execution() {
+    let f = Fixture::new(FakeBackend::default());
+    let first = f.call(f.tool()).await;
+    assert!(matches!(first, Response::Execute(_)));
+    assert_eq!(f.call(f.tool()).await, first);
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[test]
+fn host_controls_survive_restart_and_do_not_cross_lease_fences() {
+    let mut f = Fixture::new(FakeBackend::default());
+    f.proxy
+        .journal
+        .control(&f.assignment.lease, Control::Stop)
+        .unwrap();
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert_eq!(
+        f.proxy.journal.controls(&f.principal.runner_id).unwrap(),
+        vec![(f.assignment.lease.clone(), Control::Stop)]
+    );
+    f.proxy.journal.fence(&f.assignment.lease, now()).unwrap();
+    assert!(
+        f.proxy
+            .journal
+            .controls(&f.principal.runner_id)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        f.proxy
+            .journal
+            .control(&f.assignment.lease, Control::Continue)
+            .is_err()
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn checkpoint_intent_interrupted_before_commit_can_be_reconciled() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let mut checkpoint = f.assignment.checkpoint.clone();
+    checkpoint.revision = 1;
+    checkpoint.state.finish(
+        beale_contracts::agent_state::Ending::Stopped,
+        "Example stopped".into(),
+    );
+    let request = Request::Checkpoint(Operation {
+        context: f.context("checkpoint-interrupted"),
+        payload: SaveCheckpoint {
+            expected_revision: 0,
+            checkpoint,
+            incorporated_operations: vec![],
+        },
+    });
+    assert!(matches!(
+        f.proxy
+            .journal
+            .begin(&f.principal, context(&request).unwrap(), &request, now())
+            .unwrap(),
+        Begin::New(..)
+    ));
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert_eq!(
+        f.call(request.clone()).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    assert_eq!(
+        f.call(request).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    f.cleanup();
+}
+#[path = "resources_tests.rs"]
+mod resource_tests;
+
+#[cfg(feature = "swarm")]
+#[tokio::test]
+async fn interrupted_swarm_proxy_intent_resumes_then_replays_its_receipt() {
+    for name in beale_swarm::FEATURE.tool_names {
+        let mut f = Fixture::new(FakeBackend {
+            host_reply: true,
+            ..Default::default()
+        });
+        let mut request = f.tool();
+        if let Request::CallTool(op) = &mut request {
+            op.payload.call.name = (*name).into();
+            // The fake backend exercises journal recovery; typed tool arguments
+            // are covered at the Swarm service boundary.
+            op.payload.call.arguments = "{}".into();
+        }
+        assert!(matches!(
+            f.proxy
+                .journal
+                .begin(&f.principal, context(&request).unwrap(), &request, now())
+                .unwrap(),
+            Begin::New(..)
+        ));
+        f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+        let response = f.call(request.clone()).await;
+        assert!(matches!(response, Response::ToolResult(_)));
+        assert_eq!(f.call(request).await, response);
+        assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+        f.cleanup();
+    }
+}
+use beale_contracts::{
+    agent_state::{LoopState, PendingCall, Phase},
+    inference::{InferenceCall, MessageFormat},
+};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+#[derive(Default)]
+struct FakeBackend {
+    safeguard: bool,
+    inference: AtomicUsize,
+    tools: AtomicUsize,
+    release: tokio::sync::Notify,
+    hold: bool,
+    fail: bool,
+    retryable: bool,
+    host_reply: bool,
+}
+impl Backend for FakeBackend {
+    fn infer<'a>(
+        &'a self,
+        _: &'a Assignment,
+        _: &'a Profile,
+        _: &'a Infer,
+    ) -> BoxFuture<'a, anyhow::Result<Response>> {
+        Box::pin(async move {
+            self.inference.fetch_add(1, Ordering::SeqCst);
+            if self.hold {
+                self.release.notified().await;
+            }
+            if self.fail {
+                anyhow::bail!("synthetic interrupted provider operation");
+            }
+            if self.safeguard {
+                return Ok(Response::Inference(InferenceResult::Safeguard));
+            }
+            if self.retryable {
+                return Ok(Response::Inference(InferenceResult::Failed {
+                    retryable: true,
+                    message: "Example retryable response".into(),
+                }));
+            }
+            Ok(Response::Inference(InferenceResult::Completed {
+                text: "Example answer".into(),
+                calls: Vec::new(),
+                continuation: Vec::new(),
+                reasoning_summaries: Vec::new(),
+                usage: Some(beale_contracts::inference::InferenceUsage {
+                    input_tokens: 3,
+                    output_tokens: 2,
+                    cache_read_tokens: None,
+                }),
+            }))
+        })
+    }
+    fn tool<'a>(
+        &'a self,
+        _: &'a Assignment,
+        _: &'a Profile,
+        call: &'a PendingCall,
+    ) -> BoxFuture<'a, anyhow::Result<Action>> {
+        Box::pin(async move {
+            self.tools.fetch_add(1, Ordering::SeqCst);
+            if self.host_reply {
+                return Ok(Action::Reply(Response::ToolResult(ToolResult {
+                    model_output: "Example host result".into(),
+                    is_error: false,
+                    review_unavailable: false,
+                    committed_operations: vec![],
+                })));
+            }
+            Ok(Action::Execute(GuestTask::Tool {
+                call: call.call.clone(),
+            }))
+        })
+    }
+    fn output(&self, report: &ExecutionReport) -> Response {
+        let (output, is_error) = match &report.outcome {
+            ExecutionOutcome::Completed {
+                output, is_error, ..
+            } => (output.clone(), *is_error),
+            ExecutionOutcome::Interrupted { output } => (output.clone(), true),
+            ExecutionOutcome::Indeterminate | ExecutionOutcome::Process { .. } => {
+                return error_response(ErrorCode::Indeterminate);
+            }
+        };
+        Response::ToolResult(ToolResult {
+            model_output: output,
+            is_error,
+            review_unavailable: false,
+            committed_operations: vec![],
+        })
+    }
+}
+struct Fixture {
+    root: std::path::PathBuf,
+    proxy: Proxy,
+    backend: Arc<FakeBackend>,
+    principal: Principal,
+    reconnect: String,
+    assignment: Assignment,
+}
+impl Fixture {
+    fn new(backend: FakeBackend) -> Self {
+        let root = std::env::temp_dir().join(format!("beale-runner-example-{}", Uuid::new_v4()));
+        let backend = Arc::new(backend);
+        let proxy = Proxy::new(HostDatabase::open(&root).unwrap(), backend.clone()).unwrap();
+        let (runner, bootstrap) = proxy
+            .journal
+            .enroll(
+                "resource-example",
+                "ws://runner.example.test/v1/runners/connect",
+                now(),
+            )
+            .unwrap();
+        let (principal, reconnect) = proxy
+            .journal
+            .connect(&bootstrap.enrollment_token, now())
+            .unwrap();
+        proxy.journal.hello(&principal, &hello()).unwrap();
+        let assignment = assignment(runner);
+        proxy.journal.assign(&assignment, &profile()).unwrap();
+        Self {
+            root,
+            proxy,
+            backend,
+            principal,
+            reconnect,
+            assignment,
+        }
+    }
+    fn context(&self, id: &str) -> OperationContext {
+        OperationContext {
+            lease: self.assignment.lease.clone(),
+            config_revision: 1,
+            operation_id: id.into(),
+        }
+    }
+    fn infer(&self) -> Request {
+        Request::Infer(Operation {
+            context: self.context("infer-example"),
+            payload: Infer {
+                input: vec![json!({"role":"user","content":"Example task"})],
+                attempt: 0,
+            },
+        })
+    }
+    fn tool(&self) -> Request {
+        Request::CallTool(Operation {
+            context: self.context("tool-example"),
+            payload: PendingCall {
+                call: InferenceCall {
+                    id: "call-example".into(),
+                    name: "bash".into(),
+                    arguments: "{\"command\":\"echo example\"}".into(),
+                },
+                review_id: "review-example".into(),
+                publish_id: "tool-example".into(),
+            },
+        })
+    }
+    async fn call(&self, request: Request) -> Response {
+        self.proxy
+            .handle(&self.principal, frame(request))
+            .await
+            .body
+    }
+    fn cleanup(self) {
+        let root = self.root.clone();
+        drop(self);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+fn hello() -> Hello {
+    Hello {
+        instance_id: "instance-example".into(),
+        os: GuestOs::Linux,
+        architecture: Architecture::X86_64,
+        environment: Environment::Container,
+        capabilities: vec![LOOP_CAPABILITY.into(), TOOLS_CAPABILITY.into()],
+    }
+}
+fn profile() -> Profile {
+    Profile {
+        id: "profile-example".into(),
+        provider: 1,
+        method: 1,
+        model: "model-example".into(),
+        reasoning_effort: 0,
+        custom_provider_id: String::new(),
+    }
+}
+fn assignment(runner_id: String) -> Assignment {
+    Assignment {
+        lease: Lease {
+            assignment_id: Uuid::new_v4().to_string(),
+            epoch: 1,
+        },
+        runner_id,
+        lease_expires_at_ms: now() + LEASE_MS,
+        workspace_id: "workspace-example".into(),
+        session_id: "session-example".into(),
+        agent_id: "agent-example".into(),
+        parent_agent_id: None,
+        role: "main".into(),
+        turn_number: 1,
+        purpose: Purpose::Validation,
+        config_revision: 1,
+        inference_profile_id: "profile-example".into(),
+        instructions: "Synthetic assignment".into(),
+        tools: vec![ToolBinding {
+            name: "bash".into(),
+            owner: ToolOwner::Base,
+            definition: json!({"name":"bash","type":"function","parameters":{"type":"object"}}),
+            location: ToolLocation::Guest,
+            review: Review::Required,
+        }],
+        features: vec![],
+        plugins: vec![],
+        workspace_revision: "snapshot-example".into(),
+        files: vec![],
+        required_capabilities: vec![LOOP_CAPABILITY.into(), TOOLS_CAPABILITY.into()],
+        checkpoint: Checkpoint {
+            schema_version: 1,
+            revision: 0,
+            state: LoopState::new(MessageFormat::Responses, vec![]),
+        },
+    }
+}
+fn frame(body: Request) -> Frame<Request> {
+    Frame {
+        version: VERSION,
+        message_id: Uuid::new_v4().to_string(),
+        body,
+    }
+}
+fn error(response: &Response, expected: ErrorCode) {
+    assert!(
+        matches!(response,Response::Error {code,..} if *code == expected),
+        "{response:?}"
+    );
+}
+
+#[tokio::test]
+async fn reconnect_replays_inference_without_billing_or_dispatching_twice() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let reply = f.call(f.infer()).await;
+    assert!(matches!(
+        reply,
+        Response::Inference(InferenceResult::Completed { .. })
+    ));
+    let old = f.principal.clone();
+    f.principal = f.proxy.journal.connect(&f.reconnect, now()).unwrap().0;
+    f.proxy.journal.hello(&f.principal, &hello()).unwrap();
+    error(
+        &f.proxy.handle(&old, frame(f.infer())).await.body,
+        ErrorCode::StaleLease,
+    );
+    assert_eq!(f.call(f.infer()).await, reply);
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    let mut different = f.infer();
+    if let Request::Infer(op) = &mut different {
+        op.payload
+            .input
+            .push(json!({"role":"user","content":"Different task"}));
+    }
+    error(&f.call(different).await, ErrorCode::OperationConflict);
+    let resume = f
+        .call(Request::Resume(Operation {
+            context: f.context("resume-example"),
+            payload: Resume {
+                checkpoint_revision: 0,
+                outstanding_operations: vec!["infer-example".into()],
+            },
+        }))
+        .await;
+    assert!(
+        matches!(resume,Response::Resumed {operations,..} if operations[0].status == OperationStatus::Committed)
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn restart_marks_dispatched_execution_uncertain_until_matching_report() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let Response::Execute(execute) = f.call(f.tool()).await else {
+        panic!("expected guest dispatch");
+    };
+    // Reopening a host service simulates a crash after dispatch, before acknowledgement.
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    f.principal = f.proxy.journal.connect(&f.reconnect, now()).unwrap().0;
+    let resume = f
+        .call(Request::Resume(Operation {
+            context: f.context("resume-example"),
+            payload: Resume {
+                checkpoint_revision: 0,
+                outstanding_operations: vec!["tool-example".into()],
+            },
+        }))
+        .await;
+    assert!(
+        matches!(resume,Response::Resumed {operations,..} if operations[0].status == OperationStatus::Indeterminate)
+    );
+    error(&f.call(f.tool()).await, ErrorCode::Indeterminate);
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    let report = Request::ExecutionReport(Operation {
+        context: f.context("report-example"),
+        payload: ExecutionReport {
+            execution_id: execute.payload.execution_id,
+            outcome: ExecutionOutcome::Completed {
+                output: "Example command result".into(),
+                is_error: false,
+                exit_code: Some(0),
+            },
+        },
+    });
+    let reply = f.call(report.clone()).await;
+    assert!(
+        matches!(&reply,Response::ToolResult(result) if result.model_output == "Example command result")
+    );
+    assert_eq!(f.call(report.clone()).await, reply);
+    assert_eq!(f.call(f.tool()).await, reply);
+    let mut changed = report;
+    if let Request::ExecutionReport(op) = &mut changed {
+        op.context.operation_id = "conflicting-report".into();
+        op.payload.outcome = ExecutionOutcome::Interrupted {
+            output: "Different outcome".into(),
+        };
+    }
+    error(&f.call(changed).await, ErrorCode::OperationConflict);
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn interrupted_guest_result_is_durable_and_uncertain_host_calls_do_not_retry() {
+    let f = Fixture::new(FakeBackend {
+        fail: true,
+        ..Default::default()
+    });
+    error(&f.call(f.infer()).await, ErrorCode::Unavailable);
+    error(&f.call(f.infer()).await, ErrorCode::Indeterminate);
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    let Response::Execute(execute) = f.call(f.tool()).await else {
+        panic!("expected guest dispatch");
+    };
+    let response = f
+        .call(Request::ExecutionReport(Operation {
+            context: f.context("report-example"),
+            payload: ExecutionReport {
+                execution_id: execute.payload.execution_id,
+                outcome: ExecutionOutcome::Interrupted {
+                    output: "Stopped after partial output".into(),
+                },
+            },
+        }))
+        .await;
+    assert!(matches!(
+        response,
+        Response::ToolResult(ToolResult { is_error: true, .. })
+    ));
+    assert_eq!(f.call(f.tool()).await, response);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn checkpoint_cas_receipts_and_completion_survive_lost_acknowledgements() {
+    let f = Fixture::new(FakeBackend::default());
+    f.call(f.infer()).await;
+    let mut checkpoint = f.assignment.checkpoint.clone();
+    checkpoint.revision = 1;
+    checkpoint.state.phase = Phase::Done {
+        operation_id: "finish-example".into(),
+        answer: "Example answer".into(),
+        ending: beale_contracts::agent_state::Ending::Answer,
+    };
+    let request = Request::Checkpoint(Operation {
+        context: f.context("checkpoint-example"),
+        payload: SaveCheckpoint {
+            expected_revision: 0,
+            checkpoint: checkpoint.clone(),
+            incorporated_operations: vec!["infer-example".into()],
+        },
+    });
+    assert_eq!(
+        f.call(request.clone()).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    assert_eq!(
+        f.call(request).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    let conflict = Request::Checkpoint(Operation {
+        context: f.context("checkpoint-conflict"),
+        payload: SaveCheckpoint {
+            expected_revision: 0,
+            checkpoint,
+            incorporated_operations: vec!["infer-example".into()],
+        },
+    });
+    error(&f.call(conflict).await, ErrorCode::RevisionConflict);
+    let finish = Request::Complete(Operation {
+        context: f.context("complete-example"),
+        payload: 1,
+    });
+    assert_eq!(f.call(finish.clone()).await, Response::Accepted);
+    assert_eq!(f.call(finish).await, Response::Accepted);
+    let resume = f
+        .proxy
+        .journal
+        .resume(
+            &f.principal.runner_id,
+            &f.context("resume-completed"),
+            &Resume {
+                checkpoint_revision: 1,
+                outstanding_operations: vec!["complete-example".into()],
+            },
+            f.assignment.lease_expires_at_ms + 1,
+        )
+        .unwrap();
+    assert!(
+        matches!(resume,Response::Resumed{completion:CompletionStatus::RunnerCompleted{checkpoint_revision:1},operations,..} if operations[0].status==OperationStatus::Committed)
+    );
+
+    assert!(
+        f.proxy
+            .journal
+            .assignments(&f.principal.runner_id, now())
+            .unwrap()
+            .is_empty()
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn tokens_are_single_use_scoped_hashed_and_expiring() {
+    let f = Fixture::new(FakeBackend::default());
+    let (_, bootstrap) = f
+        .proxy
+        .journal
+        .enroll(
+            "resource-other",
+            "ws://runner.example.test/v1/runners/connect",
+            now(),
+        )
+        .unwrap();
+    assert!(
+        f.proxy
+            .journal
+            .connect(&bootstrap.enrollment_token, bootstrap.expires_at_ms)
+            .is_err()
+    );
+    let (other, _) = f
+        .proxy
+        .journal
+        .connect(&bootstrap.enrollment_token, now())
+        .unwrap();
+    assert!(
+        f.proxy
+            .journal
+            .connect(&bootstrap.enrollment_token, now())
+            .is_err()
+    );
+    error(
+        &f.proxy.handle(&other, frame(f.infer())).await.body,
+        ErrorCode::StaleLease,
+    );
+    let tokens = f
+        .proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            Ok(db
+                .prepare("SELECT digest FROM runner_tokens")?
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert!(!tokens.contains(&f.reconnect));
+    assert!(!tokens.contains(&bootstrap.enrollment_token));
+    assert!(
+        f.proxy
+            .journal
+            .principal(&f.principal, f.principal.expires)
+            .is_err()
+    );
+    f.cleanup();
+}
+
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+async fn connect(endpoint: &str, token: &str) -> (Socket, String) {
+    let mut request = endpoint.into_client_request().unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", SUBPROTOCOL.parse().unwrap());
+    let (socket, response) = connect_async(request).await.unwrap();
+    (
+        socket,
+        response.headers()[RECONNECT_TOKEN_HEADER]
+            .to_str()
+            .unwrap()
+            .to_owned(),
+    )
+}
+async fn send(socket: &mut Socket, request: Request) -> String {
+    let frame = frame(request);
+    let id = frame.message_id.clone();
+    socket
+        .send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
+        .await
+        .unwrap();
+    id
+}
+async fn receive(socket: &mut Socket, id: &str) -> Response {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let message = socket.next().await.unwrap().unwrap();
+            if let Message::Text(text) = message {
+                let frame: Frame<Response> = decode(text.as_bytes()).unwrap();
+                if frame.message_id == id {
+                    return frame.body;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn websocket_disconnect_keeps_host_inference_alive_and_reconnects_to_receipt() {
+    let f = Fixture::new(FakeBackend {
+        hold: true,
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}{CONNECT_PATH}", listener.local_addr().unwrap());
+    let app = f.proxy.router();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (mut socket, reconnect) = connect(&endpoint, &f.reconnect).await;
+    let id = send(&mut socket, Request::Hello(hello())).await;
+    assert!(matches!(
+        receive(&mut socket, &id).await,
+        Response::Welcome { .. }
+    ));
+    send(&mut socket, f.infer()).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.backend.inference.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    socket.close(None).await.unwrap();
+    drop(socket);
+    let (mut socket, _) = connect(&endpoint, &reconnect).await;
+    let id = send(&mut socket, Request::Hello(hello())).await;
+    receive(&mut socket, &id).await;
+    let id = send(&mut socket, f.infer()).await;
+    error(&receive(&mut socket, &id).await, ErrorCode::Indeterminate);
+    f.backend.release.notify_one();
+    let committed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let id = send(&mut socket, f.infer()).await;
+            let result = receive(&mut socket, &id).await;
+            if matches!(result, Response::Inference(_)) {
+                break result;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        committed,
+        Response::Inference(InferenceResult::Completed { .. })
+    ));
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    socket.close(None).await.unwrap();
+    drop(socket);
+    server.abort();
+    let _ = server.await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Arc::strong_count(&f.backend) > 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn epoch_fence_preserves_receipts_and_rejects_late_commits() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let committed = f.call(f.infer()).await;
+    let old_request = f.infer();
+    let old_tool = f.tool();
+    f.proxy
+        .journal
+        .begin(&f.principal, context(&old_tool).unwrap(), &old_tool, now())
+        .unwrap();
+    f.assignment = f.proxy.journal.fence(&f.assignment.lease, now()).unwrap();
+    error(&f.call(old_request).await, ErrorCode::StaleLease);
+    assert_eq!(f.call(f.infer()).await, committed);
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    assert!(
+        f.proxy
+            .journal
+            .commit(
+                &f.principal.runner_id,
+                context(&old_tool).unwrap(),
+                0,
+                &Response::Accepted,
+                now()
+            )
+            .is_err()
+    );
+    error(&f.call(f.tool()).await, ErrorCode::Indeterminate);
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 0);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn explicit_provider_retry_requires_same_payload_and_next_attempt() {
+    let f = Fixture::new(FakeBackend {
+        retryable: true,
+        ..Default::default()
+    });
+    let result = f.call(f.infer()).await;
+    assert_eq!(f.call(f.infer()).await, result);
+    let mut retry = f.infer();
+    if let Request::Infer(op) = &mut retry {
+        op.payload.attempt = 1;
+    }
+    let mut changed = retry.clone();
+    if let Request::Infer(op) = &mut changed {
+        op.payload.input = vec![json!({"role":"user","content":"Changed input"})];
+    }
+    error(&f.call(changed).await, ErrorCode::OperationConflict);
+    let mut skipped = retry.clone();
+    if let Request::Infer(op) = &mut skipped {
+        op.payload.attempt = 2;
+    }
+    error(&f.call(skipped).await, ErrorCode::OperationConflict);
+    assert_eq!(f.call(retry.clone()).await, result);
+    assert_eq!(f.call(retry).await, result);
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 2);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn host_tool_receipt_is_identical_before_and_after_restart() {
+    let mut f = Fixture::new(FakeBackend {
+        host_reply: true,
+        ..Default::default()
+    });
+    let result = f.call(f.tool()).await;
+    assert!(
+        matches!(&result,Response::ToolResult(r) if r.committed_operations == ["tool-example"])
+    );
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert_eq!(f.call(f.tool()).await, result);
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn unknown_execution_can_be_reconciled_but_known_outcome_is_immutable() {
+    let f = Fixture::new(FakeBackend::default());
+    let Response::Execute(execution) = f.call(f.tool()).await else {
+        panic!("expected execution");
+    };
+    let report = |id: &str, outcome| {
+        Request::ExecutionReport(Operation {
+            context: f.context(id),
+            payload: ExecutionReport {
+                execution_id: execution.payload.execution_id.clone(),
+                outcome,
+            },
+        })
+    };
+    error(
+        &f.call(report("report-unknown", ExecutionOutcome::Indeterminate))
+            .await,
+        ErrorCode::Indeterminate,
+    );
+    error(&f.call(f.tool()).await, ErrorCode::Indeterminate);
+    let outcome = ExecutionOutcome::Interrupted {
+        output: "Example partial result".into(),
+    };
+    let result = f.call(report("report-known", outcome.clone())).await;
+    assert!(matches!(&result,Response::ToolResult(r) if r.is_error));
+    assert_eq!(f.call(report("report-duplicate", outcome)).await, result);
+    assert_eq!(f.call(f.tool()).await, result);
+    error(
+        &f.call(report(
+            "report-conflicting",
+            ExecutionOutcome::Completed {
+                output: "Changed result".into(),
+                is_error: false,
+                exit_code: Some(0),
+            },
+        ))
+        .await,
+        ErrorCode::OperationConflict,
+    );
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn checkpoint_rejects_fabricated_results_and_unresolved_effects() {
+    let f = Fixture::new(FakeBackend::default());
+    let mut checkpoint = f.assignment.checkpoint.clone();
+    checkpoint.revision = 1;
+    checkpoint.state.finish(
+        beale_contracts::agent_state::Ending::Answer,
+        "Fabricated answer".into(),
+    );
+    let save = |id: &str, checkpoint: Checkpoint, receipts: Vec<String>| {
+        Request::Checkpoint(Operation {
+            context: f.context(id),
+            payload: SaveCheckpoint {
+                expected_revision: 0,
+                checkpoint,
+                incorporated_operations: receipts,
+            },
+        })
+    };
+    error(
+        &f.call(save(
+            "missing-receipt",
+            checkpoint.clone(),
+            vec!["missing-operation".into()],
+        ))
+        .await,
+        ErrorCode::OperationConflict,
+    );
+    f.call(f.infer()).await;
+    error(
+        &f.call(save(
+            "fake-answer",
+            checkpoint.clone(),
+            vec!["infer-example".into()],
+        ))
+        .await,
+        ErrorCode::OperationConflict,
+    );
+    checkpoint.state.finish(
+        beale_contracts::agent_state::Ending::Answer,
+        "Example answer".into(),
+    );
+    checkpoint.state.completed.insert(
+        "invented-call".into(),
+        beale_contracts::agent_state::CompletedCall {
+            name: "bash".into(),
+            arguments: "{}".into(),
+            output: "Invented output".into(),
+        },
+    );
+    error(
+        &f.call(save(
+            "fake-tool",
+            checkpoint.clone(),
+            vec!["infer-example".into()],
+        ))
+        .await,
+        ErrorCode::OperationConflict,
+    );
+    checkpoint.state.completed.clear();
+    f.call(f.tool()).await;
+    error(
+        &f.call(save("unresolved", checkpoint, vec!["infer-example".into()]))
+            .await,
+        ErrorCode::Indeterminate,
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn checkpoint_requires_safeguard_receipt_and_never_resets_reassessment() {
+    let f = Fixture::new(FakeBackend {
+        safeguard: true,
+        ..Default::default()
+    });
+    let save = |id: &str, revision: u64, recoveries, receipts| {
+        let mut checkpoint = f.assignment.checkpoint.clone();
+        checkpoint.revision = revision + 1;
+        checkpoint.state.safeguard_recoveries = recoveries;
+        Request::Checkpoint(Operation {
+            context: f.context(id),
+            payload: SaveCheckpoint {
+                expected_revision: revision,
+                checkpoint,
+                incorporated_operations: receipts,
+            },
+        })
+    };
+    error(
+        &f.call(save("missing-safeguard", 0, 1, vec![])).await,
+        ErrorCode::OperationConflict,
+    );
+    assert_eq!(
+        f.call(f.infer()).await,
+        Response::Inference(InferenceResult::Safeguard)
+    );
+    let checkpoint = save("save-safeguard", 0, 1, vec!["infer-example".into()]);
+    assert_eq!(
+        f.call(checkpoint.clone()).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    assert_eq!(
+        f.call(checkpoint).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    error(
+        &f.call(save("reset-safeguard", 1, 0, vec![])).await,
+        ErrorCode::OperationConflict,
+    );
+    error(
+        &f.call(save("extra-reassessment", 1, 2, vec![])).await,
+        ErrorCode::OperationConflict,
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn progress_is_atomic_replayable_and_execution_scoped() {
+    let f = Fixture::new(FakeBackend::default());
+    let request = Request::Progress(Operation {
+        context: f.context("progress-example"),
+        payload: ProgressUpdate {
+            sequence: 1,
+            event: Progress::Commentary {
+                text: "Example progress".into(),
+            },
+        },
+    });
+    assert_eq!(f.call(request.clone()).await, Response::Accepted);
+    assert_eq!(f.call(request).await, Response::Accepted);
+    let bad = Request::Progress(Operation {
+        context: f.context("progress-unowned"),
+        payload: ProgressUpdate {
+            sequence: 2,
+            event: Progress::ExecutionOutput {
+                execution_id: "unknown-execution".into(),
+                text: "Example output".into(),
+            },
+        },
+    });
+    error(&f.call(bad).await, ErrorCode::OperationConflict);
+    let count: i64 = f
+        .proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row("SELECT count(*) FROM runner_progress", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(count, 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn host_adapter_redacts_guest_output_and_rejects_unavailable_tools() {
+    let root = std::env::temp_dir().join(format!("beale-runner-host-example-{}", Uuid::new_v4()));
+    let state = crate::build_state(
+        "example-control-secret".into(),
+        beale_workspaces::WorkspaceStore::at(root.clone()).unwrap(),
+    )
+    .unwrap();
+    let backend = HostBackend(state);
+    let output = backend.output(&ExecutionReport {
+        execution_id: "execution-example".into(),
+        outcome: ExecutionOutcome::Interrupted {
+            output: "partial example-control-secret output".into(),
+        },
+    });
+    assert!(
+        matches!(output,Response::ToolResult(r) if r.is_error && !r.model_output.contains("example-control-secret"))
+    );
+    let assignment = assignment("runner-example".into());
+    let pending = PendingCall {
+        call: InferenceCall {
+            id: "call-example".into(),
+            name: "unknown-tool".into(),
+            arguments: "{}".into(),
+        },
+        review_id: "review-example".into(),
+        publish_id: "publish-example".into(),
+    };
+    let failure = backend
+        .tool(&assignment, &profile(), &pending)
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(
+        failure.downcast_ref::<Fault>().unwrap().0,
+        ErrorCode::UnsupportedCapability
+    );
+    #[cfg(feature = "findings")]
+    {
+        let mut assignment = assignment.clone();
+        let mut pending = pending;
+        pending.call.name = beale_findings::VERIFY.into();
+        assignment.tools.push(ToolBinding {
+            name: pending.call.name.clone(),
+            owner: ToolOwner::Feature("findings".into()),
+            definition: json!({"name":pending.call.name}),
+            location: ToolLocation::AppServer,
+            review: Review::Required,
+        });
+        let failure = backend
+            .tool(&assignment, &profile(), &pending)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.downcast_ref::<Fault>().unwrap().0,
+            ErrorCode::UnsupportedCapability
+        );
+    }
+    // Also exercise construction and route merging with the real session service.
+    let proxy = Proxy::new(
+        backend.0.db.clone(),
+        Arc::new(HostBackend(backend.0.clone())),
+    )
+    .unwrap();
+    let app = crate::session_router(backend.0.clone()).merge(proxy.router());
+    let (_, bootstrap) = proxy
+        .journal
+        .enroll(
+            "resource-example",
+            "ws://runner.example.test/v1/runners/connect",
+            now(),
+        )
+        .unwrap();
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .uri(beale_contracts::SESSIONS_PATH)
+        .header(
+            "authorization",
+            format!("Bearer {}", bootstrap.enrollment_token),
+        )
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(request).await.unwrap().status(),
+        axum::http::StatusCode::UNAUTHORIZED
+    );
+    drop(app);
+    drop(proxy);
+    drop(backend);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_host_task_stays_indeterminate_without_redispatch() {
+    let f = Fixture::new(FakeBackend {
+        hold: true,
+        ..Default::default()
+    });
+    let proxy = f.proxy.clone();
+    let principal = f.principal.clone();
+    let request = frame(f.infer());
+    let task = tokio::spawn(async move { proxy.handle(&principal, request).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.backend.inference.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    error(&f.call(f.infer()).await, ErrorCode::Indeterminate);
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn guest_execution_receipt_redacts_reconnect_credential_before_commit() {
+    let f = Fixture::new(FakeBackend::default());
+    let Response::Execute(execution) = f.call(f.tool()).await else {
+        panic!("expected execution");
+    };
+    let report = Request::ExecutionReport(Operation {
+        context: f.context("report-example"),
+        payload: ExecutionReport {
+            execution_id: execution.payload.execution_id,
+            outcome: ExecutionOutcome::Completed {
+                output: format!("Example {} output", f.reconnect),
+                is_error: false,
+                exit_code: Some(0),
+            },
+        },
+    });
+    let reply = f.call(report.clone()).await;
+    assert!(
+        matches!(&reply,Response::ToolResult(r) if !r.model_output.contains(&f.reconnect) && r.model_output.contains("[REDACTED]"))
+    );
+    assert_eq!(f.call(report).await, reply);
+    assert_eq!(f.call(f.tool()).await, reply);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn checkpoint_accepts_recorded_tool_result_and_preserves_it_on_resume() {
+    let mut f = Fixture::new(FakeBackend {
+        host_reply: true,
+        ..Default::default()
+    });
+    let request = f.tool();
+    let Request::CallTool(call) = &request else {
+        unreachable!()
+    };
+    let Response::ToolResult(result) = f.call(request.clone()).await else {
+        panic!("expected receipt");
+    };
+    let mut checkpoint = f.assignment.checkpoint.clone();
+    checkpoint.revision = 1;
+    checkpoint.state.executed_calls = 1;
+    checkpoint.state.completed.insert(
+        call.payload.call.id.clone(),
+        beale_contracts::agent_state::CompletedCall {
+            name: call.payload.call.name.clone(),
+            arguments: call.payload.call.arguments.clone(),
+            output: result.model_output,
+        },
+    );
+    assert_eq!(
+        f.call(Request::Checkpoint(Operation {
+            context: f.context("checkpoint-example"),
+            payload: SaveCheckpoint {
+                expected_revision: 0,
+                checkpoint: checkpoint.clone(),
+                incorporated_operations: vec!["tool-example".into()],
+            }
+        }))
+        .await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    let reply = f
+        .call(Request::Resume(Operation {
+            context: f.context("resume-example"),
+            payload: Resume {
+                checkpoint_revision: 0,
+                outstanding_operations: vec!["tool-example".into()],
+            },
+        }))
+        .await;
+    assert!(
+        matches!(reply,Response::Resumed {checkpoint: saved,operations,..} if saved == checkpoint && operations[0].status == OperationStatus::Committed)
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn replacement_process_preserves_history_and_revokes_old_identity() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let reply = f.call(f.infer()).await;
+    let Response::Execute(task) = f.call(f.tool()).await else {
+        panic!("expected execution");
+    };
+    let old = f.principal.clone();
+    let old_lease = f.assignment.lease.clone();
+    let replacement = |resource| ProcessReplacement {
+        runner_id: &f.assignment.runner_id,
+        resource_id: resource,
+        previous_instance: "instance-example",
+        replacement_instance: "replacement-example",
+        endpoint: "ws://runner.example.test/v1/runners/connect",
+    };
+    assert!(
+        f.proxy
+            .journal
+            .replace_process(replacement("wrong-resource"), now())
+            .is_err()
+    );
+    let bootstrap = f
+        .proxy
+        .journal
+        .replace_process(replacement("resource-example"), now())
+        .unwrap();
+    assert!(f.proxy.journal.connect(&f.reconnect, now()).is_err());
+    assert!(f.proxy.journal.principal(&old, now()).is_err());
+    let previous_bootstrap = bootstrap;
+    let bootstrap = f
+        .proxy
+        .journal
+        .renew_enrollment(
+            &f.assignment.runner_id,
+            "resource-example",
+            "replacement-example",
+            "ws://runner.example.test/v1/runners/connect",
+            now(),
+        )
+        .unwrap();
+    assert!(
+        f.proxy
+            .journal
+            .connect(&previous_bootstrap.enrollment_token, now())
+            .is_err()
+    );
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    let (principal, credential) = f
+        .proxy
+        .journal
+        .connect(&bootstrap.enrollment_token, now())
+        .unwrap();
+    assert!(f.proxy.journal.hello(&principal, &hello()).is_err());
+    let mut next_hello = hello();
+    next_hello.instance_id = "replacement-example".into();
+    f.proxy.journal.hello(&principal, &next_hello).unwrap();
+    f.principal = principal;
+    f.reconnect = credential;
+    f.assignment = f
+        .proxy
+        .journal
+        .assignments(&f.principal.runner_id, now())
+        .unwrap()
+        .remove(0);
+    assert_eq!(f.assignment.lease.epoch, old_lease.epoch + 1);
+    assert_eq!(f.call(f.infer()).await, reply);
+    let result = f
+        .call(Request::ReconcileExecutions(Operation {
+            context: f.context("reconcile-example"),
+            payload: ExecutionQuery {
+                execution_ids: vec![task.payload.execution_id.clone()],
+            },
+        }))
+        .await;
+    assert!(
+        matches!(result,Response::Executions {records} if records[0].status==OperationStatus::Indeterminate && records[0].outcome.is_none())
+    );
+    error(
+        &f.call(Request::ReconcileExecutions(Operation {
+            context: f.context("reconcile-unowned"),
+            payload: ExecutionQuery {
+                execution_ids: vec!["unowned-execution".into()],
+            },
+        }))
+        .await,
+        ErrorCode::OperationConflict,
+    );
+    error(&f.call(f.tool()).await, ErrorCode::Indeterminate);
+    let report = Request::ExecutionReport(Operation {
+        context: f.context("reconciled-result"),
+        payload: ExecutionReport {
+            execution_id: task.payload.execution_id,
+            outcome: ExecutionOutcome::Interrupted {
+                output: "Recovered partial output".into(),
+            },
+        },
+    });
+    assert!(matches!(f.call(report).await,Response::ToolResult(r) if r.is_error));
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn progress_sequences_survive_restart_and_reject_gaps_or_reuse() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let event = |id: &str, sequence| {
+        Request::Progress(Operation {
+            context: f.context(id),
+            payload: ProgressUpdate {
+                sequence,
+                event: Progress::Commentary {
+                    text: "Example progress".into(),
+                },
+            },
+        })
+    };
+    let first = event("progress-first", 1);
+    let second = event("progress-second", 2);
+    error(&f.call(second.clone()).await, ErrorCode::OperationConflict);
+    assert_eq!(f.call(first.clone()).await, Response::Accepted);
+    assert_eq!(f.call(first).await, Response::Accepted);
+    error(
+        &f.call(event("duplicate-sequence", 1)).await,
+        ErrorCode::OperationConflict,
+    );
+    // The rejected operation identity stays rejected; a corrected request uses a new identity.
+    let second = event("progress-next", 2);
+    assert_eq!(f.call(second).await, Response::Accepted);
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    let reply = f
+        .call(Request::Resume(Operation {
+            context: f.context("resume-progress"),
+            payload: Resume {
+                checkpoint_revision: 0,
+                outstanding_operations: vec![],
+            },
+        }))
+        .await;
+    assert!(matches!(
+        reply,
+        Response::Resumed {
+            progress_sequence: 2,
+            completion: CompletionStatus::Active,
+            ..
+        }
+    ));
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn turn_lock_does_not_block_tool_mutation_lock_and_mutations_still_serialize() {
+    let root = std::env::temp_dir().join(format!("beale-lock-example-{}", Uuid::new_v4()));
+    let state = crate::build_state(
+        "example-token".into(),
+        beale_workspaces::WorkspaceStore::at(root.clone()).unwrap(),
+    )
+    .unwrap();
+    let turn = crate::session_lock(&state, "session-example").await;
+    let _turn = turn.lock().await;
+    let mutation = crate::mutation_lock(&state, "session-example").await;
+    let guard = tokio::time::timeout(std::time::Duration::from_secs(1), mutation.lock())
+        .await
+        .unwrap();
+    let other = crate::mutation_lock(&state, "session-example").await;
+    assert!(Arc::ptr_eq(&mutation, &other));
+    assert!(other.try_lock().is_err());
+    drop(guard);
+    assert!(other.try_lock().is_ok());
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}

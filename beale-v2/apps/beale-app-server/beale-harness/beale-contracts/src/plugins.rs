@@ -64,7 +64,7 @@ pub fn resource_path(path: &str) -> bool {
                 || (parts.len() >= 4 && matches!(parts[2], "scripts" | "references" | "assets"))))
 }
 
-fn portable_component(part: &str) -> bool {
+pub(crate) fn portable_component(part: &str) -> bool {
     let stem = part
         .split('.')
         .next()

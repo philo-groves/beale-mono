@@ -282,6 +282,71 @@ fn decode_list(body: &[u8]) -> Result<Vec<WorkspaceSummary>, String> {
     Ok(reply.workspaces)
 }
 
+pub(crate) async fn register(
+    client: &Client,
+    addr: SocketAddr,
+    directory: String,
+) -> Result<WorkspaceSummary, String> {
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let response = client
+        .post(format!(
+            "http://{addr}{}",
+            beale_contracts::WORKSPACE_REGISTER_PATH
+        ))
+        .bearer_auth(token)
+        .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+        .body(beale_contracts::v1::RegisterWorkspaceRequest { directory }.encode_to_vec())
+        .send()
+        .await
+        .map_err(|_| "Could not import workspace".to_owned())?;
+    match response.status() {
+        StatusCode::CREATED if valid_content_type(&response) => {}
+        StatusCode::BAD_REQUEST => {
+            return Err(
+                "Choose an existing Beale workspace directory containing a valid workspace.json."
+                    .to_owned(),
+            );
+        }
+        StatusCode::CONFLICT => {
+            return Err("This workspace identity or directory is already registered.".to_owned());
+        }
+        status => return Err(format!("Could not import workspace ({status})")),
+    }
+    let bytes = bounded_body(response, MAX_CREATE_BYTES).await?;
+    let summary = WorkspaceSummary::decode(bytes.as_slice())
+        .map_err(|_| "Invalid workspace response".to_owned())?;
+    if !valid_summary(&summary) {
+        return Err("Invalid workspace response".to_owned());
+    }
+    Ok(summary)
+}
+
+pub(crate) async fn remove(
+    client: &Client,
+    addr: SocketAddr,
+    id: uuid::Uuid,
+    name: String,
+) -> Result<(), String> {
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let response = client
+        .delete(format!("{}/{id}", url(addr)))
+        .bearer_auth(token)
+        .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+        .body(beale_contracts::v1::RemoveWorkspaceRequest { name }.encode_to_vec())
+        .send()
+        .await
+        .map_err(|_| {
+            "Could not remove workspace. Retry or refresh the workspace list.".to_owned()
+        })?;
+    match response.status() {
+        StatusCode::NO_CONTENT | StatusCode::NOT_FOUND => Ok(()),
+        StatusCode::CONFLICT => {
+            Err("The workspace name changed. Reload the workspace before removing it.".to_owned())
+        }
+        status => Err(format!("Could not remove workspace ({status})")),
+    }
+}
+
 pub(crate) async fn create(
     client: &Client,
     addr: SocketAddr,

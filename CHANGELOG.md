@@ -6,11 +6,37 @@
 
 #### Removed
 
+- Removed the obsolete Sidebar View metric from v2 feature cards.
+
 - Removed v2 Research Tools end to end: Hive UI and Tools card metrics, catalog, preferences, API routes, descriptor metadata, and prompt guidance. Protocol 3.4 removes its contracts and Hive migration 10 drops the settings table; update Desktop and app servers together. Server editing and VM execution are retained.
 
 - Removed the v2 Swarms feature, templates, compute selection, and swarm session controls.
 
 #### Added
+
+- V2 artifact downloads now retain their destination and saved file/directory progress across Desktop restarts. Task details offer Resume download; durable completion receipts recover interrupted installation acknowledgements and cache cleanup.
+
+- V2 task details list published files and directories across attempts with producing agent, attempt and run provenance. Downloads preserve directory structure, verify content, and resume saved chunks after interruptions.
+
+- Completed Swarm task executions automatically queue an independent assessment task. Assessments preserve source-attempt provenance, use the source priority and compute choice, and finish without recursive assessment. Missing decisions leave the source Waiting and the assessment Failed for requeue. Protocol 3.16 requires updating Desktop and app servers together.
+
+- Task details add Requeue Task for cancelled or failed work, preserving prior attempts and the selected compute cluster. The harness starts a new attempt when capacity is available. Interrupted requests can be retried safely. Protocol 3.15 requires updating Desktop and app servers together.
+
+- Task details add Cancel Task for queued work before execution starts. Cancelled tasks retain their history under Done, and interrupted requests can be retried. Protocol 3.14 requires updating Desktop and app servers together.
+
+- Task details show the selected compute cluster and allow workspace/purpose-filtered changes while queued before execution. Interrupted edits retain their request for Retry. Protocol 3.13 requires updating Desktop and app servers together.
+
+- New Task adds a compute cluster selector filtered by workspace and Discovery/Validation purpose, with Local Only always available. The selection persists for queued tasks and saved plans. Protocol 3.12 requires updating Desktop and app servers together.
+
+- Tasks sidenav adds New Task with workspace, plan, criteria, priority and compute purpose fields. Operators can save a plan or queue it without an active Swarm agent; the harness starts a run when capacity is available, with durable startup identities. Protocol 3.11 requires updating Desktop and app servers together.
+
+- Home's Tasks selector changes only the sidenav. Task rows show two-line descriptions, workspace marks/names and creation times; pinned Queued, Working, Waiting and Done counts filter tasks across registered workspaces. Selecting a task opens its plan, attempts and decisions. Protocol 3.9 requires updating Desktop and app servers together.
+
+- V2 research sessions reconnect with durable turn identities and event cursors, display recovery progress, and reattach unfinished sessions after Desktop restarts. Protocol 3.7 requires updating Desktop and app servers together.
+
+- V2 defines the versioned guest-runner proxy contract, canonical agent checkpoints, lease and operation recovery records, artifact transfer, and optional-feature tool routing. Guest launch and compute routing are not enabled yet.
+
+- V2 workspace Identity adds name-confirmed removal from the registry without deleting files or saved research data. New Workspace can re-add existing workspaces through Local Directory, preserving their identity and history. Protocol 3.5 adds registration and removal endpoints; update Desktop and app servers together.
 
 - V2 research sessions and Swarms assign main, leader, and spawned agents short workspace-unique names. Host migration preserves prior Swarm reservations and names existing main sessions; names remain reserved across session history and restarts, including beyond one million agents per workspace. Protocol 2.60 exposes main-agent names in session summaries; update Desktop and app servers together. Existing saved Swarm agents without names remain readable.
 
@@ -25,6 +51,14 @@
 - V2 adds a globally enabled HackerOne Research Kit in Extensions and New Workspace, with streamed import and model review progress in the workspace quick chat.
 
 #### Changed
+
+- New Task uses shared form card styling, field labels, separators, right-aligned actions, and anchored popup menus with keyboard navigation.
+
+- V2 Home shows a plain Workspaces label when Swarm is disabled or unavailable; a stale Tasks selection falls back to Workspaces.
+
+- V2 Hive cluster and container configuration is app-server-owned, with revision-checked edits and a one-time import of Desktop inventory. Discovery and Validation compute selections persist with sessions and recurring jobs; execution routing and concurrency enforcement are unchanged. Protocol 3.6 requires updating Desktop and hosts together.
+
+- V2 workspace creation is labeled New Workspace; New Research remains the session creation view.
 
 - V2 Features and Plugins cards move their info buttons to the top-right header, matching Hive card actions.
 
@@ -514,6 +548,51 @@
 
 ### app-server
 
+#### Added
+
+- Protocol 3.18 adds authenticated, workspace-scoped task artifact listing, manifest paging and bounded file downloads from durable publications. Delegated agents inherit the nearest task attempt for provenance. Rebuild Desktop and app servers together; guest protocol 1.5 is unchanged.
+
+- Swarm automatically reclaims abandoned artifact transfer data in bounded background passes. Published artifacts and recoverable transfers remain intact; durable receipts, per-transfer locking, and Swarm migration 12 make cleanup replayable after interruptions.
+
+- Swarm now shares files and directories on demand through workspace-scoped artifact tools, streamed large-file transfers, resumable manifests, durable publication receipts and run/agent/task provenance. New tasks stage only requested startup resources. Swarm schema 11, protocol 3.17 and guest protocol 1.5 require updated clients, app servers and runner packages.
+
+- Swarm migration 10 adds durable assessment-to-attempt links. The harness recovers unscheduled completions, deduplicates assessments across restarts, and retires unstarted assessments when the source is resolved elsewhere.
+
+- Swarm migration 9 archives replaced task startup intents, preserves original creation receipts, and journals requeue requests. Requeued work uses fresh startup identities and harness scheduling; unresolved executions remain ineligible. Queued cancellation and compute edits apply to the current attempt.
+
+- Queued task cancellation atomically stops pending startup and queued agents while retaining history. Swarm-compute migration 4 journals cancellation receipts and reservation cleanup; dispatch checks and restart recovery prevent cancelled work from launching.
+
+- Queued task compute edits are revision-checked and fenced against dispatch. Swarm-compute migration 3 persists edit receipts and reservation replacements; the harness releases previous capacity before allocating on the new cluster and recovers lost acknowledgements without duplicate execution.
+
+- Swarm migration 8 persists manual task compute choices and carries them into harness allocation and session startup. Capacity waits, reconnects and later attempts retain the selected cluster; unavailable clusters remain queued. Existing manual tasks retain Local Only.
+
+- Manual task queueing no longer requires a parent agent. Swarm migration 7 stores durable startup intents; the harness allocates by priority and atomically creates the session, run and attempt after guest readiness. Interrupted reservations and startup commits replay stable identities.
+
+- Added authenticated read-only task queries and a bounded sidebar summary endpoint with exact status counts across registered, Swarm-enabled workspaces. Dispatch and task decisions remain harness/agent-owned; inspection does not mutate task state.
+
+- Swarm agents can create and queue planned tasks, inspect workspace task/attempt status across runs, and record completion or invalidation assessments. Schema 6 persists decision provenance and replay receipts; active invalidations retain ownership until harness cancellation is reconciled. Dispatch remains harness-owned.
+
+- Swarm schema 5 atomically admits a task, execution attempt, queued agent, and replay receipt. The harness schedules ready tasks across local-origin runs by priority and FIFO, retains queued work under capacity/RAM pressure, and reconciles attempts after restart without duplicate workers. Dependency release requires recorded completion assessment; uncertain execution retains ownership.
+
+- Swarm schema 4 adds workspace-owned task plans, dependency validation, idempotent creation, revision-checked edits, and separate cross-run execution-attempt storage with one active attempt per task. Task dispatch integration and task tools/UI remain separate; existing queued-agent placement is unchanged.
+
+- V2 provider safeguard errors trigger one durable context reassessment in host and guest agents, preserving prior work and reviewing machine impact, recorded scope, and benign ambiguity. A repeated safeguard pauses the turn for operator steering; Auto-Review and guardian decisions are unchanged. Guest protocol 1.4 requires rebuilding and updating hosts and guest packages together.
+
+- V2 session-recovery schema 1 journals loop checkpoints, provider and tool results, stream events, Stop, and session ownership. Hosts resume pending sessions and automation occurrences after restart; final turn commits and result replay prevent duplicate work. Transient provider errors retry with capped backoff, while unknown tool outcomes remain unresolved.
+
+- V2 Swarm placement forecasts worker RAM from periodic guest memory samples, reserves pending RAM atomically, and tries other cluster app servers when headroom is insufficient, even below Max Concurrent Agents. If none fit, the agent stays Queued for automatic retry. Compute schema 2 preserves reservation budgets; peer compute protocol 2 requires updating participating app servers together.
+
+- V2 Swarm delegates explicitly request Discovery or Validation compute. The harness selects the session cluster's app servers by available RAM then disk, prefers VMs, reuses warm capacity, and enforces Max Concurrent Agents through durable owner reservations. Hyper-V/Tart guest and Docker/Podman container startup use versioned runner packages; only opted-in container templates scale. Swarm schema 3 preserves prior purposes and receipts; compute schema 1 and peer protocol 1 persist allocation and launch recovery. Rebuilt packages with launch protocol 1 and a guest-reachable proxy URL are required. Session UI integration and live platform validation remain separate.
+
+- V2 adds the optional Swarm feature with versioned orchestration policies and an initial parent/child lineage flow. Host-owned delegation receipts, descendant result joins, cancellation and restart reconciliation dispatch to connected guest runners. Swarm schema 1 and guest-runner schema 4 persist lineage and assignment-dispatch receipts; guest protocol 1.3 is unchanged. Guest launching, cluster placement and session UI integration remain separate.
+- V2 adds the Rust guest executable using shared AgentPorts, host-proxied inference/tools, verified workspace/plugin resources, and a local execution/checkpoint recovery journal. Protocol 1.3 and guest-runner schema 3 add execution-instruction replay, scoped credential renewal and durable lease controls. Disconnect, Stop/Yield/Reconfigure and lease expiry cancel command trees; restarted uncertain executions require reconciliation. Versioned Windows x64 and Linux/macOS x64/ARM64 packaging includes image compatibility checks. Swarm launch/scheduling remains separate from Hive infrastructure.
+
+- Guest runner protocol 1.2 implements registered-workspace and portable-plugin snapshots, bounded resumable blob uploads/downloads, and atomic artifact/evidence publication with revision conflicts and replay receipts. Resource schema 1 keeps content and receipts in canonical host storage; source files are not overwritten. Incomplete uploads can be discarded and restarted. Hive remains infrastructure; runtime orchestration belongs to Swarm.
+
+- Guest runner protocol 1.1 adds structured process results, verifier tasks, execution reconciliation, sequenced progress and completion status. Guest-runner migration 2 supports host-controlled process replacement with fresh credentials and fenced leases while retaining operation history; interrupted enrollment can be reissued. Session turn and tool mutation locks are separate.
+
+- V2 serves the guest-runner WebSocket proxy with single-use enrollment and scoped reconnect credentials. Guest-runner schema 1 adds durable assignments, operation receipts, execution outcomes and checkpoint compare-and-swap in the canonical database. Reconnects replay committed responses; restart recovery and lease fencing retain uncertain effects without automatically repeating them. Provider and host tool calls reuse existing adapters; guest launch, resource transfer and guest Runbook/verifier orchestration remain separate.
+
 #### Removed
 
 - Removed the v2 swarm scheduler, distributed workers, container execution, allocation storage, and account pacing. Protocol 3.0 removes the shared swarm contracts; rebuild Desktop and participating hosts together. Existing local databases are not deleted.
@@ -596,6 +675,8 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- Fixed app-server startup when a database retains receipts from the removed Swarms implementation. Swarm schema 2 uses a distinct lineage-receipt table and preserves existing lineage receipts during upgrade; older Swarms records remain untouched.
 
 - V2 Windows tool subprocesses preserve `COMPUTERNAME`, which Hyper-V cmdlets require to resolve the local host. Guest credentials and provider secrets remain filtered from inherited environments.
 

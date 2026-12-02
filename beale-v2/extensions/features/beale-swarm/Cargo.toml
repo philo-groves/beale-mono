@@ -1,0 +1,16 @@
+[package]
+name = "beale-swarm"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+beale-artifact-io = { path = "../../../apps/beale-app-server/beale-harness/beale-artifact-io" }
+anyhow.workspace = true
+beale-contracts = { path = "../../../apps/beale-app-server/beale-harness/beale-contracts" }
+beale-feature-api = { path = "../../../apps/beale-app-server/beale-harness/beale-feature-api" }
+beale-storage = { path = "../../../apps/beale-app-server/beale-harness/beale-storage" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

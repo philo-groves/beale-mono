@@ -22,6 +22,8 @@ pub(crate) enum TurnError {
     Provider,
     /// Host storage or another internal operation failed.
     Internal,
+    /// An interrupted tool has no trustworthy result yet.
+    Uncertain,
 }
 
 impl TurnError {
@@ -32,6 +34,7 @@ impl TurnError {
             TurnError::Conflict => StatusCode::CONFLICT,
             TurnError::Provider => StatusCode::BAD_GATEWAY,
             TurnError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+            TurnError::Uncertain => StatusCode::PRECONDITION_FAILED,
         }
     }
 
@@ -43,6 +46,9 @@ impl TurnError {
             TurnError::Conflict => "Session changed or reached its turn limit.",
             TurnError::Provider => "The provider could not complete this turn.",
             TurnError::Internal => "Session request failed.",
+            TurnError::Uncertain => {
+                "Work is retained, but an interrupted tool has an unknown outcome. Reconcile it before continuing."
+            }
         }
     }
 }
@@ -66,6 +72,7 @@ impl From<StatusCode> for TurnError {
             StatusCode::NOT_FOUND => TurnError::NotFound,
             StatusCode::CONFLICT => TurnError::Conflict,
             StatusCode::BAD_GATEWAY => TurnError::Provider,
+            StatusCode::PRECONDITION_FAILED => TurnError::Uncertain,
             _ => TurnError::Internal,
         }
     }
@@ -121,29 +128,96 @@ pub(crate) fn goal_signal_for_answer(
     }
 }
 
-pub(crate) async fn run_turn(
+pub(crate) async fn run_turn_named(
     state: SessionState,
-    mut request: SubmitSessionTurnRequest,
+    request: SubmitSessionTurnRequest,
     progress: Option<mpsc::Sender<SessionStreamEvent>>,
     stop: Option<watch::Receiver<bool>>,
+    id: Uuid,
 ) -> Result<SessionDetail, TurnError> {
+    let recovery = recovery::Recovery::admit(&state.db, &id.to_string(), &request)
+        .map_err(|_| TurnError::Internal)?;
+    recovery::start(&state, recovery.clone())
+        .await
+        .map_err(|_| TurnError::Internal)?;
+    let mut cursor = 0;
+    loop {
+        if stop_requested(&stop) {
+            state
+                .db
+                .with_connection(|db| {
+                    db.execute(
+                        "UPDATE session_recovery SET stopped=1 WHERE id=?1",
+                        [&recovery.id],
+                    )?;
+                    Ok(())
+                })
+                .map_err(|_| TurnError::Internal)?;
+            if let Some(sender) = state.turn_stops.lock().await.get(&id) {
+                sender.send_replace(true);
+            }
+        }
+        let (events, done) = recovery.events(cursor).map_err(|_| TurnError::Internal)?;
+        for event in events {
+            cursor += 1;
+            if event.kind == SessionStreamKind::Completed as i32 {
+                return event.detail.ok_or(TurnError::Internal);
+            }
+            if event.kind == SessionStreamKind::Failed as i32 {
+                let status: u16 = state
+                    .db
+                    .with_connection(|db| {
+                        Ok(db.query_row(
+                            "SELECT error_status FROM session_recovery WHERE id=?1",
+                            [&recovery.id],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .map_err(|_| TurnError::Internal)?;
+                return Err(TurnError::from(
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                ));
+            }
+            if let Some(tx) = &progress {
+                let _ = tx.send(event).await;
+            }
+        }
+        if done {
+            return Err(TurnError::Internal);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+pub(crate) async fn run_recoverable(
+    state: SessionState,
+    progress: Option<mpsc::Sender<SessionStreamEvent>>,
+    stop: Option<watch::Receiver<bool>>,
+    recovery: &recovery::Recovery,
+) -> Result<SessionDetail, TurnError> {
+    let (mut request, mut automatic) = recovery.current().map_err(|_| TurnError::Internal)?;
     let lock = if request.session_id.is_empty() {
         Arc::new(Mutex::new(()))
     } else {
         session_lock(&state, &request.session_id).await
     };
     let _guard = lock.try_lock().map_err(|_| TurnError::Conflict)?;
-    let mut automatic = false;
     loop {
-        let detail = run_one_turn(
-            &state,
-            request.clone(),
-            progress.clone(),
-            automatic,
-            &lock,
-            stop.clone(),
-        )
-        .await?;
+        let detail = if let Some(id) = recovery.committed().map_err(|_| TurnError::Internal)? {
+            let (session, turns) = load_persisted(&state.db, parse_id(&id)?)?;
+            self::detail(&state.db, &session, &turns)?
+        } else {
+            run_one_turn(
+                &state,
+                request.clone(),
+                progress.clone(),
+                automatic,
+                &lock,
+                stop.clone(),
+                recovery,
+            )
+            .await?
+        };
         if let Some(goal) = &detail.goal
             && goal.status == GoalStatus::Active as i32
         {
@@ -183,6 +257,7 @@ pub(crate) async fn run_turn(
             request.repeat_preset.clear();
 
             automatic = true;
+            recovery.next(&request).map_err(|_| TurnError::Internal)?;
             continue;
         }
         return Ok(detail);
@@ -296,6 +371,10 @@ async fn assemble_extensions(
 
     for feature in features::native_features() {
         let (enabled, tools, guidance): (bool, Vec<Value>, &str) = match feature.id {
+            // Swarm tools require a durable agent identity from its coordinator.
+            // Ordinary session turns are not implicitly converted into Swarms.
+            #[cfg(feature = "swarm")]
+            beale_swarm::FEATURE_ID => (false, Vec::new(), ""),
             beale_fleet::FEATURE_ID => (
                 dynamic.fleet_note.is_some(),
                 Vec::new(),
@@ -380,6 +459,7 @@ pub(crate) async fn run_one_turn(
     automatic: bool,
     lock: &Arc<Mutex<()>>,
     mut stop: Option<watch::Receiver<bool>>,
+    recovery: &recovery::Recovery,
 ) -> Result<SessionDetail, TurnError> {
     let transcript_prompt = request.prompt.clone();
     let started = Instant::now();
@@ -420,6 +500,34 @@ pub(crate) async fn run_one_turn(
         }
         (session, turns)
     };
+    session = recovery.seed(&session).map_err(|_| TurnError::Internal)?;
+    register_session_lock(state, &session.id, lock).await;
+    let saved_compute = state
+        .db
+        .session_compute(&session.id)
+        .map_err(|_| TurnError::Internal)?;
+    let compute = request
+        .compute
+        .clone()
+        .map(beale_contracts::compute::Selection::try_from)
+        .transpose()
+        .map_err(|_| TurnError::Invalid)?
+        .unwrap_or_else(|| saved_compute.clone());
+    if !request.session_id.is_empty() && compute != saved_compute {
+        return Err(TurnError::Conflict);
+    }
+    let compute_commit =
+        beale_storage::compute::SelectionCommit::admit(&state.db, &session.workspace_id, compute)
+            .map_err(|error| {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)
+            {
+                TurnError::Conflict
+            } else {
+                TurnError::Internal
+            }
+        })?;
     {
         session.agent_name = state
             .db
@@ -653,6 +761,7 @@ pub(crate) async fn run_one_turn(
     let mut loop_state =
         beale_agent_loop::LoopState::new(beale_providers::message_format(provider, mode), input);
     let mut ports = ports::EnginePorts {
+        recovery,
         state,
         workspace_id: &request.workspace_id,
         session_id: &session.id,
@@ -672,6 +781,7 @@ pub(crate) async fn run_one_turn(
         goal_active,
         next_turn_number,
         started,
+        elapsed_before_ms: 0,
         openai_connection: OpenAiConnection::default(),
         goal_signal: None,
         tool_rows: Vec::new(),
@@ -681,7 +791,17 @@ pub(crate) async fn run_one_turn(
         segment_index: 0,
         call_started: Instant::now(),
     };
+    if let Some(saved) = recovery.load().map_err(|_| TurnError::Internal)? {
+        loop_state = saved.state.clone();
+        ports.restore(saved);
+    }
+    recovery
+        .save(&ports.snapshot(&loop_state))
+        .map_err(|_| TurnError::Internal)?;
     let finished = beale_agent_loop::run(&mut loop_state, &loop_config, &mut ports).await;
+    let elapsed_ms = ports
+        .elapsed_before_ms
+        .saturating_add(ports.started.elapsed().as_millis().min(u64::MAX as u128) as u64);
     let ports::EnginePorts {
         stop: loop_stop,
         goal_signal,
@@ -698,24 +818,9 @@ pub(crate) async fn run_one_turn(
     let mut answer = match finished {
         Ok(finished) => finished.answer,
         Err(beale_agent_loop::LoopError::Provider { message }) => {
-            if let Some(tx) = &progress {
-                let _ = tx
-                    .send(SessionStreamEvent {
-                        turn_number: 0,
-                        runbook_progress: None,
-                        kind: SessionStreamKind::Failed as i32,
-                        text: message,
-                        tool: None,
-                        detail: None,
-                        segment_index: 0,
-                        agent_role: active_model.node_id.clone(),
-                        tool_detail: None,
-                        usage_delta: None,
-                        subagent_id: String::new(),
-                        subagent: None,
-                    })
-                    .await;
-            }
+            recovery
+                .failure_message(&message)
+                .map_err(|_| TurnError::Internal)?;
             keep_unsaved_usage(&state.db, &session.id, &model_usage);
             return Err(TurnError::Provider);
         }
@@ -728,11 +833,11 @@ pub(crate) async fn run_one_turn(
         }
         Err(beale_agent_loop::LoopError::Port(error)) => {
             beale_host_log::error!("session turn failed: {error:#}");
-            if tool_rows.is_empty() {
-                keep_unsaved_usage(&state.db, &session.id, &model_usage);
-                return Err(TurnError::Internal);
-            }
-            beale_agent_loop::answers::interrupted(HOST_FAILURE_DETAIL)
+            return Err(if error.downcast_ref::<recovery::Uncertain>().is_some() {
+                TurnError::Uncertain
+            } else {
+                TurnError::Internal
+            });
         }
     };
     // The shared loop already rejected an empty answer; only the session's
@@ -768,8 +873,7 @@ pub(crate) async fn run_one_turn(
     if let Some(goal) = goal.as_mut().filter(|_| goal_active) {
         goal.turns_used = goal.turns_used.checked_add(1).ok_or(TurnError::Conflict)?;
         goal.active_ms = goal.active_ms.saturating_add(
-            i64::try_from(started.elapsed().as_millis().min(i64::MAX as u128))
-                .map_err(|_| TurnError::Internal)?,
+            i64::try_from(elapsed_ms.min(i64::MAX as u64)).map_err(|_| TurnError::Internal)?,
         );
         let signal = goal_signal_for_answer(&answer, goal_signal);
         match beale_goals::after_turn(
@@ -800,7 +904,7 @@ pub(crate) async fn run_one_turn(
         model: active_model.model.clone(),
         prompt: transcript_prompt,
         answer,
-        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        duration_ms: elapsed_ms,
         internal_prompt: automatic,
         agent_role: active_model.node_id.clone(),
     });
@@ -850,6 +954,8 @@ pub(crate) async fn run_one_turn(
     save_checkpoint(|| {
         // Which extensions apply depends on the compiled features.
         let candidates: Vec<Option<&dyn beale_storage::TurnExtension>> = vec![
+            Some(&compute_commit),
+            Some(recovery),
             goal_commit
                 .as_ref()
                 .map(|commit| commit as &dyn beale_storage::TurnExtension),
@@ -895,10 +1001,6 @@ pub(crate) async fn run_one_turn(
     trim_recent_turns(&mut turns);
     detail(&state.db, &session, &turns).map_err(|error| error.into())
 }
-
-/// Detail of the interrupted answer saved when a host operation failed after
-/// tools ran.
-const HOST_FAILURE_DETAIL: &str = "A host operation failed after tool activity.";
 
 /// Largest replayable provider context saved for the next turn. API-key
 /// requests compact server-side well below this; subscription requests do

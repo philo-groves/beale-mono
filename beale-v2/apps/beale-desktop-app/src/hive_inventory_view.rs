@@ -26,9 +26,12 @@ pub(crate) struct InventoryView {
     editor: Option<Editor>,
     load_error: bool,
     scope_error: String,
+    revision: u64,
+    busy: bool,
 }
 
 struct Editor {
+    revision: u64,
     id: Uuid,
     existing: bool,
     name: TextEdit,
@@ -183,12 +186,59 @@ impl ContainerField {
 
 impl InventoryView {
     pub(crate) fn load(&mut self) {
-        match Inventory::load() {
-            Ok(inventory) => {
-                self.inventory = inventory;
-                self.load_error = false;
-            }
-            Err(_) => self.load_error = true,
+        self.request(None);
+    }
+
+    fn request(&mut self, edit: Option<Edit>) {
+        if self.busy {
+            return;
+        }
+        let Some(handle) = crate::AUTH_HANDLE.get().cloned() else {
+            return;
+        };
+        self.busy = true;
+        let editing = edit.is_some();
+        let editor_id = self.editor.as_ref().map(|e| e.id);
+        let mutation = edit.map(|edit| self.mutation(edit));
+        std::thread::spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "Could not initialize Hive connection.".to_owned())
+                .and_then(|runtime| runtime.block_on(crate::hive_inventory::request(mutation)));
+            handle.update(move |state, _| {
+                let view = &mut state.fleet.inventory_view;
+                view.busy = false;
+                match result {
+                    Ok(snapshot) => {
+                        view.inventory = snapshot.inventory;
+                        view.revision = snapshot.revision;
+                        view.load_error = false;
+                        view.scope_error.clear();
+                        if editing && view.editor.as_ref().map(|e| e.id) == editor_id {
+                            view.editor = None;
+                        }
+                        crate::new_research::reconcile_compute_selections(state);
+                    }
+                    Err(message) => {
+                        view.load_error = !editing;
+                        view.scope_error = message.clone();
+                        if let Some(editor) = &mut view.editor {
+                            editor.error = message;
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn mutation(&self, edit: Edit) -> beale_contracts::compute::Mutation {
+        beale_contracts::compute::Mutation {
+            expected_revision: self
+                .editor
+                .as_ref()
+                .map_or(self.revision, |editor| editor.revision),
+            edit,
         }
     }
 
@@ -197,9 +247,13 @@ impl InventoryView {
     }
 
     pub(crate) fn start_cluster(&mut self, id: Option<Uuid>) {
+        if self.busy {
+            return;
+        }
         let existing = id.and_then(|id| self.inventory.clusters.iter().find(|item| item.id == id));
         let members = existing.map_or_else(Vec::new, |item| item.members.clone());
         self.editor = Some(Editor::new(
+            self.revision,
             id,
             existing.map_or("", |item| &item.name),
             Draft::Cluster {
@@ -212,6 +266,9 @@ impl InventoryView {
     }
 
     pub(crate) fn start_container(&mut self, id: Option<Uuid>) {
+        if self.busy {
+            return;
+        }
         let existing =
             id.and_then(|id| self.inventory.containers.iter().find(|item| item.id == id));
         let engine = existing.map_or(ContainerEngine::default(), |item| item.engine);
@@ -233,36 +290,32 @@ impl InventoryView {
             allow_auto_scaling: existing.is_some_and(|item| item.allow_auto_scaling),
         };
         self.editor = Some(Editor::new(
+            self.revision,
             id,
             existing.map_or("", |item| &item.name),
             value,
         ));
     }
 
-    fn commit(&mut self, edit: Edit, error_message: &'static str) {
-        match Inventory::commit(edit) {
-            Ok(inventory) => {
-                self.inventory = inventory;
-                self.editor = None;
-                self.load_error = false;
+    fn commit(&mut self, edit: Edit, _error_message: &'static str) {
+        let mut candidate = self.inventory.clone();
+        if let Err(error) = candidate
+            .apply(edit.clone())
+            .and_then(|()| candidate.validate())
+        {
+            if let Some(editor) = &mut self.editor {
+                editor.error = error.to_string();
             }
-            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
-                if let Some(editor) = &mut self.editor {
-                    editor.error = error.to_string();
-                }
-            }
-            Err(_) => {
-                if let Some(editor) = &mut self.editor {
-                    editor.error = error_message.to_owned();
-                }
-            }
+            return;
         }
+        self.request(Some(edit));
     }
 }
 
 impl Editor {
-    fn new(id: Option<Uuid>, name: &str, value: Draft) -> Self {
+    fn new(revision: u64, id: Option<Uuid>, name: &str, value: Draft) -> Self {
         Self {
+            revision,
             id: id.unwrap_or_else(Uuid::new_v4),
             existing: id.is_some(),
             name: TextEdit::new(name),
@@ -500,16 +553,10 @@ pub(crate) fn select_cluster_workspace_scope(state: &mut State, id: Uuid, value:
     let Some(scope) = next_cluster_scope(state, id, value) else {
         return;
     };
-    match Inventory::commit(Edit::SetClusterWorkspaceScope { id, scope }) {
-        Ok(inventory) => {
-            state.fleet.inventory_view.inventory = inventory;
-            state.fleet.inventory_view.scope_error.clear();
-        }
-        Err(_) => {
-            state.fleet.inventory_view.scope_error =
-                "Could not save cluster workspace selection.".into()
-        }
-    }
+    state
+        .fleet
+        .inventory_view
+        .request(Some(Edit::SetClusterWorkspaceScope { id, scope }));
 }
 
 fn cluster_workspace_footer(
@@ -1015,6 +1062,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         }
     };
     let mut body = col()
+        .disabled(state.fleet.inventory_view.busy)
         .w_full()
         .gap(12.0)
         .child(settings_form_card(rows, theme));
@@ -1036,13 +1084,18 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 },
                 theme,
             )
+            .disabled(state.fleet.inventory_view.busy)
             .on_press(remove),
         );
     }
     actions = actions
         .child(el().grow(1.0))
         .child(form_button("Cancel", theme).on_press(close))
-        .child(form_button("Save", theme).on_press(save));
+        .child(
+            form_button("Save", theme)
+                .disabled(state.fleet.inventory_view.busy)
+                .on_press(save),
+        );
     modal_dialog::render(
         modal_dialog::DialogSpec {
             key: "hive-inventory-dialog",
@@ -1062,6 +1115,26 @@ mod tests {
     use super::*;
     use crate::{view, visual_preview};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn refreshing_inventory_does_not_rebase_an_open_editor() {
+        let mut view = InventoryView {
+            revision: 3,
+            ..Default::default()
+        };
+        view.start_container(None);
+        let id = view.editor.as_ref().unwrap().id;
+        view.revision = 4;
+        assert_eq!(
+            view.mutation(Edit::RemoveContainer(id)).expected_revision,
+            3
+        );
+        view.editor = None;
+        assert_eq!(
+            view.mutation(Edit::RemoveContainer(id)).expected_revision,
+            4
+        );
+    }
 
     #[test]
     fn cluster_used_for_multiselect_sits_below_name_and_round_trips() {

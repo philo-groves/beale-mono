@@ -157,7 +157,8 @@ fn base32(secret: &[u8]) -> String {
 }
 
 pub fn router(token: String, db: HostDatabase, data_root: PathBuf) -> Router {
-    let hive = crate::hive_http::router(token.clone(), db.clone());
+    let hive = crate::hive_http::router(token.clone(), db.clone())
+        .merge(crate::compute_http::router(token.clone(), db.clone()));
 
     Router::new()
         .route(FLEET_DESCRIPTOR_PATH, get(descriptor))

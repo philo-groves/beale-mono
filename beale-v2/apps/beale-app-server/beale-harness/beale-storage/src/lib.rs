@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+pub mod compute;
 pub mod fleet_coordination;
 pub mod fleet_pairing;
 mod schema;
@@ -85,6 +86,7 @@ pub struct AutomationRunRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationClaim {
+    pub compute: beale_contracts::compute::Selection,
     pub run_id: String,
     pub job_id: String,
     pub workspace_id: String,
@@ -243,7 +245,7 @@ pub struct ChildAssistantMessageRow {
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelUsageRow {
     pub agent_id: String,
     pub role: String,
@@ -337,7 +339,7 @@ fn add_usage_totals(total: &mut SessionUsageTotals, delta: &SessionUsageTotals) 
         .saturating_add(delta.cache_measured_calls);
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ToolCallRow {
     pub id: String,
     pub turn_number: i64,
@@ -363,7 +365,7 @@ pub struct ToolCallSummaryRow {
     pub agent_role: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReasoningSummaryRow {
     pub turn_number: i64,
     pub ordinal: i64,
@@ -372,7 +374,7 @@ pub struct ReasoningSummaryRow {
     pub agent_role: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommentaryRow {
     pub turn_number: i64,
     pub ordinal: i64,
@@ -464,6 +466,7 @@ impl HostDatabase {
         schema::ensure_registry(&connection)?;
         schema::apply(&mut connection, schema::HOST_OWNER, schema::HOST_MIGRATIONS)?;
         agent_names::migrate_existing(&mut connection)?;
+        compute::initialize(&mut connection, root)?;
         Ok(Self(Arc::new(Mutex::new(connection)), false))
     }
 
@@ -966,8 +969,11 @@ impl HostDatabase {
                  VALUES (?1, ?2, ?3, ?4, 1, ?5)",
                 params![run_id, job_id, title, now_ms, now_ms.checked_add(30_000).context("lease overflow")?],
             )?;
+            let source_session: String = transaction.query_row("SELECT session_id FROM automation_jobs WHERE id=?1", [&job_id], |r|r.get(0))?;
+            let compute = compute::session_selection(&transaction,&source_session)?;
             transaction.commit()?;
             Ok(Some(AutomationClaim {
+                compute,
                 run_id, job_id, workspace_id, provider, method, model, prompt,
                 options: AutomationOptions {
                     reasoning_effort: effort, goal_mode,
@@ -1096,10 +1102,7 @@ impl HostDatabase {
                     params![row.id, row.name, row.directory, i64::try_from(ordinal)?],
                 )?;
             }
-            transaction.execute(
-                "DELETE FROM extension_workspace_scope WHERE workspace_id NOT IN (SELECT id FROM workspaces)",
-                [],
-            )?;
+            // Unregistering a workspace must preserve its settings for re-import.
             transaction.commit()?;
             Ok(())
         })
@@ -3297,7 +3300,8 @@ mod tests {
         let scope = reopened
             .extension_scope("feature", "example-feature")
             .unwrap();
-        assert!(!scope.all_workspaces && scope.workspace_ids.is_empty());
+        assert!(!scope.all_workspaces);
+        assert_eq!(scope.workspace_ids, vec!["workspace-a"]);
         assert!(
             !reopened
                 .extension_applies_to("feature", "example-feature", "workspace-b")

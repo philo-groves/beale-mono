@@ -7,7 +7,8 @@ license.workspace = true
 
 [features]
 webfetch = ["beale-sessions/webfetch", "dep:beale-webfetch"]
-default = ["surfaces", "findings", "memories", "runbooks", "agent-feedback", "webfetch"]
+default = ["surfaces", "findings", "memories", "runbooks", "agent-feedback", "webfetch", "swarm"]
+swarm = ["beale-sessions/swarm"]
 agent-feedback = ["beale-sessions/agent-feedback", "dep:beale-agent-feedback"]
 findings = ["beale-sessions/findings", "dep:beale-findings"]
 memories = ["beale-sessions/memories", "dep:beale-memories"]

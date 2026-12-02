@@ -1,6 +1,6 @@
 # Beale desktop preview
 
-HackerOne and Bugcrowd Research Kits are enabled globally by default in Settings > Research Kits. New Research accepts a public program identifier or URL. HackerOne imports its policy and structured scope; Bugcrowd imports a published brief and grouped scope for an in-progress engagement. The default large model reviews the draft, with progress in Quick Chat. Guidance, candidate surfaces, and rules remain editable before workspace creation. The imported source snapshot is saved as `references/hackerone-policy.md` or `references/bugcrowd-policy.md`, with shorter guidance in `AGENTS.md`.
+HackerOne and Bugcrowd Research Kits are enabled globally by default in Settings > Research Kits. New Workspace accepts a public program identifier or URL. HackerOne imports its policy and structured scope; Bugcrowd imports a published brief and grouped scope for an in-progress engagement. The default large model reviews the draft, with progress in Quick Chat. Guidance, candidate surfaces, and rules remain editable before workspace creation. The imported source snapshot is saved as `references/hackerone-policy.md` or `references/bugcrowd-policy.md`, with shorter guidance in `AGENTS.md`.
 
 The desktop writes timestamped diagnostics to `logs/desktop.log` beneath `BEALE_V2_HOME` or `~/.beale/v2` and prints the path at startup. The file rotates at 5 MiB with three backups; errors also appear on stderr. Connection changes and session load or turn failures are recorded without prompts or transcripts.
 
@@ -44,13 +44,13 @@ While the sidenav is collapsed, hover a top icon rail button to open that view's
 
 Workspace and research views have two navigable header tabs: the workspace view on the left and New Research or the session on the right. New Research is available as soon as a workspace opens and creates a draft for that workspace. Opening research from a workspace preserves its selected section, including Findings, Guidance, or Identity. Drafts show New Research with its existing icon; loading, running, and saved sessions show the robot icon and Main Agent. Switching tabs preserves draft text and session execution state. Header tabs default to a 240px maximum and shrink together as more agent tabs fill the window; the workspace tab can expand up to 360px for a long label. Neighboring tabs share one straight vertical separator, with no line before the first tab. Hover highlights use the selected tab's rounded shape and hide the separators on its sides. Workspace names truncate in narrow headers to keep the session tab and window controls accessible.
 
-The Home sidebar has a Workspaces/Tasks dropdown above its collection area. Workspaces shows the existing list, a bordered plus button beside the dropdown for creating a workspace, and a bordered search icon at the far right. Hovering anywhere on a saved session row shows its full title, time since its last saved message, and workspace name beside the sidebar. Hovering a workspace row shows its name, session count, and directory. During a New Research draft, an active italic New Session row appears beneath its selected workspace and returns to the same draft when clicked. Tasks shows "No tasks yet." in the collection area for now.
+The Home sidebar has a Workspaces/Tasks dropdown above its collection area. Workspaces shows the existing list, a bordered plus button beside the dropdown for creating a workspace, and a bordered search icon at the far right. Hovering anywhere on a saved session row shows its full title, time since its last saved message, and workspace name beside the sidebar. Hovering a workspace row shows its name, session count, and directory. During a New Research draft, an active italic New Session row appears beneath its selected workspace and returns to the same draft when clicked. Tasks shows planned work and status filters when Swarm is enabled. Its plus button opens New Task.
 
 The New Research composer prompts "Research with Beale" and has a ribbon with a top and side border, a folder icon, selected workspace name, and menu chevron. The workspace menu lists saved workspaces and changes only this research draft. It initially uses the last opened workspace when available, otherwise the first listed workspace; with no saved workspaces, the ribbon shows Select Workspace without an active menu. Its repeat icon opens draft presets for no repeat or every minute, hour, day, week, or month. A green dot appears on the Repeat button when a preset other than No Repeat is selected, and on the Goal Mode button when enabled for the draft. These selections are retained while navigating the draft; repeat scheduling is not connected to the app-server yet.
 
 The desktop displays OpenAI catalog names with spaces in place of dashes in both Providers and New Research, including when a running app-server sends older dashed labels. Model IDs remain unchanged.
 
-Home's Add workspace button opens the New Workspace draft at Import. None (the default) continues to manual setup. Research Kit offers HackerOne when globally enabled. Enter a public program identifier or URL; the host fetches all structured scope pages and reviews the draft with the default large model in the workspace import quick chat. Custom Instructions sends the supplied research context to the configured default large model; the host may use read and bash tools to gather details, streams progress in the shared Quick Chat panel, which can cancel the import, and fills a draft of name, guidance, surfaces, and rules for review in General. The model records general scope in Rules and may suggest surfaces when the supplied context supports them; the user chooses the directory separately. General, Surfaces, and Rules views use the same form styling and scroll behavior as Settings. General shows the name and directory as values under Basic Information. Edit buttons open text dialogs for both, and a folder button opens the native directory picker. Workspace guidance remains editable; paths under the user home display with ~/. There is no Research Subject field. Surfaces has separate In-Scope Surfaces and Out-of-Scope Surfaces lists; each entry records its type, creator, and scope. The plus button beside either list heading opens a centered dialog titled Add an In-Scope Surface or Add an Out-of-Scope Surface. The clicked list fixes the scope; the dialog has type, identifier, optional locator and description fields, validates entries in place, and closes with Cancel, the close button, Escape, or an outside click. The desktop marks entries added during creation as user-created and gives exclusions the reason "Set at workspace creation" without asking for one. Rules can record operating constraints. Next validates the required general fields; surfaces are optional when a Rule records the authorized scope. The New Workspace Cancel button opens a confirmation dialog; Keep Editing, Escape, the close button, or an outside click preserves the draft, while Discard Workspace clears it.
+Home's Add workspace button opens the New Workspace draft at Import. None (the default) continues to manual setup. Local Directory registers an existing Beale workspace containing `workspace.json`, preserving its saved identity, files, and retained session history; it does not copy or regenerate the workspace. Invalid folders and already registered identities or paths are rejected. Research Kit offers HackerOne when globally enabled. Enter a public program identifier or URL; the host fetches all structured scope pages and reviews the draft with the default large model in the workspace import quick chat. Custom Instructions sends the supplied research context to the configured default large model; the host may use read and bash tools to gather details, streams progress in the shared Quick Chat panel, which can cancel the import, and fills a draft of name, guidance, surfaces, and rules for review in General. The model records general scope in Rules and may suggest surfaces when the supplied context supports them; the user chooses the directory separately. General, Surfaces, and Rules views use the same form styling and scroll behavior as Settings. General shows the name and directory as values under Basic Information. Edit buttons open text dialogs for both, and a folder button opens the native directory picker. Workspace guidance remains editable; paths under the user home display with ~/. There is no Research Subject field. Surfaces has separate In-Scope Surfaces and Out-of-Scope Surfaces lists; each entry records its type, creator, and scope. The plus button beside either list heading opens a centered dialog titled Add an In-Scope Surface or Add an Out-of-Scope Surface. The clicked list fixes the scope; the dialog has type, identifier, optional locator and description fields, validates entries in place, and closes with Cancel, the close button, Escape, or an outside click. The desktop marks entries added during creation as user-created and gives exclusions the reason "Set at workspace creation" without asking for one. Rules can record operating constraints. Next validates the required general fields; surfaces are optional when a Rule records the authorized scope. The New Workspace Cancel button opens a confirmation dialog; Keep Editing, Escape, the close button, or an outside click preserves the draft, while Discard Workspace clears it.
 
 When connected, Create Workspace sends the draft over the authenticated protobuf route. The app-server validates and creates the workspace, then returns its canonical ID, name, and directory. The desktop keeps the draft open with an error if creation fails, and returns Home after success. Home loads the app-server's workspace registry on connection and refreshes it about every ten seconds. Clicking a workspace opens Guidance's Rules view by default. Surfaces appears when its feature is enabled for that workspace; Identity and Guidance remain available. Identity shows the workspace name, directory, and research kit. Guidance has Rules followed by AGENTS.md controls beside its title. The AGENTS.md label and instructions sit inside a form card; Rules appear in a flat list separated by horizontal lines. Identity and AGENTS.md edits save independently in the UI through the workspace foundation host contract; Rules use a separate host contract. Existing workspace directories remain fixed. Surfaces can be added, edited, or removed in their scope lists. The trash icon asks for confirmation before removing a Surface from pending edits; Save Changes applies that deletion to the workspace. Editing a Surface's type or locator keeps its stable ID and records an operator revision. An Add Rule button after the Guidance controls opens the Add a Rule dialog; rules can also be removed from the list. A stale save reports a revision conflict and offers Reload Workspace. Campaign shows an empty state until individual campaign features are enabled. Workspace content uses the v1 1300px wide container. New Research opens the text session view with a saved transcript after the first completed turn.
 
@@ -126,11 +126,123 @@ The script renders all four themes using `BEALE_UI_PREVIEW` plus Rune's `--snap`
 
 The [visual review](VISUAL_REVIEW.md) records coverage, design criteria, and the screenshot-driven corrections. The desktop test suite covers theme contrast, navigation, dialogs, responsive layouts, and existing interactions.
 
+Workspace **Identity** has **Remove Workspace** at the left of the Save Changes row. Removal requires typing the saved workspace name exactly and unregisters the workspace without deleting its directory, research history, or settings. Re-add it through **New Workspace > Local Directory**.
+
+With Swarm enabled, the **Workspaces/Tasks** selector changes only the Home sidenav.
+Task listings show descriptions clamped to two lines, workspace icon/name on the
+left and creation time on the right. Pinned, line-separated Queued, Working,
+Waiting and Done count rows filter the task list across registered workspaces.
+Selecting a task opens its details; changing collection or status leaves the
+main content unchanged. The read-only details include criteria, dependencies, priority,
+compute purpose, attempt history and admitted plans, agent reports, and recorded
+completion/invalidation decisions with provenance and evidence references.
+Task and attempt pages have Previous/Next controls and refresh while visible.
+Temporary errors retain loaded records with a notice; changing filters or scope
+ignores stale responses. Pending invalidation stays Blocked until execution is
+reconciled. Protocol 3.12 requires matching Desktop and app servers.
+All reads use the authenticated app-server API; Desktop does not open task storage.
+
 Workspace **Identity** supports an optional logo. Upload a PNG, JPEG, or WebP image (up to 8 MB and 4096 × 4096 pixels), then choose **Save Changes**. Replace or remove it from the same row. The app preserves aspect ratio and transparency in a 64 × 64 thumbnail. Saved logos appear beside workspace names in Home, the sidebar, headers, and the New Research and Quick Chat workspace controls; workspaces without a logo retain the folder icon. Logos are saved by the app-server and remain available after restart.
 
 
 ### Hive and session controls
 
-Hive supports app-server pairing, host discovery, and virtual-machine settings. Protocol 3.4 requires rebuilding Desktop and participating hosts together.
+Hive supports app-server pairing, host discovery, virtual-machine settings, and app-server-owned cluster/container inventory. Edits use revision checks; a stale edit asks the user to reload. App-server imports the previous Desktop inventory once. New Research sends Discovery and Validation compute selections, which persist with sessions and recurring jobs. Execution routing remains unchanged. Protocol 3.6 requires rebuilding Desktop and participating hosts together.
 
 Ordinary sessions run one turn at a time. Stop cancels authentication before submission; a Stop sent during submission is retried alongside stream consumption, with up to three attempts and a three-second deadline per attempt. An already-finished turn still delivers its completed result. If cancellation attempts fail, Desktop keeps the stream connected, reports the error, and enables another Stop attempt.
+
+The **New Task** plus button beside Tasks uses the same control as New Workspace.
+Its modal selects a Swarm-enabled workspace and records a short description,
+instructions, invalidation condition, completion criteria, priority, compute
+purpose and cluster. Cluster choices are filtered by workspace and purpose, with
+Local Only always available. Dropdowns use the shared anchored popup menus with
+selected-item checkmarks and keyboard navigation. **Create Task** saves a plan. **Create & Queue** requires no active run
+or parent agent. The harness waits for capacity and starts a new run using the
+app server's default research model and the selected compute cluster. The task stays queued
+through unavailable compute or recoverable startup errors, with a reason shown
+in task details. Closing the modal retains the draft in memory. An interrupted
+submission retains its exact request for Retry until the server confirms success
+or confirms that nothing was committed. No dependency editor is exposed here.
+
+Task details show the selected compute cluster, including inherited run selections.
+Protocol 3.13 adds authenticated `POST /v1/swarm/tasks/compute` edits with operation
+IDs and expected task revisions. Only queued tasks whose current attempt has not started
+or dispatched execution can change cluster; choices must match workspace and
+Discovery/Validation purpose. Refreshing stale data cannot bypass host validation.
+The editor retains an interrupted request for Retry, including after execution starts.
+
+Swarm-compute schema 3 journals edit receipts and reservation replacement intents.
+The scheduler fences edits against startup, releases any old reservation before
+reallocation, and uses a fresh reservation identity even when returning to the
+same host. Lost release acknowledgements keep the task queued until reconciled.
+Task and guest wire schemas remain unchanged; rebuild Desktop and hosts together.
+
+Task details provide **Cancel Task** for queued work that has not started execution.
+Cancellation retains task and attempt history under Done, removes manual startup
+intents from the queue, and cancels the associated queued agent without stopping
+its parent. Started or uncertain executions cannot use this action. Interrupted
+requests retain their identity for Retry; the host checks task revision and
+execution state while holding the scheduler and dispatch locks.
+
+Protocol 3.14 adds authenticated `POST /v1/swarm/tasks/cancel` and cancellation
+eligibility in task details. Swarm-compute migration 4 persists cancellation
+receipts and capacity cleanup intents. The harness retries lost reservation
+release acknowledgements across restarts, including cancellation during a pending
+compute change. Rebuild Desktop and app servers together. Task and guest schemas
+remain unchanged.
+
+
+Task details provide **Requeue Task** for cancelled or failed tasks whose prior
+execution is reconciled. Requeue preserves the task, plan, priority, compute choice,
+and all previous attempts. The harness admits a fresh run and attempt by priority
+when capacity is available, without requiring an active parent agent. The current
+queued attempt can be cancelled or moved to another eligible cluster even when an
+older attempt executed. Unavailable saved clusters leave the task queued.
+
+Protocol 3.15 adds authenticated `POST /v1/swarm/tasks/requeue` and requeue
+eligibility in task details. Swarm migration 9 archives replaced startup intents,
+retains original creation-to-attempt links, and stores replayable requeue receipts.
+An interrupted request retains its exact identity for Retry, including after the
+new attempt starts. Task and guest wire schemas and Swarm-compute schema 4 are
+unchanged. Rebuild Desktop and app servers together.
+
+
+The harness automatically queues one assessment task per completed ordinary task
+attempt. It inherits the source priority, compute purpose and effective cluster,
+starts an independent run through the normal capacity queue, and needs no active
+parent. Existing waiting completions are recovered on the next scheduler pass.
+Source links and startup intents commit atomically; repeated ticks or restarts
+cannot create another assessment for the same attempt.
+
+An assessment reads the source plan, exact attempt and evidence, then records a
+revision-checked completion or invalidation decision on the source task. The
+source stays Waiting until that decision. A successful assessment execution moves
+its own task directly to Completed if the source is resolved; it never schedules
+another assessment. Finishing without a decision instead marks the assessment
+Failed and leaves the source Waiting. Failed or cancelled assessments can be
+requeued with their source link and history intact. Unstarted assessments are
+retired if another agent has already resolved the source. Assessment is not a
+verifier verdict or independent proof of a vulnerability.
+
+Protocol 3.16 adds harness-derived `Origin::Assessment` provenance with source
+task and attempt IDs. Agents cannot request this exemption through task creation.
+Swarm migration 10 persists unique assessment links; task document schema 1 and
+guest wire versions remain unchanged. Rebuild Desktop and app servers together.
+
+
+Task details include a separately paginated Published artifacts section across
+all task attempts. Each entry identifies its producing agent, attempt and run.
+Download chooses a fresh file destination or creates the named directory inside
+a selected folder, preserving nested and empty directories. Transfers use bounded
+1 MiB chunks, verify manifest digests before installation, and never merge with
+existing content. Desktop persists a versioned local download journal before transfer,
+including immutable artifact selection and destination, without credentials.
+After restarting, open task details and choose Resume download to continue saved
+file or directory chunks. Progress is reconstructed from the cache; unavailable
+destination volumes retain their recovery records. Completion is persisted before
+cache cleanup, including recovery after installation but before acknowledgement.
+A per-transfer process lock prevents concurrent resumption. Completed downloads
+remove recovery records and caches; interrupted transfers retain them. The journal
+lives under `desktop-artifact-downloads` in the Desktop data directory. Published
+server content is unchanged. Protocol 3.18 requires updated Desktop and app servers;
+this local recovery journal does not change the protocol.

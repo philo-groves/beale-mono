@@ -1,0 +1,55 @@
+pub mod artifacts;
+// Durable orchestration policy. No provider, guest launcher or Hive dependency.
+pub mod flow;
+pub mod store;
+mod task_definitions;
+pub mod tasks;
+use beale_feature_api::{Feature, ToolReview};
+use serde_json::{Value, json};
+pub use store::Store;
+pub use store::migrate;
+
+pub use beale_contracts::swarm::FEATURE_ID;
+pub const DELEGATE: &str = "swarm_delegate";
+pub const STATUS: &str = "swarm_status";
+pub const CANCEL: &str = "swarm_cancel";
+pub const TASK_CREATE: &str = "swarm_task_create";
+pub const TASK_QUEUE: &str = "swarm_task_queue";
+pub const TASK_STATUS: &str = "swarm_task_status";
+pub const TASK_DECIDE: &str = "swarm_task_decide";
+pub const GUIDANCE: &str = "Swarm delegates independent tasks into a parent/child lineage. swarm_delegate returns a child identity; it does not wait for completion. Use swarm_status to inspect yourself or descendants and collect their results before answering. Children can delegate further. A final answer joins outstanding descendants without synthesizing their results. swarm_cancel requests cancellation of a descendant subtree; uncertain executions remain unresolved. Child answers are reports, not independently verified findings. Name discovery or validation compute when delegating. The harness selects capacity from the session compute cluster (or the task's saved cluster when set) and starts guests; do not select servers, start guests, or configure providers. Agents inherit the host-selected provider, workspace and tools. For durable planned work, use swarm_task_create then swarm_task_queue. Tasks belong to the workspace and may span runs. Queue once; the harness dispatches by priority when dependencies and capacity permit. Never poll capacity and manually spawn a replacement. Use swarm_task_status for fresh revisions, paginated attempts, reports and decisions. After a completed work attempt, the harness automatically queues a separate assessment task; do not create one manually. Assessment tasks use swarm_task_status and swarm_task_decide on the original task and are settled by the harness without further assessment. An answer alone does not complete ordinary work. Invalidate only after considering the recorded invalidation condition and context, with a reason and supporting references where available. Active invalidations request harness cancellation and remain blocked until reconciled. Task decisions are assessments, not verified findings or changes to authorized scope. Use swarm_workspace_list to discover app-server files and swarm_artifact_list to find durable shared artifacts. Fetch only needed files or directories into a fresh relative guest workspace destination with swarm_artifact_fetch. Publish explicit guest workspace outputs with swarm_artifact_publish before citing them or handing them to another agent. These tools stream large content outside model responses and resume interrupted transfers. Artifact acceptance preserves bytes and provenance; it does not verify a vulnerability claim.";
+pub const FEATURE: Feature = Feature {
+    id: FEATURE_ID,
+    name: "Swarm",
+    description: "Coordinate durable agent lineages through replaceable orchestration flows.",
+    prompt_extension: GUIDANCE,
+    use_case: "Delegate independent work and collect descendant results within a Swarm run.",
+    tool_names: &[
+        DELEGATE,
+        STATUS,
+        CANCEL,
+        TASK_CREATE,
+        TASK_QUEUE,
+        TASK_STATUS,
+        TASK_DECIDE,
+        beale_contracts::swarm::artifacts::LIST,
+        beale_contracts::swarm::artifacts::BROWSE,
+        beale_contracts::swarm::artifacts::FETCH,
+        beale_contracts::swarm::artifacts::PUBLISH,
+    ],
+    definitions: Some(definitions),
+    review: ToolReview::Exempt,
+    subagents: true,
+    migrations: store::MIGRATIONS,
+    startup: &[],
+};
+pub fn definitions() -> Vec<Value> {
+    let mut definitions = vec![
+        json!({"type":"function","name":DELEGATE,"description":"Start an independent child task. Returns immediately with its identity; use swarm_status to retrieve results.","parameters":{"type":"object","properties":{"purpose":{"type":"string","enum":["discovery","validation"]},"role":{"type":"string","minLength":1,"maxLength":80},"task":{"type":"string","minLength":1,"maxLength":16384}},"required":["role","task","purpose"],"additionalProperties":false}}),
+        json!({"type":"function","name":STATUS,"description":"Read your own or a descendant's lineage and known results. An empty agent_id selects yourself. This is a fresh observation.","parameters":{"type":"object","properties":{"agent_id":{"type":"string","maxLength":128}},"required":["agent_id"],"additionalProperties":false}}),
+        json!({"type":"function","name":CANCEL,"description":"Request cancellation of a descendant and its children. Cancellation is complete only after execution is reconciled.","parameters":{"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":128}},"required":["agent_id"],"additionalProperties":false}}),
+    ];
+    definitions.extend(task_definitions::definitions());
+    definitions.extend(artifacts::definitions());
+    definitions
+}

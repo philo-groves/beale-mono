@@ -1094,7 +1094,7 @@ async fn probe_local(server: &mut FleetServer, connection: &HostConnection) -> R
     Ok(())
 }
 
-async fn local_fleet_client() -> Result<(Client, String, String), String> {
+pub(crate) async fn local_fleet_client() -> Result<(Client, String, String), String> {
     let addr = crate::connection::configured_addr()
         .map_err(|_| "Invalid local app-server address.".to_owned())?;
     let client = Client::builder()

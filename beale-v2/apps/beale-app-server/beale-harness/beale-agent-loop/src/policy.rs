@@ -1,6 +1,5 @@
 //! Pure decisions shared by every agent loop.
 use beale_contracts::inference::{InferenceCall, MessageFormat};
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
 
@@ -28,14 +27,7 @@ pub fn canonical_arguments(raw: &str) -> (Option<Value>, String) {
     }
 }
 
-/// The recorded result of a call identity within one execution.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CompletedCall {
-    pub name: String,
-    pub arguments: String,
-    pub output: String,
-}
+pub use beale_contracts::agent_state::CompletedCall;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Replay<'a> {

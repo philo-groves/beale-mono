@@ -116,6 +116,170 @@ fn user() -> Vec<Value> {
     vec![json!({"role":"user","content":"Inspect the synthetic fixture"})]
 }
 
+#[tokio::test]
+async fn provider_safeguard_reassesses_once_preserving_tool_context_in_each_format() {
+    for format in [
+        MessageFormat::Responses,
+        MessageFormat::Chat,
+        MessageFormat::Anthropic,
+    ] {
+        let mut script = Script::default();
+        script.outcomes.extend([
+            completed(
+                "",
+                vec![call("example-call", "example_tool", "{}")],
+                vec![json!({"role":"assistant","content":"Example request"})],
+            ),
+            InferOutcome::Safeguard,
+            completed(
+                "Proceeding with a bounded offline inspection.",
+                vec![],
+                vec![],
+            ),
+        ]);
+        let mut state = LoopState::new(format, user());
+        let done = run(
+            &mut state,
+            &LoopConfig::session(format == MessageFormat::Anthropic),
+            &mut script,
+        )
+        .await
+        .unwrap();
+        assert_eq!(done.ending, Ending::Answer);
+        assert_eq!(script.executed, ["example-call"]);
+        assert_eq!(state.safeguard_recoveries, 1);
+        assert!(script.attempts.iter().all(|(_, retry)| !retry));
+        let before = &script.checkpoints[1];
+        let after = &script.checkpoints[2];
+        assert_eq!(&after.input[..before.input.len()], before.input);
+        assert_eq!(after.input.len(), before.input.len() + 1);
+        assert_eq!(after.completed, before.completed);
+        assert_ne!(after.phase, before.phase);
+        assert_eq!(script.consumed[2], 2);
+        assert_eq!(
+            after.input.last().unwrap()["content"],
+            answers::PROVIDER_SAFEGUARD_NOTICE
+        );
+    }
+}
+
+#[tokio::test]
+async fn restart_and_transient_failure_do_not_reset_safeguard_reassessment() {
+    let mut state = LoopState::new(MessageFormat::Responses, user());
+    let mut script = Script::default();
+    script.outcomes.push_back(InferOutcome::Safeguard);
+    let mut config = LoopConfig::session(false);
+    config.retry.delay = Duration::ZERO;
+    assert!(!step(&mut state, &config, &mut script).await.unwrap());
+    let mut restored: LoopState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let mut resumed = Script::default();
+    resumed.outcomes.extend([
+        InferOutcome::Failed {
+            retryable: true,
+            message: "Example outage".into(),
+        },
+        InferOutcome::Safeguard,
+    ]);
+    let done = run(&mut restored, &config, &mut resumed).await.unwrap();
+    assert_eq!(done.ending, Ending::Interrupted);
+    assert!(done.answer.contains("send operator steering"));
+    assert_eq!(restored.input, state.input);
+    assert_eq!(restored.safeguard_recoveries, 1);
+    assert_eq!(resumed.attempts.len(), 2);
+    assert!(resumed.executed.is_empty());
+}
+
+#[tokio::test]
+async fn stop_overtakes_provider_safeguard_without_reassessment() {
+    let mut state = LoopState::new(MessageFormat::Chat, user());
+    let mut script = Script {
+        stop_after_infer: true,
+        ..Default::default()
+    };
+    script.outcomes.push_back(InferOutcome::Safeguard);
+    let done = run(&mut state, &LoopConfig::session(false), &mut script)
+        .await
+        .unwrap();
+    assert_eq!(done.ending, Ending::Stopped);
+    assert_eq!(state.safeguard_recoveries, 0);
+    assert_eq!(state.input, user());
+}
+
+#[test]
+fn older_checkpoint_defaults_to_no_safeguard_reassessment() {
+    let state = LoopState::new(MessageFormat::Chat, user());
+    let mut value = serde_json::to_value(&state).unwrap();
+    value
+        .as_object_mut()
+        .unwrap()
+        .remove("safeguard_recoveries");
+    assert_eq!(serde_json::from_value::<LoopState>(value).unwrap(), state);
+}
+
+#[tokio::test]
+async fn prolonged_provider_outage_preserves_tool_exchange_and_resumes() {
+    let mut script = Script::default();
+    script.outcomes.push_back(completed(
+        "",
+        vec![call("example-call", "example_tool", "{}")],
+        vec![json!({"role":"assistant","content":"Example tool request"})],
+    ));
+    for _ in 0..12 {
+        script.outcomes.push_back(InferOutcome::Failed {
+            retryable: true,
+            message: "Example temporary outage".into(),
+        });
+    }
+    script
+        .outcomes
+        .push_back(completed("Recovered answer", vec![], vec![]));
+    let mut config = LoopConfig::session(false);
+    config.retry.delay = Duration::ZERO;
+    let mut state = LoopState::new(MessageFormat::Chat, user());
+    let done = run(&mut state, &config, &mut script).await.unwrap();
+    assert_eq!(done.answer, "Recovered answer");
+    assert_eq!(script.executed, vec!["example-call"]);
+    assert_eq!(script.attempts.len(), 14);
+    assert!(script.attempts[1..].iter().all(|(len, _)| *len == 3));
+    assert_eq!(state.provider_failures, 0);
+}
+
+#[tokio::test]
+async fn permanent_failure_is_not_retried_and_stop_interrupts_backoff() {
+    let mut script = Script::default();
+    script.outcomes.push_back(InferOutcome::Failed {
+        retryable: false,
+        message: "Example authentication required".into(),
+    });
+    let mut state = LoopState::new(MessageFormat::Chat, user());
+    assert!(matches!(
+        run(&mut state, &LoopConfig::session(false), &mut script).await,
+        Err(LoopError::Provider { .. })
+    ));
+    assert_eq!(script.attempts.len(), 1);
+    let mut script = Script {
+        stop_after_infer: true,
+        ..Default::default()
+    };
+    script.outcomes.push_back(InferOutcome::Failed {
+        retryable: true,
+        message: "Example outage".into(),
+    });
+    let mut state = LoopState::new(MessageFormat::Chat, user());
+    let mut config = LoopConfig::session(false);
+    config.retry.delay = Duration::from_secs(30);
+    let done = tokio::time::timeout(
+        Duration::from_millis(250),
+        run(&mut state, &config, &mut script),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(done.ending, Ending::Stopped);
+    assert_eq!(script.attempts.len(), 1);
+}
+
 async fn finish(script: &mut Script, state: &mut LoopState, config: LoopConfig) -> Finished {
     run(state, &config, script).await.unwrap()
 }

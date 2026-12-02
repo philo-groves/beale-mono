@@ -18,7 +18,7 @@ use tokio::sync::Semaphore;
 use super::{
     SessionState, TurnError,
     http::{authorized, checked_body, response},
-    parse_id, run_turn,
+    parse_id,
 };
 
 fn now_ms() -> i64 {
@@ -35,6 +35,10 @@ pub(super) async fn run_worker(state: SessionState) {
         timer.tick().await;
 
         let now = now_ms();
+        if let Err(error) = super::recovery::sync_automations(&state).await {
+            beale_host_log::error!("Automation recovery failed: {error:#}");
+            continue;
+        }
         if state.db.interrupt_automation_runs(now).is_err() {
             beale_host_log::error!("Beale automation recovery could not read host storage.");
             continue;
@@ -60,6 +64,7 @@ pub(super) async fn run_worker(state: SessionState) {
 
 async fn execute_claim(state: SessionState, claim: AutomationClaim) {
     let request = SubmitSessionTurnRequest {
+        compute: Some(claim.compute.into()),
         workspace_id: claim.workspace_id,
         session_id: String::new(),
         provider: claim.provider,
@@ -99,7 +104,12 @@ async fn execute_claim(state: SessionState, claim: AutomationClaim) {
             }
         }
     });
-    let outcome = run_turn(state.clone(), request, None, Some(stop_rx)).await;
+    let outcome = match uuid::Uuid::parse_str(&claim.run_id) {
+        Ok(id) => {
+            super::engine::run_turn_named(state.clone(), request, None, Some(stop_rx), id).await
+        }
+        Err(_) => Err(TurnError::Internal),
+    };
     heartbeat.abort();
     let _ = heartbeat.await;
     let (session_id, status, error) = run_outcome(outcome, stopped.get().copied());

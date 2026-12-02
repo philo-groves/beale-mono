@@ -1,3 +1,9 @@
+mod recovery;
+pub mod runner;
+pub mod runner_contract;
+#[cfg(feature = "swarm")]
+pub mod swarm;
+
 #[cfg(feature = "runbooks")]
 use axum::Json;
 use axum::{
@@ -378,7 +384,7 @@ mod system_prompt;
 mod tool_runtime;
 #[cfg(test)]
 use engine::goal_signal_for_answer;
-use engine::{TurnError, run_turn, stop_requested, until_stopped};
+use engine::{TurnError, stop_requested, until_stopped};
 use http::{authorized, checked_body, response};
 
 const RECENT_TURNS: usize = 64;
@@ -484,6 +490,8 @@ fn review_failed(decision: &beale_safety::ReviewDecision) -> bool {
 
 #[derive(Clone)]
 struct SessionState {
+    #[cfg(feature = "swarm")]
+    swarm: Arc<std::sync::OnceLock<swarm::Service>>,
     token: String,
     db: HostDatabase,
     workspaces: WorkspaceStore,
@@ -491,10 +499,12 @@ struct SessionState {
     credentials: Arc<CredentialStore>,
     provider: Arc<ProviderClient>,
     session_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
+    mutation_locks: Arc<Mutex<HashMap<String, Weak<Mutex<()>>>>>,
 
     turn_stops: Arc<Mutex<HashMap<Uuid, watch::Sender<bool>>>>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct StoredSession {
     id: String,
     workspace_id: String,
@@ -535,6 +545,11 @@ pub fn router_with_runtime(
 /// accessible to the scheduler after the originating request has finished.
 pub struct SessionRuntime {
     state: SessionState,
+    runner: runner::Proxy,
+    #[cfg(feature = "swarm")]
+    compute_router: Router,
+    #[cfg(feature = "swarm")]
+    memory_host: swarm::host::Host,
 }
 
 impl SessionRuntime {
@@ -543,13 +558,129 @@ impl SessionRuntime {
         workspaces: WorkspaceStore,
         plugins: PluginRuntime,
     ) -> anyhow::Result<Self> {
+        let state = build_state_with_runtime(token, workspaces, plugins)?;
+        Self::from_state(
+            state,
+            #[cfg(feature = "swarm")]
+            beale_swarm::flow::Registry::default(),
+        )
+    }
+
+    #[cfg(feature = "swarm")]
+    pub fn with_swarm_flows(
+        token: String,
+        workspaces: WorkspaceStore,
+        plugins: PluginRuntime,
+        flows: beale_swarm::flow::Registry,
+    ) -> anyhow::Result<Self> {
+        Self::from_state(build_state_with_runtime(token, workspaces, plugins)?, flows)
+    }
+
+    fn from_state(
+        state: SessionState,
+        #[cfg(feature = "swarm")] flows: beale_swarm::flow::Registry,
+    ) -> anyhow::Result<Self> {
+        let runner = runner::Proxy::new(
+            state.db.clone(),
+            Arc::new(runner::HostBackend(state.clone())),
+        )?;
+        #[cfg(feature = "swarm")]
+        let hosts = swarm::native_hosts(state.db.clone(), state.workspaces.root().to_path_buf())?;
+        #[cfg(feature = "swarm")]
+        let compute_router = swarm::compute_router(&hosts, state.token.clone());
+        #[cfg(feature = "swarm")]
+        let memory_host = hosts.local.clone();
+        #[cfg(feature = "swarm")]
+        state
+            .swarm
+            .set(swarm::Service::new(
+                state.db.clone(),
+                runner.journal().clone(),
+                flows,
+                Arc::new(hosts),
+            )?)
+            .map_err(|_| anyhow::anyhow!("Swarm service already initialized"))?;
         Ok(Self {
-            state: build_state_with_runtime(token, workspaces, plugins)?,
+            state,
+            runner,
+            #[cfg(feature = "swarm")]
+            compute_router,
+            #[cfg(feature = "swarm")]
+            memory_host,
         })
     }
 
     pub fn router(&self) -> Router {
-        session_router(self.state.clone())
+        let router = session_router(self.state.clone()).merge(self.runner.router());
+        #[cfg(feature = "swarm")]
+        let router = router.merge(self.compute_router.clone());
+        router
+    }
+
+    pub fn runner_proxy(&self) -> &runner::Proxy {
+        &self.runner
+    }
+
+    #[cfg(feature = "swarm")]
+    pub fn swarm(&self) -> anyhow::Result<&swarm::Service> {
+        self.state
+            .swarm
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Swarm service unavailable"))
+    }
+
+    #[cfg(feature = "swarm")]
+    pub fn start_swarm_scheduler(&self) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        let service = self.swarm()?.clone();
+        let state = self.state.clone();
+        let memory_host = self.memory_host.clone();
+        Ok(tokio::spawn(async move {
+            let scheduling = async {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    if let Err(error) = service.tick_manual(Some(&state)).await {
+                        beale_host_log::error!("Swarm reconciliation failed: {error:#}");
+                    }
+                }
+            };
+            let polling = async {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+                loop {
+                    tick.tick().await;
+                    if let Err(error) = memory_host.poll_memory().await {
+                        beale_host_log::error!("Swarm memory polling failed: {error:#}");
+                    }
+                }
+            };
+            let artifact_cleanup = async {
+                let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut after = None;
+                loop {
+                    tick.tick().await;
+                    match service.cleanup_artifacts(after.clone()).await {
+                        Ok(batch) => {
+                            after = batch.next;
+                            if batch.failures > 0 {
+                                beale_host_log::error!(
+                                    "Swarm artifact cleanup deferred {} transfers; retained data will be retried.",
+                                    batch.failures
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            beale_host_log::error!("Swarm artifact cleanup failed: {error:#}")
+                        }
+                    }
+                }
+            };
+            tokio::select! {_=scheduling=>{},_=polling=>{},_=artifact_cleanup=>{}}
+        }))
+    }
+
+    pub fn start_recovery_worker(&self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(recovery::maintain(self.state.clone()))
     }
 
     pub fn start_automation_scheduler(&self) -> tokio::task::JoinHandle<()> {
@@ -561,6 +692,10 @@ fn session_router(state: SessionState) -> Router {
     let router = Router::new()
         .route(SESSIONS_PATH, get(list))
         .route(SESSION_DETAIL_PATH, get(details))
+        .route(
+            beale_contracts::SESSION_RECOVERY_PATH,
+            get(recovery::lookup),
+        )
         .route(SESSION_ARCHIVE_PATH, post(archive))
         .route(SESSION_RESTORE_PATH, post(restore))
         .route(ARCHIVE_PATH, get(list_archive))
@@ -576,6 +711,63 @@ fn session_router(state: SessionState) -> Router {
     #[cfg(feature = "runbooks")]
     let router = router.route(runbooks::CELL_RUN_PATH, post(run_runbook_cell));
 
+    #[cfg(feature = "swarm")]
+    let router = router
+        .route(
+            beale_contracts::swarm::artifacts::client::LIST_PATH,
+            post(swarm::task_artifacts::list).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            beale_contracts::swarm::artifacts::client::MANIFEST_PATH,
+            post(swarm::task_artifacts::manifest).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            beale_contracts::swarm::artifacts::client::READ_PATH,
+            post(swarm::task_artifacts::read).layer(DefaultBodyLimit::max(4096)),
+        );
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::swarm::tasks::client::PATH,
+        post(swarm::task_http::query).layer(DefaultBodyLimit::max(
+            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
+        )),
+    );
+
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::swarm::tasks::client::sidebar::PATH,
+        post(swarm::task_http::sidebar).layer(DefaultBodyLimit::max(
+            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
+        )),
+    );
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::swarm::tasks::client::operator::SUBMIT_PATH,
+        post(swarm::task_http::submit).layer(DefaultBodyLimit::max(
+            beale_contracts::swarm::tasks::client::operator::MAX_BYTES,
+        )),
+    );
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::swarm::tasks::client::compute::PATH,
+        post(swarm::task_http::change_compute).layer(DefaultBodyLimit::max(
+            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
+        )),
+    );
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::swarm::tasks::client::cancel::PATH,
+        post(swarm::task_http::cancel).layer(DefaultBodyLimit::max(
+            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
+        )),
+    );
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::swarm::tasks::client::requeue::PATH,
+        post(swarm::task_http::requeue).layer(DefaultBodyLimit::max(
+            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
+        )),
+    );
     let router = router.layer(DefaultBodyLimit::max(20_000));
 
     router.with_state(state)
@@ -595,10 +787,13 @@ fn build_state_with_runtime(
 ) -> anyhow::Result<SessionState> {
     let db = HostDatabase::open(workspaces.root())?;
     features::migrate(&db)?;
+    recovery::migrate(&db)?;
     system_prompt::ensure_file(workspaces.root())?;
     let credentials = Arc::new(CredentialStore::at(workspaces.root().to_path_buf()));
     sweep_agent_files_once();
     Ok(SessionState {
+        #[cfg(feature = "swarm")]
+        swarm: Arc::new(std::sync::OnceLock::new()),
         token,
         db,
         workspaces,
@@ -606,6 +801,7 @@ fn build_state_with_runtime(
         credentials,
         provider: Arc::new(ProviderClient::new()?),
         session_locks: Arc::new(Mutex::new(HashMap::new())),
+        mutation_locks: Arc::new(Mutex::new(HashMap::new())),
 
         turn_stops: Arc::new(Mutex::new(HashMap::new())),
     })
@@ -649,6 +845,17 @@ fn parse_id(value: &str) -> Result<Uuid, StatusCode> {
 
 async fn session_lock(state: &SessionState, id: &str) -> Arc<Mutex<()>> {
     let mut locks = state.session_locks.lock().await;
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(id.to_owned(), Arc::downgrade(&lock));
+    lock
+}
+
+async fn mutation_lock(state: &SessionState, id: &str) -> Arc<Mutex<()>> {
+    let mut locks = state.mutation_locks.lock().await;
     locks.retain(|_, lock| lock.strong_count() > 0);
     if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
         return lock;
@@ -944,6 +1151,11 @@ fn detail(
     let (runbook_count, active_runbook_count, runbooks) = session_runbook_summary(db, session)?;
     #[allow(unused_mut)]
     let mut result = SessionDetail {
+        compute: Some(
+            db.session_compute(&session.id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .into(),
+        ),
         committed_turn_number: u64::try_from(latest.number)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         scoped_review_rules: Vec::new(),
@@ -1035,6 +1247,10 @@ async fn list(
             agent_name: row.agent_name,
         });
     }
+    recovery::pending_summaries(&state, &mut sessions)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_message_at_ms));
+    sessions.truncate(MAX_LISTED_SESSIONS);
     Ok(response(ListSessionsResponse { sessions }))
 }
 
@@ -1476,11 +1692,51 @@ async fn submit_turn(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let request: SubmitSessionTurnRequest = checked_body(&headers, &body)?;
-    Ok(response(
-        run_turn(state, request, None, None)
-            .await
-            .map_err(TurnError::status)?,
-    ))
+    let id = headers
+        .get(SESSION_TURN_ID_HEADER)
+        .map(|v| {
+            v.to_str()
+                .map_err(|_| StatusCode::BAD_REQUEST)
+                .and_then(parse_id)
+        })
+        .transpose()?
+        .unwrap_or_else(Uuid::new_v4);
+    let recovery = recovery::Recovery::admit(&state.db, &id.to_string(), &request)
+        .map_err(recovery::admission_status)?;
+    recovery::start(&state, recovery.clone())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut cursor = 0;
+    loop {
+        let (events, done) = recovery
+            .events(cursor)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        for event in events {
+            cursor += 1;
+            if event.kind == SessionStreamKind::Completed as i32 {
+                return Ok(response(
+                    event.detail.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?,
+                ));
+            }
+            if event.kind == SessionStreamKind::Failed as i32 {
+                let status: u16 = state
+                    .db
+                    .with_connection(|db| {
+                        Ok(db.query_row(
+                            "SELECT error_status FROM session_recovery WHERE id=?1",
+                            [&recovery.id],
+                            |r| r.get(0),
+                        )?)
+                    })
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                return Err(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
+            }
+        }
+        if done {
+            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 async fn stop_turn(
@@ -1492,9 +1748,21 @@ async fn stop_turn(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let id = parse_id(&id)?;
+    let saved = state
+        .db
+        .with_connection(|db| {
+            Ok(db.execute(
+                "UPDATE session_recovery SET stopped=1 WHERE id=?1",
+                [id.to_string()],
+            )?)
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let stops = state.turn_stops.lock().await;
-    let stop = stops.get(&id).ok_or(StatusCode::NOT_FOUND)?;
-    stop.send_replace(true);
+    if let Some(stop) = stops.get(&id) {
+        stop.send_replace(true);
+    } else if saved == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1507,87 +1775,85 @@ async fn stream_turn(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let request: SubmitSessionTurnRequest = checked_body(&headers, &body)?;
-    let stop_id = headers
+    let id = headers
         .get(SESSION_TURN_ID_HEADER)
-        .map(|value| {
-            value
-                .to_str()
+        .map(|v| {
+            v.to_str()
                 .map_err(|_| StatusCode::BAD_REQUEST)
                 .and_then(parse_id)
         })
-        .transpose()?;
-    let stop = if let Some(id) = stop_id {
-        let (sender, receiver) = watch::channel(false);
-        let mut stops = state.turn_stops.lock().await;
-        if stops.contains_key(&id) {
-            return Err(StatusCode::CONFLICT);
-        }
-        stops.insert(id, sender);
-        Some(receiver)
-    } else {
-        None
-    };
-    let (tx, rx) = mpsc::channel::<SessionStreamEvent>(32);
-    tokio::spawn(async move {
-        let outcome = run_turn(state.clone(), request, Some(tx.clone()), stop).await;
-        if let Some(id) = stop_id {
-            state.turn_stops.lock().await.remove(&id);
-        }
-        let event = match outcome {
-            Ok(detail) => SessionStreamEvent {
-                runbook_progress: None,
-                kind: SessionStreamKind::Completed as i32,
-                text: String::new(),
-                tool: None,
-                detail: Some(detail),
-                segment_index: 0,
-                ..Default::default()
-            },
-            Err(status) => SessionStreamEvent {
-                runbook_progress: None,
-                kind: SessionStreamKind::Failed as i32,
-                text: status.message().to_owned(),
-                tool: None,
-                detail: None,
-                segment_index: 0,
-                ..Default::default()
-            },
-        };
-        let event = if session_stream_frame(&event).is_some() {
-            event
-        } else {
-            SessionStreamEvent {
-                runbook_progress: None,
-                kind: SessionStreamKind::Failed as i32,
-                text: "Session response is too large.".to_owned(),
-                tool: None,
-                detail: None,
-                segment_index: 0,
-                ..Default::default()
+        .transpose()?
+        .unwrap_or_else(Uuid::new_v4);
+    let after = headers
+        .get(beale_contracts::SESSION_EVENT_CURSOR_HEADER)
+        .map(|v| {
+            v.to_str()
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|n| *n <= i64::MAX as u64)
+                .ok_or(StatusCode::BAD_REQUEST)
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let maximum: i64 = state
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT COALESCE(MAX(sequence),0) FROM session_recovery_events WHERE job=?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )?)
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if after > maximum as u64 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let recovery = recovery::Recovery::admit(&state.db, &id.to_string(), &request)
+        .map_err(recovery::admission_status)?;
+    recovery::start(&state, recovery.clone())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let frames = stream::unfold(
+        (recovery, after, false, std::collections::VecDeque::new()),
+        |(recovery, mut cursor, mut finished, mut buffered)| async move {
+            loop {
+                if let Some(event) = buffered.pop_front() {
+                    let event: SessionStreamEvent = event;
+                    cursor += 1;
+                    if let Some(frame) = session_stream_frame(&event) {
+                        return Some((
+                            Ok::<Bytes, std::io::Error>(Bytes::from(frame)),
+                            (recovery, cursor, finished, buffered),
+                        ));
+                    }
+                }
+                if finished {
+                    return None;
+                }
+                match recovery.events(cursor) {
+                    Ok((events, done)) => {
+                        // More than one page may remain after completion.
+                        finished = done && events.len() < 64;
+                        buffered.extend(events);
+                    }
+                    Err(_) => {
+                        return Some((
+                            Err(std::io::Error::other("session event storage unavailable")),
+                            (recovery, cursor, true, buffered),
+                        ));
+                    }
+                }
+                if buffered.is_empty() && !finished {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
             }
-        };
-        let _ = tx.send(event).await;
-    });
-    let frames = stream::unfold((rx, false), |(mut rx, finished)| async move {
-        if finished {
-            return None;
-        }
-        while let Some(event) = rx.recv().await {
-            if let Some(frame) = session_stream_frame(&event) {
-                let terminal = matches!(
-                    SessionStreamKind::try_from(event.kind),
-                    Ok(SessionStreamKind::Completed | SessionStreamKind::Failed)
-                );
-                return Some((
-                    Ok::<Bytes, std::io::Error>(Bytes::from(frame)),
-                    (rx, terminal),
-                ));
-            }
-        }
-        None
-    });
+        },
+    );
     Ok((
-        [(header::CONTENT_TYPE, PROTOBUF_STREAM_CONTENT_TYPE)],
+        [
+            (header::CONTENT_TYPE.as_str(), PROTOBUF_STREAM_CONTENT_TYPE),
+            (beale_contracts::SESSION_RECOVERY_HEADER, "1"),
+        ],
         Body::from_stream(frames),
     ))
 }
@@ -2037,6 +2303,7 @@ mod tests {
     #[test]
     fn goal_contract_round_trips_as_an_opt_in() {
         let request = SubmitSessionTurnRequest {
+            compute: None,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,
@@ -2652,6 +2919,7 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         let request = SubmitSessionTurnRequest {
+            compute: None,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,
@@ -3183,6 +3451,7 @@ mod tests {
         )
         .unwrap();
         let request = SubmitSessionTurnRequest {
+            compute: None,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,

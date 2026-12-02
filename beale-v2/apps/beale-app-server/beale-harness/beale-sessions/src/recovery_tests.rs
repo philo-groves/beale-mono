@@ -1,0 +1,627 @@
+use super::*;
+use beale_agent_loop::{Ending, InferOutcome, LoopState, ModelStep, PendingCall};
+use beale_contracts::inference::{InferenceCall, MessageFormat};
+use beale_storage::{SessionRow, TurnMetadata, TurnRow};
+use tower::ServiceExt;
+
+fn request() -> SubmitSessionTurnRequest {
+    SubmitSessionTurnRequest {
+        workspace_id: Uuid::new_v4().to_string(),
+        provider: 1,
+        method: 2,
+        model: "example-model".into(),
+        prompt: "Inspect the synthetic fixture".into(),
+        ..Default::default()
+    }
+}
+fn fixture() -> (std::path::PathBuf, Recovery) {
+    let root = std::env::temp_dir().join(format!("beale-recovery-example-{}", Uuid::new_v4()));
+    let db = HostDatabase::open(&root).unwrap();
+    migrate(&db).unwrap();
+    let recovery = Recovery::admit(&db, &Uuid::new_v4().to_string(), &request()).unwrap();
+    (root, recovery)
+}
+fn snapshot() -> Snapshot {
+    Snapshot {
+        state: LoopState::new(
+            MessageFormat::Responses,
+            vec![json!({"role":"user","content":"Example task"})],
+        ),
+        tools: vec![],
+        reasoning: vec![],
+        commentary: vec![],
+        usage: vec![],
+        segment: 17,
+        elapsed_ms: 123,
+        goal: Some("continue".into()),
+    }
+}
+fn pending() -> PendingCall {
+    PendingCall::new(InferenceCall {
+        id: "call-example".into(),
+        name: "example_tool".into(),
+        arguments: "{}".into(),
+    })
+}
+
+async fn registered_fixture() -> (std::path::PathBuf, SessionState, Recovery) {
+    let root =
+        std::env::temp_dir().join(format!("beale-recovery-engine-example-{}", Uuid::new_v4()));
+    let workspaces = WorkspaceStore::at(root.join("host")).unwrap();
+    let app = beale_workspaces::router("example-token".into(), workspaces.clone());
+    let request = beale_contracts::v1::CreateWorkspaceRequest {
+        name: "Example Workspace".into(),
+        directory: root.join("workspace").to_string_lossy().into(),
+        guidance: "Inspect synthetic fixtures only.".into(),
+        rules: vec!["Only inspect synthetic fixtures.".into()],
+        ..Default::default()
+    };
+    let reply = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(beale_contracts::WORKSPACES_PATH)
+                .header("authorization", "Bearer example-token")
+                .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
+                .body(Body::from(request.encode_to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::CREATED);
+    let workspace = beale_contracts::v1::WorkspaceSummary::decode(
+        axum::body::to_bytes(reply.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let state = build_state("example-token".into(), workspaces).unwrap();
+    let mut request = self::request();
+    request.workspace_id = workspace.id;
+    let recovery = Recovery::admit(&state.db, &Uuid::new_v4().to_string(), &request).unwrap();
+    (root, state, recovery)
+}
+
+#[tokio::test]
+async fn engine_resumes_final_checkpoint_and_publishes_exactly_one_turn() {
+    let (root, state, recovery) = registered_fixture().await;
+    let mut saved = snapshot();
+    saved
+        .state
+        .finish(Ending::Answer, "Recovered final answer".into());
+    recovery.save(&saved).unwrap();
+    let detail = engine::run_recoverable(state.clone(), None, None, &recovery)
+        .await
+        .unwrap();
+    assert_eq!(
+        detail.messages.last().unwrap().text,
+        "Recovered final answer"
+    );
+    let second = engine::run_recoverable(state.clone(), None, None, &recovery)
+        .await
+        .unwrap();
+    assert_eq!(second, detail);
+    let id = &detail.summary.unwrap().id;
+    assert_eq!(state.db.session(id).unwrap().unwrap().turns.len(), 1);
+    AgentFiles::remove_session(id).unwrap();
+    drop(state);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn repeated_provider_safeguard_receipt_survives_restart_and_commits_paused_turn() {
+    let (root, state, recovery) = registered_fixture().await;
+    let mut saved = snapshot();
+    saved.state.safeguard_recoveries = 1;
+    recovery.save(&saved).unwrap();
+    let beale_contracts::agent_state::Phase::Infer { operation_id } = &saved.state.phase else {
+        panic!("expected inference");
+    };
+    recovery
+        .save_inference(operation_id, &InferOutcome::Safeguard)
+        .unwrap();
+    let id = recovery.id.clone();
+    drop(recovery);
+    let recovery = Recovery {
+        db: state.db.clone(),
+        id,
+    };
+    // No provider is configured: recovery must consume the durable outcome.
+    let (tx, mut rx) = mpsc::channel(32);
+    let detail = engine::run_recoverable(state.clone(), Some(tx), None, &recovery)
+        .await
+        .unwrap();
+    let mut recovering = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if event.kind == SessionStreamKind::Recovering as i32 {
+            recovering.push(event);
+        }
+    }
+    assert_eq!(recovering.len(), 1);
+    assert_eq!(recovering[0].segment_index, 34);
+    assert!(recovering[0].text.starts_with("Provider safeguard:"));
+    assert!(
+        detail
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("provider safeguard repeated")
+    );
+    let saved = recovery.load().unwrap().unwrap();
+    assert_eq!(saved.state.safeguard_recoveries, 1);
+    assert!(matches!(
+        saved.state.phase,
+        beale_contracts::agent_state::Phase::Done {
+            ending: Ending::Interrupted,
+            ..
+        }
+    ));
+    let second = engine::run_recoverable(state.clone(), None, None, &recovery)
+        .await
+        .unwrap();
+    assert_eq!(second, detail);
+    let session_id = &detail.summary.unwrap().id;
+    assert_eq!(
+        state.db.session(session_id).unwrap().unwrap().turns.len(),
+        1
+    );
+    AgentFiles::remove_session(session_id).unwrap();
+    drop(state);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn engine_refuses_unknown_execution_and_keeps_first_turn_discoverable() {
+    let (root, state, recovery) = registered_fixture().await;
+    let call = pending();
+    let mut saved = snapshot();
+    saved.state.phase = beale_agent_loop::Phase::Tools {
+        calls: vec![call.clone()],
+        batch: vec![],
+        prior_input_len: Some(1),
+    };
+    recovery.save(&saved).unwrap();
+    recovery.begin_tool(&call).unwrap();
+    assert_eq!(
+        engine::run_recoverable(state.clone(), None, None, &recovery)
+            .await
+            .err(),
+        Some(TurnError::Uncertain)
+    );
+    let mut summaries = vec![];
+    pending_summaries(&state, &mut summaries).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert!(recovery.committed().unwrap().is_none());
+    assert_eq!(recovery.load().unwrap().unwrap().state, saved.state);
+    let app = session_router(state.clone());
+    let reply = app
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(beale_contracts::SESSION_RECOVERY_PATH.replace("{id}", &summaries[0].id))
+                .header("authorization", "Bearer example-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let loaded = beale_contracts::v1::SessionRecovery::decode(
+        axum::body::to_bytes(reply.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(loaded.turn_id, recovery.id);
+    assert_eq!(loaded.request.unwrap(), recovery.current().unwrap().0);
+    AgentFiles::remove_session(&summaries[0].id).unwrap();
+    drop(state);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stop_after_result_before_checkpoint_retains_completed_tool_output() {
+    let (root, state, recovery) = registered_fixture().await;
+    let call = pending();
+    let mut saved = snapshot();
+    saved.state.phase = beale_agent_loop::Phase::Tools {
+        calls: vec![call.clone()],
+        batch: vec![],
+        prior_input_len: Some(1),
+    };
+    recovery.save(&saved).unwrap();
+    recovery.begin_tool(&call).unwrap();
+    recovery
+        .finish_tool(
+            &call,
+            &ToolReceipt {
+                row: ToolCallRow {
+                    id: call.publish_id.clone(),
+                    turn_number: 1,
+                    ordinal: 0,
+                    name: call.call.name.clone(),
+                    summary: "Example completed tool".into(),
+                    arguments: "{}".into(),
+                    output: "Retained completed example output".into(),
+                    is_error: false,
+                    agent_role: "main".into(),
+                    created_at_ms: 1,
+                },
+                elapsed_ms: 456,
+                goal: None,
+                output: "Retained completed example output".into(),
+                review_unavailable: false,
+            },
+        )
+        .unwrap();
+    let (_stop, receiver) = watch::channel(true);
+    let detail = engine::run_recoverable(state.clone(), None, Some(receiver), &recovery)
+        .await
+        .unwrap();
+    let id = &detail.summary.unwrap().id;
+    assert_eq!(detail.messages.last().unwrap().tools.len(), 1);
+    assert_eq!(
+        state
+            .db
+            .tool_call(id, &call.publish_id)
+            .unwrap()
+            .unwrap()
+            .output,
+        "Retained completed example output"
+    );
+    assert!(detail.total_duration_ms >= 456);
+    assert_eq!(recovery.load().unwrap().unwrap().state.executed_calls, 1);
+    AgentFiles::remove_session(id).unwrap();
+    drop(state);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn identity_checkpoint_and_result_receipts_survive_reopening() {
+    let (root, recovery) = fixture();
+    let (original, _) = recovery.current().unwrap();
+    Recovery::admit(&recovery.db, &recovery.id, &original).unwrap();
+    let mut changed = original;
+    changed.prompt = "Different synthetic task".into();
+    assert!(Recovery::admit(&recovery.db, &recovery.id, &changed).is_err());
+    let saved = snapshot();
+    recovery.save(&saved).unwrap();
+    let call = pending();
+    assert!(recovery.begin_tool(&call).unwrap().is_none());
+    let result = ToolReceipt {
+        row: ToolCallRow {
+            id: call.publish_id.clone(),
+            turn_number: 1,
+            ordinal: 0,
+            name: "example_tool".into(),
+            summary: "Example tool".into(),
+            arguments: "{}".into(),
+            output: "Example result".into(),
+            is_error: false,
+            agent_role: "main".into(),
+            created_at_ms: 1,
+        },
+        goal: saved.goal.clone(),
+        elapsed_ms: 123,
+        output: "Retained example result".into(),
+        review_unavailable: false,
+    };
+    recovery.finish_tool(&call, &result).unwrap();
+    let inference = InferOutcome::Completed(ModelStep {
+        text: "Example final answer".into(),
+        ..Default::default()
+    });
+    recovery
+        .save_inference("infer-example", &inference)
+        .unwrap();
+    let id = recovery.id.clone();
+    drop(recovery);
+    let db = HostDatabase::open(&root).unwrap();
+    migrate(&db).unwrap();
+    let reopened = Recovery { db, id };
+    assert_eq!(reopened.load().unwrap().unwrap().state, saved.state);
+    assert_eq!(
+        reopened.begin_tool(&call).unwrap().unwrap().output,
+        result.output
+    );
+    assert_eq!(
+        reopened.inference("infer-example").unwrap(),
+        Some(inference)
+    );
+    let mut changed = call;
+    changed.call.arguments = "{\"changed\":true}".into();
+    assert!(reopened.begin_tool(&changed).is_err());
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn interrupted_tool_remains_uncertain_and_is_never_dispatched_again() {
+    let (root, recovery) = fixture();
+    let call = pending();
+    assert!(recovery.tool_receipt(&call).unwrap().is_none());
+    assert!(recovery.begin_tool(&call).unwrap().is_none());
+    let reopened = Recovery {
+        db: HostDatabase::open(&root).unwrap(),
+        id: recovery.id.clone(),
+    };
+    for _ in 0..3 {
+        let error = reopened.begin_tool(&call).err().unwrap();
+        assert!(error.downcast_ref::<Uncertain>().is_some());
+    }
+    drop(reopened);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+fn commit(recovery: &Recovery) -> String {
+    let (request, _) = recovery.current().unwrap();
+    let id = Uuid::new_v4().to_string();
+    let session = SessionRow {
+        id: id.clone(),
+        workspace_id: request.workspace_id,
+        title: "Example session".into(),
+        agent_name: String::new(),
+        created_at_ms: 1,
+        last_message_at_ms: 1,
+    };
+    let turn = TurnRow {
+        number: 1,
+        provider: 1,
+        method: 2,
+        model: request.model,
+        prompt: request.prompt,
+        answer: "Retained example answer".into(),
+        duration_ms: 1,
+        internal_prompt: false,
+    };
+    recovery
+        .db
+        .append_turn_with_metadata(
+            &session,
+            &turn,
+            true,
+            TurnActivity {
+                tools: &[],
+                reasoning: &[],
+                commentary: &[],
+            },
+            None,
+            TurnMetadata {
+                extensions: &[recovery],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn crash_after_atomic_turn_commit_returns_existing_turn_without_inference() {
+    let (root, recovery) = fixture();
+    let id = commit(&recovery);
+    let state = build_state(
+        "example-token".into(),
+        WorkspaceStore::at(root.clone()).unwrap(),
+    )
+    .unwrap();
+    let detail = engine::run_recoverable(state, None, None, &recovery)
+        .await
+        .unwrap();
+    assert_eq!(detail.summary.unwrap().id, id);
+    assert_eq!(recovery.db.session(&id).unwrap().unwrap().turns.len(), 1);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn reconnect_replays_only_events_after_cursor_and_rejects_changed_request() {
+    let (root, recovery) = fixture();
+    let (request, _) = recovery.current().unwrap();
+    recovery
+        .append(
+            &SessionStreamEvent {
+                kind: SessionStreamKind::MessageDelta as i32,
+                text: "Retained partial answer".into(),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    let completed = SessionStreamEvent {
+        kind: SessionStreamKind::Completed as i32,
+        detail: Some(SessionDetail::default()),
+        ..Default::default()
+    };
+    recovery.append(&completed, true).unwrap();
+    let state = build_state(
+        "example-token".into(),
+        WorkspaceStore::at(root.clone()).unwrap(),
+    )
+    .unwrap();
+    let app = session_router(state);
+    let make = |request: &SubmitSessionTurnRequest, cursor: &str| {
+        axum::http::Request::builder()
+            .method("POST")
+            .uri(SESSION_TURN_STREAM_PATH)
+            .header("authorization", "Bearer example-token")
+            .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
+            .header(SESSION_TURN_ID_HEADER, &recovery.id)
+            .header(beale_contracts::SESSION_EVENT_CURSOR_HEADER, cursor)
+            .body(Body::from(request.encode_to_vec()))
+            .unwrap()
+    };
+    let response = app.clone().oneshot(make(&request, "1")).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[beale_contracts::SESSION_RECOVERY_HEADER],
+        "1"
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 65536)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), session_stream_frame(&completed).unwrap());
+    let mut changed = request;
+    changed.prompt = "Different task".into();
+    assert_eq!(
+        app.clone()
+            .oneshot(make(&changed, "0"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.oneshot(make(&changed, "-1")).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn final_checkpoint_and_goal_continuation_are_independently_recoverable() {
+    let (root, recovery) = fixture();
+    let mut saved = snapshot();
+    saved.state.finish(Ending::Answer, "Example answer".into());
+    recovery.save(&saved).unwrap();
+    let id = commit(&recovery);
+    assert_eq!(recovery.committed().unwrap(), Some(id.clone()));
+    let (mut next, _) = recovery.current().unwrap();
+    next.session_id = id;
+    next.prompt = "Continue the example goal".into();
+    recovery.next(&next).unwrap();
+    assert!(recovery.committed().unwrap().is_none());
+    assert!(recovery.load().unwrap().is_none());
+    let (current, automatic) = recovery.current().unwrap();
+    assert_eq!(current, next);
+    assert!(automatic);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn durable_session_owner_blocks_competing_turns_across_restarts() {
+    let (root, recovery) = fixture();
+    let mut request = request();
+    request.session_id = Uuid::new_v4().to_string();
+    let owner = Recovery::admit(&recovery.db, &Uuid::new_v4().to_string(), &request).unwrap();
+    let reopened = HostDatabase::open(&root).unwrap();
+    assert!(Recovery::admit(&reopened, &Uuid::new_v4().to_string(), &request).is_err());
+    Recovery::admit(&reopened, &owner.id, &request).unwrap();
+    owner.begin_tool(&pending()).unwrap();
+    owner
+        .append(
+            &SessionStreamEvent {
+                kind: SessionStreamKind::Failed as i32,
+                text: "Uncertain example execution".into(),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert!(Recovery::admit(&reopened, &Uuid::new_v4().to_string(), &request).is_err());
+    drop(reopened);
+    drop(owner);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn automation_reclaims_its_durable_turn_and_reconciles_lost_completion() {
+    let (root, recovery) = fixture();
+    let session = commit(&recovery);
+    let row = recovery.db.session(&session).unwrap().unwrap().session;
+    recovery.db.add_automation_job(&row, "minute").unwrap();
+    let now = tool_runtime::unix_ms();
+    let claim = recovery.db.claim_due_automation(now).unwrap().unwrap();
+    let job = Recovery::admit(&recovery.db, &claim.run_id, &request()).unwrap();
+    recovery
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE automation_runs SET lease_expires_at_ms=0 WHERE id=?1",
+                [&claim.run_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let state = build_state(
+        "example-token".into(),
+        WorkspaceStore::at(root.clone()).unwrap(),
+    )
+    .unwrap();
+    sync_automations(&state).await.unwrap();
+    assert_eq!(state.db.interrupt_automation_runs(now).unwrap(), 0);
+    job.append(
+        &SessionStreamEvent {
+            kind: SessionStreamKind::Completed as i32,
+            detail: Some(SessionDetail {
+                summary: Some(SessionSummary {
+                    id: session.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+    sync_automations(&state).await.unwrap();
+    let (status, saved): (i32, String) = state
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT status,session_id FROM automation_runs WHERE id=?1",
+                [&claim.run_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, 2);
+    assert_eq!(saved, session);
+    drop(state);
+    drop(job);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stop_survives_client_disconnect_and_host_reopen() {
+    let (root, recovery) = fixture();
+    let state = build_state(
+        "example-token".into(),
+        WorkspaceStore::at(root.clone()).unwrap(),
+    )
+    .unwrap();
+    let app = session_router(state);
+    let reply = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(SESSION_TURN_STOP_PATH.replace("{id}", &recovery.id))
+                .header("authorization", "Bearer example-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::NO_CONTENT);
+    let reopened = HostDatabase::open(&root).unwrap();
+    assert!(
+        reopened
+            .with_connection(|db| Ok(db.query_row(
+                "SELECT stopped FROM session_recovery WHERE id=?1",
+                [&recovery.id],
+                |r| r.get::<_, bool>(0)
+            )?))
+            .unwrap()
+    );
+    drop(reopened);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}

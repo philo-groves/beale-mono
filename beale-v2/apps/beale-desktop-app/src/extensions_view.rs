@@ -1913,8 +1913,6 @@ fn feature_card(
                     .font(ui_font(13.0, 500.0))
                     .color(theme.color("#f2f2f2")),
                 ),
-            stat_row("Sidebar View", "No", theme)
-                .key(format!("feature-sidebar-view-{}", feature.id)),
             stat_row("Tools", feature.tool_count, theme)
                 .key(format!("feature-tools-{}", feature.id)),
         ],

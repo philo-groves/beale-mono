@@ -1,5 +1,7 @@
 [workspace]
 members = [
+    "apps/beale-app-server/beale-harness/beale-artifact-io",
+    "apps/beale-guest-runner",
     "apps/beale-app-server/beale-harness/beale-agent-loop",
     "apps/beale-app-server/beale-harness/beale-contracts",
     "apps/beale-app-server/beale-harness/beale-core",
@@ -21,6 +23,7 @@ members = [
     "extensions/features/beale-memories",
     "extensions/features/beale-runbooks",
     "extensions/features/beale-surfaces",
+    "extensions/features/beale-swarm",
     "extensions/features/beale-webfetch",
 ]
 resolver = "3"

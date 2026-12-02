@@ -10,6 +10,126 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[tokio::test]
+async fn reconnect_uses_stable_identity_and_skips_consumed_events() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let turn = uuid::Uuid::new_v4().to_string();
+    let request = SubmitSessionTurnRequest {
+        workspace_id: uuid::Uuid::new_v4().to_string(),
+        prompt: "Example task".into(),
+        ..Default::default()
+    };
+    let detail = SessionDetail {
+        provider: 1,
+        method: 2,
+        model: "example-model".into(),
+        first_turn_number: 1,
+        committed_turn_number: 1,
+        summary: Some(SessionSummary {
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: request.workspace_id.clone(),
+            title: "Example session".into(),
+            last_message_at_ms: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let expected = detail.clone();
+    let first = beale_contracts::session_stream_frame(&SessionStreamEvent {
+        kind: SessionStreamKind::MessageDelta as i32,
+        text: "First".into(),
+        segment_index: 17,
+        ..Default::default()
+    })
+    .unwrap();
+    let second = beale_contracts::session_stream_frame(&SessionStreamEvent {
+        kind: SessionStreamKind::MessageDelta as i32,
+        text: "Second".into(),
+        segment_index: 17,
+        ..Default::default()
+    })
+    .unwrap();
+    let final_frame = beale_contracts::session_stream_frame(&SessionStreamEvent {
+        kind: SessionStreamKind::Completed as i32,
+        detail: Some(detail),
+        ..Default::default()
+    })
+    .unwrap();
+    let app = Router::new().route(
+        SESSION_TURN_STREAM_PATH,
+        post({
+            let calls = calls.clone();
+            let turn = turn.clone();
+            let request = request.clone();
+            move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(headers[SESSION_TURN_ID_HEADER], turn);
+                assert_eq!(SubmitSessionTurnRequest::decode(body).unwrap(), request);
+                assert_eq!(
+                    headers[beale_contracts::SESSION_EVENT_CURSOR_HEADER],
+                    if attempt == 0 { "0" } else { "1" }
+                );
+                let mut first = first.clone();
+                let second = second.clone();
+                let final_frame = final_frame.clone();
+                async move {
+                    if attempt == 1 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let bytes = if attempt == 0 {
+                        // Lose the connection halfway through the next frame.
+                        first.extend_from_slice(&second[..second.len() / 2]);
+                        first
+                    } else {
+                        let mut bytes = second;
+                        bytes.extend(final_frame);
+                        bytes
+                    };
+                    (
+                        [
+                            (CONTENT_TYPE.as_str(), PROTOBUF_STREAM_CONTENT_TYPE),
+                            (beale_contracts::SESSION_RECOVERY_HEADER, "1"),
+                        ],
+                        bytes,
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut seen = vec![];
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        submit_authenticated_stream(
+            &stream_client().unwrap(),
+            addr,
+            request,
+            &turn,
+            SubmissionControl::default(),
+            "example-token".into(),
+            |event| {
+                if event.kind == SessionStreamKind::MessageDelta as i32 {
+                    seen.push(event.text)
+                }
+            },
+            |_| {},
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, expected);
+    assert_eq!(seen, vec!["First", "Second"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    server.abort();
+    let _ = server.await;
+}
+
 // Oversized replies are refused while reading, whether or not they declare a
 // length, instead of being buffered whole first.
 #[tokio::test]

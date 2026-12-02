@@ -1,0 +1,515 @@
+use super::*;
+use beale_contracts::{agent_state::SCHEMA_VERSION, inference::MessageFormat};
+use beale_storage::rusqlite::params;
+mod artifact_cleanup;
+mod compute;
+mod task_http;
+mod tasks;
+
+fn test_container() -> beale_contracts::compute::Container {
+    beale_contracts::compute::Container {
+        id: uuid::Uuid::from_u128(1),
+        name: "Example container".into(),
+        engine: beale_contracts::compute::ContainerEngine::Docker,
+        host: "local".into(),
+        image: "ubuntu:24.04".into(),
+        allow_auto_scaling: false,
+        max_concurrent_agents: 1024,
+    }
+}
+struct FakeHosts(host::Host);
+impl allocation::Hosts for FakeHosts {
+    fn call<'a>(
+        &'a self,
+        _host: &'a str,
+        request: beale_contracts::swarm_compute::Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<beale_contracts::swarm_compute::Response>> {
+        Box::pin(async move {
+            use beale_contracts::swarm_compute::*;
+            if matches!(request, Request::Snapshot) {
+                return Ok(Response::Snapshot(Snapshot {
+                    warm_resources: vec![],
+                    memory_available: 1024,
+                    disk_available: 2048,
+                    machines: vec![],
+                }));
+            }
+            self.0.call("origin-example", request).await
+        })
+    }
+    fn endpoint(
+        &self,
+        _host: &str,
+        _resource: &beale_contracts::swarm_compute::Resource,
+    ) -> Result<String> {
+        Ok("ws://example.test/v1/runners/connect".into())
+    }
+}
+struct FakeLauncher(HostDatabase);
+impl host::Launcher for FakeLauncher {
+    fn host_memory(&self, _root: &std::path::Path) -> (u64, u64) {
+        (128 * memory::GIB, 128 * memory::GIB)
+    }
+    fn prepare<'a>(
+        &'a self,
+        _id: &'a str,
+        _resource: &'a beale_contracts::swarm_compute::Resource,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn launch<'a>(
+        &'a self,
+        id: &'a str,
+        _resource: &'a beale_contracts::swarm_compute::Resource,
+        _bootstrap: Bootstrap,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let hello = Hello {
+                instance_id: "process-example".into(),
+                os: GuestOs::Linux,
+                architecture: Architecture::X86_64,
+                environment: Environment::Container,
+                capabilities: vec![
+                    LOOP_CAPABILITY.into(),
+                    TOOLS_CAPABILITY.into(),
+                    beale_contracts::swarm::artifacts::CAPABILITY.into(),
+                ],
+            };
+            self.0.with_connection(|db| {
+                db.execute(
+                    "UPDATE runner_hosts SET hello=?2 WHERE resource_id=?1",
+                    params![id, serde_json::to_string(&hello)?],
+                )?;
+                Ok(())
+            })
+        })
+    }
+}
+
+struct Fixture {
+    path: std::path::PathBuf,
+    service: Service,
+    root: Assignment,
+    _cleanup: Cleanup,
+}
+pub(super) struct Cleanup(pub(super) std::path::PathBuf);
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+impl Fixture {
+    async fn new() -> Self {
+        Self::with_limit(1024).await
+    }
+    async fn with_limit(limit: u32) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("beale-swarm-host-example-{}", uuid::Uuid::new_v4()));
+        let db = HostDatabase::open(&path).unwrap();
+        crate::features::migrate(&db).unwrap();
+        db.set_feature_enabled(beale_swarm::FEATURE_ID, true)
+            .unwrap();
+        let journal = Journal::open(db.clone()).unwrap();
+        let hello = Hello {
+            instance_id: "process-example".into(),
+            os: GuestOs::Linux,
+            architecture: Architecture::X86_64,
+            environment: Environment::Container,
+            capabilities: vec![
+                LOOP_CAPABILITY.into(),
+                TOOLS_CAPABILITY.into(),
+                beale_contracts::swarm::artifacts::CAPABILITY.into(),
+            ],
+        };
+        db.with_connection(|c| {c.execute("INSERT INTO runner_hosts(id,resource_id,hello) VALUES('runner-example','resource-example',?1)",[serde_json::to_string(&hello)?])?;
+            c.execute("INSERT INTO sessions(id,workspace_id,title,created_at_ms,last_message_at_ms) VALUES('session-example','workspace-example','Example session',1,1)",[])?;Ok(())}).unwrap();
+        let root = Assignment {
+            lease: Lease {
+                assignment_id: "assignment-example".into(),
+                epoch: 1,
+            },
+            runner_id: "runner-example".into(),
+            lease_expires_at_ms: crate::runner::now() + 300_000,
+            workspace_id: "workspace-example".into(),
+            session_id: "session-example".into(),
+            agent_id: "root-example".into(),
+            parent_agent_id: None,
+            role: "lead".into(),
+            turn_number: 1,
+            purpose: Purpose::Discovery,
+            config_revision: 1,
+            inference_profile_id: "profile-example".into(),
+            instructions: "Synthetic instructions".into(),
+            tools: vec![],
+            features: vec![],
+            plugins: vec![],
+            workspace_revision: "snapshot-example".into(),
+            files: vec![],
+            required_capabilities: vec![LOOP_CAPABILITY.into()],
+            checkpoint: Checkpoint {
+                schema_version: SCHEMA_VERSION,
+                revision: 0,
+                state: LoopState::new(
+                    MessageFormat::Responses,
+                    vec![json!({"role":"user","content":"Example task"})],
+                ),
+            },
+        };
+        db.edit_compute_inventory(beale_contracts::compute::Mutation {
+            expected_revision: db.compute_inventory().unwrap().revision,
+            edit: beale_contracts::compute::Edit::SaveContainer(
+                beale_contracts::compute::Container {
+                    max_concurrent_agents: limit,
+                    ..test_container()
+                },
+            ),
+        })
+        .unwrap();
+        let service = Service::new(
+            db.clone(),
+            journal,
+            Registry::default(),
+            Arc::new(FakeHosts(host::Host {
+                db: db.clone(),
+                root: path.clone(),
+                launcher: Arc::new(FakeLauncher(db)),
+                effects: Arc::new(tokio::sync::Mutex::new(())),
+                memory_poll: Arc::new(tokio::sync::Mutex::new(())),
+            })),
+        )
+        .unwrap();
+        service
+            .start(
+                root.clone(),
+                profile(),
+                FlowId::lineage(),
+                "Example task".into(),
+            )
+            .unwrap();
+        service.tick().await.unwrap();
+        service.tick().await.unwrap();
+        let root = service
+            .journal
+            .observation(&root.lease.assignment_id, crate::runner::now())
+            .unwrap()
+            .unwrap()
+            .assignment;
+        Self {
+            _cleanup: Cleanup(path.clone()),
+            path,
+            service,
+            root,
+        }
+    }
+    fn child(&self, parent: &Assignment, id: &str) -> Agent {
+        serde_json::from_value(
+            self.service
+                .tool(
+                    parent,
+                    id,
+                    beale_swarm::DELEGATE,
+                    json!({"purpose":"discovery","role":"worker","task":"Independent example task"}),
+                )
+                .unwrap(),
+        )
+        .unwrap()
+    }
+    fn assignment(&self, id: &str) -> Assignment {
+        self.service
+            .journal
+            .observation(id, crate::runner::now())
+            .unwrap()
+            .unwrap()
+            .assignment
+    }
+    fn complete(&self, id: &str, ending: Ending) {
+        let mut assignment = self.assignment(id);
+        assignment.checkpoint.revision += 1;
+        assignment
+            .checkpoint
+            .state
+            .finish(ending, "Synthetic result".into());
+        self.service
+            .db
+            .with_connection(|db| {
+                db.execute(
+                    "UPDATE runner_assignments SET document=?2,completed=1 WHERE id=?1",
+                    params![id, serde_json::to_string(&assignment)?],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+fn profile() -> Profile {
+    Profile {
+        id: "profile-example".into(),
+        provider: 1,
+        method: 1,
+        model: "model-example".into(),
+        reasoning_effort: 0,
+        custom_provider_id: String::new(),
+    }
+}
+
+#[tokio::test]
+async fn dispatch_restart_reuses_assignments_and_reconciles_nested_results() {
+    let f = Fixture::new().await;
+    let child = f.child(&f.root, "delegate-example");
+    f.service.tick().await.unwrap();
+    let child_assignment = f.assignment(&child.assignment_id);
+    let nested = f.child(&child_assignment, "nested-example");
+    f.service.tick().await.unwrap();
+    let reopened = Service::new(
+        HostDatabase::open(&f.path).unwrap(),
+        Journal::open(HostDatabase::open(&f.path).unwrap()).unwrap(),
+        Registry::default(),
+        f.service.allocator.hosts.clone(),
+    )
+    .unwrap();
+    reopened.tick().await.unwrap();
+    let duplicate: Agent = serde_json::from_value(
+        reopened
+            .tool(
+                &f.root,
+                "delegate-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"worker","task":"Independent example task"}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(duplicate.id, child.id);
+    assert_eq!(reopened.get("assignment-example").unwrap().agents.len(), 3);
+    f.complete("assignment-example", Ending::Answer);
+    f.complete(&child.assignment_id, Ending::Answer);
+    reopened.tick().await.unwrap();
+    assert!(!reopened.get("assignment-example").unwrap().finished());
+    f.complete(&nested.assignment_id, Ending::Answer);
+    for _ in 0..3 {
+        reopened.tick().await.unwrap();
+    }
+    assert!(reopened.get("assignment-example").unwrap().finished());
+    let count: i64 = f
+        .service
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row("SELECT count(*) FROM runner_assignments", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(count, 3);
+}
+#[tokio::test]
+async fn lost_dispatch_ack_is_safe_after_guest_checkpoint_advances() {
+    let f = Fixture::new().await;
+    let child = f.child(&f.root, "delegate-example");
+    f.service.store.plan("assignment-example").unwrap();
+    let template: Template =
+        serde_json::from_value(f.service.store.host_config("assignment-example").unwrap()).unwrap();
+    let mut intent = assignment(&template.root, &child);
+    intent.runner_id = f.root.runner_id.clone();
+    f.service.journal.assign_once(&intent, &profile()).unwrap();
+    f.complete(&child.assignment_id, Ending::Answer);
+    f.service.journal.assign_once(&intent, &profile()).unwrap();
+    let mut conflict = intent;
+    conflict.instructions = "Different instructions".into();
+    assert!(
+        f.service
+            .journal
+            .assign_once(&conflict, &profile())
+            .is_err()
+    );
+    f.service.tick().await.unwrap();
+    assert_eq!(
+        f.service
+            .get("assignment-example")
+            .unwrap()
+            .agent(&child.id)
+            .unwrap()
+            .status,
+        AgentStatus::Completed
+    );
+}
+#[tokio::test]
+async fn lease_loss_does_not_relaunch_and_stop_waits_for_termination() {
+    let f = Fixture::new().await;
+    let child = f.child(&f.root, "delegate-example");
+    f.service.tick().await.unwrap();
+    let mut expired = f.assignment(&child.assignment_id);
+    expired.lease_expires_at_ms = 1;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE runner_assignments SET document=?2 WHERE id=?1",
+                params![child.assignment_id, serde_json::to_string(&expired)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.service.tick().await.unwrap();
+    assert_eq!(
+        f.service
+            .get("assignment-example")
+            .unwrap()
+            .agent(&child.id)
+            .unwrap()
+            .status,
+        AgentStatus::Uncertain
+    );
+    f.service.cancel("assignment-example").unwrap();
+    f.service.tick().await.unwrap();
+    assert!(!f.service.get("assignment-example").unwrap().finished());
+    let command: String = f
+        .service
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT command FROM runner_controls WHERE assignment_id=?1",
+                [&child.assignment_id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Control>(&command).unwrap(),
+        Control::Stop
+    );
+    f.complete("assignment-example", Ending::Stopped);
+    f.complete(&child.assignment_id, Ending::Stopped);
+    for _ in 0..2 {
+        f.service.tick().await.unwrap();
+    }
+    assert!(
+        f.service
+            .get("assignment-example")
+            .unwrap()
+            .agents
+            .iter()
+            .all(|a| a.status == AgentStatus::Cancelled)
+    );
+}
+#[tokio::test]
+async fn queued_cancellation_and_sibling_scope_do_not_dispatch_work() {
+    let f = Fixture::new().await;
+    let child = f.child(&f.root, "delegate-example");
+    let sibling = f.child(&f.root, "sibling-example");
+    f.service
+        .tool(
+            &f.root,
+            "cancel-example",
+            beale_swarm::CANCEL,
+            json!({"agent_id":child.id}),
+        )
+        .unwrap();
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    assert!(
+        f.service
+            .journal
+            .observation(&child.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_none()
+    );
+    let sibling_assignment = f.assignment(&sibling.assignment_id);
+    assert!(
+        f.service
+            .tool(
+                &sibling_assignment,
+                "inspect-example",
+                beale_swarm::STATUS,
+                json!({"agent_id":child.id})
+            )
+            .is_err()
+    );
+    let result = f
+        .service
+        .tool(
+            &f.root,
+            "inspect-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":child.id}),
+        )
+        .unwrap();
+    assert_eq!(result["agents"][0]["status"], "cancelled");
+    assert!(!result.to_string().contains("profile-example"));
+}
+#[tokio::test]
+async fn children_inherit_scope_and_only_subagent_enabled_features() {
+    let f = Fixture::new().await;
+    let mut template = f.root.clone();
+    template.features.push(FeatureBinding {
+        id: "lead-only".into(),
+        guidance: "Example guidance".into(),
+        subagents: false,
+    });
+    template.tools.push(ToolBinding {
+        name: "lead_tool".into(),
+        owner: ToolOwner::Feature("lead-only".into()),
+        definition: json!({"name":"lead_tool"}),
+        location: ToolLocation::AppServer,
+        review: Review::Required,
+    });
+    let child = f.child(&f.root, "delegate-example");
+    let assignment = assignment(&template, &child);
+    assert_eq!(assignment.workspace_id, f.root.workspace_id);
+    assert_eq!(assignment.session_id, f.root.session_id);
+    assert_eq!(assignment.runner_id, f.root.runner_id);
+    assert_eq!(assignment.inference_profile_id, f.root.inference_profile_id);
+    assert!(assignment.tools.iter().all(|t| t.name != "lead_tool"));
+    assert!(assignment.features.iter().all(|t| t.id != "lead-only"));
+    assert_eq!(
+        assignment.checkpoint.state.input,
+        vec![json!({"role":"user","content":"Independent example task"})]
+    );
+}
+
+#[tokio::test]
+async fn disabling_swarm_cancels_existing_lineage_and_stale_or_foreign_callers_fail() {
+    let f = Fixture::new().await;
+    let child = f.child(&f.root, "delegate-example");
+    let mut foreign = f.root.clone();
+    foreign.workspace_id = "other-workspace".into();
+    assert!(
+        f.service
+            .tool(
+                &foreign,
+                "foreign-example",
+                beale_swarm::STATUS,
+                json!({"agent_id":""})
+            )
+            .is_err()
+    );
+    let mut stale = f.root.clone();
+    stale.lease.epoch += 1;
+    assert!(
+        f.service
+            .tool(
+                &stale,
+                "stale-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"worker","task":"Example task"})
+            )
+            .is_err()
+    );
+    f.service
+        .db
+        .set_feature_enabled(beale_swarm::FEATURE_ID, false)
+        .unwrap();
+    f.service.tick().await.unwrap();
+    assert!(
+        f.service
+            .get("assignment-example")
+            .unwrap()
+            .agents
+            .iter()
+            .all(|a| a.cancel_requested)
+    );
+    assert!(
+        f.service
+            .journal
+            .observation(&child.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_none()
+    );
+}

@@ -1,0 +1,1093 @@
+use super::*;
+use beale_storage::rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+
+const MIGRATION: &str = "
+CREATE TABLE runner_hosts(id TEXT PRIMARY KEY, resource_id TEXT NOT NULL, generation INTEGER NOT NULL DEFAULT 0, hello TEXT);
+CREATE TABLE runner_tokens(digest TEXT PRIMARY KEY, runner_id TEXT NOT NULL, enrollment INTEGER NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE runner_assignments(id TEXT PRIMARY KEY, runner_id TEXT NOT NULL, document TEXT NOT NULL, profile TEXT NOT NULL, completed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE runner_operations(assignment_id TEXT NOT NULL, id TEXT NOT NULL, attempt INTEGER NOT NULL,
+ kind TEXT NOT NULL, fingerprint TEXT NOT NULL, state TEXT NOT NULL, response TEXT, request TEXT NOT NULL,
+ PRIMARY KEY(assignment_id,id,attempt));
+CREATE TABLE runner_executions(id TEXT PRIMARY KEY, assignment_id TEXT NOT NULL, operation_id TEXT NOT NULL,
+ attempt INTEGER NOT NULL, task TEXT NOT NULL, outcome TEXT);
+CREATE TABLE runner_progress(assignment_id TEXT NOT NULL, operation_id TEXT NOT NULL, document TEXT NOT NULL,
+ PRIMARY KEY(assignment_id,operation_id));
+";
+
+const RECOVERY_MIGRATION: &str = "
+ALTER TABLE runner_hosts ADD COLUMN expected_instance TEXT;
+ALTER TABLE runner_progress ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0;
+UPDATE runner_progress SET sequence=(SELECT count(*) FROM runner_progress p WHERE p.assignment_id=runner_progress.assignment_id AND p.rowid<=runner_progress.rowid);
+CREATE UNIQUE INDEX runner_progress_sequence ON runner_progress(assignment_id,sequence);
+";
+
+// Host-owned control state survives socket and app-server restarts.
+const CONTROL_MIGRATION: &str = "CREATE TABLE runner_controls(assignment_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, command TEXT NOT NULL);";
+const DISPATCH_MIGRATION: &str =
+    "CREATE TABLE runner_dispatch_receipts(id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL);";
+
+/// Fresh host observation; socket absence alone does not imply process restart.
+pub struct AssignmentObservation {
+    pub assignment: Assignment,
+    pub completed: bool,
+    pub uncertain: bool,
+}
+
+/// Host-verified process replacement; resource identity must remain unchanged.
+pub struct ProcessReplacement<'a> {
+    pub runner_id: &'a str,
+    pub resource_id: &'a str,
+    pub previous_instance: &'a str,
+    pub replacement_instance: &'a str,
+    pub endpoint: &'a str,
+}
+#[derive(Clone)]
+pub struct Journal {
+    pub(super) db: HostDatabase,
+}
+pub(super) enum Begin {
+    New(Box<Assignment>, Profile),
+    Replay(Response),
+}
+#[derive(Clone)]
+pub(super) struct Principal {
+    pub runner_id: String,
+    pub generation: i64,
+    pub expires: u64,
+    pub credential: String,
+}
+
+pub(super) fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+fn secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn replayable_intent(request: &Request) -> bool {
+    if matches!(
+        request,
+        Request::Checkpoint(_) | Request::Progress(_) | Request::Complete(_)
+    ) {
+        return true;
+    }
+    #[cfg(feature = "swarm")]
+    if let Request::CallTool(operation) = request {
+        // Swarm mutations have their own atomic receipts/state transitions.
+        // Recovery can finish the outer proxy receipt after a host crash.
+        return beale_swarm::FEATURE.owns_tool(&operation.payload.call.name);
+    }
+    false
+}
+fn encode<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+    Ok(serde_json::to_string(value)?)
+}
+pub(super) fn saved_assignment(
+    db: &Connection,
+    id: &str,
+) -> anyhow::Result<(Assignment, Profile, bool)> {
+    let row: Option<(String, String, bool)> = db
+        .query_row(
+            "SELECT document,profile,completed FROM runner_assignments WHERE id=?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let (assignment, profile, completed) = row.ok_or_else(|| fault(ErrorCode::StaleLease))?;
+    Ok((
+        serde_json::from_str(&assignment)?,
+        serde_json::from_str(&profile)?,
+        completed,
+    ))
+}
+pub(super) fn check_assignment(
+    db: &Connection,
+    runner: &str,
+    context: &OperationContext,
+    now: u64,
+) -> anyhow::Result<(Assignment, Profile)> {
+    let (assignment, profile, completed) = saved_assignment(db, &context.lease.assignment_id)?;
+    ensure_code(
+        assignment.runner_id == runner
+            && assignment.lease == context.lease
+            && assignment.lease_expires_at_ms > now,
+        ErrorCode::StaleLease,
+    )?;
+    ensure_code(
+        assignment.config_revision == context.config_revision,
+        ErrorCode::ConfigChanged,
+    )?;
+    ensure_code(!completed, ErrorCode::RevisionConflict)?;
+    Ok((assignment, profile))
+}
+fn operation_row(
+    db: &Connection,
+    context: &OperationContext,
+    attempt: u32,
+) -> anyhow::Result<Option<(String, String, Option<String>)>> {
+    Ok(db.query_row("SELECT fingerprint,state,response FROM runner_operations WHERE assignment_id=?1 AND id=?2 AND attempt=?3",
+        params![context.lease.assignment_id, context.operation_id, attempt], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?)
+}
+pub(super) fn put_response(
+    db: &Connection,
+    context: &OperationContext,
+    attempt: u32,
+    response: &Response,
+    state: &str,
+) -> anyhow::Result<()> {
+    let count = db.execute("UPDATE runner_operations SET state=?4,response=?5 WHERE assignment_id=?1 AND id=?2 AND attempt=?3",
+        params![context.lease.assignment_id,context.operation_id,attempt,state,encode(response)?])?;
+    ensure_code(count == 1, ErrorCode::OperationConflict)
+}
+
+fn check_checkpoint_receipts(
+    db: &Connection,
+    assignment: &Assignment,
+    save: &SaveCheckpoint,
+) -> anyhow::Result<()> {
+    use beale_contracts::agent_state::{Ending, Phase};
+    let old = &assignment.checkpoint.state;
+    let next = &save.checkpoint.state;
+    ensure_code(
+        next.format == old.format
+            && next.safeguard_recoveries >= old.safeguard_recoveries
+            && next.safeguard_recoveries <= 1
+            && next.executed_calls >= old.executed_calls
+            && next.replayed_calls >= old.replayed_calls
+            && old
+                .completed
+                .iter()
+                .all(|(id, call)| next.completed.get(id) == Some(call)),
+        ErrorCode::OperationConflict,
+    )?;
+    let mut statement = db.prepare("SELECT id,request,response FROM runner_operations WHERE assignment_id=?1 AND state='committed' AND kind IN ('infer','call_tool')")?;
+    let rows = statement
+        .query_map([&assignment.lease.assignment_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let receipts = rows
+        .into_iter()
+        .map(|(id, request, response)| {
+            Ok((
+                id,
+                serde_json::from_str::<Request>(&request)?,
+                serde_json::from_str::<Response>(&response)?,
+            ))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    if next.safeguard_recoveries > old.safeguard_recoveries {
+        ensure_code(
+            receipts.iter().any(|(id, _, response)| {
+                matches!(response, Response::Inference(InferenceResult::Safeguard))
+                    && save.incorporated_operations.contains(id)
+            }),
+            ErrorCode::OperationConflict,
+        )?;
+    }
+    for (id, completed) in &next.completed {
+        if old.completed.contains_key(id) {
+            continue;
+        }
+        ensure_code(receipts.iter().any(|(operation, request, response)| {
+            matches!((request,response),(Request::CallTool(op),Response::ToolResult(result))
+                if op.payload.call.id == *id && op.payload.call.name == completed.name
+                    && op.payload.call.arguments == completed.arguments && result.model_output == completed.output
+                    && save.incorporated_operations.contains(operation))
+        }), ErrorCode::OperationConflict)?;
+    }
+    if let Phase::Tools { calls, .. } = &next.phase {
+        for pending in calls {
+            let already_pending =
+                matches!(&old.phase,Phase::Tools { calls,.. } if calls.contains(pending));
+            ensure_code(
+                already_pending
+                    || receipts.iter().any(|(id, _, response)| {
+                        matches!(response,Response::Inference(InferenceResult::Completed {calls,..})
+                    if calls.contains(&pending.call) && save.incorporated_operations.contains(id))
+                    }),
+                ErrorCode::OperationConflict,
+            )?;
+        }
+    }
+    if let Phase::Done {
+        answer,
+        ending: Ending::Answer,
+        ..
+    } = &next.phase
+    {
+        let already_done = matches!(&old.phase,Phase::Done { answer: prior,ending: Ending::Answer,.. } if prior == answer);
+        ensure_code(
+            already_done || receipts.iter().any(|(id, _, response)| {
+                matches!(response,Response::Inference(InferenceResult::Completed {text,calls,..})
+                if text == answer && calls.is_empty() && save.incorporated_operations.contains(id))
+            }),
+            ErrorCode::OperationConflict,
+        )?;
+    }
+    Ok(())
+}
+
+impl Journal {
+    /// An assigned/offline runner has not necessarily started its agent loop.
+    /// Memory accounting waits for canonical loop activity before settling it.
+    pub fn has_activity(&self, assignment: &str) -> anyhow::Result<bool> {
+        self.db.with_connection(|db|Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND kind IN ('infer','call_tool','checkpoint'))",[assignment],|r|r.get(0))?))
+    }
+    pub fn descriptor(&self, runner: &str) -> anyhow::Result<Option<Hello>> {
+        self.db.with_connection(|db| {
+            let value: Option<String> = db.query_row(
+                "SELECT hello FROM runner_hosts WHERE id=?1",
+                [runner],
+                |r| r.get(0),
+            )?;
+            Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
+        })
+    }
+    /// Registered process identity, not socket liveness. A disconnected runner
+    /// retains assignments and capacity; this never authorizes a replacement.
+    pub fn ready(&self, runner: &str) -> anyhow::Result<bool> {
+        self.db.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT hello IS NOT NULL FROM runner_hosts WHERE id=?1",
+                [runner],
+                |r| r.get(0),
+            )?)
+        })
+    }
+    /// The launcher confirms it has not attempted startup before renewing a
+    /// first-use enrollment. This cannot renew a known or replaced process.
+    pub fn renew_initial_enrollment(
+        &self,
+        runner: &str,
+        resource: &str,
+        endpoint: &str,
+        now: u64,
+    ) -> anyhow::Result<Bootstrap> {
+        ensure_code(
+            endpoint.starts_with("ws://") || endpoint.starts_with("wss://"),
+            ErrorCode::Invalid,
+        )?;
+        let token = secret();
+        let expires = now
+            .checked_add(60_000)
+            .ok_or_else(|| fault(ErrorCode::Invalid))?;
+        self.db.with_connection(|db| {let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let unstarted:bool=tx.query_row("SELECT resource_id=?2 AND hello IS NULL AND expected_instance IS NULL FROM runner_hosts WHERE id=?1",params![runner,resource],|r|r.get(0))?;
+            ensure_code(unstarted,ErrorCode::StaleLease)?;
+            tx.execute("DELETE FROM runner_tokens WHERE runner_id=?1",[runner])?;
+            tx.execute("UPDATE runner_hosts SET generation=generation+1 WHERE id=?1",[runner])?;
+            tx.execute("INSERT INTO runner_tokens VALUES(?1,?2,1,?3)",params![digest(token.as_bytes()),runner,i64::try_from(expires)?])?;
+            tx.commit()?;Ok(())
+        })?;
+        Ok(Bootstrap {
+            endpoint: endpoint.into(),
+            enrollment_token: token,
+            expires_at_ms: expires,
+        })
+    }
+    /// Swarm-facing control hook; does not choose or launch infrastructure.
+    pub fn control(&self, lease: &Lease, command: Control) -> anyhow::Result<()> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (assignment, _, completed) = saved_assignment(&tx, &lease.assignment_id)?;
+            ensure_code(assignment.lease == *lease && !completed, ErrorCode::StaleLease)?;
+            tx.execute("INSERT INTO runner_controls VALUES(?1,?2,?3) ON CONFLICT(assignment_id) DO UPDATE SET epoch=excluded.epoch,command=excluded.command",
+                params![lease.assignment_id,i64::try_from(lease.epoch)?,encode(&command)?])?;
+            tx.commit()?; Ok(())
+        })
+    }
+
+    pub(super) fn controls(&self, runner: &str) -> anyhow::Result<Vec<(Lease, Control)>> {
+        self.db.with_connection(|db| {
+            let mut query = db.prepare("SELECT c.assignment_id,c.epoch,c.command,a.document FROM runner_controls c JOIN runner_assignments a ON a.id=c.assignment_id WHERE a.runner_id=?1 AND a.completed=0")?;
+            let rows = query.query_map([runner], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
+            let mut controls=Vec::new();
+            for (id,epoch,command,document) in rows {
+                let assignment: Assignment=serde_json::from_str(&document)?;
+                let lease=Lease {assignment_id:id,epoch:u64::try_from(epoch)?};
+                if assignment.lease==lease { controls.push((lease,serde_json::from_str(&command)?)); }
+            }
+            Ok(controls)
+        })
+    }
+
+    pub fn open(db: HostDatabase) -> anyhow::Result<Self> {
+        db.migrate_schema(
+            "guest-runner",
+            &[
+                MIGRATION,
+                RECOVERY_MIGRATION,
+                CONTROL_MIGRATION,
+                DISPATCH_MIGRATION,
+            ],
+        )?;
+        super::resources::migrate(&db)?;
+        // Called once by SessionRuntime, never on WebSocket reconnect.
+        db.with_connection(|db| {
+            // Inference cannot execute tools. A host restart can safely ask
+            // the shared loop for a fresh provider attempt; tool intents stay
+            // indeterminate until their durable outcome is reconciled.
+            let interrupted = Response::Inference(InferenceResult::Failed {
+                retryable: true, message: "App server restarted during inference; retrying from the saved conversation.".into(),
+            });
+            db.execute("UPDATE runner_operations SET state='committed',response=?1 WHERE kind='infer' AND state IN ('running','indeterminate')", [encode(&interrupted)?])?;
+            db.execute("UPDATE runner_operations SET state='indeterminate' WHERE state IN ('running','executing')", [])?;
+            Ok(())
+        })?;
+        Ok(Self { db })
+    }
+
+    pub fn enroll(
+        &self,
+        resource: &str,
+        endpoint: &str,
+        now: u64,
+    ) -> anyhow::Result<(String, Bootstrap)> {
+        ensure_code(
+            valid_id(resource) && (endpoint.starts_with("wss://") || endpoint.starts_with("ws://")),
+            ErrorCode::Invalid,
+        )?;
+        let runner_id = Uuid::new_v4().to_string();
+        let token = secret();
+        let expires = now
+            .checked_add(60_000)
+            .ok_or_else(|| fault(ErrorCode::Invalid))?;
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO runner_hosts(id,resource_id) VALUES(?1,?2)",
+                params![runner_id, resource],
+            )?;
+            tx.execute(
+                "INSERT INTO runner_tokens VALUES(?1,?2,1,?3)",
+                params![digest(token.as_bytes()), runner_id, i64::try_from(expires)?],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok((
+            runner_id,
+            Bootstrap {
+                endpoint: endpoint.to_owned(),
+                enrollment_token: token,
+                expires_at_ms: expires,
+            },
+        ))
+    }
+
+    /// Re-enroll a replacement process on the same resource. Old credentials and
+    /// epochs are revoked atomically; no unfinished operation is replayed.
+    pub fn replace_process(
+        &self,
+        replacement: ProcessReplacement<'_>,
+        now: u64,
+    ) -> anyhow::Result<Bootstrap> {
+        let ProcessReplacement {
+            runner_id: runner,
+            resource_id: resource,
+            previous_instance,
+            replacement_instance,
+            endpoint,
+        } = replacement;
+        ensure_code(
+            valid_id(replacement_instance)
+                && previous_instance != replacement_instance
+                && (endpoint.starts_with("ws://") || endpoint.starts_with("wss://")),
+            ErrorCode::Invalid,
+        )?;
+        let token = secret();
+        let expires = now
+            .checked_add(60_000)
+            .ok_or_else(|| fault(ErrorCode::Invalid))?;
+        self.db.with_connection(|db| {
+            let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (saved_resource,hello,expected):(String,Option<String>,Option<String>)=tx.query_row("SELECT resource_id,hello,expected_instance FROM runner_hosts WHERE id=?1",[runner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            ensure_code(saved_resource==resource,ErrorCode::StaleLease)?;
+            let previous=if let Some(hello)=hello {serde_json::from_str::<Hello>(&hello)?.instance_id}else{expected.ok_or_else(||fault(ErrorCode::StaleLease))?};
+            ensure_code(previous==previous_instance,ErrorCode::StaleLease)?;
+            tx.execute("DELETE FROM runner_tokens WHERE runner_id=?1",[runner])?;
+            tx.execute("UPDATE runner_hosts SET generation=generation+1,hello=NULL,expected_instance=?2 WHERE id=?1",params![runner,replacement_instance])?;
+            tx.execute("INSERT INTO runner_tokens VALUES(?1,?2,1,?3)",params![digest(token.as_bytes()),runner,i64::try_from(expires)?])?;
+            let mut query=tx.prepare("SELECT document FROM runner_assignments WHERE runner_id=?1 AND completed=0")?;
+            let documents=query.query_map([runner],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            drop(query);
+            for document in documents {
+                let mut assignment:Assignment=serde_json::from_str(&document)?;
+                assignment.lease.epoch=assignment.lease.epoch.checked_add(1).ok_or_else(||fault(ErrorCode::Invalid))?;
+                assignment.lease_expires_at_ms=now.checked_add(LEASE_MS).ok_or_else(||fault(ErrorCode::Invalid))?;
+                tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1",params![assignment.lease.assignment_id,encode(&assignment)?])?;
+                tx.execute("UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND state IN ('running','executing')",[&assignment.lease.assignment_id])?;
+            }
+            tx.commit()?;Ok(())
+        })?;
+        Ok(Bootstrap {
+            endpoint: endpoint.into(),
+            enrollment_token: token,
+            expires_at_ms: expires,
+        })
+    }
+
+    /// Retry an interrupted replacement bootstrap without changing its fenced
+    /// assignment history. Only the host can reissue this process-bound token.
+    pub fn renew_enrollment(
+        &self,
+        runner: &str,
+        resource: &str,
+        instance: &str,
+        endpoint: &str,
+        now: u64,
+    ) -> anyhow::Result<Bootstrap> {
+        ensure_code(
+            endpoint.starts_with("ws://") || endpoint.starts_with("wss://"),
+            ErrorCode::Invalid,
+        )?;
+        let token = secret();
+        let expires = now
+            .checked_add(60_000)
+            .ok_or_else(|| fault(ErrorCode::Invalid))?;
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (owner, expected, hello): (String, Option<String>, Option<String>) = tx.query_row(
+                "SELECT resource_id,expected_instance,hello FROM runner_hosts WHERE id=?1",
+                [runner],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            ensure_code(
+                owner == resource && expected.as_deref() == Some(instance) && hello.is_none(),
+                ErrorCode::StaleLease,
+            )?;
+            tx.execute("DELETE FROM runner_tokens WHERE runner_id=?1", [runner])?;
+            tx.execute(
+                "UPDATE runner_hosts SET generation=generation+1 WHERE id=?1",
+                [runner],
+            )?;
+            tx.execute(
+                "INSERT INTO runner_tokens VALUES(?1,?2,1,?3)",
+                params![digest(token.as_bytes()), runner, i64::try_from(expires)?],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
+        Ok(Bootstrap {
+            endpoint: endpoint.into(),
+            enrollment_token: token,
+            expires_at_ms: expires,
+        })
+    }
+
+    pub(super) fn reconcile(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        query: &ExecutionQuery,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            check_assignment(db,runner,context,now)?;
+            let mut records=Vec::new();
+            for id in &query.execution_ids {
+                let row:Option<(String,String,Option<String>,String)>=db.query_row("SELECT e.operation_id,e.task,e.outcome,o.state FROM runner_executions e JOIN runner_operations o ON o.assignment_id=e.assignment_id AND o.id=e.operation_id AND o.attempt=e.attempt WHERE e.id=?1 AND e.assignment_id=?2",params![id,context.lease.assignment_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+                let (operation_id,task,outcome,state)=row.ok_or_else(||fault(ErrorCode::OperationConflict))?;
+                records.push(ExecutionRecord {execution_id:id.clone(),operation_id,task:serde_json::from_str(&task)?,outcome:outcome.map(|v|serde_json::from_str(&v)).transpose()?,status:match state.as_str(){"committed"=>OperationStatus::Committed,"executing"=>OperationStatus::Running,_=>OperationStatus::Indeterminate}});
+            }
+            Ok(Response::Executions {records})
+        })
+    }
+
+    pub(super) fn connect(&self, token: &str, now: u64) -> anyhow::Result<(Principal, String)> {
+        ensure_code(token.len() == 64, ErrorCode::Unavailable)?;
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let hashed = digest(token.as_bytes());
+            let row: Option<(String, bool, i64)> = tx
+                .query_row(
+                    "SELECT runner_id,enrollment,expires FROM runner_tokens WHERE digest=?1",
+                    [&hashed],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (runner_id, enrollment, expires) =
+                row.ok_or_else(|| fault(ErrorCode::Unavailable))?;
+            let mut expires = u64::try_from(expires)?;
+            ensure_code(expires > now, ErrorCode::Unavailable)?;
+            let reconnect = if enrollment {
+                let reconnect = secret();
+                expires = now + 24 * 60 * 60 * 1000;
+                tx.execute("DELETE FROM runner_tokens WHERE digest=?1", [&hashed])?;
+                tx.execute(
+                    "INSERT INTO runner_tokens VALUES(?1,?2,0,?3)",
+                    params![
+                        digest(reconnect.as_bytes()),
+                        runner_id,
+                        i64::try_from(expires)?
+                    ],
+                )?;
+                reconnect
+            } else {
+                // Renewal stays in the authenticated upgrade. Keeping the token
+                // allows retry when an upgrade response is lost.
+                expires = now + 24 * 60 * 60 * 1000;
+                tx.execute(
+                    "UPDATE runner_tokens SET expires=?2 WHERE digest=?1",
+                    params![hashed, i64::try_from(expires)?],
+                )?;
+                token.to_owned()
+            };
+            tx.execute(
+                "UPDATE runner_hosts SET generation=generation+1 WHERE id=?1",
+                [&runner_id],
+            )?;
+            let generation = tx.query_row(
+                "SELECT generation FROM runner_hosts WHERE id=?1",
+                [&runner_id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok((
+                Principal {
+                    runner_id,
+                    generation,
+                    expires,
+                    credential: reconnect.clone(),
+                },
+                reconnect,
+            ))
+        })
+    }
+
+    pub(super) fn principal(&self, principal: &Principal, now: u64) -> anyhow::Result<()> {
+        self.db.with_connection(|db| {
+            let generation: i64 = db.query_row(
+                "SELECT generation FROM runner_hosts WHERE id=?1",
+                [&principal.runner_id],
+                |r| r.get(0),
+            )?;
+            ensure_code(
+                generation == principal.generation && principal.expires > now,
+                ErrorCode::StaleLease,
+            )
+        })
+    }
+
+    pub(super) fn hello(&self, principal: &Principal, hello: &Hello) -> anyhow::Result<()> {
+        Request::Hello(hello.clone())
+            .validate()
+            .map_err(|_| fault(ErrorCode::Invalid))?;
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let db = &tx;
+            let (generation, expected): (i64, Option<String>) = db.query_row(
+                "SELECT generation,expected_instance FROM runner_hosts WHERE id=?1",
+                [&principal.runner_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            ensure_code(
+                generation == principal.generation && principal.expires > super::now(),
+                ErrorCode::StaleLease,
+            )?;
+            ensure_code(
+                expected.as_ref().is_none_or(|id| id == &hello.instance_id),
+                ErrorCode::StaleLease,
+            )?;
+            let previous: Option<String> = db.query_row(
+                "SELECT hello FROM runner_hosts WHERE id=?1",
+                [&principal.runner_id],
+                |r| r.get(0),
+            )?;
+            if let Some(previous) = previous {
+                ensure_code(
+                    serde_json::from_str::<Hello>(&previous)? == *hello,
+                    ErrorCode::StaleLease,
+                )?;
+            }
+            db.execute(
+                "UPDATE runner_hosts SET hello=?2 WHERE id=?1",
+                params![principal.runner_id, encode(hello)?],
+            )?;
+            let mut query = db.prepare(
+                "SELECT document FROM runner_assignments WHERE runner_id=?1 AND completed=0",
+            )?;
+            let documents = query
+                .query_map([&principal.runner_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(query);
+            for document in documents {
+                serde_json::from_str::<Assignment>(&document)?
+                    .validate(hello)
+                    .map_err(|_| fault(ErrorCode::UnsupportedCapability))?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Host-only assignment API; guests cannot choose a profile or workspace.
+    pub fn assign(&self, assignment: &Assignment, profile: &Profile) -> anyhow::Result<()> {
+        self.assign_inner(assignment, profile, false)
+    }
+
+    /// Swarm dispatch intents may be replayed after host restart or a lost
+    /// acknowledgement, including after the assignment checkpoint advanced.
+    pub fn assign_once(&self, assignment: &Assignment, profile: &Profile) -> anyhow::Result<()> {
+        self.assign_inner(assignment, profile, true)
+    }
+    fn assign_inner(
+        &self,
+        assignment: &Assignment,
+        profile: &Profile,
+        idempotent: bool,
+    ) -> anyhow::Result<()> {
+        let mut intent = assignment.clone();
+        intent.lease_expires_at_ms = 0;
+        let fingerprint = digest(&serde_json::to_vec(&(intent, profile))?);
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if idempotent {
+                let prior: Option<String> = tx
+                    .query_row(
+                        "SELECT fingerprint FROM runner_dispatch_receipts WHERE id=?1",
+                        [&assignment.lease.assignment_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(prior) = prior {
+                    ensure_code(prior == fingerprint, ErrorCode::OperationConflict)?;
+                    return Ok(());
+                }
+            }
+            let hello: Option<String> = tx.query_row(
+                "SELECT hello FROM runner_hosts WHERE id=?1",
+                [&assignment.runner_id],
+                |r| r.get(0),
+            )?;
+            assignment
+                .validate(&serde_json::from_str(
+                    &hello.ok_or_else(|| fault(ErrorCode::Unavailable))?,
+                )?)
+                .map_err(|_| fault(ErrorCode::UnsupportedCapability))?;
+            ensure_code(
+                profile.id == assignment.inference_profile_id,
+                ErrorCode::ConfigChanged,
+            )?;
+            super::resources::check_snapshot(&tx, assignment)?;
+            tx.execute(
+                "INSERT INTO runner_assignments(id,runner_id,document,profile) VALUES(?1,?2,?3,?4)",
+                params![
+                    assignment.lease.assignment_id,
+                    assignment.runner_id,
+                    encode(assignment)?,
+                    encode(profile)?
+                ],
+            )?;
+            if idempotent {
+                tx.execute(
+                    "INSERT INTO runner_dispatch_receipts VALUES(?1,?2)",
+                    params![assignment.lease.assignment_id, fingerprint],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub fn observation(
+        &self,
+        id: &str,
+        time: u64,
+    ) -> anyhow::Result<Option<AssignmentObservation>> {
+        self.db.with_connection(|db| {
+            let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runner_assignments WHERE id=?1)",[id],|r|r.get(0))?;
+            if !exists {return Ok(None);}
+            let (assignment,_,completed)=saved_assignment(db,id)?;
+            let unresolved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND state='indeterminate')",[id],|r|r.get(0))?;
+            let uncertain=!completed && (unresolved || assignment.lease_expires_at_ms<=time);
+            Ok(Some(AssignmentObservation {assignment,completed,uncertain}))
+        })
+    }
+
+    pub(super) fn assignments(&self, runner: &str, now: u64) -> anyhow::Result<Vec<Assignment>> {
+        self.db.with_connection(|db| {
+            let mut statement = db.prepare("SELECT document FROM runner_assignments WHERE runner_id=?1 AND completed=0 ORDER BY id")?;
+            let documents = statement.query_map([runner], |r| r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+            let assignments = documents.into_iter().map(|s| serde_json::from_str::<Assignment>(&s)).collect::<Result<Vec<_>,_>>()?;
+            Ok(assignments.into_iter().filter(|a| a.lease_expires_at_ms > now).collect())
+        })
+    }
+
+    pub(super) fn begin(
+        &self,
+        principal: &Principal,
+        context: &OperationContext,
+        request: &Request,
+        now: u64,
+    ) -> anyhow::Result<Begin> {
+        let mut payload = serde_json::to_value(request)?;
+        // Epoch fences commits, but does not make the same effect a new operation.
+        payload["payload"]["context"]["lease"]["epoch"] = serde_json::json!(0);
+        let fingerprint = digest(&serde_json::to_vec(&payload)?);
+        let kind = payload["kind"]
+            .as_str()
+            .ok_or_else(|| fault(ErrorCode::Invalid))?;
+        let attempt = attempt(request);
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let generation: i64 = tx.query_row("SELECT generation FROM runner_hosts WHERE id=?1", [&principal.runner_id], |r| r.get(0))?;
+            ensure_code(generation == principal.generation && principal.expires > now, ErrorCode::StaleLease)?;
+            let (assignment,profile,completed) = saved_assignment(&tx,&context.lease.assignment_id)?;
+            ensure_code(assignment.runner_id == principal.runner_id && assignment.lease == context.lease && assignment.lease_expires_at_ms > now, ErrorCode::StaleLease)?;
+            ensure_code(assignment.config_revision == context.config_revision, ErrorCode::ConfigChanged)?;
+            if let Some((old,state,response)) = operation_row(&tx,context,attempt)? {
+                ensure_code(old == fingerprint, ErrorCode::OperationConflict)?;
+                if state == "indeterminate" && replayable_intent(request) {
+                    ensure_code(!completed, ErrorCode::RevisionConflict)?;
+                    tx.execute("UPDATE runner_operations SET state='running' WHERE assignment_id=?1 AND id=?2 AND attempt=?3", params![context.lease.assignment_id,context.operation_id,attempt])?;
+                    tx.commit()?;
+                    return Ok(Begin::New(Box::new(assignment),profile));
+                }
+                return Ok(Begin::Replay(if state == "committed" || state == "executing" {
+                    serde_json::from_str(&response.ok_or_else(|| fault(ErrorCode::Unavailable))?)?
+                } else { error_response(ErrorCode::Indeterminate) }));
+            }
+            ensure_code(!completed, ErrorCode::RevisionConflict)?;
+            let previous: Option<(u32,String,Option<String>,String)> = tx.query_row(
+                "SELECT attempt,kind,response,request FROM runner_operations WHERE assignment_id=?1 AND id=?2 ORDER BY attempt DESC LIMIT 1",
+                params![context.lease.assignment_id,context.operation_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+            if let Some((prior,old_kind,response,old_request)) = previous {
+                let response: Response = serde_json::from_str(&response.ok_or_else(|| fault(ErrorCode::Indeterminate))?)?;
+                let retryable = matches!(&response, Response::Inference(InferenceResult::Failed { retryable:true,.. }))
+                    || matches!(&response, Response::Inference(InferenceResult::Completed {text,calls,..}) if text.trim().is_empty() && calls.is_empty());
+                ensure_code(kind == "infer" && old_kind == kind && prior.checked_add(1) == Some(attempt) && retryable, ErrorCode::OperationConflict)?;
+                let mut old: serde_json::Value = serde_json::from_str(&old_request)?;
+                old["payload"]["context"]["lease"]["epoch"] = serde_json::json!(0);
+                old["payload"]["payload"]["attempt"] = serde_json::json!(attempt);
+                ensure_code(old == payload, ErrorCode::OperationConflict)?;
+            } else { ensure_code(attempt == 0, ErrorCode::OperationConflict)?; }
+            tx.execute("INSERT INTO runner_operations VALUES(?1,?2,?3,?4,?5,'running',NULL,?6)",
+                params![context.lease.assignment_id,context.operation_id,attempt,kind,fingerprint,encode(request)?])?;
+            tx.commit()?; Ok(Begin::New(Box::new(assignment),profile))
+        })
+    }
+
+    pub(super) fn commit(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        attempt: u32,
+        response: &Response,
+        now: u64,
+    ) -> anyhow::Result<()> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_assignment(&tx, runner, context, now)?;
+            let (_, state, _) = operation_row(&tx, context, attempt)?
+                .ok_or_else(|| fault(ErrorCode::OperationConflict))?;
+            ensure_code(state == "running", ErrorCode::OperationConflict)?;
+            put_response(&tx, context, attempt, response, "committed")?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn uncertain(&self, context: &OperationContext, attempt: u32) {
+        let _ = self.db.with_connection(|db| {
+            db.execute("UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND id=?2 AND attempt=?3 AND state='running'",
+                params![context.lease.assignment_id,context.operation_id,attempt])?; Ok(())
+        });
+    }
+
+    pub(super) fn execute(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        task: GuestTask,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_assignment(&tx, runner, context, now)?;
+            task.validate().map_err(|_| fault(ErrorCode::Invalid))?;
+            let execution = Execute {
+                execution_id: Uuid::new_v4().to_string(),
+                task,
+            };
+            tx.execute(
+                "INSERT INTO runner_executions VALUES(?1,?2,?3,0,?4,NULL)",
+                params![
+                    execution.execution_id,
+                    context.lease.assignment_id,
+                    context.operation_id,
+                    encode(&execution.task)?
+                ],
+            )?;
+            let response = Response::Execute(Operation {
+                context: context.clone(),
+                payload: execution,
+            });
+            put_response(&tx, context, 0, &response, "executing")?;
+            tx.commit()?;
+            Ok(response)
+        })
+    }
+
+    pub(super) fn report(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        report: &ExecutionReport,
+        result: &Response,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_assignment(&tx, runner, context, now)?;
+            let row: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT assignment_id,operation_id,outcome FROM runner_executions WHERE id=?1",
+                    [&report.execution_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (assignment_id, parent, prior) =
+                row.ok_or_else(|| fault(ErrorCode::OperationConflict))?;
+            ensure_code(
+                assignment_id == context.lease.assignment_id && parent != context.operation_id,
+                ErrorCode::OperationConflict,
+            )?;
+            let outcome = encode(&report.outcome)?;
+            let parent_context = OperationContext {
+                operation_id: parent,
+                ..context.clone()
+            };
+            if let Some(prior) = prior {
+                let old: ExecutionOutcome = serde_json::from_str(&prior)?;
+                ensure_code(
+                    prior == outcome || matches!(old, ExecutionOutcome::Indeterminate),
+                    ErrorCode::OperationConflict,
+                )?;
+                if !matches!(old, ExecutionOutcome::Indeterminate) {
+                    let (_, _, cached) = operation_row(&tx, &parent_context, 0)?
+                        .ok_or_else(|| fault(ErrorCode::OperationConflict))?;
+                    let response: Response = serde_json::from_str(
+                        &cached.ok_or_else(|| fault(ErrorCode::Unavailable))?,
+                    )?;
+                    put_response(&tx, context, 0, &response, "committed")?;
+                    tx.commit()?;
+                    return Ok(response);
+                }
+            }
+            let mut response = if matches!(report.outcome, ExecutionOutcome::Indeterminate) {
+                error_response(ErrorCode::Indeterminate)
+            } else {
+                result.clone()
+            };
+            if let Response::ToolResult(result) = &mut response {
+                result.committed_operations = vec![parent_context.operation_id.clone()];
+            }
+            put_response(
+                &tx,
+                &parent_context,
+                0,
+                &response,
+                if matches!(report.outcome, ExecutionOutcome::Indeterminate) {
+                    "indeterminate"
+                } else {
+                    "committed"
+                },
+            )?;
+            tx.execute(
+                "UPDATE runner_executions SET outcome=?2 WHERE id=?1",
+                params![report.execution_id, outcome],
+            )?;
+            put_response(&tx, context, 0, &response, "committed")?;
+            tx.commit()?;
+            Ok(response)
+        })
+    }
+
+    pub(super) fn resume(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        resume: &Resume,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            let (assignment,_,completed)=saved_assignment(db,&context.lease.assignment_id)?;
+            ensure_code(assignment.runner_id==runner && assignment.lease==context.lease && (completed || assignment.lease_expires_at_ms>now),ErrorCode::StaleLease)?;
+            ensure_code(assignment.config_revision==context.config_revision,ErrorCode::ConfigChanged)?;
+            let sequence:i64=db.query_row("SELECT coalesce(max(sequence),0) FROM runner_progress WHERE assignment_id=?1",[&context.lease.assignment_id],|r|r.get(0))?;
+            let completion=if completed {CompletionStatus::RunnerCompleted {checkpoint_revision:assignment.checkpoint.revision}} else {CompletionStatus::Active};
+            ensure_code(resume.checkpoint_revision <= assignment.checkpoint.revision, ErrorCode::RevisionConflict)?;
+            let mut operations = Vec::new();
+            for id in &resume.outstanding_operations {
+                let state: Option<String> = db.query_row("SELECT state FROM runner_operations WHERE assignment_id=?1 AND id=?2 ORDER BY attempt DESC LIMIT 1", params![context.lease.assignment_id,id], |r| r.get(0)).optional()?;
+                let status = match state.as_deref() { None => OperationStatus::NotStarted, Some("committed") => OperationStatus::Committed,
+                    Some("running" | "executing") => OperationStatus::Running, _ => OperationStatus::Indeterminate };
+                operations.push(OperationResolution { operation_id:id.clone(), status });
+            }
+            Ok(Response::Resumed { checkpoint:assignment.checkpoint, operations, completion, progress_sequence:u64::try_from(sequence)? })
+        })
+    }
+
+    pub(super) fn checkpoint(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        save: &SaveCheckpoint,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (mut assignment,_) = check_assignment(&tx,runner,context,now)?;
+            ensure_code(assignment.checkpoint.revision == save.expected_revision, ErrorCode::RevisionConflict)?;
+            let unresolved: i64 = tx.query_row("SELECT count(*) FROM runner_operations WHERE assignment_id=?1 AND id!=?2 AND state!='committed'",
+                params![context.lease.assignment_id,context.operation_id], |r| r.get(0))?;
+            ensure_code(unresolved == 0, ErrorCode::Indeterminate)?;
+            for id in &save.incorporated_operations {
+                let state: Option<String> = tx.query_row("SELECT state FROM runner_operations WHERE assignment_id=?1 AND id=?2 ORDER BY attempt DESC LIMIT 1", params![context.lease.assignment_id,id], |r| r.get(0)).optional()?;
+                ensure_code(state.as_deref() == Some("committed"), ErrorCode::OperationConflict)?;
+            }
+            check_checkpoint_receipts(&tx, &assignment, save)?;
+            assignment.checkpoint = save.checkpoint.clone();
+            tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![context.lease.assignment_id,encode(&assignment)?])?;
+            let response = Response::CheckpointCommitted { revision: assignment.checkpoint.revision };
+            put_response(&tx,context,0,&response,"committed")?; tx.commit()?; Ok(response)
+        })
+    }
+
+    pub(super) fn heartbeat(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (mut assignment, _) = check_assignment(&tx, runner, context, now)?;
+            assignment.lease_expires_at_ms = now + LEASE_MS;
+            tx.execute(
+                "UPDATE runner_assignments SET document=?2 WHERE id=?1",
+                params![context.lease.assignment_id, encode(&assignment)?],
+            )?;
+            tx.commit()?;
+            Ok(Response::LeaseRenewed {
+                lease: assignment.lease,
+                expires_at_ms: assignment.lease_expires_at_ms,
+            })
+        })
+    }
+
+    /// Host-only recovery fence. Retains operation identities and receipts; this
+    /// does not assert that a process belonging to the old epoch has stopped.
+    pub fn fence(&self, lease: &Lease, now: u64) -> anyhow::Result<Assignment> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (mut assignment, _, completed) = saved_assignment(&tx, &lease.assignment_id)?;
+            ensure_code(!completed && assignment.lease == *lease, ErrorCode::StaleLease)?;
+            assignment.lease.epoch = lease.epoch.checked_add(1).ok_or_else(|| fault(ErrorCode::Invalid))?;
+            assignment.lease_expires_at_ms = now.checked_add(LEASE_MS).ok_or_else(|| fault(ErrorCode::Invalid))?;
+            tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![lease.assignment_id,encode(&assignment)?])?;
+            tx.execute("UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND state IN ('running','executing')", [&lease.assignment_id])?;
+            tx.commit()?;
+            Ok(assignment)
+        })
+    }
+
+    pub(super) fn progress(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        progress: &ProgressUpdate,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_assignment(&tx, runner, context, now)?;
+            let previous:i64=tx.query_row("SELECT coalesce(max(sequence),0) FROM runner_progress WHERE assignment_id=?1",[&context.lease.assignment_id],|r|r.get(0))?;
+            ensure_code(u64::try_from(previous)?.checked_add(1)==Some(progress.sequence),ErrorCode::OperationConflict)?;
+            if let Progress::ExecutionOutput { execution_id, .. } = &progress.event {
+                let owned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runner_executions WHERE id=?1 AND assignment_id=?2)", params![execution_id,context.lease.assignment_id], |r| r.get(0))?;
+                ensure_code(owned, ErrorCode::OperationConflict)?;
+            }
+            tx.execute("INSERT INTO runner_progress(assignment_id,operation_id,document,sequence) VALUES(?1,?2,?3,?4)", params![context.lease.assignment_id,context.operation_id,encode(progress)?,i64::try_from(progress.sequence)?])?;
+            put_response(&tx,context,0,&Response::Accepted,"committed")?;
+            tx.commit()?;
+            Ok(Response::Accepted)
+        })
+    }
+
+    pub(super) fn complete(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        revision: u64,
+        now: u64,
+    ) -> anyhow::Result<Response> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (assignment, _) = check_assignment(&tx, runner, context, now)?;
+            ensure_code(
+                assignment.checkpoint.revision == revision
+                    && matches!(
+                        assignment.checkpoint.state.phase,
+                        beale_contracts::agent_state::Phase::Done { .. }
+                    ),
+                ErrorCode::RevisionConflict,
+            )?;
+            put_response(&tx, context, 0, &Response::Accepted, "committed")?;
+            tx.execute(
+                "UPDATE runner_assignments SET completed=1 WHERE id=?1",
+                [&context.lease.assignment_id],
+            )?;
+            tx.commit()?;
+            Ok(Response::Accepted)
+        })
+    }
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+    #[test]
+    fn upgrades_existing_progress_without_losing_acknowledged_history() {
+        let root =
+            std::env::temp_dir().join(format!("beale-runner-migration-example-{}", Uuid::new_v4()));
+        let db = HostDatabase::open(&root).unwrap();
+        db.migrate_schema("guest-runner", &[MIGRATION]).unwrap();
+        db.with_connection(|db| {
+            db.execute(
+                "INSERT INTO runner_progress VALUES('assignment-example','progress-first','{}')",
+                [],
+            )?;
+            db.execute(
+                "INSERT INTO runner_progress VALUES('assignment-example','progress-second','{}')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let journal = Journal::open(db.clone()).unwrap();
+        assert_eq!(db.schema_version("guest-runner").unwrap(), 4);
+        let sequences: Vec<(String, i64)> = db
+            .with_connection(|db| {
+                Ok(db
+                    .prepare("SELECT operation_id,sequence FROM runner_progress ORDER BY sequence")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(
+            sequences,
+            vec![("progress-first".into(), 1), ("progress-second".into(), 2)]
+        );
+        drop(journal);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -9,6 +9,8 @@ use beale_storage::HostDatabase;
 /// Session-capable native features in this build, in extension-catalog order.
 pub fn native_features() -> Vec<&'static Feature> {
     vec![
+        #[cfg(feature = "swarm")]
+        &beale_swarm::FEATURE,
         &beale_fleet::FEATURE,
         #[cfg(feature = "webfetch")]
         &beale_webfetch::FEATURE,
@@ -35,12 +37,23 @@ pub fn migrate(db: &HostDatabase) -> anyhow::Result<()> {
 /// Applies the given features' migrations and startup statements.
 pub fn migrate_features(db: &HostDatabase, features: &[&Feature]) -> anyhow::Result<()> {
     for feature in features {
-        if !feature.migrations.is_empty() {
-            db.migrate_schema(feature.id, feature.migrations)?;
-        }
+        migrate_feature_schema(db, feature)?;
         if !feature.startup.is_empty() {
             db.run_startup_statements(feature.id, feature.startup)?;
         }
+    }
+    Ok(())
+}
+
+fn migrate_feature_schema(db: &HostDatabase, feature: &Feature) -> anyhow::Result<()> {
+    #[cfg(feature = "swarm")]
+    if feature.id == beale_swarm::FEATURE_ID {
+        // Swarm schema 1 needs a shape-checked receipt-table rename. The
+        // feature owns that upgrade; do not run its SQL list directly.
+        return beale_swarm::migrate(db);
+    }
+    if !feature.migrations.is_empty() {
+        db.migrate_schema(feature.id, feature.migrations)?;
     }
     Ok(())
 }
@@ -103,6 +116,8 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("beale-feature-schemas-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
+        #[cfg(feature = "swarm")]
+        db.migrate_schema("swarms", &["CREATE TABLE swarm_receipts(scan_id TEXT NOT NULL,actor TEXT NOT NULL,operation_id TEXT NOT NULL,content TEXT NOT NULL,result TEXT NOT NULL,PRIMARY KEY(scan_id,actor,operation_id));"]).unwrap();
         migrate(&db).unwrap();
         migrate(&db).unwrap();
         for feature in native_features() {
@@ -117,11 +132,55 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(feature = "swarm")]
+    #[test]
+    fn startup_upgrades_existing_lineage_receipts_before_opening_coordinator() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-feature-upgrade-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        migrate(&db).unwrap();
+        db.with_connection(|connection| {connection.execute_batch("ALTER TABLE swarm_lineage_receipts RENAME TO swarm_receipts; UPDATE schema_versions SET version=1 WHERE owner='beale-swarm'; INSERT INTO swarm_receipts VALUES('run-example','agent-example','operation-example','{}','child-example');")?;Ok(())}).unwrap();
+        migrate(&db).unwrap();
+        beale_swarm::Store::open(db.clone(), beale_swarm::flow::Registry::default()).unwrap();
+        db.with_connection(|connection| {
+            let child: String =
+                connection.query_row("SELECT child_id FROM swarm_lineage_receipts", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(child, "child-example");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.schema_version(beale_swarm::FEATURE_ID).unwrap(), 12);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn uncompiled_or_unknown_features_never_apply() {
         let root = std::env::temp_dir().join(format!("beale-features-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         assert!(!applies(&db, "example-unknown-feature", "workspace-example").unwrap());
+        #[cfg(not(feature = "swarm"))]
+        {
+            migrate(&db).unwrap();
+            db.set_feature_enabled("beale-swarm", true).unwrap();
+            assert!(!applies(&db, "beale-swarm", "workspace-example").unwrap());
+            assert_eq!(db.schema_version("beale-swarm").unwrap(), 0);
+            db.with_connection(|connection| {
+                let exists: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='swarm_task_records')",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert!(!exists);
+                Ok(())
+            })
+            .unwrap();
+            assert!(!native_features().iter().any(|f| f.id == "beale-swarm"));
+        }
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

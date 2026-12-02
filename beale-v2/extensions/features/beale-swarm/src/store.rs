@@ -1,0 +1,442 @@
+use crate::flow::{Directive, Registry};
+use anyhow::{Context, Result, ensure};
+use beale_contracts::{agent_state::Ending, swarm::*};
+use beale_storage::{
+    HostDatabase,
+    rusqlite::{Connection, OptionalExtension, TransactionBehavior, params},
+};
+use serde_json::Value;
+use uuid::Uuid;
+mod operator_tasks;
+mod task_assessments;
+pub use operator_tasks::{ManualTask, assignment_cluster};
+mod task_queue;
+mod task_tools;
+
+pub const MIGRATION: &str = "
+CREATE TABLE swarm_runs(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, document TEXT NOT NULL, initial TEXT NOT NULL, host_config TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE swarm_members(assignment_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, agent_id TEXT NOT NULL, UNIQUE(run_id,agent_id));
+CREATE TABLE swarm_lineage_receipts(run_id TEXT NOT NULL, agent_id TEXT NOT NULL, operation_id TEXT NOT NULL, request TEXT NOT NULL, child_id TEXT NOT NULL, PRIMARY KEY(run_id,agent_id,operation_id));
+";
+
+// Version 1 used swarm_receipts before its collision with the removed Swarms
+// owner's table was discovered. Fresh databases use the distinct name above;
+// migrate() upgrades already initialized version-1 databases atomically.
+pub const MIGRATIONS: &[&str] = &[
+    MIGRATION,
+    "CREATE TABLE IF NOT EXISTS swarm_lineage_receipts(run_id TEXT NOT NULL, agent_id TEXT NOT NULL, operation_id TEXT NOT NULL, request TEXT NOT NULL, child_id TEXT NOT NULL, PRIMARY KEY(run_id,agent_id,operation_id));",
+    "UPDATE swarm_runs SET
+      document=json_set(document,'$.schema_version',2,'$.agents',json((SELECT json_group_array(json_set(value,'$.purpose',coalesce(json_extract(host_config,'$.root.purpose'),'discovery'))) FROM json_each(document,'$.agents')))),
+      initial=json_set(initial,'$.schema_version',2,'$.agents',json((SELECT json_group_array(json_set(value,'$.purpose',coalesce(json_extract(host_config,'$.root.purpose'),'discovery'))) FROM json_each(initial,'$.agents'))));
+     UPDATE swarm_lineage_receipts SET request=json_set(request,'$.purpose',coalesce((SELECT json_extract(host_config,'$.root.purpose') FROM swarm_runs WHERE id=run_id),'discovery'));",
+    crate::tasks::MIGRATION,
+    task_queue::MIGRATION,
+    task_tools::MIGRATION,
+    operator_tasks::MIGRATION,
+    operator_tasks::COMPUTE_MIGRATION,
+    operator_tasks::REQUEUE_MIGRATION,
+    task_assessments::MIGRATION,
+    crate::artifacts::MIGRATION,
+    crate::artifacts::cleanup::MIGRATION,
+];
+
+pub fn migrate(db: &HostDatabase) -> Result<()> {
+    if db.schema_version(crate::FEATURE_ID)? == 1 {
+        db.with_connection(|connection| {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let version: i64 = tx.query_row("SELECT version FROM schema_versions WHERE owner=?1", [crate::FEATURE_ID], |row| row.get(0))?;
+            if version == 1 {
+                let target_exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='swarm_lineage_receipts')", [], |row| row.get(0))?;
+                let sql = if target_exists { "PRAGMA table_info(swarm_lineage_receipts)" } else { "PRAGMA table_info(swarm_receipts)" };
+                let columns = {
+                    let mut statement = tx.prepare(sql)?;
+                    statement.query_map([], |row| Ok((row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, bool>(3)?, row.get::<_, i64>(5)?)))?.collect::<Result<Vec<_>, _>>()?
+                };
+                let expected = [ ("run_id",1), ("agent_id",2), ("operation_id",3), ("request",0), ("child_id",0) ].map(|(name,key)| (name.to_owned(),"TEXT".to_owned(),true,key));
+                ensure!(columns == expected, "Swarm schema 1 receipt table is incompatible; existing records were left unchanged");
+                if !target_exists {
+                    tx.execute_batch("ALTER TABLE swarm_receipts RENAME TO swarm_lineage_receipts;")?;
+                }
+                tx.execute("UPDATE schema_versions SET version=2 WHERE owner=?1", [crate::FEATURE_ID])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
+    db.migrate_schema(crate::FEATURE_ID, MIGRATIONS)
+}
+
+#[derive(Clone)]
+pub struct Store {
+    db: HostDatabase,
+    flows: Registry,
+}
+impl Store {
+    pub fn open(db: HostDatabase, flows: Registry) -> Result<Self> {
+        migrate(&db)?;
+        Ok(Self { db, flows })
+    }
+    /// Host-only config is never included in Run or model tool observations.
+    pub fn start(&self, run: Run, host_config: &Value) -> Result<Run> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let result = self.start_on(&tx, run, host_config)?;
+            tx.commit()?;
+            Ok(result)
+        })
+    }
+    fn start_on(&self, db: &Connection, run: Run, host_config: &Value) -> Result<Run> {
+        self.flows.get(&run.flow)?;
+        ensure!(
+            run.schema_version == SCHEMA_VERSION && run.revision == 0 && run.agents.len() == 1,
+            "invalid initial Swarm state"
+        );
+        let root = run.agents[0].clone();
+        ensure!(
+            [
+                &run.id,
+                &run.workspace_id,
+                &run.session_id,
+                &root.id,
+                &root.assignment_id
+            ]
+            .iter()
+            .all(|id| identifier(id)),
+            "invalid Swarm identity"
+        );
+        ensure!(
+            root.id == run.root_agent_id
+                && root.parent_id.is_none()
+                && root.status == AgentStatus::Queued
+                && root.outcome.is_none()
+                && !root.cancel_requested,
+            "invalid root state"
+        );
+        Delegate {
+            role: root.role.clone(),
+            task: root.task.clone(),
+            purpose: root.purpose,
+        }
+        .validate()
+        .map_err(anyhow::Error::msg)?;
+        let initial = serde_json::to_string(&run)?;
+        let config = serde_json::to_string(host_config)?;
+        ensure!(
+            config.len() <= beale_contracts::runner::MAX_FRAME_BYTES,
+            "Swarm configuration exceeds limit"
+        );
+
+        let prior: Option<(String, String)> = db
+            .query_row(
+                "SELECT initial,host_config FROM swarm_runs WHERE id=?1",
+                [&run.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((old, stored)) = prior {
+            ensure!(
+                serde_json::from_str::<Run>(&old)? == run && stored == config,
+                "Swarm start identity conflict"
+            );
+            return read(db, &run.id);
+        }
+        db.execute("INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config) VALUES(?1,?2,?3,?4,?4,?5)",params![run.id,run.workspace_id,run.session_id,initial,config])?;
+        db.execute(
+            "INSERT INTO swarm_members VALUES(?1,?2,?3)",
+            params![root.assignment_id, run.id, root.id],
+        )?;
+        Ok(run)
+    }
+    pub fn get(&self, id: &str) -> Result<Run> {
+        self.db.with_connection(|db| read(db, id))
+    }
+    pub fn host_config(&self, id: &str) -> Result<Value> {
+        self.db.with_connection(|db| {
+            let text: String = db.query_row(
+                "SELECT host_config FROM swarm_runs WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&text)?)
+        })
+    }
+    pub fn active(&self) -> Result<Vec<String>> {
+        self.db.with_connection(|db| {
+            let mut q = db.prepare("SELECT id FROM swarm_runs WHERE finished=0 ORDER BY id")?;
+            Ok(q.query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+    pub fn owner(&self, assignment: &str) -> Result<(String, String)> {
+        self.db.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT run_id,agent_id FROM swarm_members WHERE assignment_id=?1",
+                [assignment],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+    }
+    pub fn delegate(
+        &self,
+        run_id: &str,
+        parent_id: &str,
+        operation: &str,
+        request: &Delegate,
+    ) -> Result<Agent> {
+        request.validate().map_err(anyhow::Error::msg)?;
+        ensure!(identifier(operation), "invalid delegation identity");
+        let encoded = serde_json::to_string(request)?;
+        self.db.with_connection(|db| {
+            let tx=db.transaction()?; let mut run=read(&tx,run_id)?;
+            let prior:Option<(String,String)>=tx.query_row("SELECT request,child_id FROM swarm_lineage_receipts WHERE run_id=?1 AND agent_id=?2 AND operation_id=?3",params![run_id,parent_id,operation],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((old,child))=prior { ensure!(serde_json::from_str::<Delegate>(&old)?==*request,"delegation identity conflict"); return run.agent(&child).cloned().context("missing delegated agent"); }
+            ensure!(run.agents.len()<MAX_AGENTS,"Swarm lineage exceeds record limit");
+            let parent=run.agent(parent_id).context("parent is outside Swarm")?;
+            ensure!(!parent.status.terminal() && parent.outcome.is_none() && !parent.cancel_requested,"parent is no longer accepting children");
+            self.flows.get(&run.flow)?.admit(&run,parent,request)?;
+            let child=Agent {id:Uuid::new_v4().to_string(),assignment_id:Uuid::new_v4().to_string(),parent_id:Some(parent_id.into()),role:request.role.clone(),task:request.task.clone(),purpose:request.purpose,status:AgentStatus::Queued,cancel_requested:false,outcome:None};
+            run.agents.push(child.clone());
+            tx.execute("INSERT INTO swarm_members VALUES(?1,?2,?3)",params![child.assignment_id,run_id,child.id])?;
+            tx.execute("INSERT INTO swarm_lineage_receipts VALUES(?1,?2,?3,?4,?5)",params![run_id,parent_id,operation,encoded,child.id])?;
+            save(&tx,&mut run)?; tx.commit()?; Ok(child)
+        })
+    }
+    pub fn view(&self, run_id: &str, caller: &str, target: &str) -> Result<Vec<Agent>> {
+        let run = self.get(run_id)?;
+        ensure!(
+            run.agent(caller).is_some()
+                && run.agent(target).is_some()
+                && run.contains_descendant(caller, target),
+            "agent is outside caller lineage"
+        );
+        Ok(run
+            .agents
+            .iter()
+            .filter(|a| run.contains_descendant(target, &a.id))
+            .cloned()
+            .collect())
+    }
+    pub fn cancel(&self, run_id: &str, caller: &str, target: &str) -> Result<()> {
+        self.change(run_id, |run| {
+            ensure!(
+                run.agent(caller).is_some()
+                    && run.agent(target).is_some()
+                    && run.contains_descendant(caller, target),
+                "agent is outside caller lineage"
+            );
+            let ids: Vec<_> = run
+                .agents
+                .iter()
+                .filter(|a| run.contains_descendant(target, &a.id))
+                .map(|a| a.id.clone())
+                .collect();
+            for agent in &mut run.agents {
+                if ids.contains(&agent.id) && !agent.status.terminal() {
+                    agent.cancel_requested = true;
+                }
+            }
+            Ok(())
+        })
+    }
+    /// An observation is authoritative only after the guest journal committed
+    /// completion. Lease loss is uncertainty, never a retry or success signal.
+    pub fn observe(
+        &self,
+        run_id: &str,
+        agent_id: &str,
+        outcome: Option<Outcome>,
+        uncertain: bool,
+    ) -> Result<()> {
+        if let Some(value) = &outcome {
+            ensure!(
+                value.answer.len() <= MAX_RESULT_BYTES,
+                "Swarm outcome exceeds limit"
+            );
+        }
+        self.change(run_id, |run| {
+            let agent = run
+                .agents
+                .iter_mut()
+                .find(|a| a.id == agent_id)
+                .context("missing agent")?;
+            if agent.status.terminal() {
+                ensure!(
+                    outcome.is_none() || agent.outcome == outcome,
+                    "terminal outcome changed"
+                );
+                return Ok(());
+            }
+            if let Some(outcome) = outcome {
+                ensure!(
+                    agent.outcome.as_ref().is_none_or(|old| old == &outcome),
+                    "known outcome changed"
+                );
+                agent.outcome = Some(outcome);
+                agent.status = AgentStatus::Joining;
+            } else if agent.outcome.is_none() {
+                agent.status = if uncertain {
+                    AgentStatus::Uncertain
+                } else {
+                    AgentStatus::Running
+                };
+            }
+            Ok(())
+        })
+    }
+    /// Only the adapter may confirm that a cancelled dispatch intent never
+    /// reached the execution journal, under its dispatch/control serialization.
+    pub fn not_dispatched(&self, run_id: &str, agent_id: &str) -> Result<()> {
+        self.change(run_id, |run| {
+            let agent = run
+                .agents
+                .iter_mut()
+                .find(|a| a.id == agent_id)
+                .context("missing agent")?;
+            ensure!(
+                agent.cancel_requested
+                    && matches!(agent.status, AgentStatus::Queued | AgentStatus::Dispatching),
+                "execution needs reconciliation"
+            );
+            agent.outcome = Some(Outcome {
+                ending: Ending::Stopped,
+                answer: String::new(),
+            });
+            agent.status = AgentStatus::Joining;
+            Ok(())
+        })
+    }
+    /// Capacity rejection occurs before reservation or guest assignment. Keep
+    /// that work queued; it remains eligible for a future scheduling pass.
+    pub fn queue(&self, run_id: &str, agent_id: &str) -> Result<()> {
+        self.change(run_id, |run| {
+            let agent = run
+                .agents
+                .iter_mut()
+                .find(|a| a.id == agent_id)
+                .context("missing agent")?;
+            ensure!(
+                agent.status == AgentStatus::Dispatching && agent.outcome.is_none(),
+                "agent has already executed"
+            );
+            agent.status = AgentStatus::Queued;
+            Ok(())
+        })
+    }
+    /// Persist dispatch intents before returning any host effects. Repeated
+    /// plans replay pending effects; an adapter must consume them idempotently.
+    pub fn plan(&self, id: &str) -> Result<Vec<Directive>> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let mut run = read(&tx, id)?;
+            let before = run.clone();
+            let directives = self.flows.get(&run.flow)?.plan(&run)?;
+            let mut effects = Vec::new();
+            for directive in directives {
+                match directive {
+                    Directive::Dispatch(ref id) => {
+                        if !task_queue::ready(&tx, &run, id)? {
+                            continue;
+                        }
+                        let agent = run
+                            .agents
+                            .iter_mut()
+                            .find(|a| a.id == *id)
+                            .context("flow named missing agent")?;
+                        ensure!(
+                            matches!(agent.status, AgentStatus::Queued | AgentStatus::Dispatching)
+                                && !agent.cancel_requested,
+                            "invalid flow dispatch"
+                        );
+                        agent.status = AgentStatus::Dispatching;
+                        effects.push(directive);
+                    }
+                    Directive::Stop(ref id) => {
+                        let agent = run.agent(id).context("flow named missing agent")?;
+                        ensure!(
+                            agent.cancel_requested && !agent.status.terminal(),
+                            "invalid flow stop"
+                        );
+                        effects.push(directive);
+                    }
+                    Directive::Finish {
+                        agent_id: id,
+                        status,
+                    } => {
+                        ensure!(
+                            run.agents
+                                .iter()
+                                .filter(|a| a.parent_id.as_deref() == Some(&id))
+                                .all(|a| a.status.terminal()),
+                            "cannot finish with unresolved descendants"
+                        );
+                        let agent = run
+                            .agents
+                            .iter_mut()
+                            .find(|a| a.id == id)
+                            .context("flow named missing agent")?;
+                        let outcome = agent
+                            .outcome
+                            .as_ref()
+                            .context("cannot finish without known outcome")?;
+                        ensure!(!agent.status.terminal(), "agent already finished");
+                        ensure!(
+                            status.terminal()
+                                && (status != AgentStatus::Completed
+                                    || (outcome.ending == Ending::Answer
+                                        && !agent.cancel_requested)),
+                            "invalid flow completion"
+                        );
+                        agent.status = status;
+                    }
+                }
+            }
+            if run != before {
+                save(&tx, &mut run)?;
+            } else {
+                task_queue::sync(&tx, &run)?;
+            }
+            tx.commit()?;
+            Ok(effects)
+        })
+    }
+    fn change(&self, id: &str, change: impl FnOnce(&mut Run) -> Result<()>) -> Result<()> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let mut run = read(&tx, id)?;
+            let before = run.clone();
+            change(&mut run)?;
+            if run != before {
+                save(&tx, &mut run)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+}
+fn read(db: &Connection, id: &str) -> Result<Run> {
+    let document: String =
+        db.query_row("SELECT document FROM swarm_runs WHERE id=?1", [id], |r| {
+            r.get(0)
+        })?;
+    let run: Run = serde_json::from_str(&document)?;
+    ensure!(
+        run.schema_version == SCHEMA_VERSION,
+        "unsupported Swarm state version"
+    );
+    Ok(run)
+}
+fn save(db: &Connection, run: &mut Run) -> Result<()> {
+    task_queue::sync(db, run)?;
+    run.revision = run
+        .revision
+        .checked_add(1)
+        .context("Swarm revision overflow")?;
+    db.execute(
+        "UPDATE swarm_runs SET document=?2,finished=?3 WHERE id=?1",
+        params![run.id, serde_json::to_string(run)?, run.finished()],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

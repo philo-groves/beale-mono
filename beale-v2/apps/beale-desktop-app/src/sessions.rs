@@ -64,6 +64,7 @@ pub(crate) fn client() -> Result<Client, String> {
 pub(crate) fn stream_client() -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(2))
+        .read_timeout(Duration::from_secs(45))
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -551,7 +552,7 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
                 && event.tool.is_none()
                 && event.detail.as_ref().is_some_and(valid_detail)
         }
-        Ok(SessionStreamKind::Failed) => {
+        Ok(SessionStreamKind::Failed | SessionStreamKind::Recovering) => {
             !event.text.is_empty()
                 && event.text.len() <= 512
                 && event.tool.is_none()
@@ -757,6 +758,32 @@ pub(crate) async fn load(
     Ok(reply)
 }
 
+pub(crate) async fn recovery(
+    client: &Client,
+    addr: SocketAddr,
+    id: &str,
+) -> Result<beale_contracts::v1::SessionRecovery, String> {
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let path = beale_contracts::SESSION_RECOVERY_PATH.replace("{id}", id);
+    let result: beale_contracts::v1::SessionRecovery = decode(
+        client
+            .get(url(addr, &path))
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(|_| "Could not check session recovery")?,
+    )
+    .await?;
+    if let Some(request) = &result.request
+        && (uuid::Uuid::parse_str(&result.turn_id).is_err()
+            || uuid::Uuid::parse_str(&request.workspace_id).is_err()
+            || (!request.session_id.is_empty() && request.session_id != id))
+    {
+        return Err("Invalid session recovery response".into());
+    }
+    Ok(result)
+}
+
 /// Cancellation remains owned by Desktop until the host has accepted the turn.
 #[derive(Clone)]
 pub(crate) struct SubmissionControl {
@@ -835,94 +862,139 @@ async fn submit_authenticated_stream(
     if *control.canceled.borrow() {
         return Err("Session canceled before submission.".into());
     }
-    let mut response = client
-        .post(url(addr, SESSION_TURN_STREAM_PATH))
-        .bearer_auth(&token)
-        .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
-        .header(SESSION_TURN_ID_HEADER, turn_id)
-        .body(request.encode_to_vec())
-        .send()
-        .await
-        .map_err(|_| "Could not send session turn".to_owned())?;
-    if response.status() != StatusCode::OK {
-        return Err(format!("Session request failed ({})", response.status()));
-    }
-    // Replay cancellation alongside response consumption. A completed response
-    // wins even if Stop is late, slow, or temporarily unavailable.
-    let mut replay_active = control.accepted();
-    let replay = async {
-        let mut result = Ok(());
-        for attempt in 0..3 {
-            result = stop_authenticated(client, addr, turn_id, &token).await;
-            if result.is_ok() {
-                break;
-            }
-            if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
+    let mut cursor = 0u64;
+    let mut failures = 0u32;
+    let mut recovery_supported = true;
+    'reconnect: loop {
+        if failures > 0 {
+            on_progress(SessionStreamEvent {
+                kind: SessionStreamKind::Recovering as i32,
+                text: "Recovery: reconnecting to the app server; saved work is retained.".into(),
+                ..Default::default()
+            });
+            let delay = Duration::from_millis(250u64.saturating_mul(1u64 << failures.min(6)));
+            tokio::time::sleep(delay).await;
         }
-        result
-    };
-    tokio::pin!(replay);
-    if response
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        != Some(PROTOBUF_STREAM_CONTENT_TYPE)
-    {
-        return Err("Invalid app-server session stream".to_owned());
-    }
-    let mut decoder = StreamDecoder::default();
-    loop {
-        let chunk = tokio::select! {
-            result = &mut replay, if replay_active => {
-                replay_active = false;
-                if let Err(error) = result { on_stop_error(format!("{error}. Stop can be retried; the session stream is still connected.")); }
+        let opened = client
+            .post(url(addr, SESSION_TURN_STREAM_PATH))
+            .bearer_auth(&token)
+            .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+            .header(SESSION_TURN_ID_HEADER, turn_id)
+            .header(
+                beale_contracts::SESSION_EVENT_CURSOR_HEADER,
+                cursor.to_string(),
+            )
+            .body(request.encode_to_vec())
+            .send()
+            .await;
+        let mut response = match opened {
+            Ok(response) if response.status() == StatusCode::OK => response,
+            Ok(response)
+                if response.status().is_server_error()
+                    || response.status() == StatusCode::TOO_MANY_REQUESTS
+                    || response.status() == StatusCode::REQUEST_TIMEOUT =>
+            {
+                failures = failures.saturating_add(1);
                 continue;
             }
-            chunk = response.chunk() => chunk.map_err(|_| "Session stream was interrupted".to_owned())?,
-        };
-        let Some(chunk) = chunk else {
-            break;
-        };
-        for event in decoder.push(&chunk)? {
-            // A newer host may send event kinds this build does not know.
-            // Skip them rather than abandoning a scan that keeps running.
-            if SessionStreamKind::try_from(event.kind).is_err() {
+            Ok(response) => return Err(format!("Session request failed ({})", response.status())),
+            Err(_) => {
+                failures = failures.saturating_add(1);
                 continue;
             }
-            if !valid_stream_event(&event) {
-                return Err("Invalid app-server session stream event".to_owned());
+        };
+        recovery_supported = recovery_supported
+            && response
+                .headers()
+                .get(beale_contracts::SESSION_RECOVERY_HEADER)
+                .is_some_and(|v| v == "1");
+        // Replay cancellation alongside response consumption. A completed response
+        // wins even if Stop is late, slow, or temporarily unavailable.
+        let mut replay_active = control.accepted();
+        let replay = async {
+            let mut result = Ok(());
+            for attempt in 0..3 {
+                result = stop_authenticated(client, addr, turn_id, &token).await;
+                if result.is_ok() {
+                    break;
+                }
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
             }
-            match SessionStreamKind::try_from(event.kind) {
-                Ok(SessionStreamKind::TurnCompleted) => {
-                    if event.detail.as_ref().is_none_or(|detail| {
-                        detail.summary.as_ref().is_none_or(|summary| {
+            result
+        };
+        tokio::pin!(replay);
+        if response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            != Some(PROTOBUF_STREAM_CONTENT_TYPE)
+        {
+            return Err("Invalid app-server session stream".to_owned());
+        }
+        let mut decoder = StreamDecoder::default();
+        loop {
+            let chunk = tokio::select! {
+                result = &mut replay, if replay_active => {
+                    replay_active = false;
+                    if let Err(error) = result { on_stop_error(format!("{error}. Stop can be retried; the session stream is still connected.")); }
+                    continue;
+                }
+                chunk = response.chunk() => match chunk {
+                    Ok(chunk) => chunk,
+                    Err(_) if recovery_supported => { failures = failures.saturating_add(1); continue 'reconnect; }
+                    Err(_) => return Err("Session stream was interrupted".into()),
+                },
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            for event in decoder.push(&chunk)? {
+                cursor = cursor.checked_add(1).ok_or("Session cursor overflow")?;
+                failures = 0;
+                // A newer host may send event kinds this build does not know.
+                // Skip them rather than abandoning a scan that keeps running.
+                if SessionStreamKind::try_from(event.kind).is_err() {
+                    continue;
+                }
+                if !valid_stream_event(&event) {
+                    return Err("Invalid app-server session stream event".to_owned());
+                }
+                match SessionStreamKind::try_from(event.kind) {
+                    Ok(SessionStreamKind::TurnCompleted) => {
+                        if event.detail.as_ref().is_none_or(|detail| {
+                            detail.summary.as_ref().is_none_or(|summary| {
+                                summary.workspace_id != request.workspace_id
+                                    || (!request.session_id.is_empty()
+                                        && summary.id != request.session_id)
+                            })
+                        }) {
+                            return Err("Invalid app-server session detail".to_owned());
+                        }
+                        on_progress(event);
+                    }
+                    Ok(SessionStreamKind::Completed) => {
+                        let detail = event.detail.ok_or("Missing session detail".to_owned())?;
+                        if detail.summary.as_ref().is_none_or(|summary| {
                             summary.workspace_id != request.workspace_id
                                 || (!request.session_id.is_empty()
                                     && summary.id != request.session_id)
-                        })
-                    }) {
-                        return Err("Invalid app-server session detail".to_owned());
+                        }) {
+                            return Err("Invalid app-server session detail".to_owned());
+                        }
+                        return Ok(detail);
                     }
-                    on_progress(event);
+                    Ok(SessionStreamKind::Failed) => return Err(event.text),
+                    _ => on_progress(event),
                 }
-                Ok(SessionStreamKind::Completed) => {
-                    let detail = event.detail.ok_or("Missing session detail".to_owned())?;
-                    if detail.summary.as_ref().is_none_or(|summary| {
-                        summary.workspace_id != request.workspace_id
-                            || (!request.session_id.is_empty() && summary.id != request.session_id)
-                    }) {
-                        return Err("Invalid app-server session detail".to_owned());
-                    }
-                    return Ok(detail);
-                }
-                Ok(SessionStreamKind::Failed) => return Err(event.text),
-                _ => on_progress(event),
             }
         }
+        if !recovery_supported {
+            return Err("Session stream ended before completion".to_owned());
+        }
+        failures = failures.saturating_add(1);
     }
-    Err("Session stream ended before completion".to_owned())
 }
 
 pub(crate) async fn stop_turn(

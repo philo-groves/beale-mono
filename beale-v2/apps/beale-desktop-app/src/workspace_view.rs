@@ -1882,7 +1882,20 @@ pub(crate) fn render(
             },
         );
         if state.workspace_tab != WorkspaceTab::Surfaces {
-            page = page.child(row().w_full().child(el().grow(1.0)).child(
+            let mut actions = row().w_full();
+            if state.workspace_tab == WorkspaceTab::Foundation {
+                actions = actions.child(
+                    form_button("Remove Workspace", theme)
+                        .key("workspace-remove")
+                        .disabled(
+                            state.workspace_save_busy.is_some()
+                                || state.workspace_details_loading
+                                || state.workspace_removal.busy,
+                        )
+                        .on_press(crate::workspace_registration::open),
+                );
+            }
+            page = page.child(actions.child(el().grow(1.0)).child(
                 if dirty && !saving && !state.workspace_details_loading {
                     save.on_press(move |state: &mut State| {
                         crate::start_workspace_save(state, save_tab)

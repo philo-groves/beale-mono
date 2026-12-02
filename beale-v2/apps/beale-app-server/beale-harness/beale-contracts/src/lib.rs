@@ -1,14 +1,26 @@
 //! Versioned client-to-host wire contracts. No host-only types belong here.
 
+pub mod agent_state;
+pub mod compute;
 pub mod findings;
 pub mod hive;
 pub mod inference;
 pub mod memories;
 pub mod plugins;
 pub mod runbooks;
+pub mod runner;
+pub mod runner_package;
+pub mod swarm;
 pub mod workspace_logo;
 
 pub mod v1 {
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ComputeSelection {
+        #[prost(string, tag = "1")]
+        pub discovery_cluster_id: String,
+        #[prost(string, tag = "2")]
+        pub validation_cluster_id: String,
+    }
     /// `proto/beale/v1/host.proto` is the source wire schema. Field tags and
     /// types must change together here and in that file.
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -431,6 +443,18 @@ pub mod v1 {
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RegisterWorkspaceRequest {
+        #[prost(string, tag = "1")]
+        pub directory: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct RemoveWorkspaceRequest {
+        #[prost(string, tag = "1")]
+        pub name: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct CreateWorkspaceRequest {
         #[prost(string, tag = "1")]
         pub name: String,
@@ -755,6 +779,7 @@ pub mod v1 {
         UsageUpdated = 13,
         SubagentStarted = 14,
         SubagentCompleted = 15,
+        Recovering = 17,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -857,6 +882,14 @@ pub mod v1 {
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SessionRecovery {
+        #[prost(string, tag = "1")]
+        pub turn_id: String,
+        #[prost(message, optional, tag = "2")]
+        pub request: Option<SubmitSessionTurnRequest>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct ListSessionsResponse {
         #[prost(message, repeated, tag = "1")]
         pub sessions: Vec<SessionSummary>,
@@ -892,6 +925,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionDetail {
+        #[prost(message, optional, tag = "30")]
+        pub compute: Option<ComputeSelection>,
         /// Highest committed transcript turn included by this projection.
         #[prost(uint64, tag = "29")]
         pub committed_turn_number: u64,
@@ -1109,6 +1144,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SubmitSessionTurnRequest {
+        #[prost(message, optional, tag = "21")]
+        pub compute: Option<ComputeSelection>,
         #[prost(string, tag = "1")]
         pub workspace_id: String,
         #[prost(string, tag = "2")]
@@ -1705,7 +1742,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 4;
+pub const PROTOCOL_MINOR: u32 = 18;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1724,6 +1761,7 @@ pub const CUSTOM_PROVIDERS_PATH: &str = "/v1/providers/custom";
 pub const CUSTOM_PROVIDER_API_KEY_PATH: &str = "/v1/providers/custom/api-key";
 pub const CUSTOM_PROVIDER_DISCOVER_PATH: &str = "/v1/providers/custom/discover";
 pub const WORKSPACES_PATH: &str = "/v1/workspaces";
+pub const WORKSPACE_REGISTER_PATH: &str = "/v1/workspaces/register";
 pub const WORKSPACE_IMPORT_STREAM_PATH: &str = "/v1/workspaces/import/stream";
 pub const RESEARCH_KITS_PATH: &str = "/v1/research-kits";
 pub const RESEARCH_KIT_SET_ENABLED_PATH: &str = "/v1/research-kits/set-enabled";
@@ -1744,6 +1782,11 @@ pub const SESSION_TURNS_PATH: &str = "/v1/sessions/turns";
 pub const QUICK_CHAT_TURNS_PATH: &str = "/v1/quick-chats/turns";
 pub const SESSION_TURN_STREAM_PATH: &str = "/v1/sessions/turns/stream";
 pub const SESSION_TURN_STOP_PATH: &str = "/v1/sessions/turns/{id}/stop";
+pub const SESSION_RECOVERY_PATH: &str = "/v1/sessions/{id}/recovery";
+/// Last completely consumed durable stream event; zero replays from the start.
+pub const SESSION_EVENT_CURSOR_HEADER: &str = "x-beale-after-event";
+/// Advertises durable idempotent submission and cursor replay support.
+pub const SESSION_RECOVERY_HEADER: &str = "x-beale-session-recovery";
 pub const SESSION_TURN_ID_HEADER: &str = "x-beale-turn-id";
 pub const SESSION_TOOL_DETAIL_PATH: &str = "/v1/sessions/{id}/tools/{tool_id}";
 pub const SESSION_SUBAGENT_DETAIL_PATH: &str = "/v1/sessions/{id}/subagents/{agent_id}";
@@ -2018,3 +2061,4 @@ mod vm_contract_tests {
         assert_eq!(decoded.encode_to_vec(), bytes);
     }
 }
+pub mod swarm_compute;

@@ -10,9 +10,10 @@ use beale_contracts::{
     WORKSPACE_RULES_PATH, WORKSPACE_SURFACE_THREAT_MODEL_PATH, WORKSPACE_SURFACES_PATH,
     WORKSPACES_PATH,
     v1::{
-        CreateWorkspaceRequest, ListWorkspacesResponse, SurfaceChange, SurfaceDefinition,
-        SurfaceEvidence, SurfaceLocator, SurfaceRelationship, SurfaceRevision, SurfaceScope,
-        SurfaceScopeState, UpdateWorkspaceFoundationRequest, UpdateWorkspaceRulesRequest,
+        CreateWorkspaceRequest, ListWorkspacesResponse, RegisterWorkspaceRequest,
+        RemoveWorkspaceRequest, SurfaceChange, SurfaceDefinition, SurfaceEvidence, SurfaceLocator,
+        SurfaceRelationship, SurfaceRevision, SurfaceScope, SurfaceScopeState,
+        UpdateWorkspaceFoundationRequest, UpdateWorkspaceRulesRequest,
         UpdateWorkspaceSurfaceThreatModelRequest, UpdateWorkspaceSurfacesRequest,
         WorkspaceCampaign, WorkspaceDetails, WorkspaceFoundation, WorkspaceRules, WorkspaceSummary,
         WorkspaceSurface, WorkspaceSurfaceInput, WorkspaceSurfaceThreatModel, WorkspaceSurfaces,
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -525,7 +526,20 @@ impl WorkspaceStore {
     }
 
     fn manifest(entry: &RegistryEntry) -> Result<StoredManifest, WorkspaceError> {
-        let bytes = fs::read(Path::new(&entry.directory).join("workspace.json"))
+        let manifest = Self::read_manifest(Path::new(&entry.directory))?;
+        if manifest.workspace_id != entry.id || manifest.name != entry.name {
+            return Err(WorkspaceError::Internal("workspace identity mismatch"));
+        }
+        Ok(manifest)
+    }
+
+    fn read_manifest(directory: &Path) -> Result<StoredManifest, WorkspaceError> {
+        let mut bytes = Vec::new();
+        fs::File::open(directory.join("workspace.json"))
+            .and_then(|file| {
+                file.take(MAX_MANIFEST_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)
+            })
             .map_err(|_| WorkspaceError::Internal("read workspace manifest"))?;
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err(WorkspaceError::Internal(
@@ -536,8 +550,9 @@ impl WorkspaceStore {
             .map_err(|_| WorkspaceError::Internal("decode workspace manifest"))?;
         let manifest = normalize_manifest(manifest)?;
         if manifest.schema_version != 7
-            || manifest.workspace_id != entry.id
-            || manifest.name != entry.name
+            || Uuid::parse_str(&manifest.workspace_id).is_err()
+            || !valid_text(&manifest.name, 200, false)
+            || !beale_contracts::workspace_logo::valid(&manifest.logo_rgba)
             || manifest.surfaces.len() > 256
             || manifest.rules.len() > 128
             || manifest.foundation_revision == 0
@@ -972,6 +987,57 @@ impl WorkspaceStore {
         });
         self.write_registry(&registry)?;
         Ok(summary)
+    }
+
+    fn remove(&self, id: &str, name: &str) -> Result<(), WorkspaceError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| WorkspaceError::Internal("workspace write lock"))?;
+        Uuid::parse_str(id).map_err(|_| WorkspaceError::Invalid)?;
+        let mut registry = self.read_registry()?;
+        let entry = registry
+            .workspaces
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or(WorkspaceError::NotFound)?;
+        if name != entry.name {
+            return Err(WorkspaceError::Conflict);
+        }
+        registry.workspaces.retain(|entry| entry.id != id);
+        self.write_registry(&registry)
+    }
+
+    fn register(&self, directory: &str) -> Result<WorkspaceSummary, WorkspaceError> {
+        let _guard = self
+            .write_lock
+            .lock()
+            .map_err(|_| WorkspaceError::Internal("workspace write lock"))?;
+        let directory = normalize_directory(directory)?;
+        let host_root = normalize_directory(&self.root.to_string_lossy())
+            .map_err(|_| WorkspaceError::Internal("resolve host data directory"))?;
+        if directory.starts_with(&host_root) || host_root.starts_with(&directory) {
+            return Err(WorkspaceError::Invalid);
+        }
+        // Read and validate existing metadata without rewriting any workspace files.
+        let manifest = Self::read_manifest(&directory).map_err(|_| WorkspaceError::Invalid)?;
+        let entry = RegistryEntry {
+            id: manifest.workspace_id,
+            name: manifest.name,
+            directory: directory.to_string_lossy().into_owned(),
+        };
+        let mut registry = self.read_registry()?;
+        if registry
+            .workspaces
+            .iter()
+            .any(|saved| saved.id == entry.id || saved.directory == entry.directory)
+        {
+            return Err(WorkspaceError::Conflict);
+        }
+        let result = summary(&entry, manifest.logo_rgba);
+        registry.workspaces.push(entry);
+        self.write_registry(&registry)?;
+        Ok(result)
     }
 
     fn read_registry(&self) -> Result<Registry, WorkspaceError> {
@@ -2030,6 +2096,10 @@ pub fn router(token: String, store: WorkspaceStore) -> Router {
     Router::new()
         .route(WORKSPACES_PATH, get(list).post(create))
         .route(
+            beale_contracts::WORKSPACE_REGISTER_PATH,
+            axum::routing::post(register),
+        )
+        .route(
             beale_contracts::WORKSPACE_IMPORT_STREAM_PATH,
             axum::routing::post(import::stream),
         )
@@ -2041,7 +2111,7 @@ pub fn router(token: String, store: WorkspaceStore) -> Router {
             beale_contracts::RESEARCH_KIT_SET_ENABLED_PATH,
             axum::routing::post(research_kits::set_enabled),
         )
-        .route(WORKSPACE_DETAILS_PATH, get(details))
+        .route(WORKSPACE_DETAILS_PATH, get(details).delete(remove))
         .route(WORKSPACE_CAMPAIGN_PATH, get(campaign))
         .route(
             WORKSPACE_FOUNDATION_PATH,
@@ -2090,6 +2160,41 @@ async fn create(
         error.status()
     })?;
     Ok((StatusCode::CREATED, response(created)))
+}
+
+async fn register(
+    State(state): State<WorkspaceState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let request: RegisterWorkspaceRequest = checked_body(&headers, &body)?;
+    let _guard = state.write_lock.lock().await;
+    let summary = state.store.register(&request.directory).map_err(|error| {
+        error.report();
+        error.status()
+    })?;
+    Ok((StatusCode::CREATED, response(summary)))
+}
+
+async fn remove(
+    State(state): State<WorkspaceState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<StatusCode, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let request: RemoveWorkspaceRequest = checked_body(&headers, &body)?;
+    let _guard = state.write_lock.lock().await;
+    state.store.remove(&id, &request.name).map_err(|error| {
+        error.report();
+        error.status()
+    })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn details(
@@ -2733,6 +2838,212 @@ mod tests {
         assert!(deleted);
         assert_eq!(retired.lineage.last().unwrap().action, "deleted");
         drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_and_local_registration_preserve_files_history_and_settings() {
+        let base = std::env::temp_dir().join(format!("beale-register-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let directory = base.join("workspace");
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let created = store.create(example_request(&directory)).unwrap();
+        fs::write(directory.join("evidence/example.bin"), [0, 1, 2, 255]).unwrap();
+        let files = [
+            "workspace.json",
+            "AGENTS.md",
+            "RULES.md",
+            "evidence/example.bin",
+        ];
+        let before: Vec<_> = files
+            .iter()
+            .map(|name| fs::read(directory.join(name)).unwrap())
+            .collect();
+        let session = beale_storage::SessionRow {
+            id: "session-example".into(),
+            workspace_id: created.id.clone(),
+            title: "Example research".into(),
+            created_at_ms: 1,
+            last_message_at_ms: 1,
+            agent_name: String::new(),
+        };
+        store.db.create_session(&session, None, |_| Ok(())).unwrap();
+        store
+            .db
+            .set_extension_scope(
+                "feature",
+                "example-feature",
+                false,
+                std::slice::from_ref(&created.id),
+            )
+            .unwrap();
+        let saved_session = store.db.sessions().unwrap();
+        let token = "ab".repeat(32);
+        let app = router(token.clone(), store.clone());
+        let request = |method: &str, path: &str, payload: Vec<u8>, auth: bool| {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(axum::http::header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE);
+            if auth {
+                builder =
+                    builder.header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            builder.body(Body::from(payload)).unwrap()
+        };
+        let path = format!("{WORKSPACES_PATH}/{}", created.id);
+        let remove = RemoveWorkspaceRequest {
+            name: created.name.clone(),
+        }
+        .encode_to_vec();
+        assert_eq!(
+            app.clone()
+                .oneshot(request("DELETE", &path, remove.clone(), false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(request(
+                    "DELETE",
+                    &path,
+                    RemoveWorkspaceRequest {
+                        name: "wrong name".into()
+                    }
+                    .encode_to_vec(),
+                    true
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert!(store.contains(&created.id).unwrap());
+        assert_eq!(
+            app.clone()
+                .oneshot(request("DELETE", &path, remove, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(!store.contains(&created.id).unwrap());
+        assert!(
+            store
+                .db
+                .listed_sessions("internal:quick-chats", 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.db.sessions().unwrap(), saved_session);
+        assert_eq!(
+            store
+                .db
+                .extension_scope("feature", "example-feature")
+                .unwrap()
+                .workspace_ids,
+            std::slice::from_ref(&created.id)
+        );
+        // Other registry edits and reopening the store cannot discard retained data.
+        store
+            .create(example_request(&base.join("another-workspace")))
+            .unwrap();
+        let reopened = WorkspaceStore::at(base.join("host")).unwrap();
+        assert!(!reopened.contains(&created.id).unwrap());
+        let payload = RegisterWorkspaceRequest {
+            directory: directory.to_string_lossy().into_owned(),
+        }
+        .encode_to_vec();
+        let register_path = beale_contracts::WORKSPACE_REGISTER_PATH;
+        assert_eq!(
+            app.clone()
+                .oneshot(request("POST", register_path, payload.clone(), false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let result = app
+            .clone()
+            .oneshot(request("POST", register_path, payload.clone(), true))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), StatusCode::CREATED);
+        let imported =
+            WorkspaceSummary::decode(to_bytes(result.into_body(), 65536).await.unwrap()).unwrap();
+        assert_eq!(imported, created);
+        assert_eq!(
+            app.oneshot(request("POST", register_path, payload, true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            reopened
+                .db
+                .listed_sessions("internal:quick-chats", 100)
+                .unwrap(),
+            saved_session
+        );
+        assert_eq!(
+            reopened
+                .db
+                .extension_scope("feature", "example-feature")
+                .unwrap()
+                .workspace_ids,
+            [created.id]
+        );
+        for (name, bytes) in files.iter().zip(before) {
+            assert_eq!(fs::read(directory.join(name)).unwrap(), bytes);
+        }
+        drop(reopened);
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn local_registration_rejects_invalid_directories_and_duplicate_identity_without_writes() {
+        let base =
+            std::env::temp_dir().join(format!("beale-import-invalid-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        assert!(matches!(
+            store.register("relative-directory"),
+            Err(WorkspaceError::Invalid)
+        ));
+        assert!(
+            store
+                .register(&base.join("missing").to_string_lossy())
+                .is_err()
+        );
+        assert!(!base.join("missing").exists());
+        let invalid = base.join("invalid");
+        fs::create_dir(&invalid).unwrap();
+        fs::write(invalid.join("workspace.json"), b"invalid").unwrap();
+        assert!(matches!(
+            store.register(&invalid.to_string_lossy()),
+            Err(WorkspaceError::Invalid)
+        ));
+        assert_eq!(
+            fs::read(invalid.join("workspace.json")).unwrap(),
+            b"invalid"
+        );
+        let directory = base.join("workspace");
+        let created = store.create(example_request(&directory)).unwrap();
+        fs::copy(
+            directory.join("workspace.json"),
+            invalid.join("workspace.json"),
+        )
+        .unwrap();
+        assert!(matches!(
+            store.register(&invalid.to_string_lossy()),
+            Err(WorkspaceError::Conflict)
+        ));
+        assert_eq!(store.list().unwrap(), [created]);
+        drop(store);
         fs::remove_dir_all(base).unwrap();
     }
 

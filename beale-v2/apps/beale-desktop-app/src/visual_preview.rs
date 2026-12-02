@@ -604,6 +604,19 @@ pub(crate) fn fixture(variant: &str) -> State {
     s.tracking.updated_at = Some(now);
     match name {
         "home" => {}
+        "tasks" | "tasks-pending" => crate::tasks_view::preview(&mut s, name == "tasks-pending"),
+        "task-create" => crate::task_form::preview(&mut s),
+        "task-create-menu" => {
+            crate::task_form::preview(&mut s);
+            crate::toggle_selection_menu(
+                &mut s,
+                SelectionMenu::Task(crate::task_form::Picker::Priority),
+            );
+        }
+        "task-compute" => crate::tasks_view::preview_compute(&mut s),
+        "task-cancel" => crate::tasks_view::preview_cancel(&mut s),
+        "task-requeue" => crate::tasks_view::preview_requeue(&mut s),
+        "tasks-sidebar" => crate::tasks_view::preview_sidebar(&mut s),
         "empty" => {
             s.workspaces.clear();
             s.session_summaries.clear();

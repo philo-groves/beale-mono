@@ -43,12 +43,18 @@ mod sessions;
 mod settings_scroll;
 mod subagent_canvas;
 mod surface_canvas;
+mod task_artifact_client;
+mod task_client;
+mod task_download_journal;
+mod task_form;
+mod tasks_view;
 mod token_charts;
 mod tracking_data;
 mod tracking_view;
 mod visual_preview;
 mod workspace_creation;
 mod workspace_logo;
+mod workspace_registration;
 mod workspace_surface_layout;
 mod workspace_view;
 mod workspaces;
@@ -257,6 +263,7 @@ enum SelectionMenu {
     ClusterMembers(hive_inventory_view::ClusterMemberField),
     ClusterUsage,
     Container(hive_inventory_view::ContainerField),
+    Task(task_form::Picker),
     ResearchKit,
     SurfaceFilter,
     SurfaceKind,
@@ -631,6 +638,7 @@ struct State {
     primary_view: PrimaryView,
     automations: automations_view::AutomationState,
     tracking: tracking_view::TrackingState,
+    tasks: tasks_view::TasksState,
     home_collection: home_sidebar::HomeCollection,
     expanded_session_workspaces: std::collections::HashSet<String>,
     new_research_prompt: TextEdit,
@@ -712,6 +720,7 @@ struct State {
     workspace_list_loaded: bool,
     workspace_list_error: String,
     pending_workspace_id: Option<String>,
+    workspace_removal: workspace_registration::Removal,
     workspace_create_busy: bool,
     workspace_create_error: String,
     workspace_id: Option<uuid::Uuid>,
@@ -920,6 +929,7 @@ impl Default for State {
             primary_view: PrimaryView::Settings,
             automations: automations_view::AutomationState::default(),
             tracking: tracking_view::TrackingState::default(),
+            tasks: tasks_view::TasksState::default(),
             home_collection: home_sidebar::HomeCollection::default(),
             expanded_session_workspaces: std::collections::HashSet::new(),
             new_research_prompt: TextEdit::new(""),
@@ -1001,6 +1011,7 @@ impl Default for State {
             workspace_list_loaded: false,
             workspace_list_error: String::new(),
             pending_workspace_id: None,
+            workspace_removal: workspace_registration::Removal::default(),
             workspace_create_busy: false,
             workspace_create_error: String::new(),
             workspace_id: None,
@@ -1323,7 +1334,11 @@ impl State {
         self.session_insights_open = false;
         let mut load_workspace = None;
         match location {
-            ViewLocation::Home => self.primary_view = PrimaryView::Home,
+            ViewLocation::Home => {
+                self.primary_view = PrimaryView::Home;
+                tasks_view::close(self);
+                tasks_view::start_load(self);
+            }
             ViewLocation::Automations => {
                 self.primary_view = PrimaryView::Automations;
                 self.automations.loaded = false;
@@ -1453,6 +1468,7 @@ impl State {
         self.workspace_rule_dialog_error.clear();
         self.workspace_rule_input.clear();
         self.workspace_name_dialog_open = false;
+        workspace_registration::close(self);
         self.workspace_name_dialog_error.clear();
         self.workspace_name_dialog_value.clear();
         self.workspace_save_error.clear();
@@ -1713,6 +1729,24 @@ impl State {
             }
         }
 
+        if event.kind == SessionStreamKind::Recovering as i32 {
+            if event.segment_index > 0 {
+                self.session_live_events.retain(|item| {
+                    !(item.agent_role == event.agent_role
+                        && matches!(
+                            SessionStreamKind::try_from(item.kind),
+                            Ok(SessionStreamKind::MessageDelta | SessionStreamKind::ReasoningDelta)
+                        )
+                        && item.segment_index >= event.segment_index
+                        && item.segment_index < event.segment_index.saturating_add(17))
+                });
+            }
+            self.session_error = event.text;
+            return;
+        }
+        if self.session_error.starts_with("Recovery:") {
+            self.session_error.clear();
+        }
         if event.kind == SessionStreamKind::AgentStarted as i32 {
             self.session_agent_started_at
                 .insert(event.agent_role.clone(), Instant::now());
@@ -2053,11 +2087,20 @@ impl State {
     }
 
     fn apply_workspace_list(&mut self, result: Result<Vec<WorkspaceSummary>, String>) -> bool {
-        if self.workspace_create_busy {
+        if self.workspace_create_busy || self.workspace_removal.busy {
             return false;
         }
         match result {
             Ok(workspaces) => {
+                if self
+                    .workspace_removal
+                    .pending_ids
+                    .iter()
+                    .any(|id| workspaces.iter().any(|item| &item.id == id))
+                {
+                    return false;
+                }
+                self.workspace_removal.pending_ids.clear();
                 if self
                     .pending_workspace_id
                     .as_ref()
@@ -2379,7 +2422,7 @@ fn start_session_turn(state: &mut State) {
         state.session_error = "App-server connection is not ready.".to_owned();
         return;
     }
-    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+    let Some(_) = AUTH_HANDLE.get().cloned() else {
         state.session_error = "Desktop connection is not ready.".to_owned();
         return;
     };
@@ -2416,6 +2459,13 @@ fn start_session_turn(state: &mut State) {
         };
 
     let request = SubmitSessionTurnRequest {
+        compute: session_id.is_empty().then(|| {
+            beale_contracts::compute::Selection {
+                discovery: state.new_research_compute[0],
+                validation: state.new_research_compute[1],
+            }
+            .into()
+        }),
         workspace_id,
         session_id,
         provider: model.provider.id() as i32,
@@ -2430,10 +2480,17 @@ fn start_session_turn(state: &mut State) {
         agent_role: String::new(),
     };
 
+    begin_session_stream(state, request, uuid::Uuid::new_v4().to_string());
+}
+
+fn begin_session_stream(state: &mut State, request: SubmitSessionTurnRequest, turn_id: String) {
+    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    let prompt = request.prompt.clone();
     state.session_generation = state.session_generation.wrapping_add(1);
     let generation = state.session_generation;
     state.session_busy = true;
-    let turn_id = uuid::Uuid::new_v4().to_string();
     state.session_stop_id = Some(turn_id.clone());
     let submission = sessions::SubmissionControl::default();
     state.session_submission = Some(submission.clone());
@@ -2610,9 +2667,35 @@ fn start_session_load(state: &mut State, id: String) {
                 .enable_all()
                 .build()
                 .map_err(|_| "Could not initialize session connection".to_owned())?;
-            runtime.block_on(sessions::load(&client, addr, &id))
+            runtime.block_on(async {
+                let recovery = sessions::recovery(&client, addr, &id).await?;
+                if recovery.request.is_some() {
+                    // A first turn may have no committed transcript yet.
+                    let detail = sessions::load(&client, addr, &id).await.ok();
+                    Ok((detail, recovery))
+                } else {
+                    Ok((Some(sessions::load(&client, addr, &id).await?), recovery))
+                }
+            })
         })();
-        handle.update(move |state, _| state.finish_session_load(generation, result));
+        handle.update(move |state, _| {
+            if state.session_generation != generation {
+                return;
+            }
+            match result {
+                Ok((detail, recovery)) => {
+                    if let Some(request) = recovery.request {
+                        state.active_session = detail;
+                        state.session_loading_id = None;
+                        state.new_research_workspace_id = Some(request.workspace_id.clone());
+                        begin_session_stream(state, request, recovery.turn_id);
+                    } else if let Some(detail) = detail {
+                        state.finish_session_load(generation, Ok(detail));
+                    }
+                }
+                Err(error) => state.finish_session_load(generation, Err(error)),
+            }
+        });
     });
 }
 
@@ -3517,13 +3600,15 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
             hive_inventory_view::cluster_member_items(state, field)
         }
         SelectionMenu::Container(field) => hive_inventory_view::container_menu_items(state, field),
+        SelectionMenu::Task(picker) => task_form::menu_items(state, picker),
         SelectionMenu::HomeCollection => home_sidebar::HomeCollection::ALL
             .into_iter()
+            .filter(|_| home_sidebar::tasks_enabled(state))
             .map(|collection| in_place_menu::MenuItem {
                 value: collection.key().to_owned(),
                 label: collection.label().to_owned(),
                 detail: None,
-                selected: state.home_collection == collection,
+                selected: home_sidebar::collection(state) == collection,
             })
             .collect(),
         SelectionMenu::AutomationList => automations_view::AutomationList::ALL
@@ -3727,6 +3812,7 @@ fn selection_menu_anchor(menu: SelectionMenu) -> String {
         SelectionMenu::ClusterMembers(field) => field.key(),
         SelectionMenu::ClusterUsage => "hive-cluster-used-for",
         SelectionMenu::Container(field) => field.key(),
+        SelectionMenu::Task(picker) => picker.key(),
         SelectionMenu::ResearchKit => "workspace-research-kit-control",
         SelectionMenu::SurfaceFilter => "workspace-surface-filter-control",
         SelectionMenu::Repeat => "new-research-repeat-control",
@@ -3811,11 +3897,12 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
     }
     match menu {
         SelectionMenu::HomeCollection => {
-            if let Some(collection) = home_sidebar::HomeCollection::ALL
-                .into_iter()
-                .find(|collection| collection.key() == value)
+            if home_sidebar::tasks_enabled(state)
+                && let Some(collection) = home_sidebar::HomeCollection::ALL
+                    .into_iter()
+                    .find(|collection| collection.key() == value)
             {
-                state.home_collection = collection;
+                home_sidebar::select_collection(state, collection);
             }
         }
         SelectionMenu::AutomationList => {
@@ -3835,6 +3922,7 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
             hive_inventory_view::toggle_cluster_member(state, &value)
         }
         SelectionMenu::ClusterUsage => hive_inventory_view::toggle_cluster_usage(state, &value),
+        SelectionMenu::Task(picker) => task_form::select(state, picker, value),
         SelectionMenu::Container(field) => {
             hive_inventory_view::select_container_field(state, field, value)
         }
@@ -4402,7 +4490,7 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         title = title
             .child(icon(&NEW_RESEARCH, 16.0).color(color("#c8c8c8")))
             .child(
-                text("New Research")
+                text("New Workspace")
                     .font(ui_font(13.0, 500.0))
                     .color(color("#e2e2e2")),
             )
@@ -6375,7 +6463,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         let page_width = cx
             .layout_size("content-surface")
             .map_or(1040.0, |size| size[0]);
-        main_content = main_content.child(home_view::render(state, theme, page_width));
+        main_content = main_content.child(if tasks_view::is_open(state) {
+            tasks_view::render(state, theme)
+        } else {
+            home_view::render(state, theme, page_width)
+        });
     } else if workspace_view::graph_open(state) {
         let [width, height] = cx.layout_size("content-surface").unwrap_or([840.0, 600.0]);
         main_content = main_content
@@ -6715,7 +6807,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         window = window.child(provider_usage::tooltip(provider, usage, theme));
     }
     if home_sidenav_visible
-        && state.home_collection == home_sidebar::HomeCollection::Workspaces
+        && home_sidebar::collection(state) == home_sidebar::HomeCollection::Workspaces
         && let Some(tooltip) = home_sidebar::session_tooltip(state, theme)
             .or_else(|| home_sidebar::workspace_tooltip(state, theme))
     {
@@ -6751,6 +6843,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.primary_view == PrimaryView::Workspace && state.workspace_name_dialog_open {
         for layer in workspace_view::name_dialog(state, theme) {
+            window = window.child(layer);
+        }
+    }
+    if state.workspace_removal.id.is_some() {
+        for layer in workspace_registration::dialog(state, theme) {
             window = window.child(layer);
         }
     }
@@ -6819,6 +6916,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             window = window.child(layer);
         }
     }
+    if task_form::is_open(state) {
+        for layer in task_form::dialog(state, theme) {
+            window = window.child(layer);
+        }
+    }
     if state.primary_view == PrimaryView::Fleet && state.fleet.connect_dialog_open {
         for layer in fleet_view::connect_dialog(state, theme) {
             window = window.child(layer);
@@ -6874,6 +6976,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(menu) = state.selection_menu
         && match menu {
+            SelectionMenu::Task(_) => task_form::is_open(state),
             SelectionMenu::ResearchKit => {
                 state.primary_view == PrimaryView::WorkspaceCreation
                     && state.workspace_draft.tab == workspace_creation::CreationTab::Import
@@ -6893,7 +6996,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             SelectionMenu::SurfaceFilter => {
                 state.primary_view == PrimaryView::Workspace && workspace_view::graph_open(state)
             }
-            SelectionMenu::HomeCollection => home_sidenav_visible,
+            SelectionMenu::HomeCollection => {
+                home_sidenav_visible && home_sidebar::tasks_enabled(state)
+            }
             SelectionMenu::AutomationList => {
                 (state.sidenav_visible && state.primary_view == PrimaryView::Automations)
                     || flyout.is_some_and(|flyout| flyout.view == PrimaryView::Automations)
@@ -6977,6 +7082,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::ClusterMembers(field) => (field.label(), 300.0),
                     SelectionMenu::ClusterUsage => ("Used For", 220.0),
                     SelectionMenu::Container(field) => (field.label(), 220.0),
+                    SelectionMenu::Task(picker) => (picker.label(), 280.0),
                     SelectionMenu::ResearchKit => ("Research Kit", 170.0),
                     SelectionMenu::Repeat => ("Repeat schedule", 190.0),
                     SelectionMenu::GoalMode => ("Goal Mode", 150.0),
@@ -7374,6 +7480,15 @@ fn main() -> std::process::ExitCode {
             }
             if let Some(Ok(summaries)) = session_result {
                 handle.update_if(move |state, _| {
+                    let summaries: Vec<_> = summaries
+                        .into_iter()
+                        .filter(|session| {
+                            !state
+                                .workspace_removal
+                                .pending_ids
+                                .contains(&session.workspace_id)
+                        })
+                        .collect();
                     if state.session_summaries == summaries {
                         false
                     } else {
@@ -7508,6 +7623,7 @@ fn main() -> std::process::ExitCode {
                     if state.primary_view == PrimaryView::Tracking {
                         tracking_view::start_load(state);
                     }
+                    tasks_view::start_load(state);
                     if state.primary_view == PrimaryView::Workspace
                         && state.workspace_tab == workspace_view::WorkspaceTab::Findings
                         && !state.workspace_findings.loading

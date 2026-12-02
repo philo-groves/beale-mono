@@ -1,0 +1,28 @@
+[package]
+name = "beale-guest-runner"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+beale-artifact-io = { path = "../beale-app-server/beale-harness/beale-artifact-io" }
+anyhow.workspace = true
+beale-agent-loop = { path = "../beale-app-server/beale-harness/beale-agent-loop" }
+beale-contracts = { path = "../beale-app-server/beale-harness/beale-contracts" }
+beale-tools = { path = "../beale-app-server/beale-harness/beale-tools" }
+futures-util.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+beale-swarm = { path = "../../extensions/features/beale-swarm" }
+axum = { workspace = true, features = ["ws"] }
+beale-sessions = { path = "../beale-app-server/beale-harness/beale-sessions", features = ["swarm"] }
+beale-storage = { path = "../beale-app-server/beale-harness/beale-storage" }

@@ -7,6 +7,7 @@ pub use beale_storage::fleet_coordination::{FleetCoordinationStore, FleetPeer};
 pub use store::{
     BrowserSettings, FleetStore, MIGRATIONS, ManualBrowserRow, VirtualMachineSettings, migrate,
 };
+mod compute_http;
 mod hive_http;
 mod http;
 #[cfg(windows)]
@@ -15,6 +16,18 @@ mod resources;
 mod virtual_machines;
 pub use execution::{machine_prompt_note, run_machine_command};
 pub use http::router;
+
+/// Infrastructure observations for harness schedulers. Hive does not allocate
+/// agents or launch runtimes.
+pub fn system_resources(root: &std::path::Path) -> beale_contracts::v1::FleetSystemResources {
+    resources::snapshot(root)
+}
+pub async fn virtual_machine_inventory()
+-> anyhow::Result<Vec<beale_contracts::v1::FleetVirtualMachine>> {
+    virtual_machines::inventory()
+        .await
+        .map_err(|_| anyhow::anyhow!("VM inventory unavailable"))
+}
 
 pub const FEATURE_ID: &str = "fleet";
 pub const FEATURE_NAME: &str = "Hive";

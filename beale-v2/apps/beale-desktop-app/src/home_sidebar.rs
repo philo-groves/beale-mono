@@ -37,6 +37,25 @@ impl HomeCollection {
     }
 }
 
+pub(crate) fn tasks_enabled(state: &State) -> bool {
+    state
+        .features
+        .iter()
+        .any(|feature| feature.id == beale_contracts::swarm::FEATURE_ID && feature.enabled)
+}
+
+pub(crate) fn collection(state: &State) -> HomeCollection {
+    if tasks_enabled(state) {
+        state.home_collection
+    } else {
+        HomeCollection::Workspaces
+    }
+}
+pub(crate) fn select_collection(state: &mut State, value: HomeCollection) {
+    state.home_collection = value;
+    crate::tasks_view::start_load(state);
+}
+
 struct SidebarAction {
     key: &'static str,
     label: &'static str,
@@ -66,6 +85,13 @@ const SEARCH_WORKSPACES: SidebarAction = SidebarAction {
     action: None,
 };
 
+const NEW_TASK: SidebarAction = SidebarAction {
+    key: "home-add-task",
+    label: "New Task",
+    icon: &PLUS,
+    action: Some(crate::task_form::open),
+};
+
 const NEW_WORKSPACE: SidebarAction = SidebarAction {
     key: "home-add-workspace",
     label: "New Workspace",
@@ -75,12 +101,10 @@ const NEW_WORKSPACE: SidebarAction = SidebarAction {
 
 struct HomeSidebarSpec {
     empty_workspaces: &'static str,
-    empty_tasks: &'static str,
 }
 
 const HOME_SIDEBAR: HomeSidebarSpec = HomeSidebarSpec {
     empty_workspaces: "No workspaces yet",
-    empty_tasks: "No tasks yet.",
 };
 
 fn primary_action(spec: &SidebarAction, state: &State, theme: ThemeStyle<'_>) -> El {
@@ -88,7 +112,7 @@ fn primary_action(spec: &SidebarAction, state: &State, theme: ThemeStyle<'_>) ->
     let available = spec.action.is_some();
     let selected = spec.key == "home-new-research"
         && state.primary_view == crate::PrimaryView::NewResearch
-        && (state.home_collection != HomeCollection::Workspaces
+        && (collection(state) != HomeCollection::Workspaces
             || state.selected_research_workspace().is_none());
     let mut button = row()
         .key(spec.key)
@@ -206,7 +230,7 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
         .role("button")
         .label(format!(
             "Choose sidebar collection: {}",
-            state.home_collection.label()
+            collection(state).label()
         ))
         .h(26.0)
         .px(8.0)
@@ -221,7 +245,7 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
         })
         .hover(color("#414141"))
         .child(
-            text(state.home_collection.label())
+            text(collection(state).label())
                 .font(ui_font(13.0, 400.0))
                 .color(color("#969696")),
         )
@@ -236,7 +260,25 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
             )
             .color(color("#969696")),
         )
-        .on_press(|state| toggle_selection_menu(state, SelectionMenu::HomeCollection));
+        .on_press(|state| {
+            if tasks_enabled(state) {
+                toggle_selection_menu(state, SelectionMenu::HomeCollection);
+            }
+        });
+    let collection_control = if tasks_enabled(state) {
+        collection_control
+    } else {
+        row()
+            .key("home-workspaces-label")
+            .h(26.0)
+            .px(8.0)
+            .center_y()
+            .child(
+                text("Workspaces")
+                    .font(ui_font(13.0, 400.0))
+                    .color(color("#969696")),
+            )
+    };
     let mut header = row()
         .key("home-collection-header")
         .w_full()
@@ -244,12 +286,15 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
         .center_y()
         .child(collection_control)
         .child(el().grow(1.0));
-    if state.home_collection == HomeCollection::Workspaces {
+    if collection(state) == HomeCollection::Workspaces {
         header = header
             .gap(4.0)
             .child(workspace_action(&NEW_WORKSPACE, theme))
             .child(workspace_action(&SEARCH_WORKSPACES, theme));
+    } else {
+        header = header.child(workspace_action(&NEW_TASK, theme));
     }
+    let selected_collection = collection(state);
     let mut collection = col()
         .key("home-collection")
         .w_full()
@@ -261,7 +306,7 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
             stick_bottom: false,
         })
         .gap(6.0);
-    if state.home_collection == HomeCollection::Workspaces && state.workspaces.is_empty() {
+    if selected_collection == HomeCollection::Workspaces && state.workspaces.is_empty() {
         let label = if !state.workspace_list_error.is_empty() {
             "Workspaces unavailable"
         } else if state.workspace_list_loaded {
@@ -279,7 +324,7 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                     .color(color("#969696")),
             ),
         );
-    } else if state.home_collection == HomeCollection::Workspaces {
+    } else if selected_collection == HomeCollection::Workspaces {
         let new_session_workspace = (state.primary_view == crate::PrimaryView::NewResearch
             && state.active_session.is_none()
             && state.session_loading_id.is_none())
@@ -536,17 +581,9 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
             collection = collection.child(group);
         }
     } else {
-        collection = collection.child(
-            row().h(collection_header_height).center_y().pl(8.0).child(
-                text(HOME_SIDEBAR.empty_tasks)
-                    .key("home-tasks-empty")
-                    .font(ui_font(13.0, 400.0))
-                    .color(color("#969696")),
-            ),
-        );
+        collection = collection.child(crate::tasks_view::sidebar(state, theme));
     }
-    if state.home_collection == HomeCollection::Workspaces && !state.workspace_list_error.is_empty()
-    {
+    if selected_collection == HomeCollection::Workspaces && !state.workspace_list_error.is_empty() {
         collection = collection.child(
             text(state.workspace_list_error.clone())
                 .key("home-workspaces-error")
@@ -590,9 +627,14 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                 )
                 .child(scroll_bar.bar(theme)),
         )
+        .child(if selected_collection == HomeCollection::Tasks {
+            crate::tasks_view::filters(state, theme)
+        } else {
+            el()
+        })
 }
 
-fn time_since_last_message(last_message_at_ms: u64) -> String {
+pub(crate) fn time_since_last_message(last_message_at_ms: u64) -> String {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis());
@@ -842,6 +884,35 @@ pub(crate) fn archive_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasks_selector_requires_enabled_swarm_and_stale_selection_shows_workspaces() {
+        let mut state = State {
+            home_collection: HomeCollection::Tasks,
+            ..Default::default()
+        };
+        state.features.clear();
+        assert_eq!(collection(&state), HomeCollection::Workspaces);
+        assert!(crate::selection_menu_items(&state, SelectionMenu::HomeCollection).is_empty());
+        state.features.push(crate::extensions_view::FeatureEntry {
+            id: beale_contracts::swarm::FEATURE_ID.into(),
+            name: "Swarm".into(),
+            description: String::new(),
+            enabled: true,
+            has_prompt_extension: true,
+            tool_count: 3,
+            workspace_ids: vec![],
+            all_workspaces: true,
+        });
+        assert_eq!(collection(&state), HomeCollection::Tasks);
+        assert_eq!(
+            crate::selection_menu_items(&state, SelectionMenu::HomeCollection).len(),
+            2
+        );
+        state.features[0].enabled = false;
+        assert_eq!(collection(&state), HomeCollection::Workspaces);
+        assert!(crate::selection_menu_items(&state, SelectionMenu::HomeCollection).is_empty());
+    }
 
     #[test]
     fn last_message_age_is_compact() {

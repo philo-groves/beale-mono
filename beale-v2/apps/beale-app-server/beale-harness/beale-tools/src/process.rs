@@ -250,6 +250,41 @@ pub struct ProcessTree {
 }
 
 impl ProcessTree {
+    /// Guest command lifetime: retain the tree until result collection ends,
+    /// including normal exit. Windows commands start suspended so descendants
+    /// cannot escape the job during attachment. This is cleanup, not isolation.
+    pub fn spawn_guest(mut command: Command) -> anyhow::Result<(Child, Self)> {
+        command.kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(
+            windows_sys::Win32::System::Threading::CREATE_SUSPENDED
+                | windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
+        );
+        let mut child = command.spawn()?;
+        let tree = Self::attach(&child);
+        #[cfg(windows)]
+        if let Err(error) = tree
+            .job
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("guest job attachment failed"))
+            .and_then(|job| job.kill_on_close())
+            .and_then(|()| {
+                job::resume(
+                    child
+                        .id()
+                        .ok_or_else(|| std::io::Error::other("guest process ID missing"))?,
+                )
+            })
+        {
+            let _ = child.start_kill();
+            return Err(error.into());
+        }
+        #[cfg(not(windows))]
+        let _ = &mut child;
+        Ok((child, tree))
+    }
     /// Tracks the process tree rooted at a child started by [`contained_command`].
     pub fn attach(child: &Child) -> Self {
         Self {
@@ -307,6 +342,28 @@ mod job {
     unsafe impl Sync for Job {}
 
     impl Job {
+        pub(super) fn kill_on_close(&self) -> std::io::Result<()> {
+            use windows_sys::Win32::System::JobObjects::{
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            };
+            // SAFETY: POD structure is initialized before passing its address;
+            // the kernel copies it and the owned job handle remains valid.
+            unsafe {
+                let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    self.0,
+                    JobObjectExtendedLimitInformation,
+                    &limits as *const _ as *const _,
+                    std::mem::size_of_val(&limits) as u32,
+                ) == 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
         pub(super) fn assign(process: RawHandle) -> Option<Self> {
             // SAFETY: null security attributes and name create an unnamed job
             // with default security; the returned handle is owned here.
@@ -339,6 +396,54 @@ mod job {
                 CloseHandle(self.0);
             }
         }
+    }
+
+    pub(super) fn resume(pid: u32) -> std::io::Result<()> {
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            System::{
+                Diagnostics::ToolHelp::{
+                    CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First,
+                    Thread32Next,
+                },
+                Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+            },
+        };
+        // The newly created child is suspended, so its initial thread cannot
+        // create another thread before job membership is established.
+        // SAFETY: snapshot/thread handles are checked, used within their owned
+        // lifetimes and closed on every branch; THREADENTRY32 has the ABI size.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut found = Thread32First(snapshot, &mut entry);
+            while found != 0 {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if thread.is_null() {
+                        let error = std::io::Error::last_os_error();
+                        CloseHandle(snapshot);
+                        return Err(error);
+                    }
+                    let resumed = ResumeThread(thread);
+                    let error = std::io::Error::last_os_error();
+                    CloseHandle(thread);
+                    CloseHandle(snapshot);
+                    return if resumed == u32::MAX {
+                        Err(error)
+                    } else {
+                        Ok(())
+                    };
+                }
+                found = Thread32Next(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        Err(std::io::Error::other("guest initial thread unavailable"))
     }
 }
 

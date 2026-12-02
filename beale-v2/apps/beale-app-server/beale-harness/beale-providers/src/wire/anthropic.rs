@@ -1,7 +1,7 @@
 use super::{
     MAX_EVENT_BYTES, ProviderProgress, ProviderStep, TokenUsage, ToolCall, append, frame_end,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -172,7 +172,9 @@ pub(super) async fn read_stream(
                     completed = true;
                     break;
                 }
-                "error" => bail!("Anthropic rejected the streamed message"),
+                "error" => {
+                    return Err(super::terminal_failure(&event, super::FailureKind::Failed).into());
+                }
                 _ => {}
             }
         }
@@ -279,6 +281,38 @@ mod tests {
                 output_tokens: 7,
                 cache_read_tokens: Some(20),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_safeguard_is_distinct_from_overload_and_successful_refusal() {
+        for (code, message, safeguard, retryable) in [
+            (
+                "invalid_request_error",
+                "Request blocked for safety reasons",
+                true,
+                false,
+            ),
+            ("overloaded_error", "Example busy provider", false, true),
+        ] {
+            let body = format!(
+                "data: {}\n\n",
+                json!({"type":"error","error":{"type":code,"message":message}})
+            );
+            let response: reqwest::Response = Response::new(reqwest::Body::from(body)).into();
+            let error = read_stream(response, None).await.unwrap_err();
+            assert_eq!(crate::provider_error_safeguard(&error), safeguard);
+            assert_eq!(crate::provider_error_retryable(&error), retryable);
+        }
+        let body = [
+            r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":"I cannot help with that request."}}"#,
+            r#"data: {"type":"message_delta","delta":{"stop_reason":"refusal"}}"#,
+            r#"data: {"type":"message_stop"}"#,
+        ].join("\n\n") + "\n\n";
+        let response: reqwest::Response = Response::new(reqwest::Body::from(body)).into();
+        assert_eq!(
+            read_stream(response, None).await.unwrap().text,
+            "I cannot help with that request."
         );
     }
 

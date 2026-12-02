@@ -61,6 +61,7 @@ pub(crate) enum BasicEdit {
 pub(crate) enum ImportSource {
     #[default]
     None,
+    LocalDirectory,
     ResearchKit,
     CustomInstructions,
 }
@@ -98,11 +99,17 @@ impl ResearchKit {
 }
 
 impl ImportSource {
-    const ALL: [Self; 3] = [Self::None, Self::ResearchKit, Self::CustomInstructions];
+    const ALL: [Self; 4] = [
+        Self::None,
+        Self::LocalDirectory,
+        Self::ResearchKit,
+        Self::CustomInstructions,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::None => "None",
+            Self::LocalDirectory => "Local Directory",
             Self::ResearchKit => "Research Kit",
             Self::CustomInstructions => "Custom Instructions",
         }
@@ -111,6 +118,9 @@ impl ImportSource {
     fn description(self) -> &'static str {
         match self {
             Self::None => "Configure workspace details manually.",
+            Self::LocalDirectory => {
+                "Re-add an existing Beale workspace without changing its files."
+            }
             Self::ResearchKit => "Prepare surfaces and rules from a Research Kit.",
             Self::CustomInstructions => {
                 "Prepare a draft from your instructions with the default large model."
@@ -301,6 +311,7 @@ pub(crate) struct WorkspaceDraft {
     pub(crate) tab: CreationTab,
     unlocked: usize,
     pub(crate) import_source: ImportSource,
+    pub(crate) local_directory: TextEdit,
     pub(crate) research_kit: ResearchKit,
     pub(crate) import_instructions: TextEdit,
     pub(crate) import_identifier: TextEdit,
@@ -341,6 +352,7 @@ impl Default for WorkspaceDraft {
             tab: CreationTab::Import,
             unlocked: 0,
             import_source: ImportSource::None,
+            local_directory: TextEdit::new(""),
             research_kit: ResearchKit::default(),
             import_instructions: TextEdit::new(""),
             import_identifier: TextEdit::new(""),
@@ -506,7 +518,7 @@ impl WorkspaceDraft {
         self.imported_input = match self.import_source {
             ImportSource::ResearchKit => self.import_identifier.text.trim(),
             ImportSource::CustomInstructions => self.import_instructions.text.trim(),
-            ImportSource::None => "",
+            ImportSource::None | ImportSource::LocalDirectory => "",
         }
         .to_owned();
         self.import_completed = true;
@@ -668,7 +680,7 @@ impl WorkspaceDraft {
                 == match self.import_source {
                     ImportSource::ResearchKit => self.import_identifier.text.trim(),
                     ImportSource::CustomInstructions => self.import_instructions.text.trim(),
-                    ImportSource::None => "",
+                    ImportSource::None | ImportSource::LocalDirectory => "",
                 }
     }
 
@@ -763,7 +775,11 @@ impl WorkspaceDraft {
 }
 
 pub(crate) fn advance(state: &mut State, tx: &mut Tx) {
-    if state.workspace_draft.import_pending_id.is_some() {
+    if state.workspace_draft.import_pending_id.is_some() || state.workspace_create_busy {
+        return;
+    }
+    if state.workspace_draft.import_source == ImportSource::LocalDirectory {
+        crate::workspace_registration::start_local_import(state);
         return;
     }
     if let Some(error) = state.workspace_draft.validate_current() {
@@ -866,7 +882,7 @@ fn import_source_option(state: &State, source: ImportSource, theme: ThemeStyle<'
         option
     } else {
         option.on_press(move |s: &mut State| {
-            if s.workspace_draft.import_pending_id.is_none() {
+            if s.workspace_draft.import_pending_id.is_none() && !s.workspace_create_busy {
                 if s.workspace_draft.import_source != source {
                     s.workspace_draft.import_completed = false;
                     s.workspace_draft.import_policy.clear();
@@ -881,6 +897,7 @@ fn import_source_option(state: &State, source: ImportSource, theme: ThemeStyle<'
                         .unwrap_or_default();
                 }
                 s.workspace_draft.error = None;
+                s.workspace_create_error.clear();
             }
         })
     }
@@ -903,6 +920,24 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     )];
     match state.workspace_draft.import_source {
         ImportSource::None => {}
+        ImportSource::LocalDirectory => {
+            forms.push(settings_form(FormSpec { key: "workspace-local-directory-form", heading: "Local Directory" },
+                [row_with_control("Workspace Directory", "Select the existing folder containing workspace.json. Files will remain in this directory.",
+                    row().gap(8.0).center_y()
+                        .child(field(&state.workspace_draft.local_directory, "workspace-local-directory", "Workspace directory", theme, |state| &mut state.workspace_draft.local_directory).w(300.0).disabled(state.workspace_create_busy))
+                        .child(icon_action_button("workspace-local-directory-picker", "Choose existing workspace directory", &FOLDER_OPEN, theme)
+                            .disabled(state.workspace_create_busy)
+                            .on_press_tx(|_: &mut State, tx| {
+                                tx.open_folder(FileDialogOptions { title: "Choose Existing Workspace".to_owned(), ..Default::default() }, |state: &mut State, result, _| {
+                                    if state.primary_view != crate::PrimaryView::WorkspaceCreation || state.workspace_create_busy || state.workspace_draft.import_source != ImportSource::LocalDirectory { return; }
+                                    match result {
+                                        Ok(Some(path)) => { state.workspace_draft.local_directory = TextEdit::new(path.to_string_lossy()); state.workspace_draft.error = None; },
+                                        Ok(None) => {},
+                                        Err(_) => state.workspace_draft.error = Some("Could not open the folder picker."),
+                                    }
+                                });
+                            })), theme)], theme));
+        }
         ImportSource::ResearchKit => {
             let selected = state.workspace_draft.research_kit;
             forms.push(settings_form(
@@ -1661,6 +1696,24 @@ fn creation_actions(state: &State, theme: ThemeStyle<'_>) -> El {
             cancel.on_press(request_cancel)
         },
     );
+    if state.workspace_draft.import_source == ImportSource::LocalDirectory {
+        return actions.child(
+            crate::design::primary_button(
+                if state.workspace_create_busy {
+                    "Importing…"
+                } else {
+                    "Import Workspace"
+                },
+                theme,
+            )
+            .key("workspace-local-import")
+            .disabled(
+                state.workspace_create_busy
+                    || !matches!(state.connection, crate::ConnectionStatus::Connected { .. }),
+            )
+            .on_press(crate::workspace_registration::start_local_import),
+        );
+    }
     if state
         .workspace_draft
         .tab
@@ -1725,8 +1778,13 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> E
             let compact_tabs = page_width < 800.0;
             let mut tabs = crate::design::segmented_control(theme)
                 .key("workspace-creation-tabs")
-                .label("New Research views");
+                .label("New Workspace views");
             for spec in &TABS {
+                if state.workspace_draft.import_source == ImportSource::LocalDirectory
+                    && spec.tab != CreationTab::Import
+                {
+                    continue;
+                }
                 if spec.tab == CreationTab::Surfaces
                     && !crate::extensions_view::surfaces_enabled_for_creation(state)
                 {
@@ -1742,7 +1800,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> E
                 .gap(12.0)
                 .child(
                     row().h(40.0).pr(10.0).center_y().child(
-                        text("New Research")
+                        text("New Workspace")
                             .key("workspace-creation-title")
                             .role("heading")
                             .fade_truncate()

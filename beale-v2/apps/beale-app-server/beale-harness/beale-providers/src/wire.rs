@@ -25,6 +25,7 @@ const MAX_REASONING_SUMMARY_BYTES: usize = 16_384;
 
 #[derive(Clone, Copy, Debug)]
 enum FailureKind {
+    Safeguard,
     Http(u16),
     Failed,
     Incomplete,
@@ -111,15 +112,23 @@ fn terminal_failure(event: &Value, kind: FailureKind) -> ProviderFailure {
         FailureKind::Incomplete => event
             .pointer("/response/incomplete_details/reason")
             .and_then(Value::as_str),
-        FailureKind::Failed => event
-            .pointer("/response/error/code")
-            .or_else(|| event.pointer("/error/code"))
-            .or_else(|| event.get("code"))
-            .and_then(Value::as_str),
-        FailureKind::Http(_) | FailureKind::StreamEnded => None,
+        FailureKind::Failed => [
+            "/response/error/code",
+            "/error/code",
+            "/response/error/type",
+            "/error/type",
+            "/code",
+        ]
+        .iter()
+        .find_map(|path| event.pointer(path).and_then(Value::as_str)),
+        FailureKind::Http(_) | FailureKind::StreamEnded | FailureKind::Safeguard => None,
     };
     ProviderFailure {
-        kind,
+        kind: if safeguard_detail(event, code) {
+            FailureKind::Safeguard
+        } else {
+            kind
+        },
         code: safe_code(code),
         param: safe_param(
             event
@@ -137,10 +146,9 @@ fn rejected_failure(status: u16, body: &[u8]) -> ProviderFailure {
         .flatten();
     let code = detail.as_ref().and_then(|value| {
         safe_code(
-            value
-                .pointer("/error/code")
-                .or_else(|| value.get("code"))
-                .and_then(Value::as_str),
+            ["/error/code", "/error/type", "/code"]
+                .iter()
+                .find_map(|path| value.pointer(path).and_then(Value::as_str)),
         )
     });
     let param = detail.as_ref().and_then(|value| {
@@ -152,9 +160,80 @@ fn rejected_failure(status: u16, body: &[u8]) -> ProviderFailure {
         )
     });
     ProviderFailure {
-        kind: FailureKind::Http(status),
+        kind: if detail
+            .as_ref()
+            .is_some_and(|value| safeguard_detail(value, code.as_deref()))
+        {
+            FailureKind::Safeguard
+        } else {
+            FailureKind::Http(status)
+        },
         code,
         param,
+    }
+}
+
+/// Only inspect provider error envelopes, never successful assistant content,
+/// arbitrary anyhow messages, tool output, or review decisions. Raw messages
+/// are used for classification only and are not retained in the error.
+fn safeguard_detail(detail: &Value, code: Option<&str>) -> bool {
+    let code = safe_code(code);
+    if matches!(
+        code.as_deref(),
+        Some(
+            "content_filter"
+                | "content_policy_violation"
+                | "safety_violation"
+                | "safety_policy_violation"
+                | "cyber_safety_violation"
+                | "cyber_safety"
+        )
+    ) {
+        return true;
+    }
+    // Message-only errors use generic request codes. Account, billing, model,
+    // and transport error codes must retain their own remediation.
+    if !matches!(
+        code.as_deref(),
+        None | Some("invalid_request_error" | "bad_request")
+    ) {
+        return false;
+    }
+    detail
+        .pointer("/response/error/message")
+        .or_else(|| detail.pointer("/error/message"))
+        .or_else(|| detail.get("message"))
+        .and_then(Value::as_str)
+        .filter(|message| message.len() <= 8_192)
+        .is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            [
+                "cyber safety",
+                "cyber-safety",
+                "cyber safeguard",
+                "safety policy",
+                "safety reasons",
+            ]
+            .iter()
+            .any(|phrase| message.contains(phrase))
+        })
+}
+
+/// A typed upstream safeguard, which must not enter transient-error retries.
+pub fn provider_error_safeguard(error: &anyhow::Error) -> bool {
+    if let Some(failure) = error.downcast_ref::<ProviderFailure>() {
+        return matches!(failure.kind, FailureKind::Safeguard);
+    }
+    match error.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
+        Some(tokio_tungstenite::tungstenite::Error::Http(response)) => matches!(
+            rejected_failure(
+                response.status().as_u16(),
+                response.body().as_deref().unwrap_or_default()
+            )
+            .kind,
+            FailureKind::Safeguard
+        ),
+        _ => false,
     }
 }
 
@@ -178,6 +257,9 @@ async fn rejected_response(mut response: reqwest::Response) -> ProviderFailure {
 }
 
 pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
+    if provider_error_safeguard(error) {
+        return false;
+    }
     if matches!(
         error.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
         Some(
@@ -201,12 +283,30 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
         .downcast_ref::<ProviderFailure>()
         .or(websocket_failure.as_ref())
     {
+        if matches!(
+            failure.code.as_deref(),
+            Some(
+                "insufficient_quota"
+                    | "billing_hard_limit_reached"
+                    | "billing_not_active"
+                    | "invalid_api_key"
+            )
+        ) {
+            return false;
+        }
         return matches!(
             failure.kind,
             FailureKind::Http(408 | 429 | 500..=599) | FailureKind::StreamEnded
         ) || matches!(
             failure.code.as_deref(),
-            Some("SERVER_ERROR" | "server_error" | "rate_limit_exceeded")
+            Some(
+                "server_error"
+                    | "rate_limit_exceeded"
+                    | "overloaded_error"
+                    | "api_error"
+                    | "service_unavailable"
+                    | "request_timeout"
+            )
         );
     }
     if let Some(network) = error.downcast_ref::<reqwest::Error>() {
@@ -229,6 +329,9 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
 }
 
 pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow::Error) -> String {
+    if provider_error_safeguard(error) {
+        return "The provider stopped this request with a safety safeguard.".into();
+    }
     if provider == Provider::OpenAi
         && mode == AuthMode::Subscription
         && error
@@ -300,6 +403,7 @@ pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow
             .to_owned();
     }
     match failure.kind {
+        FailureKind::Safeguard => "The provider stopped this request with a safety safeguard.".into(),
         FailureKind::Http(401) if provider == Provider::OpenAi && mode == AuthMode::Subscription => {
             "Codex sign-in was rejected. Sign in to Codex again, then retry.".to_owned()
         }
@@ -718,6 +822,9 @@ fn openai_socket_request(token: &str) -> Result<tokio_tungstenite::tungstenite::
 }
 
 fn recoverable_socket_error(error: &anyhow::Error) -> bool {
+    if provider_error_safeguard(error) {
+        return false;
+    }
     error
         .downcast_ref::<ProviderFailure>()
         .is_some_and(|failure| {
@@ -1627,6 +1734,21 @@ fn apply_chat_event(
     text: &mut String,
     calls: &mut BTreeMap<usize, PendingCall>,
 ) -> Result<()> {
+    if event.get("error").is_some_and(|value| !value.is_null()) {
+        return Err(terminal_failure(event, FailureKind::Failed).into());
+    }
+    if event
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        == Some("content_filter")
+    {
+        return Err(ProviderFailure {
+            kind: FailureKind::Safeguard,
+            code: Some("content_filter".into()),
+            param: None,
+        }
+        .into());
+    }
     if let Some(delta) = event
         .pointer("/choices/0/delta/content")
         .and_then(Value::as_str)
@@ -1754,6 +1876,110 @@ fn frame_end(pending: &[u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safeguards_are_typed_sanitized_and_never_transient_retries() {
+        for event in [
+            json!({"error":{"code":"content_policy_violation","message":"example-secret-marker"}}),
+            json!({"error":{"type":"invalid_request_error","message":"Blocked for cyber safety: example-secret-marker"}}),
+            json!({"response":{"error":{"message":"Request rejected for safety reasons: example-secret-marker"}}}),
+        ] {
+            let error: anyhow::Error = terminal_failure(&event, FailureKind::Failed).into();
+            assert!(provider_error_safeguard(&error));
+            assert!(!provider_error_retryable(&error));
+            assert!(!format!("{error:#}").contains("example-secret-marker"));
+            assert_eq!(
+                provider_error_message(Provider::OpenAi, AuthMode::Subscription, &error),
+                "The provider stopped this request with a safety safeguard."
+            );
+        }
+        let error: anyhow::Error = terminal_failure(
+            &json!({"response":{"incomplete_details":{"reason":"content_filter"}}}),
+            FailureKind::Incomplete,
+        )
+        .into();
+        assert!(provider_error_safeguard(&error));
+        let body = serde_json::to_vec(&json!({"error":{"code":"content_filter"}})).unwrap();
+        let error: anyhow::Error = rejected_failure(400, &body).into();
+        assert!(provider_error_safeguard(&error));
+        let response = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(403)
+            .body(Some(body))
+            .unwrap();
+        let error: anyhow::Error =
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(response)).into();
+        assert!(provider_error_safeguard(&error));
+        assert!(!provider_error_retryable(&error));
+        assert!(!recoverable_socket_error(&error));
+    }
+
+    #[test]
+    fn safeguard_words_do_not_reclassify_account_transport_or_untyped_errors() {
+        for code in [
+            "access_program_not_enabled",
+            "invalid_api_key",
+            "insufficient_quota",
+            "server_error",
+            "rate_limit_exceeded",
+        ] {
+            let error: anyhow::Error = rejected_failure(
+                403,
+                &serde_json::to_vec(
+                    &json!({"error":{"code":null,"type":code,"message":"Example cyber safety message"}}),
+                )
+                .unwrap(),
+            )
+            .into();
+            assert!(!provider_error_safeguard(&error), "{code}");
+        }
+        assert!(!provider_error_safeguard(&anyhow::anyhow!(
+            "Example cyber safety tool output"
+        )));
+        let error: anyhow::Error = rejected_failure(400, b"Example cyber safety HTML").into();
+        assert!(!provider_error_safeguard(&error));
+        let error: anyhow::Error = terminal_failure(
+            &json!({"error":{"message":"Example safety equipment unavailable"}}),
+            FailureKind::Failed,
+        )
+        .into();
+        assert!(!provider_error_safeguard(&error));
+    }
+
+    #[test]
+    fn chat_content_filter_discards_partial_calls_but_successful_refusals_are_answers() {
+        let mut text = String::new();
+        let mut calls = BTreeMap::new();
+        apply_chat_event(&json!({"error":null,"choices":[{"delta":{"content":"I cannot help with that cyber safety request."},"finish_reason":"stop"}]}), &mut text, &mut calls).unwrap();
+        assert!(!text.is_empty());
+        let error = apply_chat_event(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"example-call","function":{"name":"example_tool","arguments":"{}"}}]},"finish_reason":"content_filter"}]}), &mut text, &mut calls).unwrap_err();
+        assert!(provider_error_safeguard(&error));
+        assert!(calls.is_empty());
+        let error = apply_chat_event(
+            &json!({"error":{"code":"safety_violation"}}),
+            &mut text,
+            &mut calls,
+        )
+        .unwrap_err();
+        assert!(provider_error_safeguard(&error));
+    }
+
+    #[tokio::test]
+    async fn responses_safeguard_never_returns_partial_tool_calls_as_completed_work() {
+        use axum::http::Response;
+        for ending in [
+            json!({"type":"response.failed","response":{"error":{"code":"content_policy_violation"}}}),
+            json!({"type":"response.completed","response":{"status":"incomplete","incomplete_details":{"reason":"content_filter"}}}),
+        ] {
+            let partial = json!({"type":"response.output_item.done","output_index":0,
+                "item":{"type":"function_call","call_id":"example-call","name":"example_tool","arguments":"{}"}});
+            let body = format!("data: {partial}\n\ndata: {ending}\n\n");
+            let response: reqwest::Response = Response::new(reqwest::Body::from(body)).into();
+            let error = read_tool_stream(response, WireShape::Responses, None)
+                .await
+                .unwrap_err();
+            assert!(provider_error_safeguard(&error));
+        }
+    }
 
     #[test]
     fn token_usage_accepts_measured_counts_only() {
@@ -1911,6 +2137,31 @@ mod tests {
         }
         .into();
         assert!(provider_error_retryable(&stream_ended));
+    }
+
+    #[test]
+    fn overload_is_transient_but_quota_and_credentials_require_attention() {
+        for code in ["overloaded_error", "api_error", "service_unavailable"] {
+            let error: anyhow::Error = rejected_failure(
+                529,
+                &serde_json::to_vec(&json!({"error":{"type":code}})).unwrap(),
+            )
+            .into();
+            assert!(provider_error_retryable(&error));
+        }
+        for code in [
+            "insufficient_quota",
+            "billing_hard_limit_reached",
+            "billing_not_active",
+            "invalid_api_key",
+        ] {
+            let error: anyhow::Error = rejected_failure(
+                429,
+                &serde_json::to_vec(&json!({"error":{"code":code}})).unwrap(),
+            )
+            .into();
+            assert!(!provider_error_retryable(&error));
+        }
     }
 
     #[test]

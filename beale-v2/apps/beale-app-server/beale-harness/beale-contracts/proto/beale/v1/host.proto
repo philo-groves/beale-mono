@@ -262,6 +262,14 @@ message SurfaceRevision {
   repeated SurfaceChange changes = 5;
 }
 
+message RegisterWorkspaceRequest {
+  string directory = 1;
+}
+
+message RemoveWorkspaceRequest {
+  string name = 1;
+}
+
 message CreateWorkspaceRequest {
   string name = 1;
   string directory = 2;
@@ -474,6 +482,7 @@ enum SessionStreamKind {
   SESSION_STREAM_KIND_SUBAGENT_STARTED = 14;
   SESSION_STREAM_KIND_SUBAGENT_COMPLETED = 15;
   reserved 16;
+  SESSION_STREAM_KIND_RECOVERING = 17;
 }
 
 message SessionStreamEvent {
@@ -525,6 +534,11 @@ message SessionSummary {
   string agent_name = 5; // Stable workspace-unique main-agent name; empty for legacy or internal sessions.
 }
 
+message SessionRecovery {
+  string turn_id = 1;
+  SubmitSessionTurnRequest request = 2;
+}
+
 message ListSessionsResponse {
   repeated SessionSummary sessions = 1;
 }
@@ -546,6 +560,7 @@ message ListArchiveResponse {
 }
 
 message SessionDetail {
+  ComputeSelection compute = 30;
   uint64 committed_turn_number = 29;
   SessionSummary summary = 1;
   repeated SessionMessage messages = 2;
@@ -681,7 +696,13 @@ enum ReasoningEffort {
   REASONING_EFFORT_MAX = 7;
 }
 
+message ComputeSelection {
+  string discovery_cluster_id = 1; // Empty means Local Only.
+  string validation_cluster_id = 2;
+}
+
 message SubmitSessionTurnRequest {
+  ComputeSelection compute = 21; // Omit on later turns to retain the saved selection.
   string workspace_id = 1;
   string session_id = 2;
   ProviderId provider = 3;

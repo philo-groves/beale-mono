@@ -1,0 +1,56 @@
+name: Guest runner
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'beale-v2/**'
+      - '.github/workflows/guest-runner.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: beale-v2
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Install native musl compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Install target and verify
+        run: |
+          rustup show
+          rustup target add '${{ matrix.target }}'
+          cargo fmt --all -- --check
+          cargo clippy --locked -p beale-guest-runner -p beale-sessions --features beale-sessions/swarm --all-targets -- -D warnings
+          cargo test --locked -p beale-guest-runner -p beale-sessions -p beale-contracts -p beale-tools
+          cargo test --locked -p beale-swarm -p beale-sessions --features beale-sessions/swarm
+      - name: Package native binary
+        run: python scripts/package-guest-runner.py --target '${{ matrix.target }}'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: guest-runner-${{ matrix.target }}
+          path: beale-v2/target/guest-packages/*
+          if-no-files-found: error

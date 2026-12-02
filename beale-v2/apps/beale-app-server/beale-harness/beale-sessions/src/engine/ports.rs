@@ -7,6 +7,7 @@ use beale_tools::Redactor;
 use std::path::Path;
 
 pub(super) struct EnginePorts<'a> {
+    pub recovery: &'a recovery::Recovery,
     pub state: &'a SessionState,
     pub workspace_id: &'a str,
     pub session_id: &'a str,
@@ -26,6 +27,7 @@ pub(super) struct EnginePorts<'a> {
     pub goal_active: bool,
     pub next_turn_number: i64,
     pub started: Instant,
+    pub elapsed_before_ms: u64,
     pub openai_connection: OpenAiConnection,
     pub goal_signal: Option<beale_goals::Signal>,
     pub tool_rows: Vec<ToolCallRow>,
@@ -49,6 +51,52 @@ fn elapsed_ms(since: Instant) -> i64 {
 }
 
 impl EnginePorts<'_> {
+    async fn provider_safeguard_progress(&self) {
+        if let Some(tx) = &self.progress {
+            let mut event = self.event(SessionStreamKind::Recovering);
+            event.text = "Provider safeguard: reassessing context and authorized scope; a repeated safeguard pauses this turn.".into();
+            event.segment_index = self.segment_index;
+            let _ = tx.send(event).await;
+        }
+    }
+    pub(super) fn snapshot(&self, state: &LoopState) -> recovery::Snapshot {
+        recovery::Snapshot {
+            state: state.clone(),
+            tools: self.tool_rows.clone(),
+            reasoning: self.reasoning_rows.clone(),
+            commentary: self.commentary_rows.clone(),
+            usage: self.model_usage.clone(),
+            segment: self.segment_index,
+            elapsed_ms: self
+                .elapsed_before_ms
+                .saturating_add(elapsed_ms(self.started) as u64),
+            goal: self.encoded_goal(),
+        }
+    }
+    fn encoded_goal(&self) -> Option<String> {
+        self.goal_signal.as_ref().map(|signal| match signal {
+            beale_goals::Signal::Achieved => "achieved".into(),
+            beale_goals::Signal::Continue => "continue".into(),
+            beale_goals::Signal::Waiting(reason) => format!("waiting:{reason}"),
+        })
+    }
+    pub(super) fn restore(&mut self, snapshot: recovery::Snapshot) {
+        self.tool_rows = snapshot.tools;
+        self.reasoning_rows = snapshot.reasoning;
+        self.commentary_rows = snapshot.commentary;
+        self.model_usage = snapshot.usage;
+        self.segment_index = snapshot.segment;
+        self.elapsed_before_ms = snapshot.elapsed_ms;
+        self.started = Instant::now();
+        self.goal_signal = snapshot.goal.and_then(|signal| match signal.as_str() {
+            "achieved" => Some(beale_goals::Signal::Achieved),
+            "continue" => Some(beale_goals::Signal::Continue),
+            value => value
+                .strip_prefix("waiting:")
+                .map(|v| beale_goals::Signal::Waiting(v.into())),
+        });
+    }
+
     /// Records one completed provider call's usage and streams the update.
     async fn record_usage(&mut self, step: &ModelStep) {
         let node = self.active_model.node_id.clone();
@@ -64,20 +112,26 @@ impl EnginePorts<'_> {
                 .usage
                 .as_ref()
                 .and_then(|usage| usage.cache_read_tokens.map(|count| count as i64)),
-            work_elapsed_ms: Some(elapsed_ms(self.started)),
+            work_elapsed_ms: Some(
+                elapsed_ms(self.started)
+                    .saturating_add(self.elapsed_before_ms.min(i64::MAX as u64) as i64)
+                    .min(86_400_000),
+            ),
             duration_ms: elapsed_ms(self.call_started),
             observed_at_ms: unix_now_ms(),
         });
         if let Some(tx) = &self.progress
             && let Some(item) = self.model_usage.last()
         {
-            let _ = tx.send(usage_update(item, &node)).await;
+            let mut event = usage_update(item, &node);
+            event.turn_number = self.next_turn_number as u64;
+            let _ = tx.send(event).await;
         }
     }
 
     fn event(&self, kind: SessionStreamKind) -> SessionStreamEvent {
         SessionStreamEvent {
-            turn_number: 0,
+            turn_number: self.next_turn_number as u64,
             runbook_progress: None,
             kind: kind as i32,
             text: String::new(),
@@ -134,22 +188,30 @@ impl AgentPorts for EnginePorts<'_> {
     async fn infer(
         &mut self,
         input: &[Value],
-        _operation_id: &str,
+        operation_id: &str,
         retry: bool,
     ) -> anyhow::Result<InferOutcome> {
-        if retry {
-            beale_host_log::error!(
-                "session provider step requires bounded retry; retaining tool exchange"
-            );
-        } else {
-            // Reserve one stream segment for the answer and one for each
-            // reasoning part. A retried attempt reuses its round's segment.
+        if let Some(saved) = self.recovery.inference(operation_id)? {
             self.segment_index = self.segment_index.saturating_add(17);
+            if matches!(saved, InferOutcome::Safeguard) {
+                self.provider_safeguard_progress().await;
+            }
+            return Ok(saved);
         }
+        if retry && let Some(tx) = &self.progress {
+            let mut event = self.event(SessionStreamKind::Recovering);
+            event.text = "Recovery: waiting for the provider; saved work is retained.".into();
+            event.segment_index = self.segment_index;
+            let _ = tx.send(event).await;
+        }
+        // An abandoned partial response must never be concatenated with a
+        // later attempt's answer or reasoning.
+        self.segment_index = self.segment_index.saturating_add(17);
         let segment_index = self.segment_index;
         let (provider_tx, forward) = if let Some(client_tx) = self.progress.clone() {
             let (provider_tx, mut provider_rx) = mpsc::channel::<ProviderProgress>(32);
             let stream_role = self.active_model.node_id.clone();
+            let turn_number = self.next_turn_number as u64;
             let forward = tokio::spawn(async move {
                 let mut reasoning_segments = std::collections::BTreeMap::new();
                 while let Some(update) = provider_rx.recv().await {
@@ -169,7 +231,7 @@ impl AgentPorts for EnginePorts<'_> {
                     };
                     if client_tx
                         .send(SessionStreamEvent {
-                            turn_number: 0,
+                            turn_number,
                             runbook_progress: None,
                             kind: kind as i32,
                             text,
@@ -238,8 +300,11 @@ impl AgentPorts for EnginePorts<'_> {
         if let Some(forward) = forward {
             let _ = forward.await;
         }
-        Ok(match step {
+        let outcome = match step {
             None => InferOutcome::Stopped,
+            Some(Err(error)) if beale_providers::provider_error_safeguard(&error) => {
+                InferOutcome::Safeguard
+            }
             Some(Err(error)) => {
                 beale_host_log::error!("session provider turn failed: {error:#}");
                 InferOutcome::Failed {
@@ -266,7 +331,12 @@ impl AgentPorts for EnginePorts<'_> {
                     cache_read_tokens: usage.cache_read_tokens,
                 }),
             }),
-        })
+        };
+        self.recovery.save_inference(operation_id, &outcome)?;
+        if matches!(outcome, InferOutcome::Safeguard) {
+            self.provider_safeguard_progress().await;
+        }
+        Ok(outcome)
     }
 
     async fn observe_step(&mut self, _state: &LoopState, step: &ModelStep) -> anyhow::Result<()> {
@@ -307,15 +377,47 @@ impl AgentPorts for EnginePorts<'_> {
         Ok(())
     }
 
+    async fn recover_tool(
+        &mut self,
+        state: &LoopState,
+        pending: &PendingCall,
+    ) -> anyhow::Result<Option<ToolOutcome>> {
+        let Some(receipt) = self.recovery.tool_receipt(pending)? else {
+            return Ok(None);
+        };
+        let mut saved = self.snapshot(state);
+        saved.tools.push(receipt.row);
+        saved.goal = receipt.goal;
+        saved.elapsed_ms = receipt.elapsed_ms;
+        self.restore(saved);
+        Ok(Some(ToolOutcome {
+            model_output: receipt.output,
+            review_unavailable: receipt.review_unavailable,
+            operations: Vec::new(),
+        }))
+    }
+
     async fn run_tool(
         &mut self,
-        _state: &LoopState,
+        state: &LoopState,
         pending: &PendingCall,
         _arguments: Option<&Value>,
     ) -> anyhow::Result<ToolOutcome> {
+        if let Some(receipt) = self.recovery.tool_receipt(pending)? {
+            let mut saved = self.snapshot(state);
+            saved.tools.push(receipt.row);
+            saved.goal = receipt.goal;
+            saved.elapsed_ms = receipt.elapsed_ms;
+            self.restore(saved);
+            return Ok(ToolOutcome {
+                model_output: receipt.output,
+                review_unavailable: receipt.review_unavailable,
+                operations: Vec::new(),
+            });
+        }
         let call = &pending.call;
         let args: Result<Value, serde_json::Error> = serde_json::from_str(&call.arguments);
-        let id = Uuid::new_v4().to_string();
+        let id = pending.publish_id.clone();
         let summary = self.summary(&call.name, args.as_ref().unwrap_or(&Value::Null));
         if let Some(tx) = &self.progress {
             let mut event = self.event(SessionStreamKind::ToolStarted);
@@ -338,6 +440,7 @@ impl AgentPorts for EnginePorts<'_> {
             });
             let _ = tx.send(event).await;
         }
+        let mutation_lock = crate::mutation_lock(self.state, self.session_id).await;
         let runtime = tool_runtime::ToolRuntime {
             state: self.state,
             workspace_id: self.workspace_id,
@@ -354,12 +457,16 @@ impl AgentPorts for EnginePorts<'_> {
             definitions: self.definitions,
             callable_plugins: self.callable_plugins,
             redactor: self.redactor,
-            mutation_lock: None,
+            mutation_lock: Some(&mutation_lock),
             progress: self.progress.as_ref(),
         };
         let gate = runtime
             .gate(&call.name, args.as_ref().ok(), &mut self.stop)
             .await;
+        anyhow::ensure!(
+            self.recovery.begin_tool(pending)?.is_none(),
+            "tool execution ownership changed"
+        );
         let mut review_unavailable = false;
         let (output, is_error) = match gate {
             tool_runtime::Gate::Run { reviewed } => match args {
@@ -402,12 +509,48 @@ impl AgentPorts for EnginePorts<'_> {
                 (result.output, result.is_error)
             }
         };
+        self.tool_rows.push(ToolCallRow {
+            id: id.clone(),
+            turn_number: self.next_turn_number,
+            ordinal: self.tool_rows.len() as i64,
+            name: call.name.clone(),
+            summary,
+            arguments: call.arguments.clone(),
+            output: output.clone(),
+            is_error,
+            agent_role: self.active_model.node_id.clone(),
+            created_at_ms: tool_runtime::unix_ms(),
+        });
+        let outcome = ToolOutcome {
+            model_output: model_tool_preview(&call.name, &id, &output, is_error, self.agent_files),
+            review_unavailable,
+            operations: Vec::new(),
+        };
+        self.recovery.finish_tool(
+            pending,
+            &recovery::ToolReceipt {
+                row: self
+                    .tool_rows
+                    .last()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("missing tool row"))?,
+                goal: self.encoded_goal(),
+                elapsed_ms: self
+                    .elapsed_before_ms
+                    .saturating_add(elapsed_ms(self.started) as u64),
+                output: outcome.model_output.clone(),
+                review_unavailable,
+            },
+        )?;
         if let Some(tx) = &self.progress {
             let mut event = self.event(SessionStreamKind::ToolFinished);
             event.tool = Some(SessionToolSummary {
                 id: id.clone(),
                 name: call.name.clone(),
-                summary: summary.clone(),
+                summary: self
+                    .tool_rows
+                    .last()
+                    .map_or_else(String::new, |row| row.summary.clone()),
                 is_error,
                 agent_role: self.active_model.node_id.clone(),
             });
@@ -426,32 +569,15 @@ impl AgentPorts for EnginePorts<'_> {
             });
             let _ = tx.send(event).await;
         }
-        self.tool_rows.push(ToolCallRow {
-            id: id.clone(),
-            turn_number: self.next_turn_number,
-            ordinal: self.tool_rows.len() as i64,
-            name: call.name.clone(),
-            summary,
-            arguments: call.arguments.clone(),
-            output: output.clone(),
-            is_error,
-            agent_role: self.active_model.node_id.clone(),
-            created_at_ms: tool_runtime::unix_ms(),
-        });
-        Ok(ToolOutcome {
-            model_output: model_tool_preview(&call.name, &id, &output, is_error, self.agent_files),
-            review_unavailable,
-            operations: Vec::new(),
-        })
+        Ok(outcome)
     }
 
     async fn checkpoint(
         &mut self,
-        _state: &LoopState,
+        state: &LoopState,
         _point: Checkpoint<'_>,
     ) -> anyhow::Result<()> {
-        // In-process turns commit once, after the loop, in one transaction.
-        Ok(())
+        self.recovery.save(&self.snapshot(state))
     }
 
     fn stop_requested(&mut self) -> bool {

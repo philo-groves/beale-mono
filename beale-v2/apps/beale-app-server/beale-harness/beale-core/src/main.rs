@@ -159,7 +159,10 @@ async fn serve() -> Result<()> {
     let _tray = tray::TrayHandle::start(addr, tray_token, tray_exit_tx)?;
     #[cfg(feature = "memories")]
     let memory_worker = beale_sessions::start_memory_worker(workspaces.clone(), plugins.clone())?;
+    let recovery_worker = sessions.start_recovery_worker();
     let scheduler = sessions.start_automation_scheduler();
+    #[cfg(feature = "swarm")]
+    let swarm_scheduler = sessions.start_swarm_scheduler()?;
 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async {
@@ -172,7 +175,10 @@ async fn serve() -> Result<()> {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await;
+    recovery_worker.abort();
     scheduler.abort();
+    #[cfg(feature = "swarm")]
+    swarm_scheduler.abort();
 
     #[cfg(feature = "memories")]
     memory_worker.abort();
