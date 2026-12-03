@@ -514,6 +514,7 @@ fn prepare_manual(f: &Fixture, task: &Task) -> beale_swarm::store::ManualTask {
             &serde_json::to_value(Template {
                 root,
                 profile: profile(),
+                continuations: std::collections::BTreeMap::new(),
             })
             .unwrap(),
         )
@@ -1067,7 +1068,7 @@ async fn manual_schema_seven_upgrade_preserves_local_selection_and_receipts() {
     let reopened = restart_manual(&f);
     assert_eq!(
         reopened.db.schema_version(beale_swarm::FEATURE_ID).unwrap(),
-        12
+        14
     );
     let replay = reopened.store.submit_task(&request).unwrap();
     assert_eq!(replay.task.id, saved.task.id);
@@ -1088,6 +1089,9 @@ mod requeues;
 
 #[path = "task_assessments.rs"]
 mod assessments;
+
+#[path = "task_continuation.rs"]
+mod continuations;
 
 #[path = "task_artifacts.rs"]
 mod artifacts;

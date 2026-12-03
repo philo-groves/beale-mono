@@ -311,6 +311,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         s.workspace_surface_edits.push(WorkspaceSurface {
             id: format!("S{}", i + 1),
             definition: Some(SurfaceDefinition {
+                target_snapshots: vec![],
                 research_question: None,
                 name: name.into(),
                 type_id: type_id.into(),
@@ -526,6 +527,7 @@ pub(crate) fn fixture(variant: &str) -> State {
     .enumerate()
     {
         s.workspace_findings.records.push(beale_contracts::findings::Summary {
+            applicability: beale_contracts::findings::Applicability::Unchecked,
             id: format!("F{}", i + 1), title: title.into(),
             summary: "Synthetic finding for layout review. Evidence and verification remain attached to the record.".into(),
             surface_ids: vec!["S1".into()], status, impact_score: impact, reachability_score: reachability,

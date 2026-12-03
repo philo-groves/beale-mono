@@ -247,6 +247,16 @@ impl Journal {
         })
     }
 
+    pub fn execution_prepared(&self, execution: &str) -> Result<bool> {
+        self.db(|db| {
+            Ok(db.query_row(
+                "SELECT state='prepared' FROM executions WHERE id=?1",
+                [execution],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Only prepared executions can cross the durable dispatch boundary.
     pub fn dispatch(
         &self,

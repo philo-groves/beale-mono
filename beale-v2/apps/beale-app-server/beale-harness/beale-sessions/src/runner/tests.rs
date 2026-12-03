@@ -1,6 +1,82 @@
 use super::*;
 
 #[tokio::test]
+async fn failed_empty_unknown_and_legacy_guest_receipts_do_not_become_evidence() {
+    for (outcome, legacy) in [
+        (
+            ExecutionOutcome::Completed {
+                output: "Synthetic failure".into(),
+                is_error: true,
+                exit_code: Some(1),
+            },
+            false,
+        ),
+        (
+            ExecutionOutcome::Completed {
+                output: String::new(),
+                is_error: false,
+                exit_code: Some(0),
+            },
+            false,
+        ),
+        (ExecutionOutcome::Indeterminate, false),
+        (
+            ExecutionOutcome::Interrupted {
+                output: "Synthetic partial output".into(),
+            },
+            false,
+        ),
+        (
+            ExecutionOutcome::Completed {
+                output: "Legacy synthetic output".into(),
+                is_error: false,
+                exit_code: Some(0),
+            },
+            true,
+        ),
+    ] {
+        let f = Fixture::new(FakeBackend::default());
+        let Response::Execute(execution) = f.call(f.tool()).await else {
+            panic!("expected execution");
+        };
+        f.proxy
+            .journal
+            .db
+            .with_connection(|db| {
+                assert!(
+                    beale_storage::tool_evidence::lookup(db, "workspace-example", "tool-example")?
+                        .is_none()
+                );
+                if legacy {
+                    db.execute("UPDATE runner_operations SET started_at_ms=0", [])?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        f.call(Request::ExecutionReport(Operation {
+            context: f.context("report-example"),
+            payload: ExecutionReport {
+                execution_id: execution.payload.execution_id,
+                outcome,
+            },
+        }))
+        .await;
+        f.proxy
+            .journal
+            .db
+            .with_connection(|db| {
+                assert!(
+                    beale_storage::tool_evidence::lookup(db, "workspace-example", "tool-example")?
+                        .is_none()
+                );
+                Ok(())
+            })
+            .unwrap();
+        f.cleanup();
+    }
+}
+
+#[tokio::test]
 async fn safeguard_receipt_replays_after_restart_but_cannot_retry_unchanged_input() {
     let mut f = Fixture::new(FakeBackend {
         safeguard: true,
@@ -260,6 +336,7 @@ use tokio_tungstenite::{
 #[derive(Default)]
 struct FakeBackend {
     safeguard: bool,
+    policy_revision: AtomicUsize,
     inference: AtomicUsize,
     tools: AtomicUsize,
     release: tokio::sync::Notify,
@@ -269,6 +346,13 @@ struct FakeBackend {
     host_reply: bool,
 }
 impl Backend for FakeBackend {
+    fn execution_scope(&self, _: &Assignment) -> anyhow::Result<String> {
+        Ok(format!(
+            "synthetic-policy-{}",
+            self.policy_revision.load(Ordering::SeqCst)
+        ))
+    }
+
     fn infer<'a>(
         &'a self,
         _: &'a Assignment,
@@ -568,10 +652,84 @@ async fn restart_marks_dispatched_execution_uncertain_until_matching_report() {
     });
     let reply = f.call(report.clone()).await;
     assert!(
-        matches!(&reply,Response::ToolResult(result) if result.model_output == "Example command result")
+        matches!(&reply,Response::ToolResult(result) if result.model_output.ends_with("Example command result") && result.model_output.contains("\"reference\":\"tool-example\""))
     );
     assert_eq!(f.call(report.clone()).await, reply);
     assert_eq!(f.call(f.tool()).await, reply);
+    let source = f
+        .proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            assert!(
+                beale_storage::tool_evidence::lookup(db, "workspace-other", "tool-example")?
+                    .is_none()
+            );
+            Ok(
+                beale_storage::tool_evidence::lookup(db, "workspace-example", "tool-example")?
+                    .unwrap(),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        source.output_sha256,
+        beale_storage::tool_evidence::digest("Example command result")
+    );
+    assert_eq!(source.session_id, f.assignment.session_id);
+    assert_eq!(source.assignment_id, f.assignment.lease.assignment_id);
+    assert_eq!(source.agent_role, f.assignment.role);
+    #[cfg(feature = "findings")]
+    {
+        use beale_findings::{EvidenceBinding, FindingStore};
+        beale_findings::migrate(&f.proxy.journal.db).unwrap();
+        let binding = EvidenceBinding {
+            not_before_ms: source.started_at_ms,
+            agent_role: Some(&source.agent_role),
+        };
+        let ids = vec![source.id.clone()];
+        let evidence = f
+            .proxy
+            .journal
+            .db
+            .finding_validate_tool_evidence(&source.workspace_id, &ids, &binding)
+            .unwrap();
+        assert_eq!(evidence[0].sha256, source.output_sha256);
+        assert!(
+            f.proxy
+                .journal
+                .db
+                .finding_validate_tool_evidence("workspace-other", &ids, &binding)
+                .is_err()
+        );
+        assert!(
+            f.proxy
+                .journal
+                .db
+                .finding_validate_tool_evidence(
+                    &source.workspace_id,
+                    &ids,
+                    &EvidenceBinding {
+                        not_before_ms: source.started_at_ms + 1,
+                        agent_role: None
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            f.proxy
+                .journal
+                .db
+                .finding_validate_tool_evidence(
+                    &source.workspace_id,
+                    &ids,
+                    &EvidenceBinding {
+                        not_before_ms: 0,
+                        agent_role: Some("other-role")
+                    }
+                )
+                .is_err()
+        );
+    }
     let mut changed = report;
     if let Request::ExecutionReport(op) = &mut changed {
         op.context.operation_id = "conflicting-report".into();
@@ -1542,5 +1700,52 @@ fn surface_activity_tracks_worker_lifecycle_without_assigning_surfaces() {
         .unwrap();
     assert!(activity.counts(&a.workspace_id, &ids, now()).is_empty());
     drop(activity);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn execution_authorization_is_fresh_and_bound_to_its_operation_and_policy() {
+    let f = Fixture::new(FakeBackend::default());
+    let Response::Execute(execution) = f.call(f.tool()).await else {
+        panic!("expected execution");
+    };
+    let request = Request::AuthorizeExecution(Operation {
+        context: execution.context.clone(),
+        payload: ExecutionAuthorization {
+            execution_id: execution.payload.execution_id.clone(),
+        },
+    });
+    assert_eq!(f.call(request.clone()).await, Response::Accepted);
+    f.backend.policy_revision.store(1, Ordering::SeqCst);
+    // Identical request IDs do not replay a prior authorization acknowledgement.
+    error(&f.call(request.clone()).await, ErrorCode::ConfigChanged);
+    f.backend.policy_revision.store(0, Ordering::SeqCst);
+    assert_eq!(f.call(request.clone()).await, Response::Accepted);
+    let mut foreign = request.clone();
+    if let Request::AuthorizeExecution(ref mut op) = foreign {
+        op.context.operation_id = "foreign-example".into();
+    }
+    error(&f.call(foreign).await, ErrorCode::OperationConflict);
+    let mut foreign = request.clone();
+    if let Request::AuthorizeExecution(ref mut op) = foreign {
+        op.payload.execution_id = "foreign-example".into();
+    }
+    error(&f.call(foreign).await, ErrorCode::OperationConflict);
+    let mut stale = request.clone();
+    if let Request::AuthorizeExecution(ref mut op) = stale {
+        op.context.lease.epoch += 1;
+    }
+    error(&f.call(stale).await, ErrorCode::StaleLease);
+    // A migrated execution without a recorded approval scope is never authorized.
+    f.proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            db.execute("UPDATE runner_executions SET approved_scope=NULL", [])?;
+            Ok(())
+        })
+        .unwrap();
+    error(&f.call(request).await, ErrorCode::ConfigChanged);
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
     f.cleanup();
 }

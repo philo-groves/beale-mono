@@ -31,7 +31,7 @@ pub struct Version {
     pub major: u32,
     pub minor: u32,
 }
-pub const VERSION: Version = Version { major: 1, minor: 5 };
+pub const VERSION: Version = Version { major: 1, minor: 6 };
 
 /// Injected once by the owning app server, never by per-agent setup. The
 /// credential is used in the upgrade Authorization header, never frame bodies.
@@ -409,6 +409,11 @@ pub struct Execute {
     pub task: GuestTask,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionAuthorization {
+    pub execution_id: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionOutcome {
     Process {
@@ -571,6 +576,8 @@ pub enum Request {
     Resume(Operation<Resume>),
     Infer(Operation<Infer>),
     CallTool(Operation<agent_state::PendingCall>),
+    /// Fresh authorization check immediately before a prepared execution starts.
+    AuthorizeExecution(Operation<ExecutionAuthorization>),
     ExecutionReport(Operation<ExecutionReport>),
     Checkpoint(Operation<SaveCheckpoint>),
     ReadBlob(Operation<BlobRange>),
@@ -859,6 +866,10 @@ impl Request {
             }
             Self::CallTool(op) => {
                 validate_call(&op.payload)?;
+                &op.context
+            }
+            Self::AuthorizeExecution(op) => {
+                require(valid_id(&op.payload.execution_id), "invalid execution id")?;
                 &op.context
             }
             Self::ExecutionReport(op) => {

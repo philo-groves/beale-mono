@@ -10,6 +10,10 @@ struct ArtifactBackend {
     steps: AtomicUsize,
 }
 impl Backend for ArtifactBackend {
+    fn execution_scope(&self, _: &Assignment) -> anyhow::Result<String> {
+        Ok("synthetic-policy".into())
+    }
+
     fn infer<'a>(
         &'a self,
         a: &'a Assignment,

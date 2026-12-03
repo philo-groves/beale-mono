@@ -69,11 +69,19 @@ existing reconciled cancellation path and retains task history and unadmitted
 plans. The home selector becomes a plain Workspaces label while Swarm is disabled.
 
 A successful ordinary task execution completes the attempt and leaves the task Blocked for
-completion assessment. The harness queues a separate assessment task as described below. `TaskStore::complete` records a bounded host assessment
+completion assessment. The harness schedules an isolated assessor subagent in the same run. `TaskStore::complete` records a bounded host assessment
 against its expected revision after a known completed attempt; only then can
 dependencies dispatch. It does not infer that a vulnerability claim is verified.
 Free-text invalidation conditions are supplied to the agent as plan context.
 The harness does not execute those conditions as predicates or infer new scope.
+
+Swarm migration 13 records a host-prepared continuation from a completed worker
+assignment to a new assignment within the same run, agent, session and task
+attempt. The source checkpoint and runner journal entry remain immutable. The
+successor starts with the prior conversation and feedback, and ordinary dispatch
+can resume it after restart. A receipt makes repeated handoffs return the same
+assignment and rejects changed feedback. Swarm migration 14 stores one assessor
+per completed worker segment and retries failed assessors within the run.
 
 ### Agent task tools
 
@@ -108,7 +116,7 @@ work never launches; dispatched or uncertain work retains execution ownership
 until reconciled. Only then does the task become Invalidated. Invalidated tasks
 cannot be requeued and do not satisfy dependencies. The guest receives its planned
 task ID so it can inspect and assess invalidation; it reports execution results
-for completion assessment by a harness-scheduled assessment task after its attempt settles.
+for completion assessment by a harness-scheduled assessor subagent after its attempt settles.
 
 ### Desktop inspection
 
@@ -380,27 +388,18 @@ new attempt starts. Task and guest wire schemas and Swarm-compute schema 4 are
 unchanged. Rebuild Desktop and app servers together.
 
 
-The harness automatically queues one assessment task per completed ordinary task
-attempt. It inherits the source priority, compute purpose and effective cluster,
-starts an independent run through the normal capacity queue, and needs no active
-parent. Existing waiting completions are recovered on the next scheduler pass.
-Source links and startup intents commit atomically; repeated ticks or restarts
-cannot create another assessment for the same attempt.
+The harness schedules an isolated assessor subagent in the completed task worker's
+run and session. Its prompt contains the task and attempt IDs without the
+worker's conversation. It independently inspects the plan, report and evidence,
+then records a revision-checked completion or invalidation decision when
+supported. If more work is needed, its answer becomes feedback to the same
+worker, preserving that worker's conversation and task attempt. Failed
+assessors retry in the same run up to three times; after that the task is
+Failed and eligible for requeue. Assessment is not a verifier verdict.
 
-An assessment reads the source plan, exact attempt and evidence, then records a
-revision-checked completion or invalidation decision on the source task. The
-source stays Waiting until that decision. A successful assessment execution moves
-its own task directly to Completed if the source is resolved; it never schedules
-another assessment. Finishing without a decision instead marks the assessment
-Failed and leaves the source Waiting. Failed or cancelled assessments can be
-requeued with their source link and history intact. Unstarted assessments are
-retired if another agent has already resolved the source. Assessment is not a
-verifier verdict or independent proof of a vulnerability.
-
-Protocol 3.16 adds harness-derived `Origin::Assessment` provenance with source
-task and attempt IDs. Agents cannot request this exemption through task creation.
-Swarm migration 10 persists unique assessment links; task document schema 1 and
-guest wire versions remain unchanged. Rebuild Desktop and app servers together.
+Swarm migration 14 records assessor identities per worker segment. Existing
+assessment tasks and migration 10 links remain readable, but no new assessment
+tasks are scheduled. Task document schema 1 and guest wire versions are unchanged.
 
 Swarm is enabled by default when compiled, unless a saved toggle disables it.
 Protocol 3.19 advertises separate task-list and assessment tools; workspace scoping,

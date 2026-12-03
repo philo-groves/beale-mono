@@ -49,6 +49,10 @@ pub enum Action {
 /// Adapters own provider calls, existing review/feature dispatch and redaction.
 /// Returning an error means an effect's outcome is uncertain, not retryable.
 pub trait Backend: Send + Sync {
+    /// Host-only fingerprint of the current authorization scope and review policy.
+    /// Implementations must fail closed if their policy cannot be loaded.
+    fn execution_scope(&self, assignment: &Assignment) -> anyhow::Result<String>;
+
     fn redact(&self, output: &str) -> String {
         output.to_owned()
     }
@@ -125,6 +129,7 @@ fn context(request: &Request) -> Option<&OperationContext> {
         Request::Resume(op) => Some(&op.context),
         Request::Infer(op) => Some(&op.context),
         Request::CallTool(op) => Some(&op.context),
+        Request::AuthorizeExecution(op) => Some(&op.context),
         Request::ExecutionReport(op) => Some(&op.context),
         Request::Checkpoint(op) => Some(&op.context),
         Request::ReadBlob(op) => Some(&op.context),
@@ -189,8 +194,22 @@ impl Proxy {
         self.journal.principal(principal, now())?;
         request.validate().map_err(|_| fault(ErrorCode::Invalid))?;
         let context = context(request).ok_or_else(|| fault(ErrorCode::Invalid))?;
-        // Reads and heartbeats are fresh observations, not cached effects.
+        // Authorization, reads and heartbeats are fresh observations, never cached effects.
         match request {
+            Request::AuthorizeExecution(op) => {
+                let (assignment, approved_scope) = self.journal.execution_authorization(
+                    &principal.runner_id,
+                    &op.context,
+                    &op.payload.execution_id,
+                    now(),
+                )?;
+                let current = self
+                    .backend
+                    .execution_scope(&assignment)
+                    .map_err(|_| fault(ErrorCode::Unavailable))?;
+                ensure_code(current == approved_scope, ErrorCode::ConfigChanged)?;
+                return Ok(Response::Accepted);
+            }
             Request::SwarmArtifact(op) => {
                 #[cfg(feature = "swarm")]
                 {
@@ -242,17 +261,39 @@ impl Proxy {
         let result = async {
             match request {
                 Request::Infer(op) => self.backend.infer(&assignment, &profile, &op.payload).await,
-                Request::CallTool(op) => match self
-                    .backend
-                    .tool(&assignment, &profile, &op.payload)
-                    .await?
-                {
-                    Action::Reply(response) => Ok(response),
-                    Action::Execute(task) => {
-                        self.journal
-                            .execute(&principal.runner_id, context, task, now())
+                Request::CallTool(op) => {
+                    let scope = if assignment.tools.iter().any(|t| {
+                        t.name == op.payload.call.name && t.location == ToolLocation::Guest
+                    }) {
+                        Some(
+                            self.backend
+                                .execution_scope(&assignment)
+                                .map_err(|_| fault(ErrorCode::Unavailable))?,
+                        )
+                    } else {
+                        None
+                    };
+                    match self
+                        .backend
+                        .tool(&assignment, &profile, &op.payload)
+                        .await?
+                    {
+                        Action::Reply(response) => Ok(response),
+                        Action::Execute(task) => {
+                            let scope =
+                                scope.ok_or_else(|| fault(ErrorCode::UnsupportedCapability))?;
+                            ensure_code(
+                                self.backend
+                                    .execution_scope(&assignment)
+                                    .map_err(|_| fault(ErrorCode::Unavailable))?
+                                    == scope,
+                                ErrorCode::ConfigChanged,
+                            )?;
+                            self.journal
+                                .execute(&principal.runner_id, context, task, &scope, now())
+                        }
                     }
-                },
+                }
                 Request::ExecutionReport(op) => {
                     let mut response = self.backend.output(&op.payload);
                     redact_runner_credential(&mut response, principal);
@@ -307,7 +348,7 @@ impl Proxy {
                     | Request::Progress(_)
             ) && !matches!(response, Response::Execute(_)))
         {
-            self.journal.commit(
+            response = self.journal.commit(
                 &principal.runner_id,
                 context,
                 attempt(request),

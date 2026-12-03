@@ -103,7 +103,7 @@ async fn artifact_cleanup_uses_committed_tool_failures_but_not_indeterminate_res
         review_unavailable: false,
         committed_operations: vec!["failed-artifact".into()],
     });
-    f.service.db.with_connection(|db|{db.execute("INSERT INTO runner_operations VALUES(?1,'failed-artifact',0,'call_tool','example','indeterminate',?2,'{}')",params![f.root.lease.assignment_id,serde_json::to_string(&response)?])?;Ok(())}).unwrap();
+    f.service.db.with_connection(|db|{db.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request) VALUES(?1,'failed-artifact',0,'call_tool','example','indeterminate',?2,'{}')",params![f.root.lease.assignment_id,serde_json::to_string(&response)?])?;Ok(())}).unwrap();
     assert_eq!(
         f.service.cleanup_artifacts(None).await.unwrap().reclaimed,
         0
@@ -125,7 +125,7 @@ async fn artifact_cleanup_keeps_unresolved_operations_even_on_a_terminal_agent()
     let (_, _, path) = transfer(&f, "unfinished-artifact");
     f.complete(&f.root.lease.assignment_id, Ending::Answer);
     f.service.tick().await.unwrap();
-    f.service.db.with_connection(|db|{db.execute("INSERT INTO runner_operations VALUES(?1,'unknown-execution',0,'call_tool','example','indeterminate',NULL,'{}')",[&f.root.lease.assignment_id])?;Ok(())}).unwrap();
+    f.service.db.with_connection(|db|{db.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request) VALUES(?1,'unknown-execution',0,'call_tool','example','indeterminate',NULL,'{}')",[&f.root.lease.assignment_id])?;Ok(())}).unwrap();
     assert_eq!(
         f.service.cleanup_artifacts(None).await.unwrap().reclaimed,
         0

@@ -15,7 +15,10 @@ use beale_contracts::findings::{
     Validated, Verification, VerificationRun,
 };
 use beale_storage::HostDatabase;
+mod references;
 pub mod research;
+#[cfg(test)]
+mod schema_tests;
 mod store;
 mod tools;
 use serde::de::DeserializeOwned;
@@ -31,7 +34,7 @@ pub const FEATURE_NAME: &str = "Findings";
 pub const FEATURE_DESCRIPTION: &str =
     "Evidence-backed findings with workspace-specific details, assessments, and revision history.";
 pub const HAS_PROMPT_EXTENSION: bool = true;
-pub const TOOL_COUNT: u32 = 12;
+pub const TOOL_COUNT: u32 = 13;
 
 /// Catalog and session descriptor for this feature.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
@@ -53,6 +56,7 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
         tools::REPORT,
         COMPLETE,
         REJECT,
+        REOPEN,
         VERIFY,
     ],
     definitions: Some(definitions),
@@ -61,7 +65,7 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     migrations: MIGRATIONS,
     startup: &[],
 };
-pub const PROMPT_EXTENSION: &str = "## Findings\n\nUse Candidate for a specific hypothesis. A finding may cover multiple surfaces; keep its summary concise. Record root_cause and attack_path as they become supported, and remediation when known. Complete Validated only after evidence establishes the behavior; name and describe the validation method, record its result and limitations, cite the exact Finding evidence reference returned by a successful workspace read, host command, or verified findings_verify result produced after the Candidate was recorded, and record counter_evidence when present. Evidence gathered before the Candidate existed cannot validate it. When a reproducible proof exists, use findings_verify: the host reruns the command twice in fresh processes and records whether a deterministic oracle (exit code or output text) held each time; the oracle text must come from the target's behavior, not the command itself. Verification is recorded on the finding but is not required for every validation. Complete Screened only after recording root_cause and all attack_path.reachability details, assigning integer impact_score and reachability_score values from 0 to 100 in the screened state, and checking validation quality, accepted risks or known issues, and scope/reportability. Set known_issue_review, scope_review, and validation_review on the screened state, not validated. Higher scores mean greater impact or easier reachability; they are assessments, not probabilities. Prepare a triage-facing, machine-agnostic PoC and report only after Screened. Draft metadata with findings_update_details, hypotheses with findings_update_candidate, validation with findings_update_validation, screening with findings_update_screening, and reporting with findings_update_report; then use findings_complete_state; it reports missing fields. Rejected records a reason without discarding earlier state. A state object is not a completed status until its completion passes the predecessor check.";
+pub const PROMPT_EXTENSION: &str = "## Findings\n\nUse Candidate for a specific hypothesis. A finding may cover multiple surfaces; keep its summary concise. Record root_cause and attack_path as they become supported, and remediation when known. Complete Validated only after evidence establishes the behavior; name and describe the validation method, record its result and limitations, cite the exact Finding evidence reference returned by a successful workspace read, command tool, or verified findings_verify result produced after the Candidate was recorded, and record counter_evidence when present. Evidence gathered before the Candidate existed cannot validate it. When a reproducible proof exists, use findings_verify: the host reruns the command twice in fresh processes and records whether a deterministic oracle (exit code or output text) held each time; the oracle text must come from the target's behavior, not the command itself. Verification is recorded on the finding but is not required for every validation. Complete Screened only after recording root_cause and all attack_path.reachability details, assigning integer impact_score and reachability_score values from 0 to 100 in the screened state, and checking validation quality, accepted risks or known issues, and scope/reportability. Set known_issue_review, scope_review, and validation_review on the screened state, not validated. Higher scores mean greater impact or easier reachability; they are assessments, not probabilities. Prepare a triage-facing, machine-agnostic PoC and report only after Screened. Draft metadata with findings_update_details, hypotheses with findings_update_candidate, validation with findings_update_validation, screening with findings_update_screening, and reporting with findings_update_report; then use findings_complete_state; it reports missing fields. Rejected records a reason without discarding earlier state; use findings_reopen with a reason when new evidence warrants reconsideration. Record target_snapshots to identify tested commits, binaries or deployments independently of Surfaces. related_objects can pin surface, finding, threat_scenario (S1/T1), artifact or runbook: document revisions. Disabled owners leave links unavailable, never verified; missing records from enabled owners are rejected. Read applicability before reusing an assessment. Changes to target context withdraw validation. Verification is current only for its recorded inputs; historical runs are retained. Reporting binds accepted artifacts when their owner is available and records the submitted revision. A state object is not a completed status until its completion passes the predecessor check.";
 
 const QUERY: &str = "findings_query";
 const READ: &str = "findings_read";
@@ -69,6 +73,7 @@ const CREATE: &str = "findings_create";
 const UPDATE: &str = "findings_update";
 const COMPLETE: &str = "findings_complete_state";
 const REJECT: &str = "findings_reject";
+const REOPEN: &str = "findings_reopen";
 pub const VERIFY: &str = "findings_verify";
 
 /// Fresh-process runs per verification; every run must satisfy the oracle.
@@ -80,7 +85,7 @@ pub fn definitions() -> Vec<Value> {
         "properties":{
             "summary":{"type":"string"},
             "assumptions":{"type":"array","items":{"type":"string"}},
-            "evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}},
+            "evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other","finding","threat_scenario"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}},
             "limitations":{"type":"array","items":{"type":"string"}},
             "preconditions":{"type":"array","items":{"type":"string"}},
             "likelihood_description":{"type":"string"},
@@ -91,10 +96,10 @@ pub fn definitions() -> Vec<Value> {
         "required":["summary","assumptions","evidence_refs","limitations","preconditions","likelihood_description","impact_description","steps","reachability"],
         "additionalProperties":false
     });
-    let evidence_refs_schema = json!({"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}});
+    let evidence_refs_schema = json!({"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other","finding","threat_scenario"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}});
     let root_cause_schema = json!({"type":"object","properties":{"summary":{"type":"string"},"evidence_refs":evidence_refs_schema.clone()},"required":["summary","evidence_refs"],"additionalProperties":false});
     let screening_check_schema = json!({"type":"object","properties":{"passed":{"type":"boolean"},"method":{"type":"string"},"conclusion":{"type":"string"}},"required":["passed","method","conclusion"],"additionalProperties":false});
-    let patch_schema = json!({
+    let mut patch_schema = json!({
         "type":"object",
         "description":"Set fields for the selected state: finding has title, summary, surface_ids, root_cause, attack_path, remediation; candidate has hypothesis and evidence_refs; validated has validation fields and evidence_refs; screened has validation_review, known_issue_review, scope_review, scores, and evidence_refs; reported has PoC and report fields. For finding, root_cause, attack_path, and remediation may be null to clear them.",
         "properties":{
@@ -122,15 +127,27 @@ pub fn definitions() -> Vec<Value> {
         },
         "additionalProperties":false
     });
-    tools::definitions(vec![
+    patch_schema["properties"]["target_snapshots"] = beale_contracts::evidence::snapshot_schema();
+    patch_schema["properties"]["related_objects"] = beale_contracts::evidence::object_schema();
+    let mut definitions = vec![
         json!({"type":"function","name":QUERY,"description":"Page through workspace findings by text, surfaces (all listed IDs), or derived status. Use next_offset for the next page.","parameters":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string","enum":["candidate","validated","screened","reported","rejected"]},"surface_ids":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}}),
         json!({"type":"function","name":READ,"description":"Read a finding. Pass history_offset (starting at 0) to include one newest-first revision; omit it for the current record only.","parameters":{"type":"object","properties":{"id":{"type":"string"},"history_offset":{"type":"integer","minimum":0}},"required":["id"],"additionalProperties":false}}),
-        json!({"type":"function","name":CREATE,"description":"Create a Candidate finding with a concise summary, concrete hypothesis, and optional surface IDs, root cause, attack path, and remediation.","parameters":{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"},"surface_ids":{"type":"array","items":{"type":"string"}},"root_cause":{"type":"object","properties":{"summary":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}}},"required":["summary","evidence_refs"],"additionalProperties":false},"attack_path":attack_path_schema,"remediation":{"type":"string"},"hypothesis":{"type":"string"}},"required":["title","summary","hypothesis"],"additionalProperties":false}}),
+        json!({"type":"function","name":CREATE,"description":"Create a Candidate finding with a concise summary, concrete hypothesis, and optional surface IDs, root cause, attack path, and remediation.","parameters":{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"},"surface_ids":{"type":"array","items":{"type":"string"}},"root_cause":{"type":"object","properties":{"summary":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other","finding","threat_scenario"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}}},"required":["summary","evidence_refs"],"additionalProperties":false},"attack_path":attack_path_schema,"remediation":{"type":"string"},"hypothesis":{"type":"string"}},"required":["title","summary","hypothesis"],"additionalProperties":false}}),
         json!({"type":"function","name":UPDATE,"description":"Revise finding metadata or one state object. Set state to finding, candidate, validated, screened, or reported. Supply a complete root_cause or attack_path object when setting it. State-specific fields are listed in patch; only fields belonging to the selected state are accepted. Reported PoC details require completed screening.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"state":{"type":"string","enum":["finding","candidate","validated","screened","reported"]},"patch":patch_schema,"reason":{"type":"string"}},"required":["id","expected_revision","state","patch","reason"],"additionalProperties":false}}),
         json!({"type":"function","name":COMPLETE,"description":"Complete Validated, Screened, or Reported in order. Returns missing state details when incomplete. Validation evidence must cite successful read, host command, or verified findings_verify calls in this workspace made after the Candidate was recorded. Screening requires root_cause, complete attack_path.reachability details, and impact_score and reachability_score integers from 0 to 100.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"state":{"type":"string","enum":["validated","screened","reported"]}},"required":["id","expected_revision","state"],"additionalProperties":false}}),
         json!({"type":"function","name":VERIFY,"description":"Rerun a reproducible proof command for a Candidate or Validated finding twice in fresh workspace processes with the current user's host privileges, and record whether the oracle held on every run. Oracle kinds: exit_code (value integer), exit_nonzero, stdout_contains, stderr_contains, output_contains (value text). Oracle text must not appear in the command. A verified result is citable as validation evidence.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"command":{"type":"string"},"oracle":{"type":"object","properties":{"kind":{"type":"string","enum":["exit_code","exit_nonzero","stdout_contains","stderr_contains","output_contains"]},"value":{"type":["integer","string"]}},"required":["kind"],"additionalProperties":false},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["id","expected_revision","command","oracle"],"additionalProperties":false}}),
-        json!({"type":"function","name":REJECT,"description":"Reject a finding from its current state with a reason and optional typed evidence_refs, retaining prior state objects.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}}},"required":["id","expected_revision","reason"],"additionalProperties":false}}),
-    ])
+        json!({"type":"function","name":REJECT,"description":"Reject a finding from its current state with a reason and optional typed evidence_refs, retaining prior state objects.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"reason":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other","finding","threat_scenario"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}}},"required":["id","expected_revision","reason"],"additionalProperties":false}}),
+    ];
+    for tool in &mut definitions {
+        if tool["name"] == CREATE {
+            tool["parameters"]["properties"]["target_snapshots"] =
+                beale_contracts::evidence::snapshot_schema();
+            tool["parameters"]["properties"]["related_objects"] =
+                beale_contracts::evidence::object_schema();
+        }
+    }
+    definitions.push(json!({"type":"function","name":REOPEN,"description":"Reopen a rejected finding as a Candidate when new information warrants review. Preserves rejection and previous assessments in revision history; requires a reason.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"reason":{"type":"string"}},"required":["id","expected_revision","reason"],"additionalProperties":false}}));
+    tools::definitions(definitions)
 }
 
 pub fn is_tool(name: &str) -> bool {
@@ -194,6 +211,7 @@ pub struct PendingSource<'a> {
 
 /// The calling agent's context for one Findings tool call.
 pub struct ToolContext<'a> {
+    pub references: Option<&'a dyn beale_feature_api::ReferenceResolver>,
     pub workspace_id: &'a str,
     pub session_id: &'a str,
     /// Stored role that must have produced validation evidence, when the
@@ -255,7 +273,7 @@ fn verifiable_finding(
             == beale_contracts::workspace_mode::WorkspaceMode::Security,
         ToolError::rejected("findings_verify requires Security Mode")
     );
-    let finding = db
+    let mut finding = db
         .finding_get(context.workspace_id, &request.id)?
         .context(ToolError::missing("finding not found"))?;
     ensure!(
@@ -266,6 +284,8 @@ fn verifiable_finding(
         matches!(finding.status(), Status::Candidate | Status::Validated),
         ToolError::rejected("verify a Candidate or Validated finding")
     );
+    references::refresh(context, &mut finding)?;
+    references::validate_links(context, &finding)?;
     Ok(finding)
 }
 
@@ -350,9 +370,15 @@ pub fn record_verification(
 ) -> Result<(String, bool)> {
     ensure!(runs.len() == VERIFY_RUNS, "incomplete verification runs");
     let mut finding = verifiable_finding(db, context, request)?;
+    references::capture(context, &mut finding)?;
     let runs: Vec<VerificationRun> = runs.into_iter().map(|run| run.0).collect();
     let verified = runs.iter().all(|run| run.satisfied);
     let verification = Verification {
+        reference_bindings: finding.reference_bindings.clone(),
+        execution_platform: std::env::consts::OS.into(),
+        execution_tool: if cfg!(windows) { "powershell" } else { "bash" }.into(),
+        input_sha256: finding.verification_input_digest(),
+        target_snapshots: finding.target_snapshots.clone(),
         command: request.command.clone(),
         oracle: request.oracle.clone(),
         runs,
@@ -414,8 +440,12 @@ fn patch_finding(finding: &mut Finding, patch: &Value) -> Result<()> {
         .as_object()
         .context(ToolError::invalid("patch must be an object"))?;
     ensure!(
-        !fields.is_empty() && fields.len() <= 6,
+        !fields.is_empty() && fields.len() <= 8,
         ToolError::invalid("invalid finding patch")
+    );
+    let prior_context = (
+        finding.target_snapshots.clone(),
+        finding.related_objects.clone(),
     );
     let prior_surface_ids = finding.surface_ids.clone();
     let prior_root_cause = finding.root_cause.clone();
@@ -425,11 +455,26 @@ fn patch_finding(finding: &mut Finding, patch: &Value) -> Result<()> {
             "title" => finding.title = input(value.clone())?,
             "summary" => finding.summary = input(value.clone())?,
             "surface_ids" => finding.surface_ids = input(value.clone())?,
+            "target_snapshots" => finding.target_snapshots = input(value.clone())?,
+            "related_objects" => finding.related_objects = input(value.clone())?,
             "root_cause" => finding.root_cause = input(value.clone())?,
             "attack_path" => finding.attack_path = input(value.clone())?,
             "remediation" => finding.remediation = input(value.clone())?,
             _ => bail!(ToolError::invalid(format!("unknown finding field: {key}"))),
         }
+    }
+    if finding.surface_ids != prior_surface_ids
+        || (
+            finding.target_snapshots.clone(),
+            finding.related_objects.clone(),
+        ) != prior_context
+    {
+        if let Some(validated) = &mut finding.state.validated {
+            validated.completion = None;
+            validated.revision += 1;
+        }
+        finding.reference_bindings.clear();
+        finding.applicability = findings::Applicability::Unchecked;
     }
     if (finding.surface_ids != prior_surface_ids
         || finding.root_cause != prior_root_cause
@@ -456,7 +501,13 @@ fn patch_state<T: serde::Serialize + DeserializeOwned>(state: &mut T, patch: &Va
         ensure!(
             !matches!(
                 key.as_str(),
-                "revision" | "completion" | "completed_at_ms" | "verification" | "evidence_digests"
+                "revision"
+                    | "completion"
+                    | "completed_at_ms"
+                    | "verification"
+                    | "evidence_digests"
+                    | "artifact_bindings"
+                    | "submitted_revision"
             ),
             ToolError::invalid("state metadata is host-owned")
         );
@@ -567,18 +618,32 @@ fn execute_impl(
                 limit: optional_field::<u32>(args, "limit")?.unwrap_or(20),
                 offset: optional_field::<u32>(args, "offset")?.unwrap_or(0),
             };
-            json!(db.finding_query(&request)?)
+            let mut page = db.finding_query(&request)?;
+            for summary in &mut page.records {
+                if let Some(mut record) = db.finding_get(workspace_id, &summary.id)? {
+                    references::refresh(context, &mut record)?;
+                    *summary = Summary::from(&record);
+                }
+            }
+            json!(page)
         }
-        READ => json!(
-            db.finding_get_page(
-                workspace_id,
-                required(args, "id")?,
-                optional_field::<u32>(args, "history_offset")?,
-            )?
-            .context(ToolError::missing("finding not found"))?
-        ),
+        READ => {
+            let mut page = db
+                .finding_get_page(
+                    workspace_id,
+                    required(args, "id")?,
+                    optional_field::<u32>(args, "history_offset")?,
+                )?
+                .context(ToolError::missing("finding not found"))?;
+            references::refresh(context, &mut page.record)?;
+            json!(page)
+        }
         CREATE => {
             let finding = Finding {
+                target_snapshots: optional_field(args, "target_snapshots")?.unwrap_or_default(),
+                related_objects: optional_field(args, "related_objects")?.unwrap_or_default(),
+                reference_bindings: vec![],
+                applicability: findings::Applicability::Unchecked,
                 id: String::new(),
                 workspace_id: workspace_id.to_owned(),
                 title: required(args, "title")?.to_owned(),
@@ -604,9 +669,10 @@ fn execute_impl(
                 revision: 0,
                 history: Vec::new(),
             };
+            references::validate_links(context, &finding)?;
             state_summary(&db.finding_create(finding, session_id)?)
         }
-        UPDATE | COMPLETE | REJECT => {
+        UPDATE | COMPLETE | REJECT | REOPEN => {
             let mut finding = db
                 .finding_get(workspace_id, required(args, "id")?)?
                 .context(ToolError::missing("finding not found"))?;
@@ -616,10 +682,30 @@ fn execute_impl(
                 ToolError::conflict("finding revision conflict")
             );
             ensure!(
-                finding.state.rejected.is_none(),
-                ToolError::rejected("rejected finding cannot be changed")
+                finding.state.rejected.is_none() || name == REOPEN,
+                ToolError::rejected("reopen a rejected finding before changing it")
             );
-            if name == REJECT {
+            if name == REOPEN {
+                ensure!(
+                    finding.state.rejected.is_some(),
+                    ToolError::rejected("only rejected findings can be reopened")
+                );
+                let reason = required(args, "reason")?;
+                finding.state.rejected = None;
+                finding.state.candidate.revision += 1;
+                finding.reference_bindings.clear();
+                finding.applicability = findings::Applicability::Unchecked;
+                if let Some(stage) = &mut finding.state.validated {
+                    stage.completion = None;
+                }
+                if let Some(stage) = &mut finding.state.screened {
+                    stage.completion = None;
+                }
+                if let Some(stage) = &mut finding.state.reported {
+                    stage.completion = None;
+                }
+                state_summary(&db.finding_update(finding, expected, session_id, reason)?)
+            } else if name == REJECT {
                 let reason = required(args, "reason")?;
                 ensure!(
                     !reason.trim().is_empty(),
@@ -645,6 +731,8 @@ fn execute_impl(
                         "candidate" => {
                             patch_state(&mut finding.state.candidate, patch)?;
                             finding.state.candidate.revision += 1;
+                            finding.reference_bindings.clear();
+                            finding.applicability = findings::Applicability::Unchecked;
                         }
                         "validated" => {
                             let stage = finding.state.validated.get_or_insert_with(|| Validated {
@@ -668,6 +756,10 @@ fn execute_impl(
                                 ..Default::default()
                             });
                             patch_state(stage, patch)?;
+                            references::validate_evidence_links(
+                                context,
+                                stage.evidence_refs.as_deref().unwrap_or(&[]),
+                            )?;
                             stage.revision += 1;
                             stage.completion = None;
                         }
@@ -683,14 +775,30 @@ fn execute_impl(
                                 ..Default::default()
                             });
                             patch_state(stage, patch)?;
+                            references::validate_evidence_links(
+                                context,
+                                stage.evidence_refs.as_deref().unwrap_or(&[]),
+                            )?;
                             stage.revision += 1;
                             stage.completion = None;
+                            stage.artifact_bindings.clear();
+                            stage.submitted_revision = None;
                         }
                         _ => bail!(ToolError::invalid("invalid finding state")),
                     }
+                    references::validate_links(context, &finding)?;
+                    references::refresh(context, &mut finding)?;
                     state_summary(&db.finding_update(finding, expected, session_id, reason)?)
                 } else {
                     let mut missing = Vec::new();
+                    references::refresh(context, &mut finding)?;
+                    ensure!(
+                        state == "validated"
+                            || finding.applicability != findings::Applicability::NeedsReview,
+                        ToolError::rejected(
+                            "referenced research changed; revise and revalidate the finding"
+                        )
+                    );
                     match state {
                         "validated" => {
                             ensure!(
@@ -808,6 +916,28 @@ fn execute_impl(
                         _ => bail!(ToolError::invalid("invalid finding completion state")),
                     }
                     if missing.is_empty() {
+                        references::capture(context, &mut finding)?;
+                        if state == "reported" {
+                            let refs = finding
+                                .state
+                                .reported
+                                .as_ref()
+                                .context("report missing")?
+                                .poc_artifact_refs
+                                .iter()
+                                .map(|id| beale_contracts::evidence::ObjectRef {
+                                    kind: EvidenceKind::Artifact,
+                                    reference: id.clone(),
+                                    revision: None,
+                                })
+                                .collect();
+                            let bindings = references::bind(context, refs)?;
+                            let report =
+                                finding.state.reported.as_mut().context("report missing")?;
+                            report.artifact_bindings = bindings;
+                            report.submitted_revision = Some(expected + 1);
+                            references::refresh(context, &mut finding)?;
+                        }
                         state_summary(&db.finding_update(
                             finding,
                             expected,
@@ -829,17 +959,33 @@ fn execute_impl(
 
 #[derive(Clone)]
 struct HttpState {
+    references: std::sync::Arc<dyn beale_feature_api::ReferenceResolver>,
     token: String,
     db: HostDatabase,
 }
 pub fn router(token: String, db: HostDatabase) -> Router {
+    router_with_references(
+        token,
+        db,
+        std::sync::Arc::new(beale_feature_api::UnavailableReferences),
+    )
+}
+pub fn router_with_references(
+    token: String,
+    db: HostDatabase,
+    references: std::sync::Arc<dyn beale_feature_api::ReferenceResolver>,
+) -> Router {
     Router::new()
         .route(beale_contracts::research::PATH, post(research_request))
         .route(findings::QUERY_PATH, post(query))
         .route(findings::GET_PATH, post(get))
         .route(findings::CREATE_PATH, post(create))
         .layer(axum::extract::DefaultBodyLimit::max(131_072))
-        .with_state(HttpState { token, db })
+        .with_state(HttpState {
+            token,
+            db,
+            references,
+        })
 }
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
     headers
@@ -887,6 +1033,7 @@ async fn research_request(
         return Err(StatusCode::FORBIDDEN);
     }
     let context = ToolContext {
+        references: Some(state.references.as_ref()),
         workspace_id: &request.workspace_id,
         session_id: "desktop-operator",
         evidence_role: None,
@@ -930,10 +1077,28 @@ async fn query(
     if request.limit == 0 {
         request.limit = 50;
     }
-    let records = state
+    let mut records = state
         .db
         .finding_query(&request)
         .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let context = ToolContext {
+        references: Some(state.references.as_ref()),
+        workspace_id: &request.workspace_id,
+        session_id: "desktop-operator",
+        evidence_role: None,
+        pending: &[],
+    };
+    for summary in &mut records.records {
+        if let Some(mut record) = state
+            .db
+            .finding_get(&request.workspace_id, &summary.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            references::refresh(&context, &mut record)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            *summary = Summary::from(&record);
+        }
+    }
     Ok(Json(json!(records)))
 }
 async fn get(
@@ -964,11 +1129,20 @@ async fn get(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let page = state
+    let mut page = state
         .db
         .finding_get_page(&request.workspace_id, &request.id, request.history_offset)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    let context = ToolContext {
+        references: Some(state.references.as_ref()),
+        workspace_id: &request.workspace_id,
+        session_id: "desktop-operator",
+        evidence_role: None,
+        pending: &[],
+    };
+    references::refresh(&context, &mut page.record)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(json!(page)))
 }
 
@@ -996,6 +1170,7 @@ async fn create(
         return Err(StatusCode::FORBIDDEN);
     }
     let context = ToolContext {
+        references: Some(state.references.as_ref()),
         workspace_id: &request.workspace_id,
         session_id: "desktop-operator",
         evidence_role: None,
@@ -1026,8 +1201,9 @@ mod tests {
     use beale_storage::{SessionRow, ToolCallRow, TurnRow, WorkspaceRow};
     use tower::ServiceExt;
 
-    fn context<'a>(pending: &'a [PendingSource<'a>]) -> ToolContext<'a> {
+    pub(super) fn context<'a>(pending: &'a [PendingSource<'a>]) -> ToolContext<'a> {
         ToolContext {
+            references: None,
             workspace_id: "workspace-example",
             session_id: "session-example",
             evidence_role: None,
@@ -1325,6 +1501,7 @@ mod tests {
             created_at_ms: tool.created_at_ms,
         }];
         let wrong_role = ToolContext {
+            references: None,
             evidence_role: Some("validation"),
             ..context(&pending)
         };
@@ -1404,7 +1581,7 @@ mod tests {
             UPDATE,
             json!({"id":id,"expected_revision":8,"state":"finding","patch":{"surface_ids":["S1","S2","S3"]},"reason":"Add affected surface"}),
         );
-        assert_eq!(rescoped["record"]["status"], "validated");
+        assert_eq!(rescoped["record"]["status"], "candidate");
         let rescoped_page = invoke(&db, READ, json!({"id":id}));
         assert!(rescoped_page["record"]["state"]["screened"]["completion"].is_null());
         assert!(rescoped_page["record"]["state"]["reported"].is_object());
@@ -2071,7 +2248,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    fn evidence_fixture() -> (std::path::PathBuf, HostDatabase, String) {
+    pub(super) fn evidence_fixture() -> (std::path::PathBuf, HostDatabase, String) {
         let root =
             std::env::temp_dir().join(format!("beale-findings-evidence-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();

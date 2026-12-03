@@ -364,7 +364,7 @@ async fn requeue_task_schema_nine_preserves_original_creation_attempt_on_upgrade
     let reopened = restart_manual(&f);
     assert_eq!(
         reopened.db.schema_version(beale_swarm::FEATURE_ID).unwrap(),
-        12
+        14
     );
     reopened
         .requeue_task(&request(&current(&f, &saved.task.id)))

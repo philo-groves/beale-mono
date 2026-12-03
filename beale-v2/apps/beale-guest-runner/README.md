@@ -14,6 +14,8 @@ scale containers, enforce Max Concurrent Agents or configure providers.
 
 ## Launch and compatibility
 
+On Unix, shell discovery resolves executable Bash from `PATH` for both probes and execution. Native CI includes the guest probe/enrollment regression. Worker catalogs exclude `findings_verify` and `runbook_run` until their guest execution adapters exist; supported feature operations remain available.
+
 Run `beale-guest-runner --probe` inside the selected immutable image before
 launch. `--check-image <manifest.json> <image-inspect.json>` additionally checks the selected Docker/Podman image inspection, shell availability, exact versions and this executable's digest, and returns its immutable image ID. Run this preflight inside the same selected image. The JSON probe reports protocol/binary version, OS, architecture and
 shell availability. The host must compare the inspected image platform, package
@@ -127,7 +129,7 @@ provider, VM, container image or research workspace is used.
 The shared loop retains its conversation through transient provider outages and retries with exponential backoff capped at 30 seconds. Stop is checked during backoff. After an app-server restart, an interrupted inference receives a retryable result; completed responses still replay from the host journal. This does not authorize repeating a tool with an unknown outcome or continuing under an expired lease. Rebuild guest packages to include updated shared-loop behavior.
 
 
-Swarm filesystem tools use guest protocol 1.5 and `swarm-artifacts.v1`.
+Swarm filesystem tools use guest protocol 1.6 and `swarm-artifacts.v1`.
 The runner streams explicit files/directories through the owning app server,
 keeps an immutable capture inventory and resumable byte files in its private
 transfer cache, and places downloads only into fresh working-directory paths.
@@ -135,3 +137,12 @@ Network retries preserve transfer identity; process restarts require the normal
 host-authorized replacement handshake. The cache is removed after the canonical
 tool receipt is acknowledged. Artifact bytes never enter the conversation or
 operation journal. Catalog ownership and sharing policy remain in Swarm.
+
+Guest protocol 1.6 requires a fresh host authorization check before each prepared
+base-tool execution starts, including replayed instructions after reconnect. Scope
+or safety-rule changes invalidate the original approval; unavailable authorization
+blocks execution. Lost acknowledgements are checked again. Completed or uncertain
+effects retain their existing recovery behavior without automatic re-execution.
+Auto-Review and Guardian settings remain host-owned and independently optional;
+Guardian directly reviews when Auto-Review is disabled. Update app servers and
+packaged runners together. See the [host authorization contract](../beale-app-server/docs/guest-runner.md#guest-tool-authorization).

@@ -637,20 +637,9 @@ pub(crate) async fn run_one_turn(
     } else {
         None
     };
-    let surface_tools_enabled = surface_feature_enabled(&state.db, &request.workspace_id)?;
     let memories_tools_enabled = memories_feature_enabled(&state.db, &request.workspace_id)?;
     #[cfg(not(feature = "memories"))]
     let _ = memories_tools_enabled;
-
-    let mut review_context = review_workspace_context(
-        &workspace_details.guidance,
-        &workspace_details.rules,
-        &workspace_details.surfaces,
-        surface_tools_enabled,
-    );
-    review_context.push_str(
-        &system_prompt::workspace_mode(&workspace_details).map_err(|_| TurnError::Internal)?,
-    );
 
     let mut input = input_messages(&messages);
     let reuse_prior_context = turns.last().is_some_and(|turn| {
@@ -788,7 +777,6 @@ pub(crate) async fn run_one_turn(
         system: &system,
         reasoning_effort,
         workspace: &workspace,
-        review_context: &review_context,
         callable_plugins: &callable_plugins,
         redactor: &redactor,
         agent_files: &agent_files,

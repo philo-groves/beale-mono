@@ -2,6 +2,7 @@
 
 pub mod agent_state;
 pub mod compute;
+pub mod evidence;
 pub mod findings;
 pub mod hive;
 pub mod inference;
@@ -415,6 +416,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SurfaceDefinition {
+        #[prost(message, repeated, tag = "10")]
+        pub target_snapshots: Vec<crate::evidence::TargetSnapshot>,
         #[prost(message, optional, tag = "9")]
         pub research_question: Option<ResearchQuestion>,
         #[prost(string, tag = "1")]
@@ -652,6 +655,8 @@ pub mod v1 {
         pub disposition_reason: String,
         #[prost(string, repeated, tag = "13")]
         pub related_claim_ids: Vec<String>,
+        #[prost(string, repeated, tag = "14")]
+        pub related_finding_ids: Vec<String>,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -932,6 +937,16 @@ pub mod v1 {
         pub turn_id: String,
         #[prost(message, optional, tag = "2")]
         pub request: Option<SubmitSessionTurnRequest>,
+        #[prost(message, repeated, tag = "3")]
+        pub unresolved_tools: Vec<SessionToolDetailPage>,
+        #[prost(uint64, tag = "4")]
+        pub after_event: u64,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct AcknowledgeSessionRecoveryRequest {
+        #[prost(string, repeated, tag = "1")]
+        pub tool_ids: Vec<String>,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1787,7 +1802,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 22;
+pub const PROTOCOL_MINOR: u32 = 24;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1829,6 +1844,8 @@ pub const QUICK_CHAT_TURNS_PATH: &str = "/v1/quick-chats/turns";
 pub const SESSION_TURN_STREAM_PATH: &str = "/v1/sessions/turns/stream";
 pub const SESSION_TURN_STOP_PATH: &str = "/v1/sessions/turns/{id}/stop";
 pub const SESSION_RECOVERY_PATH: &str = "/v1/sessions/{id}/recovery";
+pub const SESSION_TURN_RECOVERY_PATH: &str = "/v1/sessions/turns/{id}/recovery";
+pub const SESSION_RECOVERY_ACKNOWLEDGE_PATH: &str = "/v1/sessions/turns/{id}/recovery/acknowledge";
 /// Last completely consumed durable stream event; zero replays from the start.
 pub const SESSION_EVENT_CURSOR_HEADER: &str = "x-beale-after-event";
 /// Advertises durable idempotent submission and cursor replay support.

@@ -76,22 +76,59 @@ pub(crate) struct ReviewTarget<'a> {
     pub provider: Provider,
     pub mode: AuthMode,
     pub model: &'a str,
-    pub context: &'a str,
+}
+
+pub(crate) fn live_review_context(state: &SessionState, workspace: &str) -> anyhow::Result<String> {
+    let details = state
+        .workspaces
+        .details_for_host(workspace)
+        .map_err(|_| anyhow::anyhow!("workspace scope unavailable"))?;
+    // Recorded authorization remains relevant when the Surfaces feature is off.
+    let mut context =
+        super::review_workspace_context(&details.guidance, &details.rules, &details.surfaces, true);
+    context.push_str(&super::system_prompt::workspace_mode(&details)?);
+    Ok(context)
+}
+
+fn scope_unavailable() -> ReviewDecision {
+    ReviewDecision { approved: false, reviewed: false,
+        reason: "Review unavailable: workspace scope changed or could not be loaded. Retry with current scope.".into() }
+}
+
+pub(crate) async fn review_current_scope<F: std::future::Future<Output = ReviewDecision>>(
+    state: &SessionState,
+    workspace: &str,
+    review: impl FnOnce(String) -> F,
+) -> ReviewDecision {
+    let Ok(context) = live_review_context(state, workspace) else {
+        return scope_unavailable();
+    };
+    let decision = review(context.clone()).await;
+    if !live_review_context(state, workspace).is_ok_and(|current| current == context) {
+        return scope_unavailable();
+    }
+    decision
 }
 
 /// The outcome of the review gate for one call.
 pub(crate) enum Gate {
-    Run { reviewed: bool },
+    Run(Approval),
     Denied(String),
     Unavailable(String),
     Stopped,
+}
+
+#[derive(Default)]
+pub(crate) struct Approval {
+    pub reviewed: bool,
+    pub context: Option<String>,
 }
 
 impl Gate {
     /// The tool result for a call that will not run.
     pub(crate) fn blocked(self) -> Option<ToolResult> {
         match self {
-            Gate::Run { .. } => None,
+            Gate::Run(_) => None,
             Gate::Denied(reason) => Some(ToolResult::error(format!(
                 "Tool denied by review: {reason}"
             ))),
@@ -155,19 +192,22 @@ impl ToolRuntime<'_> {
     }
 
     async fn review_call(&self, name: &str, arguments: &Value) -> ReviewDecision {
-        beale_safety::review(
-            &self.state.db,
-            &self.state.provider,
-            &self.state.credentials,
-            ReviewRequest {
-                provider: self.review.provider,
-                mode: self.review.mode,
-                model: self.review.model,
-                name,
-                arguments,
-                workspace_context: self.review.context,
-            },
-        )
+        review_current_scope(self.state, self.workspace_id, |context| async move {
+            beale_safety::review(
+                &self.state.db,
+                &self.state.provider,
+                &self.state.credentials,
+                ReviewRequest {
+                    provider: self.review.provider,
+                    mode: self.review.mode,
+                    model: self.review.model,
+                    name,
+                    arguments,
+                    workspace_context: &context,
+                },
+            )
+            .await
+        })
         .await
     }
 
@@ -180,16 +220,20 @@ impl ToolRuntime<'_> {
         stop: &mut Option<watch::Receiver<bool>>,
     ) -> Gate {
         let Some(arguments) = arguments else {
-            return Gate::Run { reviewed: false };
+            return Gate::Run(Approval::default());
         };
         if !self.available(name) || !requires_call_review(name) {
-            return Gate::Run { reviewed: false };
+            return Gate::Run(Approval::default());
         }
+        let Ok(context) = live_review_context(self.state, self.workspace_id) else {
+            return Gate::Unavailable(scope_unavailable().reason);
+        };
         match until_stopped(self.review_call(name, arguments), stop).await {
             None => Gate::Stopped,
-            Some(decision) if decision.approved => Gate::Run {
+            Some(decision) if decision.approved => Gate::Run(Approval {
                 reviewed: decision.reviewed,
-            },
+                context: Some(context),
+            }),
             Some(decision) if review_failed(&decision) => Gate::Unavailable(decision.reason),
             Some(decision) => Gate::Denied(decision.reason),
         }
@@ -206,15 +250,15 @@ impl ToolRuntime<'_> {
         stop: &mut Option<watch::Receiver<bool>>,
     ) -> ToolResult {
         let gate = self.gate(name, arguments.as_ref().ok(), stop).await;
-        let reviewed = match gate {
-            Gate::Run { reviewed } => reviewed,
+        let approval = match gate {
+            Gate::Run(approval) => approval,
             blocked => {
                 return blocked
                     .blocked()
                     .unwrap_or_else(|| ToolResult::error(String::new()));
             }
         };
-        self.execute(call_id, name, arguments, reviewed, pending, stop)
+        self.execute(call_id, name, arguments, approval, pending, stop)
             .await
     }
 
@@ -224,7 +268,7 @@ impl ToolRuntime<'_> {
         call_id: &str,
         name: &str,
         arguments: Result<Value, serde_json::Error>,
-        reviewed: bool,
+        approval: Approval,
         pending: &[ToolCallRow],
         stop: &mut Option<watch::Receiver<bool>>,
     ) -> ToolResult {
@@ -243,8 +287,18 @@ impl ToolRuntime<'_> {
             }
             _ => None,
         };
+        if approval.context.is_some_and(|context| {
+            !live_review_context(self.state, self.workspace_id)
+                .is_ok_and(|current| current == context)
+        }) {
+            return ToolResult {
+                output: scope_unavailable().reason,
+                is_error: true,
+                review_unavailable: true,
+            };
+        }
         let mut result = self
-            .run(call_id, name, arguments, reviewed, pending, stop)
+            .run(call_id, name, arguments, approval.reviewed, pending, stop)
             .await;
         result.output = self.redactor.redact(&result.output).into_owned();
         result
@@ -340,12 +394,16 @@ impl ToolRuntime<'_> {
         }
         #[cfg(feature = "surfaces")]
         if beale_surfaces::is_tool(name) {
-            return match beale_surfaces::execute(
+            return match beale_surfaces::execute_with_references(
                 &self.state.workspaces,
                 self.workspace_id,
                 name,
                 &arguments,
                 reviewed,
+                &super::references::ResearchReferences {
+                    db: self.state.db.clone(),
+                    workspaces: self.state.workspaces.clone(),
+                },
             ) {
                 Ok(value) => {
                     if let Some(surface) = beale_surfaces::touched_surface(name, &value) {
@@ -433,6 +491,7 @@ impl ToolRuntime<'_> {
     ) -> ToolResult {
         let mut review_unavailable = false;
         let result = async {
+            let scope = live_review_context(self.state, self.workspace_id)?;
             let parsed: PluginCallArgs = serde_json::from_value(arguments)?;
             anyhow::ensure!(parsed.arguments.is_object(), "arguments must be an object");
             anyhow::ensure!(
@@ -459,6 +518,12 @@ impl ToolRuntime<'_> {
                 ),
                 None => None,
             };
+            if !live_review_context(self.state, self.workspace_id)
+                .is_ok_and(|current| current == scope)
+            {
+                review_unavailable = true;
+                anyhow::bail!(scope_unavailable().reason);
+            }
             let value = self
                 .state
                 .plugins
@@ -494,6 +559,7 @@ impl ToolRuntime<'_> {
         use beale_contracts::v1::SessionStreamKind;
         let mut review_unavailable = false;
         let result = async {
+            let scope = live_review_context(self.state, self.workspace_id)?;
             let runbook_id = arguments
                 .get("id")
                 .and_then(Value::as_str)
@@ -532,6 +598,12 @@ impl ToolRuntime<'_> {
                 ),
                 None => None,
             };
+            if !live_review_context(self.state, self.workspace_id)
+                .is_ok_and(|current| current == scope)
+            {
+                review_unavailable = true;
+                anyhow::bail!(scope_unavailable().reason);
+            }
             let run = self.state.db.runbook_run_start(
                 self.workspace_id,
                 self.session_id,
@@ -547,6 +619,11 @@ impl ToolRuntime<'_> {
                 &document,
                 self.workspace,
                 |cell_number| {
+                    anyhow::ensure!(
+                        live_review_context(self.state, self.workspace_id)
+                            .is_ok_and(|current| current == scope),
+                        "Workspace scope changed; remaining runbook cells were not run."
+                    );
                     let cell_name = document.cells[(cell_number - 1) as usize].name();
                     self.state
                         .db
@@ -621,7 +698,12 @@ impl ToolRuntime<'_> {
                 created_at_ms: row.created_at_ms,
             })
             .collect::<Vec<_>>();
+        let references = super::references::ResearchReferences {
+            db: self.state.db.clone(),
+            workspaces: self.state.workspaces.clone(),
+        };
         let context = beale_findings::ToolContext {
+            references: Some(&references),
             workspace_id: self.workspace_id,
             session_id: self.session_id,
             evidence_role,

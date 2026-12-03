@@ -14,6 +14,8 @@ const PATCHES: &[(&str, &str, &str, &[&str])] = &[
             "title",
             "summary",
             "surface_ids",
+            "target_snapshots",
+            "related_objects",
             "root_cause",
             "attack_path",
             "remediation",
@@ -126,6 +128,17 @@ pub(super) fn execute(
     args: &Value,
 ) -> Result<String> {
     ensure!(is_tool(name), ToolError::invalid("unknown findings tool"));
+    if name == REOPEN {
+        let request: findings::ReopenCommand = input(args.clone())?;
+        ensure!(
+            beale_contracts::evidence::numbered_id(&request.id, 'F')
+                && request.expected_revision > 0
+                && !request.reason.trim().is_empty()
+                && request.reason.len() <= 1000,
+            ToolError::invalid("invalid reopening request")
+        );
+        return execute_impl(db, context, name, &serde_json::to_value(request)?);
+    }
     if let Some((_, state, _, fields)) = PATCHES.iter().find(|(tool, _, _, _)| *tool == name) {
         let request: Update = input(args.clone())?;
         ensure!(

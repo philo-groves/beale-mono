@@ -19,6 +19,43 @@ CREATE TABLE IF NOT EXISTS swarm_artifact_entries(transfer_id TEXT NOT NULL, ord
 CREATE TABLE IF NOT EXISTS swarm_artifact_catalog(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, transfer_id TEXT NOT NULL, document TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS swarm_artifact_workspace ON swarm_artifact_catalog(workspace_id,id);
 ";
+
+/// Only accepted catalog entries are citable. This hook does not enable Swarm;
+/// the composing host must first check its availability in the workspace.
+pub fn accepted_manifest(
+    db: &HostDatabase,
+    workspace: &str,
+    id: &str,
+) -> Result<Option<Vec<Entry>>> {
+    db.with_connection(|db| {
+        let transfer: Option<String> = db
+            .query_row(
+                "SELECT transfer_id FROM swarm_artifact_catalog WHERE workspace_id=?1 AND id=?2",
+                params![workspace, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(transfer) = transfer else {
+            return Ok(None);
+        };
+        let mut statement = db.prepare(
+            "SELECT document FROM swarm_artifact_entries WHERE transfer_id=?1 ORDER BY ordinal",
+        )?;
+        let rows = statement
+            .query_map([transfer], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let entries = rows
+            .iter()
+            .map(|row| serde_json::from_str::<Entry>(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        ensure!(
+            valid_manifest(&entries),
+            "accepted artifact manifest is invalid"
+        );
+        Ok(Some(entries))
+    })
+}
+
 #[derive(Clone)]
 pub struct Store {
     db: HostDatabase,
@@ -449,3 +486,54 @@ pub fn definitions() -> Vec<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn citations_require_an_accepted_workspace_owned_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-artifact-reference-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        db.migrate_schema("example-artifact-owner", &[MIGRATION])
+            .unwrap();
+        let entry = Entry {
+            path: String::new(),
+            directory: false,
+            size: 1,
+            sha256: "a".repeat(64),
+            executable: false,
+        };
+        db.with_connection(|db| {
+            db.execute(
+                "INSERT INTO swarm_artifact_entries VALUES('transfer-example',0,?1)",
+                [serde_json::to_string(&entry)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            accepted_manifest(&db, "workspace-example", "artifact-example")
+                .unwrap()
+                .is_none()
+        );
+        db.with_connection(|db| {
+            db.execute("INSERT INTO swarm_artifact_catalog VALUES('artifact-example','workspace-example','transfer-example','{}')",[])?;
+            Ok(())
+        }).unwrap();
+        assert_eq!(
+            accepted_manifest(&db, "workspace-example", "artifact-example").unwrap(),
+            Some(vec![entry])
+        );
+        assert!(
+            accepted_manifest(&db, "workspace-other", "artifact-example")
+                .unwrap()
+                .is_none()
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

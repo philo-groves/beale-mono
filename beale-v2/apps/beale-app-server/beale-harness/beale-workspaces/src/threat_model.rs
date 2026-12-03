@@ -38,11 +38,13 @@ struct StoredScenario {
     disposition: i32,
     disposition_reason: String,
     related_claim_ids: Vec<String>,
+    #[serde(default)]
+    related_finding_ids: Vec<String>,
 }
 
 pub(super) fn empty(surface_id: &str) -> StoredThreatModel {
     StoredThreatModel {
-        schema_version: 1,
+        schema_version: 2,
         surface_id: surface_id.into(),
         revision: 1,
         scenarios: Vec::new(),
@@ -76,6 +78,7 @@ pub(super) fn dto(model: &StoredThreatModel) -> WorkspaceSurfaceThreatModel {
                 disposition: item.disposition,
                 disposition_reason: item.disposition_reason.clone(),
                 related_claim_ids: item.related_claim_ids.clone(),
+                related_finding_ids: item.related_finding_ids.clone(),
             })
             .collect(),
         next_scenario_number: model.next_scenario_number,
@@ -118,6 +121,14 @@ pub(super) fn validate(
                 || !valid_text(&item.invariant_at_risk, 2_000, true)
                 || !valid_text(&item.potential_impact, 2_000, true)
                 || !valid_text(&item.validation_question, 2_000, true)
+                || item.related_finding_ids.len() > 32
+                || item.related_finding_ids.iter().any(|id| !valid_id(id, 'F'))
+                || item
+                    .related_finding_ids
+                    .iter()
+                    .collect::<HashSet<_>>()
+                    .len()
+                    != item.related_finding_ids.len()
                 || item.related_claim_ids.len() > 32
                 || item.related_claim_ids.iter().any(|id| !valid_id(id, 'C'))
                 || item.related_claim_ids.iter().collect::<HashSet<_>>().len()
@@ -152,6 +163,7 @@ pub(super) fn validate(
                 disposition: item.disposition,
                 disposition_reason: item.disposition_reason.trim().to_owned(),
                 related_claim_ids: item.related_claim_ids,
+                related_finding_ids: item.related_finding_ids,
             })
         })
         .collect::<Result<Vec<_>, WorkspaceError>>()?;
@@ -166,7 +178,7 @@ pub(super) fn validate(
             .ok_or(WorkspaceError::Internal("scenario ID overflow"))?,
     );
     Ok(StoredThreatModel {
-        schema_version: 1,
+        schema_version: 2,
         surface_id: surface_id.to_owned(),
         revision,
         scenarios,
@@ -224,7 +236,7 @@ pub(super) fn read(
     }
     let model: StoredThreatModel = serde_json::from_slice(&bytes)
         .map_err(|_| WorkspaceError::Internal("decode threat model"))?;
-    if model.schema_version != 1
+    if !matches!(model.schema_version, 1 | 2)
         || model.surface_id != surface_id
         || model.revision < 2
         || model.next_scenario_number == 0
@@ -283,4 +295,62 @@ pub(super) fn write(directory: &Path, model: &StoredThreatModel) -> Result<(), W
         return Err(WorkspaceError::Internal("replace threat model"));
     }
     super::sync_directory(parent)
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn finding_links_roundtrip_while_legacy_claims_keep_their_identity() {
+        let scenario = SurfaceThreatScenario {
+            id: "T1".into(),
+            title: "Synthetic scenario".into(),
+            attacker_position: "Example caller".into(),
+            suspected_failure: "Synthetic failure".into(),
+            invariant_at_risk: "Example invariant".into(),
+            potential_impact: "Example impact".into(),
+            validation_question: "Does the synthetic case hold?".into(),
+            disposition: SurfaceThreatDisposition::Open as i32,
+            related_claim_ids: vec!["C1".into()],
+            related_finding_ids: vec!["F1".into()],
+            ..Default::default()
+        };
+        let model = validate(
+            "S1",
+            2,
+            UpdateWorkspaceSurfaceThreatModelRequest {
+                expected_revision: 1,
+                scenarios: vec![scenario.clone()],
+            },
+            None,
+        )
+        .unwrap();
+        let encoded = serde_json::to_value(&model).unwrap();
+        let decoded: StoredThreatModel = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(dto(&decoded).scenarios[0], scenario);
+        let mut legacy = encoded;
+        legacy["schemaVersion"] = serde_json::json!(1);
+        legacy["scenarios"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("relatedFindingIds");
+        let legacy: StoredThreatModel = serde_json::from_value(legacy).unwrap();
+        assert_eq!(dto(&legacy).scenarios[0].related_claim_ids, vec!["C1"]);
+        assert!(dto(&legacy).scenarios[0].related_finding_ids.is_empty());
+        let mut invalid = scenario;
+        invalid.related_finding_ids = vec!["C1".into()];
+        assert!(
+            validate(
+                "S1",
+                2,
+                UpdateWorkspaceSurfaceThreatModelRequest {
+                    expected_revision: 1,
+                    scenarios: vec![invalid]
+                },
+                None
+            )
+            .is_err()
+        );
+    }
 }

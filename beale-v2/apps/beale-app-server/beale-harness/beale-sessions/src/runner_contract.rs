@@ -14,6 +14,49 @@ pub struct Catalog {
     pub required_capabilities: Vec<String>,
 }
 
+/// Also applies to queued templates saved by older hosts, before dispatch.
+#[cfg(feature = "swarm")]
+pub(crate) fn restrict_worker_execution(assignment: &mut beale_contracts::runner::Assignment) {
+    assignment
+        .tools
+        .retain(|tool| !matches!(tool.name.as_str(), "findings_verify" | "runbook_run"));
+    assignment.required_capabilities.retain(|cap| {
+        cap != beale_contracts::runner::VERIFIER_CAPABILITY && cap != RUNBOOK_CAPABILITY
+    });
+    let note = "Worker limitation: findings_verify and runbook_run are unavailable. Use assigned base tools for guest execution; no host verifier verdict is produced.";
+    if !assignment.instructions.contains(note) {
+        assignment.instructions.push_str(&format!("\n{note}"));
+    }
+}
+
+/// Tools whose execution adapters are implemented by the shipped worker.
+/// Keep unsupported execution out of its catalog, while retaining each
+/// feature's metadata and read/write operations on the app server.
+pub fn worker_catalog_for_mode(
+    mode: beale_contracts::workspace_mode::WorkspaceMode,
+    definitions: &[Value],
+    enabled_features: &[String],
+    guest_os: GuestOs,
+) -> Result<Catalog, &'static str> {
+    let supported = definitions
+        .iter()
+        .filter(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("findings_verify" | "runbook_run")
+            )
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut catalog = catalog_for_mode(mode, &supported, enabled_features, guest_os)?;
+    for feature in &mut catalog.features {
+        if matches!(feature.id.as_str(), "beale-findings" | "beale-runbooks") {
+            feature.guidance.push_str("\nWorker limitation: findings_verify and runbook_run are unavailable here. Use assigned base tools for guest execution; do not claim a host verifier verdict.");
+        }
+    }
+    Ok(catalog)
+}
+
 /// Allocation can move a fresh agent to a different OS than its parent. Keep
 /// feature/plugin bindings intact while selecting the guest's native shell.
 pub fn retarget_shell(tools: &mut [ToolBinding], guest_os: GuestOs) -> Result<(), &'static str> {
@@ -176,6 +219,35 @@ fn feature_location(_name: &str) -> ToolLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shipped_worker_catalog_only_requires_implemented_execution() {
+        for mode in beale_contracts::workspace_mode::WorkspaceMode::ALL {
+            let features = crate::features::native_features();
+            let ids = features.iter().map(|f| f.id.to_owned()).collect::<Vec<_>>();
+            let definitions = features
+                .iter()
+                .flat_map(|f| f.for_mode(mode).definitions)
+                .collect::<Vec<_>>();
+            for os in [GuestOs::Linux, GuestOs::Windows, GuestOs::Macos] {
+                let catalog = worker_catalog_for_mode(mode, &definitions, &ids, os).unwrap();
+                assert!(catalog.required_capabilities.iter().all(|c| {
+                    [
+                        LOOP_CAPABILITY,
+                        TOOLS_CAPABILITY,
+                        beale_contracts::swarm::artifacts::CAPABILITY,
+                    ]
+                    .contains(&c.as_str())
+                }));
+                for definition in &definitions {
+                    let name = definition["name"].as_str().unwrap();
+                    assert_eq!(
+                        catalog.tools.iter().any(|t| t.name == name),
+                        !matches!(name, "findings_verify" | "runbook_run")
+                    );
+                }
+            }
+        }
+    }
     fn catalog(
         definitions: &[Value],
         enabled: &[String],

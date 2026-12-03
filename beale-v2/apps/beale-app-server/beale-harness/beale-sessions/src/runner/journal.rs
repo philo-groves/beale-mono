@@ -61,6 +61,59 @@ pub(super) struct Principal {
 pub(super) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+
+/// Called only after lease validation, inside the receipt transaction. Timestamps
+/// come from host admission, not guest clocks or later evidence citation time.
+fn record_evidence(
+    db: &Connection,
+    context: &OperationContext,
+    attempt: u32,
+    response: &mut Response,
+) -> anyhow::Result<()> {
+    let Response::ToolResult(result) = response else {
+        return Ok(());
+    };
+    if result.is_error || result.review_unavailable || result.model_output.is_empty() {
+        return Ok(());
+    }
+    let (request, started): (String, i64) = db.query_row(
+        "SELECT request,started_at_ms FROM runner_operations WHERE assignment_id=?1 AND id=?2 AND attempt=?3",
+        params![context.lease.assignment_id,context.operation_id,attempt], |r| Ok((r.get(0)?,r.get(1)?)))?;
+    let Request::CallTool(call) = serde_json::from_str(&request)? else {
+        return Ok(());
+    };
+    if started == 0
+        || ![
+            "read",
+            "bash",
+            "powershell",
+            "web_fetch",
+            "runbook_status",
+            "findings_verify",
+        ]
+        .contains(&call.payload.call.name.as_str())
+    {
+        return Ok(());
+    }
+    let (assignment, _, _) = saved_assignment(db, &context.lease.assignment_id)?;
+    let source = beale_storage::tool_evidence::Source {
+        id: call.payload.publish_id,
+        workspace_id: assignment.workspace_id,
+        session_id: assignment.session_id,
+        assignment_id: context.lease.assignment_id.clone(),
+        name: call.payload.call.name,
+        output_sha256: beale_storage::tool_evidence::digest(&result.model_output),
+        agent_role: assignment.role,
+        started_at_ms: started,
+    };
+    beale_storage::tool_evidence::record(db, &source)?;
+    result.model_output = format!(
+        "Finding evidence reference: {}\n{}",
+        serde_json::json!({"kind":"tool_call","reference":source.id}),
+        result.model_output
+    );
+    Ok(())
+}
 fn secret() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
@@ -325,6 +378,8 @@ impl Journal {
                 RECOVERY_MIGRATION,
                 CONTROL_MIGRATION,
                 DISPATCH_MIGRATION,
+                "ALTER TABLE runner_operations ADD COLUMN started_at_ms INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE runner_executions ADD COLUMN approved_scope TEXT;",
             ],
         )?;
         super::resources::migrate(&db)?;
@@ -786,8 +841,8 @@ impl Journal {
                 old["payload"]["payload"]["attempt"] = serde_json::json!(attempt);
                 ensure_code(old == payload, ErrorCode::OperationConflict)?;
             } else { ensure_code(attempt == 0, ErrorCode::OperationConflict)?; }
-            tx.execute("INSERT INTO runner_operations VALUES(?1,?2,?3,?4,?5,'running',NULL,?6)",
-                params![context.lease.assignment_id,context.operation_id,attempt,kind,fingerprint,encode(request)?])?;
+            tx.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request,started_at_ms) VALUES(?1,?2,?3,?4,?5,'running',NULL,?6,?7)",
+                params![context.lease.assignment_id,context.operation_id,attempt,kind,fingerprint,encode(request)?,i64::try_from(now)?])?;
             tx.commit()?; Ok(Begin::New(Box::new(assignment),profile))
         })
     }
@@ -799,16 +854,18 @@ impl Journal {
         attempt: u32,
         response: &Response,
         now: u64,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Response> {
         self.db.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             check_assignment(&tx, runner, context, now)?;
             let (_, state, _) = operation_row(&tx, context, attempt)?
                 .ok_or_else(|| fault(ErrorCode::OperationConflict))?;
             ensure_code(state == "running", ErrorCode::OperationConflict)?;
-            put_response(&tx, context, attempt, response, "committed")?;
+            let mut response = response.clone();
+            record_evidence(&tx, context, attempt, &mut response)?;
+            put_response(&tx, context, attempt, &response, "committed")?;
             tx.commit()?;
-            Ok(())
+            Ok(response)
         })
     }
 
@@ -819,11 +876,34 @@ impl Journal {
         });
     }
 
+    pub(super) fn execution_authorization(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        execution: &str,
+        time: u64,
+    ) -> anyhow::Result<(Assignment, String)> {
+        self.db.with_connection(|db| {
+            check_assignment(db, runner, context, time)?;
+            let (assignment, _, completed) = saved_assignment(db, &context.lease.assignment_id)?;
+            ensure_code(!completed, ErrorCode::RevisionConflict)?;
+            let row: Option<(Option<String>, String)> = db.query_row(
+                "SELECT e.approved_scope,o.state FROM runner_executions e JOIN runner_operations o ON o.assignment_id=e.assignment_id AND o.id=e.operation_id AND o.attempt=e.attempt WHERE e.id=?1 AND e.assignment_id=?2 AND e.operation_id=?3 AND e.outcome IS NULL",
+                params![execution,context.lease.assignment_id,context.operation_id],
+                |r| Ok((r.get(0)?,r.get(1)?)),
+            ).optional()?;
+            let (scope, state) = row.ok_or_else(|| fault(ErrorCode::OperationConflict))?;
+            ensure_code(state == "executing", ErrorCode::Indeterminate)?;
+            Ok((assignment, scope.ok_or_else(|| fault(ErrorCode::ConfigChanged))?))
+        })
+    }
+
     pub(super) fn execute(
         &self,
         runner: &str,
         context: &OperationContext,
         task: GuestTask,
+        approved_scope: &str,
         now: u64,
     ) -> anyhow::Result<Response> {
         self.db.with_connection(|db| {
@@ -835,12 +915,13 @@ impl Journal {
                 task,
             };
             tx.execute(
-                "INSERT INTO runner_executions VALUES(?1,?2,?3,0,?4,NULL)",
+                "INSERT INTO runner_executions(id,assignment_id,operation_id,attempt,task,outcome,approved_scope) VALUES(?1,?2,?3,0,?4,NULL,?5)",
                 params![
                     execution.execution_id,
                     context.lease.assignment_id,
                     context.operation_id,
-                    encode(&execution.task)?
+                    encode(&execution.task)?,
+                    approved_scope
                 ],
             )?;
             let response = Response::Execute(Operation {
@@ -907,6 +988,7 @@ impl Journal {
             if let Response::ToolResult(result) = &mut response {
                 result.committed_operations = vec![parent_context.operation_id.clone()];
             }
+            record_evidence(&tx, &parent_context, 0, &mut response)?;
             put_response(
                 &tx,
                 &parent_context,
@@ -1079,6 +1161,7 @@ mod migration_tests {
         let db = HostDatabase::open(&root).unwrap();
         db.migrate_schema("guest-runner", &[MIGRATION]).unwrap();
         db.with_connection(|db| {
+            db.execute("INSERT INTO runner_operations VALUES('assignment-example','tool-example',0,'call_tool','example-fingerprint','committed','{}','{}')",[])?;
             db.execute(
                 "INSERT INTO runner_progress VALUES('assignment-example','progress-first','{}')",
                 [],
@@ -1091,7 +1174,21 @@ mod migration_tests {
         })
         .unwrap();
         let journal = Journal::open(db.clone()).unwrap();
-        assert_eq!(db.schema_version("guest-runner").unwrap(), 4);
+        assert_eq!(db.schema_version("guest-runner").unwrap(), 6);
+        db.with_connection(|db| {
+            let started: i64 = db.query_row(
+                "SELECT started_at_ms FROM runner_operations WHERE id='tool-example'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(started, 0);
+            assert!(
+                beale_storage::tool_evidence::lookup(db, "workspace-example", "tool-example")?
+                    .is_none()
+            );
+            Ok(())
+        })
+        .unwrap();
         let sequences: Vec<(String, i64)> = db
             .with_connection(|db| {
                 Ok(db

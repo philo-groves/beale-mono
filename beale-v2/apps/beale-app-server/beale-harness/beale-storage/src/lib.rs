@@ -12,6 +12,7 @@ pub mod compute;
 pub mod fleet_coordination;
 pub mod fleet_pairing;
 mod schema;
+pub mod tool_evidence;
 /// The SQLite binding features use for their own tables and turn hooks.
 pub use rusqlite;
 pub use schema::{HOST_MIGRATIONS, HOST_OWNER};

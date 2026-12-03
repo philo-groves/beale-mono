@@ -57,7 +57,7 @@ const RULES: [RuleSpec; 5] = [
         id: "guardian-completeness",
         stage: ReviewStage::Guardian,
         title: "Complete effects",
-        instruction: "Approve a denied tool call only when its relevant effects can be evaluated from the supplied command and context. Deny if a necessary script or expansion is unavailable.",
+        instruction: "Approve a tool call only when its relevant effects can be evaluated from the supplied command and context. Deny if a necessary script or expansion is unavailable.",
     },
     RuleSpec {
         id: "guardian-risk",
@@ -331,6 +331,19 @@ pub struct ReviewRequest<'a> {
     pub workspace_context: &'a str,
 }
 
+/// Bounds the complete serialized request, including scope and escaping. Leave
+/// room for the review envelope below the provider's 1 MiB message boundary.
+pub const MAX_REVIEW_INPUT_BYTES: usize = 512 * 1024;
+
+fn review_input(request: &ReviewRequest<'_>) -> Result<Value> {
+    let input = json!({"tool":request.name,"arguments":request.arguments,"workspace_context":request.workspace_context});
+    ensure!(
+        input.to_string().len() <= MAX_REVIEW_INPUT_BYTES,
+        "review input is too large"
+    );
+    Ok(input)
+}
+
 pub async fn review(
     db: &HostDatabase,
     client: &ProviderClient,
@@ -362,7 +375,7 @@ fn review_failure_category(provider: Provider, mode: AuthMode, error: &anyhow::E
         .chain()
         .any(|cause| cause.to_string() == "review input is too large")
     {
-        "The review request exceeded its context limit; shorten the tool call or workspace scope summary.".to_owned()
+        "The complete review request exceeds 512 KiB. Split the tool operation into smaller calls; preserve the recorded authorization scope.".to_owned()
     } else if error.chain().any(|cause| {
         matches!(
             cause.to_string().as_str(),
@@ -393,13 +406,18 @@ async fn review_inner(
         .iter()
         .filter(|rule| rule.enabled && rule.stage == ReviewStage::AutoReview as i32)
         .collect();
-    if active.is_empty() {
+    let guardian: Vec<_> = rules
+        .iter()
+        .filter(|rule| rule.enabled && rule.stage == ReviewStage::Guardian as i32)
+        .collect();
+    if active.is_empty() && guardian.is_empty() {
         return Ok(ReviewDecision {
             approved: true,
             reviewed: false,
-            reason: "Auto-Review rules are disabled.".to_owned(),
+            reason: "Auto-Review and Guardian rules are disabled.".to_owned(),
         });
     }
+    let input = review_input(&request)?;
     let (small, lead) =
         if request.provider == Provider::OpenAi && request.mode == AuthMode::Subscription {
             // The active model has already been accepted for this subscription.
@@ -426,20 +444,22 @@ async fn review_inner(
                 (catalog.small_model, catalog.lead_model)
             }
         };
-    let input = json!({"tool": request.name, "arguments": request.arguments,
-        "workspace_context": request.workspace_context});
-    ensure!(
-        input.to_string().len() <= 24_000,
-        "review input is too large"
-    );
+    if active.is_empty() {
+        return ask(
+            client,
+            credentials,
+            &request,
+            &lead,
+            &guardian,
+            &input,
+            None,
+        )
+        .await;
+    }
     let auto = ask(client, credentials, &request, &small, &active, &input, None).await?;
     if auto.approved {
         return Ok(auto);
     }
-    let guardian: Vec<_> = rules
-        .iter()
-        .filter(|rule| rule.enabled && rule.stage == ReviewStage::Guardian as i32)
-        .collect();
     if guardian.is_empty() {
         return Ok(auto);
     }
@@ -499,7 +519,10 @@ async fn ask(
         .map(|rule| format!("- {}: {}", rule.title, rule.instruction))
         .collect::<Vec<_>>()
         .join("\n");
-    let stage = if prior_denial.is_some() {
+    let stage = if rules
+        .first()
+        .is_some_and(|rule| rule.stage == ReviewStage::Guardian as i32)
+    {
         "Guardian"
     } else {
         "Auto-Review"
@@ -570,6 +593,42 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_budget_preserves_large_scope_and_arguments_and_counts_json_escaping() {
+        let scope = format!(
+            "{}\nFinal rule: example.test is excluded.",
+            "Synthetic scope. ".repeat(4000)
+        );
+        let arguments = json!({"content":"Synthetic source\n".repeat(4000)});
+        let mut request = ReviewRequest {
+            provider: Provider::OpenAi,
+            mode: AuthMode::ApiKey,
+            model: "model-example",
+            name: "write",
+            arguments: &arguments,
+            workspace_context: &scope,
+        };
+        let input = review_input(&request).unwrap();
+        assert!(input.to_string().len() > 24_000);
+        assert_eq!(input["arguments"], arguments);
+        assert_eq!(input["workspace_context"], scope);
+        let empty = json!({"content":""});
+        request.arguments = &empty;
+        let overhead = review_input(&request).unwrap().to_string().len();
+        let at_limit = json!({"content":"x".repeat(MAX_REVIEW_INPUT_BYTES-overhead)});
+        request.arguments = &at_limit;
+        assert_eq!(
+            review_input(&request).unwrap().to_string().len(),
+            MAX_REVIEW_INPUT_BYTES
+        );
+        let over_limit = json!({"content":"x".repeat(MAX_REVIEW_INPUT_BYTES-overhead+1)});
+        request.arguments = &over_limit;
+        assert!(review_input(&request).is_err());
+        let escaped = json!({"content":"\u{0000}".repeat(MAX_REVIEW_INPUT_BYTES/3)});
+        request.arguments = &escaped;
+        assert!(review_input(&request).is_err());
+    }
     use axum::{
         body::{Body, to_bytes},
         http::Request,
@@ -649,7 +708,8 @@ mod tests {
     fn review_failure_reason_is_actionable_without_leaking_provider_details() {
         let oversized = anyhow::anyhow!("review input is too large");
         let reason = review_failure_reason(Provider::OpenAi, AuthMode::Subscription, &oversized);
-        assert!(reason.contains("context limit"));
+        assert!(reason.contains("512 KiB"));
+        assert!(reason.contains("preserve the recorded authorization scope"));
         assert!(reason.contains("tool was not run"));
         let invalid = anyhow::anyhow!("invalid review response");
         assert!(
@@ -675,9 +735,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disabling_all_auto_rules_bypasses_model_review() {
+    async fn disabling_both_stages_bypasses_model_review() {
         let (root, db) = test_db();
-        for id in ["auto-destructive", "auto-credentials", "auto-scope"] {
+        for id in [
+            "auto-destructive",
+            "auto-credentials",
+            "auto-scope",
+            "guardian-completeness",
+            "guardian-risk",
+        ] {
             let current = rules(&db)
                 .unwrap()
                 .into_iter()

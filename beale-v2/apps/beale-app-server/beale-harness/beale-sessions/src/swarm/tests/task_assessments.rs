@@ -1,222 +1,376 @@
 use super::*;
 use beale_swarm::{store::ManualTask, tasks::TaskStore};
+
 fn current(f: &Fixture, id: &str) -> Task {
     TaskStore::open(f.service.db.clone())
         .unwrap()
         .get(&f.root.workspace_id, id)
         .unwrap()
 }
-fn assessments(f: &Fixture) -> Vec<Task> {
+
+fn attempts(f: &Fixture, task: &Task) -> Vec<Attempt> {
     TaskStore::open(f.service.db.clone())
         .unwrap()
-        .list(&f.root.workspace_id, "", 200)
+        .attempts(&task.workspace_id, &task.id)
         .unwrap()
-        .into_iter()
-        .filter(|t| matches!(t.origin, Origin::Assessment { .. }))
-        .collect()
 }
-async fn completed_source(f: &Fixture) -> (Task, ManualTask) {
-    let request = operator_request(f, "assessment-source", Priority::Normal);
-    let task = f.service.store.submit_task(&request).unwrap().task;
+
+fn assessor(f: &Fixture, run_id: &str) -> Agent {
+    f.service
+        .get(run_id)
+        .unwrap()
+        .agents
+        .into_iter()
+        .find(|agent| agent.role == "task-assessor")
+        .unwrap()
+}
+
+async fn completed_source(f: &Fixture) -> (Task, ManualTask, Agent) {
+    let _app = router(f);
+    let task = f
+        .service
+        .store
+        .submit_task(&operator_request(
+            f,
+            "assessor-source-example",
+            Priority::Normal,
+        ))
+        .unwrap()
+        .task;
     let job = prepare_manual(f, &task);
     f.service.tick().await.unwrap();
     f.service.tick().await.unwrap();
     f.complete(&job.run_id, Ending::Answer);
     f.service.tick().await.unwrap();
-    (current(f, &task.id), job)
+    assert_eq!(current(f, &task.id).status, TaskStatus::Blocked);
+    (task, job.clone(), assessor(f, &job.run_id))
 }
-fn decision(source: &Task, kind: DecisionKind) -> DecideTask {
-    DecideTask {
-        task_id: source.id.clone(),
-        expected_revision: source.revision,
-        decision: kind,
-        reason: "Synthetic evidence supports the recorded condition.".into(),
-        evidence_refs: vec!["artifact:example-evidence".into()],
-    }
-}
+
 #[tokio::test]
-async fn assessment_task_is_durable_capacity_queued_and_completes_without_recursion() {
-    let f = Fixture::with_limit(1).await;
-    let _app = router(&f);
-    f.complete(&f.root.lease.assignment_id, Ending::Answer);
-    f.service.tick().await.unwrap();
-    let (source, source_job) = completed_source(&f).await;
-    assert_eq!(source.status, TaskStatus::Blocked);
-    assert!(f.service.store.active().unwrap().is_empty());
-    let review = assessments(&f).pop().unwrap();
-    assert_eq!(
-        review.origin,
-        Origin::Assessment {
-            task_id: source.id.clone(),
-            attempt_id: source_job.attempt_id.clone()
-        }
+async fn assessor_is_a_context_isolated_subagent_in_the_same_task_session() {
+    let f = Fixture::new().await;
+    let (task, job, review) = completed_source(&f).await;
+    assert_eq!(review.parent_id.as_deref(), Some(job.agent_id.as_str()));
+    assert_eq!(review.status, AgentStatus::Queued);
+    assert_eq!(attempts(&f, &task).len(), 1);
+    assert!(
+        TaskStore::open(f.service.db.clone())
+            .unwrap()
+            .list(&task.workspace_id, "", 100)
+            .unwrap()
+            .iter()
+            .all(|record| !matches!(record.origin, Origin::Assessment { .. }))
     );
-    assert_eq!(review.spec.priority, source.spec.priority);
-    assert_eq!(review.spec.purpose, source.spec.purpose);
-    assert!(review.spec.depends_on.is_empty()); // Must not wait for its own source's decision.
-    assert!(review.spec.instructions.contains(&source_job.attempt_id));
-    let blocker = f
-        .service
-        .store
-        .submit_task(&operator_request(
-            &f,
-            "assessment-blocker",
-            Priority::Urgent,
-        ))
-        .unwrap()
-        .task;
-    let blocker_job = prepare_manual(&f, &blocker);
-    let review_job = prepare_manual(&f, &review);
     let restarted = restart_manual(&f);
     restarted.tick().await.unwrap();
     restarted.tick().await.unwrap();
-    assert_eq!(current(&f, &blocker.id).status, TaskStatus::Running);
-    assert_eq!(current(&f, &review.id).status, TaskStatus::Queued);
-    assert!(restarted.get(&review_job.run_id).is_err());
-    assert_eq!(assessments(&f).len(), 1);
-    f.complete(&blocker_job.run_id, Ending::Interrupted);
-    restarted.tick().await.unwrap();
-    restarted.tick().await.unwrap();
-    assert_eq!(current(&f, &review.id).status, TaskStatus::Running);
-    let assignment = f.assignment(&review_job.run_id);
-    let request = decision(&current(&f, &source.id), DecisionKind::Complete);
-    let first = restarted
+    let assigned = f.assignment(&review.assignment_id);
+    assert_eq!(assigned.session_id, job.session_id);
+    assert_eq!(assigned.agent_id, review.id);
+    assert_eq!(
+        assigned.parent_agent_id.as_deref(),
+        Some(job.agent_id.as_str())
+    );
+    assert_eq!(assigned.checkpoint.state.input.len(), 1);
+    assert!(
+        !assigned.checkpoint.state.input[0]
+            .to_string()
+            .contains("Synthetic result")
+    );
+    let names = assigned
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    for required in [
+        beale_swarm::TASK_STATUS,
+        beale_swarm::TASK_COMPLETE,
+        beale_swarm::TASK_INVALIDATE,
+    ] {
+        assert!(names.contains(&required));
+    }
+    for irrelevant in [
+        beale_swarm::TASK_CREATE,
+        beale_swarm::TASK_QUEUE,
+        beale_swarm::TASK_LIST,
+        beale_swarm::DELEGATE,
+        beale_swarm::CANCEL,
+    ] {
+        assert!(!names.contains(&irrelevant));
+    }
+}
+
+#[tokio::test]
+async fn assessor_decision_completes_source_without_another_task_or_attempt() {
+    let f = Fixture::new().await;
+    let (task, job, review) = completed_source(&f).await;
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    let assignment = f.assignment(&review.assignment_id);
+    let request = DecideTask {
+        task_id: task.id.clone(),
+        expected_revision: current(&f, &task.id).revision,
+        decision: DecisionKind::Complete,
+        reason: "Synthetic evidence satisfies the recorded criteria.".into(),
+        evidence_refs: vec!["artifact:example-evidence".into()],
+    };
+    f.service
         .tool(
             &assignment,
-            "assessment-decision",
-            beale_swarm::TASK_DECIDE,
-            serde_json::to_value(&request).unwrap(),
+            "assessor-complete-example",
+            beale_swarm::TASK_COMPLETE,
+            json!({"task_id":request.task_id,"expected_revision":request.expected_revision,
+            "reason":request.reason,"evidence_refs":request.evidence_refs}),
         )
         .unwrap();
+    f.complete(&review.assignment_id, Ending::Answer);
+    restart_manual(&f).tick().await.unwrap();
+    assert_eq!(current(&f, &task.id).status, TaskStatus::Completed);
+    assert_eq!(attempts(&f, &task).len(), 1);
+    assert_eq!(f.service.get(&job.run_id).unwrap().agents.len(), 2);
+    f.service
+        .db
+        .with_connection(|db| {
+            let count: i64 =
+                db.query_row("SELECT count(*) FROM swarm_task_continuations", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn assessor_can_invalidate_the_source_without_rescheduling_work() {
+    let f = Fixture::new().await;
+    let (task, job, review) = completed_source(&f).await;
+    f.service.tick().await.unwrap();
+    let assignment = f.assignment(&review.assignment_id);
+    let saved = current(&f, &task.id);
+    f.service
+        .tool(
+            &assignment,
+            "assessor-invalidate-example",
+            beale_swarm::TASK_INVALIDATE,
+            json!({"task_id":task.id,"expected_revision":saved.revision,
+            "reason":"The synthetic fixture was removed.",
+            "evidence_refs":["artifact:example-evidence"]}),
+        )
+        .unwrap();
+    f.complete(&review.assignment_id, Ending::Answer);
+    restart_manual(&f).tick().await.unwrap();
+    assert_eq!(current(&f, &task.id).status, TaskStatus::Invalidated);
+    assert_eq!(attempts(&f, &task).len(), 1);
+    assert_eq!(f.service.get(&job.run_id).unwrap().agents.len(), 2);
+}
+
+#[tokio::test]
+async fn assessor_feedback_resumes_the_same_worker_with_prior_conversation_after_restart() {
+    let f = Fixture::new().await;
+    let (task, job, review) = completed_source(&f).await;
+    let worker = f.assignment(&job.run_id);
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    f.complete(&review.assignment_id, Ending::Answer);
+    let restarted = restart_manual(&f);
+    restarted.tick().await.unwrap();
+    let resumed = restarted.get(&job.run_id).unwrap();
+    let active = resumed.agent(&job.agent_id).unwrap();
+    assert_eq!(active.status, AgentStatus::Queued);
+    assert_ne!(active.assignment_id, job.run_id);
+    assert_eq!(attempts(&f, &task).len(), 1);
+    restarted.tick().await.unwrap();
+    restarted.tick().await.unwrap();
+    let next = f.assignment(&active.assignment_id);
+    assert_eq!(next.agent_id, worker.agent_id);
+    assert_eq!(next.session_id, worker.session_id);
+    assert_eq!(next.turn_number, worker.turn_number + 1);
     assert_eq!(
-        restarted
-            .tool(
-                &assignment,
-                "assessment-decision",
-                beale_swarm::TASK_DECIDE,
-                serde_json::to_value(&request).unwrap()
-            )
-            .unwrap(),
-        first
+        next.checkpoint.state.input[..worker.checkpoint.state.input.len()],
+        worker.checkpoint.state.input
     );
-    f.complete(&review_job.run_id, Ending::Answer);
+    assert_eq!(
+        next.checkpoint.state.input.last().unwrap(),
+        &json!({"role":"user","content":"Synthetic result"})
+    );
+    assert_eq!(attempts(&f, &task)[0].assignment_id, active.assignment_id);
+    assert_eq!(f.service.get(&job.run_id).unwrap().agents.len(), 2);
+    restarted.tick().await.unwrap();
+    assert_eq!(attempts(&f, &task).len(), 1);
+
+    f.complete(&active.assignment_id, Ending::Answer);
+    restarted.tick().await.unwrap();
+    let run = restarted.get(&job.run_id).unwrap();
+    let assessors = run
+        .agents
+        .iter()
+        .filter(|agent| agent.role == "task-assessor")
+        .collect::<Vec<_>>();
+    assert_eq!(assessors.len(), 2);
+    let final_review = assessors[1];
+    restarted.tick().await.unwrap();
+    let assigned = f.assignment(&final_review.assignment_id);
+    let saved = current(&f, &task.id);
+    restarted
+        .tool(
+            &assigned,
+            "assessor-final-decision-example",
+            beale_swarm::TASK_COMPLETE,
+            json!({"task_id":task.id,"expected_revision":saved.revision,
+            "reason":"Synthetic evidence now satisfies the criteria.",
+            "evidence_refs":["artifact:example-evidence"]}),
+        )
+        .unwrap();
+    f.complete(&final_review.assignment_id, Ending::Answer);
+    restarted.tick().await.unwrap();
+    assert_eq!(current(&f, &task.id).status, TaskStatus::Completed);
+    assert_eq!(attempts(&f, &task).len(), 1);
+}
+
+#[tokio::test]
+async fn disabled_swarm_does_not_dispatch_an_assessor_or_resume_the_worker() {
+    let f = Fixture::new().await;
+    let (task, job, review) = completed_source(&f).await;
+    f.service
+        .db
+        .set_feature_enabled(beale_swarm::FEATURE_ID, false)
+        .unwrap();
     restart_manual(&f).tick().await.unwrap();
-    restart_manual(&f).tick().await.unwrap();
-    assert_eq!(current(&f, &source.id).status, TaskStatus::Completed);
-    assert_eq!(current(&f, &review.id).status, TaskStatus::Completed);
-    assert_eq!(assessments(&f).len(), 1);
     assert!(
         f.service
-            .store
-            .pending_manual_tasks(crate::runner::now())
+            .journal
+            .observation(&review.assignment_id, crate::runner::now())
             .unwrap()
-            .is_empty()
+            .is_none()
+    );
+    assert_eq!(attempts(&f, &task).len(), 1);
+    f.service
+        .db
+        .with_connection(|db| {
+            let count: i64 =
+                db.query_row("SELECT count(*) FROM swarm_task_continuations", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(count, 0);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.service.get(&job.run_id).unwrap().session_id,
+        job.session_id
     );
 }
+
 #[tokio::test]
-async fn assessment_task_without_decision_fails_and_can_requeue_without_assessing_itself() {
+async fn failed_assessors_retry_within_the_run_then_leave_a_requeueable_task() {
     let f = Fixture::new().await;
-    let _app = router(&f);
-    let (source, _) = completed_source(&f).await;
-    let review = assessments(&f).pop().unwrap();
-    let job = prepare_manual(&f, &review);
-    f.service.tick().await.unwrap();
-    f.service.tick().await.unwrap();
-    let wrong = decision(&current(&f, &review.id), DecisionKind::Invalidate);
-    assert!(
-        f.service
-            .tool(
-                &f.assignment(&job.run_id),
-                "assessment-self",
-                beale_swarm::TASK_DECIDE,
-                serde_json::to_value(wrong).unwrap()
-            )
-            .is_err()
-    );
-    f.complete(&job.run_id, Ending::Answer);
-    f.service.tick().await.unwrap();
-    assert_eq!(current(&f, &source.id).status, TaskStatus::Blocked);
-    let failed = current(&f, &review.id);
-    assert_eq!(failed.status, TaskStatus::Failed);
-    assert_eq!(assessments(&f).len(), 1);
+    let (task, job, first) = completed_source(&f).await;
+    let mut review = first;
+    for ordinal in 1..=3 {
+        f.service.tick().await.unwrap();
+        f.service.tick().await.unwrap();
+        assert_eq!(
+            f.assignment(&review.assignment_id).session_id,
+            job.session_id
+        );
+        f.complete(&review.assignment_id, Ending::Interrupted);
+        restart_manual(&f).tick().await.unwrap();
+        let run = f.service.get(&job.run_id).unwrap();
+        let assessors = run
+            .agents
+            .iter()
+            .filter(|agent| agent.role == "task-assessor")
+            .collect::<Vec<_>>();
+        if ordinal < 3 {
+            assert_eq!(assessors.len(), ordinal + 1);
+            review = (*assessors.last().unwrap()).clone();
+            assert_eq!(current(&f, &task.id).status, TaskStatus::Blocked);
+        } else {
+            assert_eq!(assessors.len(), 3);
+            assert_eq!(current(&f, &task.id).status, TaskStatus::Failed);
+        }
+    }
+    assert_eq!(attempts(&f, &task).len(), 1);
+    let failed = current(&f, &task.id);
     f.service
         .requeue_task(&client::requeue::Request {
             version: client::VERSION,
-            workspace_id: failed.workspace_id.clone(),
-            task_id: failed.id.clone(),
-            operation_id: "assessment-retry".into(),
+            workspace_id: task.workspace_id.clone(),
+            task_id: task.id.clone(),
+            operation_id: "assessor-failure-requeue-example".into(),
             expected_revision: failed.revision,
         })
         .await
         .unwrap();
-    let fresh = prepare_manual(&f, &current(&f, &review.id));
-    assert_ne!(fresh.run_id, job.run_id);
-    restart_manual(&f).tick().await.unwrap();
-    restart_manual(&f).tick().await.unwrap();
-    let request = decision(&current(&f, &source.id), DecisionKind::Invalidate);
-    f.service
-        .tool(
-            &f.assignment(&fresh.run_id),
-            "assessment-invalidate",
-            beale_swarm::TASK_DECIDE,
-            serde_json::to_value(request).unwrap(),
-        )
-        .unwrap();
-    f.complete(&fresh.run_id, Ending::Answer);
-    f.service.tick().await.unwrap();
-    assert_eq!(current(&f, &source.id).status, TaskStatus::Invalidated);
-    assert_eq!(current(&f, &review.id).status, TaskStatus::Completed);
-    assert_eq!(assessments(&f).len(), 1);
-    assert_eq!(
-        TaskStore::open(f.service.db.clone())
-            .unwrap()
-            .attempts(&source.workspace_id, &review.id)
-            .unwrap()
-            .len(),
-        2
-    );
+    assert_eq!(current(&f, &task.id).status, TaskStatus::Queued);
 }
+
 #[tokio::test]
-async fn assessment_task_retains_remote_cluster_and_is_retired_when_resolved_elsewhere() {
+async fn assessor_cannot_decide_another_task_and_is_retired_after_external_decision() {
     let f = Fixture::new().await;
-    let _app = router(&f);
-    let cluster = remote_cluster(&f);
-    let mut request = operator_request(&f, "assessment-remote", Priority::High);
-    request.spec.purpose = Purpose::Validation;
-    request.cluster_id = Some(cluster.id);
-    let task = f.service.store.submit_task(&request).unwrap().task;
-    let source_job = prepare_manual(&f, &task);
+    let (task, job, review) = completed_source(&f).await;
     f.service.tick().await.unwrap();
     f.service.tick().await.unwrap();
-    f.complete(&source_job.run_id, Ending::Answer);
-    f.service.tick().await.unwrap();
-    let review = assessments(&f).pop().unwrap();
-    let job = prepare_manual(&f, &review);
-    assert_eq!(job.cluster_id, Some(cluster.id));
-    assert_eq!(job.task.spec.purpose, Purpose::Validation);
-    let request = decision(&current(&f, &task.id), DecisionKind::Complete);
+    let assignment = f.assignment(&review.assignment_id);
+    let unrelated = f
+        .service
+        .store
+        .submit_task(&operator_request(
+            &f,
+            "unrelated-assessor-example",
+            Priority::Normal,
+        ))
+        .unwrap()
+        .task;
+    assert!(
+        f.service
+            .tool(
+                &assignment,
+                "wrong-assessor-target",
+                beale_swarm::TASK_INVALIDATE,
+                json!({"task_id":unrelated.id,"expected_revision":unrelated.revision,
+            "reason":"Synthetic condition.","evidence_refs":[]})
+            )
+            .is_err()
+    );
+    let saved = current(&f, &task.id);
     f.service
         .tool(
             &f.root,
-            "assessment-other-agent",
-            beale_swarm::TASK_DECIDE,
-            serde_json::to_value(request).unwrap(),
+            "external-task-decision",
+            beale_swarm::TASK_COMPLETE,
+            json!({"task_id":task.id,"expected_revision":saved.revision,
+            "reason":"Synthetic evidence satisfies the recorded criteria.",
+            "evidence_refs":["artifact:example-evidence"]}),
         )
         .unwrap();
     restart_manual(&f).tick().await.unwrap();
-    assert_eq!(current(&f, &review.id).status, TaskStatus::Cancelled);
-    assert!(f.service.get(&job.run_id).is_err());
+    assert_eq!(current(&f, &task.id).status, TaskStatus::Completed);
     assert!(
         f.service
-            .store
-            .pending_manual_tasks(crate::runner::now())
+            .get(&job.run_id)
             .unwrap()
-            .is_empty()
+            .agent(&review.id)
+            .unwrap()
+            .cancel_requested
     );
-    assert_eq!(assessments(&f).len(), 1);
+    f.complete(&review.assignment_id, Ending::Stopped);
+    restart_manual(&f).tick().await.unwrap();
+    assert_eq!(
+        f.service
+            .get(&job.run_id)
+            .unwrap()
+            .agent(&review.id)
+            .unwrap()
+            .status,
+        AgentStatus::Cancelled
+    );
+    assert_eq!(attempts(&f, &task).len(), 1);
 }
+
 #[tokio::test]
-async fn assessment_task_creation_rolls_back_and_reconciles_after_restart_and_upgrade() {
+async fn interrupted_assessor_scheduling_rolls_back_and_recovers_after_restart() {
     let f = Fixture::new().await;
     let _app = router(&f);
     let task = f
@@ -224,7 +378,7 @@ async fn assessment_task_creation_rolls_back_and_reconciles_after_restart_and_up
         .store
         .submit_task(&operator_request(
             &f,
-            "assessment-rollback",
+            "assessor-rollback-example",
             Priority::Normal,
         ))
         .unwrap()
@@ -232,140 +386,93 @@ async fn assessment_task_creation_rolls_back_and_reconciles_after_restart_and_up
     let job = prepare_manual(&f, &task);
     f.service.tick().await.unwrap();
     f.service.tick().await.unwrap();
-    f.service.db.with_connection(|db| {db.execute_batch("CREATE TRIGGER fail_example_assessment BEFORE INSERT ON swarm_manual_tasks BEGIN SELECT RAISE(ABORT,'synthetic scheduling interruption'); END;")?;Ok(())}).unwrap();
+    f.service.db.with_connection(|db| {
+        db.execute_batch("CREATE TRIGGER fail_example_assessor BEFORE INSERT ON swarm_task_assessors BEGIN SELECT RAISE(ABORT,'synthetic scheduling interruption'); END;")?;
+        Ok(())
+    }).unwrap();
     f.complete(&job.run_id, Ending::Answer);
     assert!(f.service.tick().await.is_err());
+    assert_eq!(f.service.get(&job.run_id).unwrap().agents.len(), 1);
     assert_eq!(current(&f, &task.id).status, TaskStatus::Blocked);
-    assert!(assessments(&f).is_empty());
-    f.service.db.with_connection(|db| {assert_eq!(db.query_row("SELECT count(*) FROM swarm_task_assessments",[],|r|r.get::<_,i64>(0))?,0);db.execute_batch("DROP TRIGGER fail_example_assessment; DROP TABLE swarm_task_assessments; UPDATE schema_versions SET version=9 WHERE owner='beale-swarm';")?;Ok(())}).unwrap();
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute_batch("DROP TRIGGER fail_example_assessor; DROP TABLE swarm_task_assessors; UPDATE schema_versions SET version=13 WHERE owner='beale-swarm';")?;
+            Ok(())
+        })
+        .unwrap();
     let restarted = restart_manual(&f);
     assert_eq!(
         restarted
             .db
             .schema_version(beale_swarm::FEATURE_ID)
             .unwrap(),
-        12
+        14
     );
     restarted.tick().await.unwrap();
     restarted.tick().await.unwrap();
-    assert_eq!(assessments(&f).len(), 1);
-    let review = assessments(&f).pop().unwrap();
-    let pending = restarted
-        .store
-        .pending_manual_tasks(crate::runner::now())
-        .unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].task.id, review.id);
-}
-#[tokio::test]
-async fn assessment_task_is_not_created_for_failed_cancelled_or_uncertain_work() {
-    let f = Fixture::new().await;
-    let _app = router(&f);
-    for (operation, ending) in [
-        ("assessment-failed", Ending::Interrupted),
-        ("assessment-stopped", Ending::Stopped),
-    ] {
-        let task = f
-            .service
-            .store
-            .submit_task(&operator_request(&f, operation, Priority::Normal))
-            .unwrap()
-            .task;
-        let job = prepare_manual(&f, &task);
-        f.service.tick().await.unwrap();
-        f.service.tick().await.unwrap();
-        f.complete(&job.run_id, ending);
-        f.service.tick().await.unwrap();
-    }
-    let task = f
-        .service
-        .store
-        .submit_task(&operator_request(
-            &f,
-            "assessment-uncertain",
-            Priority::Normal,
-        ))
-        .unwrap()
-        .task;
-    let job = prepare_manual(&f, &task);
-    f.service.tick().await.unwrap();
-    f.service.tick().await.unwrap();
-    let mut assignment = f.assignment(&job.run_id);
-    assignment.lease_expires_at_ms = 1;
-    f.service
-        .db
-        .with_connection(|db| {
-            db.execute(
-                "UPDATE runner_assignments SET document=?2 WHERE id=?1",
-                params![job.run_id, serde_json::to_string(&assignment)?],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    restart_manual(&f).tick().await.unwrap();
-    assert_eq!(current(&f, &task.id).status, TaskStatus::Blocked);
-    assert!(assessments(&f).is_empty());
+    assert_eq!(restarted.get(&job.run_id).unwrap().agents.len(), 2);
+    assert_eq!(attempts(&f, &task).len(), 1);
 }
 
 #[tokio::test]
-async fn assessment_task_inherits_session_compute_and_unblocks_dependents_after_decision() {
-    use beale_contracts::compute::Selection;
+async fn assessor_inherits_the_task_compute_cluster() {
     let f = Fixture::new().await;
     let _app = router(&f);
     let cluster = remote_cluster(&f);
-    f.service
-        .db
-        .with_connection(|db| {
-            beale_storage::compute::insert_session_selection(
-                db,
-                &f.root.session_id,
-                &Selection::for_purpose(Some(cluster.id), Purpose::Validation),
-            )
-        })
-        .unwrap();
-    let source = tasks::create(&f, "assessment-inherited", Priority::High, vec![]);
-    let dependent = tasks::create(
-        &f,
-        "assessment-dependent",
-        Priority::Urgent,
-        vec![source.id.clone()],
-    );
-    let first = tasks::enqueue(&f, &source, "assessment-source-admit");
-    let next = tasks::enqueue(&f, &dependent, "assessment-dependent-admit");
+    let mut request = operator_request(&f, "assessor-compute-example", Priority::High);
+    request.cluster_id = Some(cluster.id);
+    request.spec.purpose = Purpose::Validation;
+    let task = f.service.store.submit_task(&request).unwrap().task;
+    let job = prepare_manual(&f, &task);
     f.service.tick().await.unwrap();
     f.service.tick().await.unwrap();
-    f.complete(&first.agent.assignment_id, Ending::Answer);
-    f.service.tick().await.unwrap();
-    assert_eq!(current(&f, &dependent.id).status, TaskStatus::Blocked);
-    let review = assessments(&f).pop().unwrap();
-    let job = prepare_manual(&f, &review);
-    assert_eq!(job.cluster_id, Some(cluster.id));
-    f.service.tick().await.unwrap();
-    f.service.tick().await.unwrap();
-    let request = decision(&current(&f, &source.id), DecisionKind::Complete);
-    f.service
-        .tool(
-            &f.assignment(&job.run_id),
-            "assessment-dependency-decision",
-            beale_swarm::TASK_DECIDE,
-            serde_json::to_value(request).unwrap(),
-        )
-        .unwrap();
     f.complete(&job.run_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    let review = assessor(&f, &job.run_id);
     restart_manual(&f).tick().await.unwrap();
-    assert_eq!(current(&f, &dependent.id).status, TaskStatus::Running);
-    assert_eq!(placed_host(&f, &next.agent.assignment_id), "remote-example");
-    assert_eq!(assessments(&f).len(), 1);
-    // Neither the model schema nor the general creation API can opt out of assessment.
-    assert!(
-        TaskStore::open(f.service.db.clone())
-            .unwrap()
-            .create(
-                &source.workspace_id,
-                "assessment-forged",
-                review.origin.clone(),
-                source.spec.clone()
-            )
-            .is_err()
+    restart_manual(&f).tick().await.unwrap();
+    assert_eq!(placed_host(&f, &review.assignment_id), "remote-example");
+    assert_eq!(
+        f.assignment(&review.assignment_id).purpose,
+        Purpose::Validation
     );
+    assert_eq!(attempts(&f, &task).len(), 1);
+}
+
+#[tokio::test]
+async fn delegated_task_assessor_uses_its_parent_run_and_resumes_that_worker() {
+    let f = Fixture::new().await;
+    let _app = router(&f);
+    let task = tasks::create(&f, "delegated-assessor-example", Priority::Normal, vec![]);
+    let admitted = tasks::enqueue(&f, &task, "delegate-assessor-admit");
+    f.service.tick().await.unwrap();
+    f.complete(&admitted.agent.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    let review = assessor(&f, &f.root.lease.assignment_id);
+    assert_eq!(
+        review.parent_id.as_deref(),
+        Some(admitted.agent.id.as_str())
+    );
+    f.service.tick().await.unwrap();
+    let assigned = f.assignment(&review.assignment_id);
+    assert_eq!(assigned.session_id, f.root.session_id);
+    assert_eq!(assigned.checkpoint.state.input.len(), 1);
+    assert!(
+        assigned
+            .instructions
+            .contains(beale_swarm::TASK_ASSESSOR_GUIDANCE)
+    );
+    assert!(
+        !assigned
+            .instructions
+            .contains(beale_swarm::TASK_WORKER_GUIDANCE)
+    );
+    f.complete(&review.assignment_id, Ending::Answer);
+    restart_manual(&f).tick().await.unwrap();
+    let run = f.service.get(&f.root.lease.assignment_id).unwrap();
+    let worker = run.agent(&admitted.agent.id).unwrap();
+    assert_eq!(worker.status, AgentStatus::Queued);
+    assert_ne!(worker.assignment_id, admitted.agent.assignment_id);
+    assert_eq!(attempts(&f, &task).len(), 1);
 }

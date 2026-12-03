@@ -9,7 +9,10 @@ use serde_json::Value;
 use uuid::Uuid;
 mod operator_tasks;
 mod task_assessments;
+mod task_assessor;
+mod task_continuation;
 pub use operator_tasks::{ManualTask, assignment_cluster};
+pub use task_continuation::WorkerContinuation;
 mod task_queue;
 mod task_tools;
 
@@ -38,6 +41,8 @@ pub const MIGRATIONS: &[&str] = &[
     task_assessments::MIGRATION,
     crate::artifacts::MIGRATION,
     crate::artifacts::cleanup::MIGRATION,
+    task_continuation::MIGRATION,
+    task_assessor::MIGRATION,
 ];
 
 pub fn migrate(db: &HostDatabase) -> Result<()> {

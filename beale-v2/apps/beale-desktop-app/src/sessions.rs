@@ -75,7 +75,7 @@ fn url(addr: SocketAddr, path: &str) -> String {
     format!("http://{addr}{path}")
 }
 
-async fn decode<T: Message + Default>(response: reqwest::Response) -> Result<T, String> {
+pub(crate) async fn decode<T: Message + Default>(response: reqwest::Response) -> Result<T, String> {
     if response.status() != StatusCode::OK {
         return Err(match response.status() {
             StatusCode::NOT_FOUND => "Workspace or session is unavailable.".to_owned(),
@@ -787,18 +787,26 @@ pub(crate) async fn recovery(
 /// Cancellation remains owned by Desktop until the host has accepted the turn.
 #[derive(Clone)]
 pub(crate) struct SubmissionControl {
+    after_event: u64,
     canceled: tokio::sync::watch::Sender<bool>,
     registered: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl Default for SubmissionControl {
     fn default() -> Self {
         Self {
+            after_event: 0,
             canceled: tokio::sync::watch::channel(false).0,
             registered: Default::default(),
         }
     }
 }
 impl SubmissionControl {
+    pub(crate) fn after_event(cursor: u64) -> Self {
+        Self {
+            after_event: cursor,
+            ..Self::default()
+        }
+    }
     pub(crate) fn cancel(&self) -> bool {
         self.canceled.send_replace(true);
         self.registered.load(std::sync::atomic::Ordering::SeqCst)
@@ -862,7 +870,7 @@ async fn submit_authenticated_stream(
     if *control.canceled.borrow() {
         return Err("Session canceled before submission.".into());
     }
-    let mut cursor = 0u64;
+    let mut cursor = control.after_event;
     let mut failures = 0u32;
     let mut recovery_supported = true;
     'reconnect: loop {

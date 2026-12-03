@@ -131,7 +131,14 @@ async fn serve() -> Result<()> {
         .merge(features::router(token.clone(), db.clone()));
 
     #[cfg(feature = "findings")]
-    let app = app.merge(beale_findings::router(token.clone(), db.clone()));
+    let app = app.merge(beale_findings::router_with_references(
+        token.clone(),
+        db.clone(),
+        std::sync::Arc::new(beale_sessions::references::ResearchReferences {
+            db: db.clone(),
+            workspaces: workspaces.clone(),
+        }),
+    ));
     #[cfg(feature = "memories")]
     let app = app.merge(beale_memories::router(
         token.clone(),

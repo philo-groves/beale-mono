@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::Path,
     sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
@@ -109,7 +109,7 @@ impl MemoryStore {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        ensure!(version <= 1, "unsupported memory database schema version");
+        ensure!(version <= 2, "unsupported memory database schema version");
         if version == 0 {
             connection.execute_batch("BEGIN IMMEDIATE;
                 CREATE TABLE entities (
@@ -142,6 +142,34 @@ impl MemoryStore {
                     source_ref TEXT NOT NULL, author_model TEXT NOT NULL, processed_at_ms INTEGER NOT NULL
                 );
                 PRAGMA user_version=1; COMMIT;")?;
+        }
+        if version < 2 {
+            // Rebuild the name-unique table without rewriting assertion foreign keys.
+            connection.execute_batch("PRAGMA foreign_keys=OFF;")?;
+            let migration = connection.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE entities_v2 (
+                    id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL,
+                    name TEXT NOT NULL, name_key TEXT NOT NULL, aliases_json TEXT NOT NULL,
+                    canonical_ref TEXT NOT NULL, source_ref TEXT NOT NULL,
+                    author_model TEXT NOT NULL, created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL, revision INTEGER NOT NULL
+                );
+                INSERT INTO entities_v2 SELECT * FROM entities;
+                DROP TABLE entities;
+                ALTER TABLE entities_v2 RENAME TO entities;
+                CREATE INDEX entities_name ON entities(workspace_id,name_key);
+                CREATE UNIQUE INDEX entities_canonical ON entities(workspace_id,kind,canonical_ref)
+                    WHERE canonical_ref!='';
+                CREATE UNIQUE INDEX entities_unresolved ON entities(workspace_id,kind,name_key)
+                    WHERE canonical_ref='';
+                PRAGMA user_version=2; COMMIT;",
+            );
+            if migration.is_err() {
+                let _ = connection.execute_batch("ROLLBACK;");
+            }
+            connection.execute_batch("PRAGMA foreign_keys=ON;")?;
+            migration.context("upgrade memory entity identities")?;
         }
         Ok(Self(Arc::new(Mutex::new(connection))))
     }
@@ -437,11 +465,16 @@ impl MemoryStore {
             }
             let source_ref = format!("session:{}:{}:{}",job.session_id,job.turn_number,job.agent_id);
             let now = now_ms();
+            let mut keys = HashMap::new();
             for entity in &extraction.entities {
-                upsert_entity(&transaction,&job.workspace_id,entity,model,&source_ref,now)?;
+                let id = upsert_entity(&transaction,&job.workspace_id,entity,model,&source_ref,now)?;
+                if !entity.key.is_empty() {
+                    ensure!(valid_text(&entity.key, 120), "invalid extraction entity key");
+                    ensure!(keys.insert(entity.key.clone(), id).is_none(), "duplicate extraction entity key");
+                }
             }
             for assertion in &extraction.assertions {
-                upsert_assertion(&transaction,&job.workspace_id,assertion,model,&source_ref,now)?;
+                upsert_assertion(&transaction,&job.workspace_id,assertion,model,&source_ref,now,&keys)?;
             }
             transaction.execute("INSERT INTO processed_turns(job_id,workspace_id,source_ref,author_model,processed_at_ms)
                 VALUES (?1,?2,?3,?4,?5)", params![job.id,job.workspace_id,source_ref,model,now])?;
@@ -468,8 +501,8 @@ fn upsert_entity(
     let name_key = key(&entity.name);
     let existing: Option<(String,String,String,i64)> = tx.query_row(
         "SELECT id,name,aliases_json,revision FROM entities WHERE workspace_id=?1
-         AND ((?2!='' AND canonical_ref=?2) OR name_key=?3) ORDER BY CASE WHEN canonical_ref=?2 THEN 0 ELSE 1 END LIMIT 1",
-        params![workspace,entity.canonical_ref,name_key],
+         AND kind=?4 AND ((?2!='' AND canonical_ref=?2) OR (?2='' AND canonical_ref='' AND name_key=?3))",
+        params![workspace,entity.canonical_ref,name_key,entity.kind],
         |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))
     ).optional()?;
     if let Some((id, name, aliases_json, revision)) = existing {
@@ -497,15 +530,40 @@ fn upsert_entity(
     Ok(id)
 }
 
-fn resolve_entity(tx: &Transaction<'_>, workspace: &str, name: &str) -> Result<String> {
-    ensure!(valid_text(name, 120), "invalid assertion entity");
-    tx.query_row(
-        "SELECT id FROM entities WHERE workspace_id=?1 AND name_key=?2",
-        params![workspace, key(name)],
-        |row| row.get(0),
-    )
-    .optional()?
-    .context("assertion references an unknown entity")
+fn resolve_entity(
+    tx: &Transaction<'_>,
+    workspace: &str,
+    reference: &str,
+    keys: &HashMap<String, String>,
+) -> Result<String> {
+    ensure!(valid_text(reference, 200), "invalid assertion entity");
+    if let Some(id) = keys.get(reference) {
+        return Ok(id.clone());
+    }
+    if let Some(id) = tx
+        .query_row(
+            "SELECT id FROM entities WHERE workspace_id=?1 AND id=?2",
+            params![workspace, reference],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(id);
+    }
+    let mut query = tx.prepare(
+        "SELECT id FROM entities WHERE workspace_id=?1
+        AND (id=?2 OR canonical_ref=?2 OR name_key=?3) LIMIT 2",
+    )?;
+    let ids = query
+        .query_map(params![workspace, reference, key(reference)], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(
+        ids.len() == 1,
+        "assertion entity is missing or ambiguous; use an extraction key or entity ID"
+    );
+    Ok(ids[0].clone())
 }
 
 fn upsert_assertion(
@@ -515,6 +573,7 @@ fn upsert_assertion(
     model: &str,
     source: &str,
     now: i64,
+    keys: &HashMap<String, String>,
 ) -> Result<()> {
     ensure!(
         valid_kind(&assertion.kind)
@@ -549,11 +608,11 @@ fn upsert_assertion(
                 .is_none_or(|(from, until)| from < until),
         "invalid assertion validity"
     );
-    let subject_id = resolve_entity(tx, workspace, &assertion.subject)?;
+    let subject_id = resolve_entity(tx, workspace, &assertion.subject, keys)?;
     let object_id = if assertion.object.is_empty() {
         None
     } else {
-        Some(resolve_entity(tx, workspace, &assertion.object)?)
+        Some(resolve_entity(tx, workspace, &assertion.object, keys)?)
     };
     let assertion_key = format!(
         "{}|{}|{}|{}",
@@ -577,7 +636,16 @@ fn upsert_assertion(
         .and_then(|item| serde_json::from_str::<Value>(&item.2).ok())
         .and_then(|value| value["evidence_refs"].as_array().cloned())
         .unwrap_or_default();
-    let evidence = json!({"kind":"session_turn","ref":source});
+    for reference in &mut refs {
+        *reference = serde_json::to_value(serde_json::from_value::<
+            beale_contracts::evidence::EvidenceRef,
+        >(reference.clone())?)?;
+    }
+    let evidence = serde_json::to_value(beale_contracts::evidence::EvidenceRef {
+        kind: beale_contracts::evidence::EvidenceKind::SessionTurn,
+        reference: source.into(),
+        note: None,
+    })?;
     if !refs.contains(&evidence) {
         refs.push(evidence);
     }
@@ -586,7 +654,11 @@ fn upsert_assertion(
             id.len() <= 256 && !id.is_empty(),
             "invalid tool evidence ref"
         );
-        let evidence = json!({"kind":"tool_call","ref":id});
+        let evidence = serde_json::to_value(beale_contracts::evidence::EvidenceRef {
+            kind: beale_contracts::evidence::EvidenceKind::ToolCall,
+            reference: id.clone(),
+            note: None,
+        })?;
         if !refs.contains(&evidence) {
             refs.push(evidence);
         }
@@ -810,11 +882,13 @@ mod tests {
         let extraction = Extraction {
             entities: vec![
                 EntityProposal {
+                    key: String::new(),
                     name: "Example service".to_owned(),
                     kind: "component".to_owned(),
                     canonical_ref: String::new(),
                 },
                 EntityProposal {
+                    key: String::new(),
                     name: "Example endpoint".to_owned(),
                     kind: "interface".to_owned(),
                     canonical_ref: String::new(),
@@ -962,6 +1036,7 @@ mod tests {
                 "example-small",
                 Extraction {
                     entities: vec![EntityProposal {
+                        key: String::new(),
                         name: "Example service".to_owned(),
                         kind: "component".to_owned(),
                         canonical_ref: String::new(),
@@ -1046,6 +1121,7 @@ mod tests {
                 "example-small",
                 Extraction {
                     entities: vec![EntityProposal {
+                        key: String::new(),
                         name: "Example binary".to_owned(),
                         kind: "binary".to_owned(),
                         canonical_ref: String::new(),
@@ -1105,3 +1181,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "identity_tests.rs"]
+mod identity_tests;

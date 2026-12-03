@@ -44,6 +44,19 @@ fn model(profile: &Profile, provider: Provider) -> anyhow::Result<String> {
     }
 }
 impl Backend for HostBackend {
+    fn execution_scope(&self, assignment: &Assignment) -> anyhow::Result<String> {
+        let scope = crate::tool_runtime::live_review_context(&self.0, &assignment.workspace_id)?;
+        let rules: Vec<_> = beale_safety::rules(&self.0.db)?
+            .iter()
+            .map(prost::Message::encode_to_vec)
+            .collect();
+        Ok(super::journal::digest(&serde_json::to_vec(
+            &serde_json::json!({
+                "scope": scope, "rules": rules,
+            }),
+        )?))
+    }
+
     fn redact(&self, output: &str) -> String {
         host_redactor(&self.0).redact(output).into_owned()
     }
@@ -229,34 +242,32 @@ impl Backend for HostBackend {
                     };
                 return Ok(Action::Reply(response));
             }
-            let details = self
-                .0
-                .workspaces
-                .details_for_host(&assignment.workspace_id)
-                .map_err(|_| fault(ErrorCode::StaleLease))?;
-            let mut review_context = crate::review_workspace_context(
-                &details.guidance,
-                &details.rules,
-                &details.surfaces,
-                crate::surface_feature_enabled(&self.0.db, &assignment.workspace_id)
-                    .map_err(|_| fault(ErrorCode::Unavailable))?,
-            );
-            review_context.push_str(&crate::system_prompt::workspace_mode(&details)?);
             let (provider, mode) = route(profile)?;
             let model = model(profile, provider)?;
             let redactor = host_redactor(&self.0);
             if binding.location == ToolLocation::Guest {
-                let decision = beale_safety::review(
-                    &self.0.db,
-                    &self.0.provider,
-                    &self.0.credentials,
-                    beale_safety::ReviewRequest {
-                        provider,
-                        mode,
-                        model: &model,
-                        name: &call.name,
-                        arguments: &arguments,
-                        workspace_context: &review_context,
+                let decision = crate::tool_runtime::review_current_scope(
+                    &self.0,
+                    &assignment.workspace_id,
+                    |review_context| {
+                        let model = &model;
+                        let arguments = &arguments;
+                        async move {
+                            beale_safety::review(
+                                &self.0.db,
+                                &self.0.provider,
+                                &self.0.credentials,
+                                beale_safety::ReviewRequest {
+                                    provider,
+                                    mode,
+                                    model,
+                                    name: &call.name,
+                                    arguments,
+                                    workspace_context: &review_context,
+                                },
+                            )
+                            .await
+                        }
                     },
                 )
                 .await;
@@ -318,7 +329,6 @@ impl Backend for HostBackend {
                     provider,
                     mode,
                     model: &model,
-                    context: &review_context,
                 },
                 definitions: &definitions,
                 callable_plugins: &callable_plugins,

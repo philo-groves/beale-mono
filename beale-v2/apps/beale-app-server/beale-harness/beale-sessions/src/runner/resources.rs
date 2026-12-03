@@ -404,7 +404,7 @@ impl Journal {
             // Chunk content is kept once in content storage, not repeated as a
             // JSON byte array in the operation journal. Fingerprints bind it.
             if let Request::WriteBlob(_) = request { payload["payload"]["payload"]["bytes"] = serde_json::Value::Null; }
-            tx.execute("INSERT INTO runner_operations VALUES(?1,?2,0,?3,?4,'running',NULL,?5)",
+            tx.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request) VALUES(?1,?2,0,?3,?4,'running',NULL,?5)",
                 params![assignment.lease.assignment_id, context.operation_id, payload["kind"].as_str(), fingerprint, serde_json::to_string(&payload)?])?;
             let response = match request {
                 Request::WriteBlob(op) => write_chunk(&tx, &assignment, &op.payload)?,

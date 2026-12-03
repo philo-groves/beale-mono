@@ -179,6 +179,7 @@ fn result_from_text(text: &str) -> Result<WorkspaceImportResult, String> {
         surfaces.push(WorkspaceSurfaceInput {
             id: import_key(surface.key),
             definition: Some(SurfaceDefinition {
+                target_snapshots: vec![],
                 research_question: None,
                 type_id: if surface.type_id.is_empty() {
                     match kind {

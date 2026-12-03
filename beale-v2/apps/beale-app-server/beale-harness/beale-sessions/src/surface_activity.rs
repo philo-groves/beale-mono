@@ -257,7 +257,6 @@ mod tests {
                 provider: beale_providers::Provider::OpenAi,
                 mode: beale_providers::AuthMode::ApiKey,
                 model: "example-model",
-                context: "Synthetic research context",
             },
             definitions: &definitions,
             callable_plugins: &plugins,
@@ -265,14 +264,17 @@ mod tests {
             mutation_lock: None,
             progress: None,
         };
-        let created=runtime.execute("call-example",beale_surfaces::ADD,Ok(serde_json::json!({"definition":{"type_id":"other","locator":{"kind":"freeform","value":"Synthetic entity"},"scope":"in_scope"}})),true,&[],&mut None).await;
+        let created=runtime.execute("call-example",beale_surfaces::ADD,Ok(serde_json::json!({"definition":{"type_id":"other","locator":{"kind":"freeform","value":"Synthetic entity"},"scope":"in_scope"}})),crate::tool_runtime::Approval { reviewed: true, ..Default::default() },&[],&mut None).await;
         assert!(!created.is_error, "{}", created.output);
         let read = runtime
             .execute(
                 "read-example",
                 beale_surfaces::GET,
                 Ok(serde_json::json!({"id":"S1"})),
-                true,
+                crate::tool_runtime::Approval {
+                    reviewed: true,
+                    ..Default::default()
+                },
                 &[],
                 &mut None,
             )
@@ -283,7 +285,10 @@ mod tests {
                 "missing-example",
                 beale_surfaces::GET,
                 Ok(serde_json::json!({"id":"S2"})),
-                true,
+                crate::tool_runtime::Approval {
+                    reviewed: true,
+                    ..Default::default()
+                },
                 &[],
                 &mut None,
             )

@@ -733,6 +733,7 @@ impl WorkspaceDraft {
                 self.surface_type_id.text.trim().to_owned()
             };
             let definition = SurfaceDefinition {
+                target_snapshots: vec![],
                 research_question: None,
                 type_id,
                 name: self.surface_name.text.trim().to_owned(),

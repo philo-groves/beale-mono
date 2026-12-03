@@ -38,6 +38,7 @@ mod quick_chat;
 mod research_header;
 mod runbook_canvas;
 mod session_insights;
+mod session_recovery;
 mod session_sidenav;
 mod sessions;
 mod settings_scroll;
@@ -686,6 +687,7 @@ struct State {
     session_submission: Option<sessions::SubmissionControl>,
     session_stopping: bool,
     session_error: String,
+    session_recovery: Option<beale_contracts::v1::SessionRecovery>,
     session_pending_prompt: Option<String>,
     session_pending_role: String,
     session_pending_turn: u64,
@@ -982,6 +984,7 @@ impl Default for State {
             session_submission: None,
             session_stopping: false,
             session_error: String::new(),
+            session_recovery: None,
             session_pending_prompt: None,
             session_pending_role: String::new(),
             session_pending_turn: 0,
@@ -1566,6 +1569,7 @@ impl State {
     }
 
     fn start_new_research(&mut self) {
+        let had_recovery = self.session_recovery.take().is_some();
         self.canvas_subagent = None;
         self.session_input_history.reset();
         self.clear_tool_detail();
@@ -1587,7 +1591,7 @@ impl State {
         self.session_work_expanded.clear();
         let had_session = self.active_session.take().is_some();
         let was_loading = self.session_loading_id.take().is_some();
-        if had_session || was_loading {
+        if had_session || was_loading || had_recovery || !self.session_error.is_empty() {
             self.session_generation = self.session_generation.wrapping_add(1);
             self.session_busy = false;
             self.session_stop_id = None;
@@ -2417,6 +2421,9 @@ fn parse_goal_limit(value: &str) -> Option<u64> {
 }
 
 fn start_session_turn(state: &mut State) {
+    if state.session_recovery.is_some() {
+        return;
+    }
     if state.session_busy {
         return;
     }
@@ -2505,6 +2512,15 @@ fn start_session_turn(state: &mut State) {
 }
 
 fn begin_session_stream(state: &mut State, request: SubmitSessionTurnRequest, turn_id: String) {
+    begin_session_stream_after(state, request, turn_id, 0);
+}
+
+fn begin_session_stream_after(
+    state: &mut State,
+    request: SubmitSessionTurnRequest,
+    turn_id: String,
+    after_event: u64,
+) {
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
         return;
     };
@@ -2513,7 +2529,8 @@ fn begin_session_stream(state: &mut State, request: SubmitSessionTurnRequest, tu
     let generation = state.session_generation;
     state.session_busy = true;
     state.session_stop_id = Some(turn_id.clone());
-    let submission = sessions::SubmissionControl::default();
+    state.session_recovery = None;
+    let submission = sessions::SubmissionControl::after_event(after_event);
     state.session_submission = Some(submission.clone());
     state.session_stopping = false;
     state.session_error.clear();
@@ -2587,7 +2604,13 @@ fn begin_session_stream(state: &mut State, request: SubmitSessionTurnRequest, tu
             ))
         })();
         timer_running.store(false, std::sync::atomic::Ordering::Relaxed);
-        handle.update(move |state, _| state.finish_session_turn(generation, result));
+        handle.update(move |state, _| {
+            let failed = result.is_err();
+            state.finish_session_turn(generation, result);
+            if failed && state.session_generation == generation {
+                session_recovery::check(state, turn_id);
+            }
+        });
     });
 }
 
@@ -2635,6 +2658,7 @@ fn stop_session_turn(state: &mut State) {
 }
 
 fn start_session_load(state: &mut State, id: String) {
+    state.session_recovery = None;
     if !matches!(state.connection, ConnectionStatus::Connected { .. }) {
         state.session_error = "App-server connection is not ready.".to_owned();
         return;
@@ -2705,11 +2729,22 @@ fn start_session_load(state: &mut State, id: String) {
             }
             match result {
                 Ok((detail, recovery)) => {
+                    if !recovery.unresolved_tools.is_empty() {
+                        state.active_session = detail;
+                        state.session_loading_id = None;
+                        session_recovery::show(state, recovery);
+                        return;
+                    }
                     if let Some(request) = recovery.request {
                         state.active_session = detail;
                         state.session_loading_id = None;
                         state.new_research_workspace_id = Some(request.workspace_id.clone());
-                        begin_session_stream(state, request, recovery.turn_id);
+                        begin_session_stream_after(
+                            state,
+                            request,
+                            recovery.turn_id,
+                            recovery.after_event,
+                        );
                     } else if let Some(detail) = detail {
                         state.finish_session_load(generation, Ok(detail));
                     }

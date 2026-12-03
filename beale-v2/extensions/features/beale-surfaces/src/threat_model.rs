@@ -49,6 +49,7 @@ fn scenario(value: &Value, id: String) -> Result<SurfaceThreatScenario> {
             "disposition",
             "disposition_reason",
             "related_claim_ids",
+            "related_finding_ids",
         ],
     )?;
     let disposition = match object
@@ -86,6 +87,11 @@ fn scenario(value: &Value, id: String) -> Result<SurfaceThreatScenario> {
             .transpose()?
             .unwrap_or("")
             .to_owned(),
+        related_finding_ids: object
+            .get("related_finding_ids")
+            .map(|_| string_array(value, "related_finding_ids"))
+            .transpose()?
+            .unwrap_or_default(),
         related_claim_ids: object
             .get("related_claim_ids")
             .map(|_| string_array(value, "related_claim_ids"))
@@ -121,6 +127,7 @@ fn page(model: &WorkspaceSurfaceThreatModel, args: &Value) -> Result<Value> {
             "evidence_refs":item.evidence_refs.iter().map(evidence_json).collect::<Vec<_>>(),
             "disposition":disposition,"disposition_reason":item.disposition_reason,
             "related_claim_ids":item.related_claim_ids,
+            "related_finding_ids":item.related_finding_ids,
         })
     }).collect::<Vec<_>>();
     Ok(json!({

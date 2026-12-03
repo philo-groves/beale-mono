@@ -18,7 +18,6 @@ pub(super) struct EnginePorts<'a> {
     pub system: &'a str,
     pub reasoning_effort: Option<&'static str>,
     pub workspace: &'a Path,
-    pub review_context: &'a str,
     pub callable_plugins: &'a HashSet<String>,
     pub redactor: &'a Redactor,
     pub agent_files: &'a AgentFiles,
@@ -454,7 +453,6 @@ impl AgentPorts for EnginePorts<'_> {
                 provider: self.provider,
                 mode: self.mode,
                 model: &self.active_model.model,
-                context: self.review_context,
             },
             definitions: self.definitions,
             callable_plugins: self.callable_plugins,
@@ -471,7 +469,7 @@ impl AgentPorts for EnginePorts<'_> {
         );
         let mut review_unavailable = false;
         let (output, is_error) = match gate {
-            tool_runtime::Gate::Run { reviewed } => match args {
+            tool_runtime::Gate::Run(approval) => match args {
                 Ok(args) if call.name == beale_goals::TOOL_NAME && self.goal_active => {
                     if self.goal_signal.is_some() {
                         (
@@ -494,7 +492,7 @@ impl AgentPorts for EnginePorts<'_> {
                             &id,
                             &call.name,
                             args,
-                            reviewed,
+                            approval,
                             &self.tool_rows,
                             &mut self.stop,
                         )

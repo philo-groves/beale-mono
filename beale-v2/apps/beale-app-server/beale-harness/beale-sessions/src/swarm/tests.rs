@@ -306,7 +306,7 @@ async fn lost_dispatch_ack_is_safe_after_guest_checkpoint_advances() {
     f.service.store.plan("assignment-example").unwrap();
     let template: Template =
         serde_json::from_value(f.service.store.host_config("assignment-example").unwrap()).unwrap();
-    let mut intent = assignment(&template.root, &child);
+    let mut intent = assignment(&template.root, &child, None);
     intent.runner_id = f.root.runner_id.clone();
     f.service.journal.assign_once(&intent, &profile()).unwrap();
     f.complete(&child.assignment_id, Ending::Answer);
@@ -451,7 +451,7 @@ async fn children_inherit_scope_and_only_subagent_enabled_features() {
         review: Review::Required,
     });
     let child = f.child(&f.root, "delegate-example");
-    let assignment = assignment(&template, &child);
+    let assignment = assignment(&template, &child, None);
     assert_eq!(assignment.workspace_id, f.root.workspace_id);
     assert_eq!(assignment.session_id, f.root.session_id);
     assert_eq!(assignment.runner_id, f.root.runner_id);

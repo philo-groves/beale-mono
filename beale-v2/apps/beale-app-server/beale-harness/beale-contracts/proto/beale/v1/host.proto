@@ -243,7 +243,15 @@ message ResearchQuestion {
   repeated string alternatives = 3;
   string validation_plan = 4;
 }
+message TargetSnapshot {
+  string kind = 1;
+  string locator = 2;
+  string version = 3;
+  string environment = 4;
+  uint64 observed_at_ms = 5;
+}
 message SurfaceDefinition {
+  repeated TargetSnapshot target_snapshots = 10;
   ResearchQuestion research_question = 9;
   string type_id = 1;
   string name = 2;
@@ -394,7 +402,8 @@ message SurfaceThreatScenario {
   repeated SurfaceEvidence evidence_refs = 10;
   SurfaceThreatDisposition disposition = 11;
   string disposition_reason = 12;
-  repeated string related_claim_ids = 13;
+  repeated string related_claim_ids = 13 [deprecated = true];
+  repeated string related_finding_ids = 14;
 }
 
 message WorkspaceSurfaceThreatModel {
@@ -568,6 +577,11 @@ message SessionSummary {
 message SessionRecovery {
   string turn_id = 1;
   SubmitSessionTurnRequest request = 2;
+  repeated SessionToolDetailPage unresolved_tools = 3;
+  uint64 after_event = 4;
+}
+message AcknowledgeSessionRecoveryRequest {
+  repeated string tool_ids = 1;
 }
 
 message ListSessionsResponse {

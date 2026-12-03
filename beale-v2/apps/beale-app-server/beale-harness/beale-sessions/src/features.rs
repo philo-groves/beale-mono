@@ -186,7 +186,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(db.schema_version(beale_swarm::FEATURE_ID).unwrap(), 12);
+        assert_eq!(db.schema_version(beale_swarm::FEATURE_ID).unwrap(), 14);
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

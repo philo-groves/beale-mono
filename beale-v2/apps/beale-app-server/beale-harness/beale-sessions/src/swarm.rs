@@ -25,7 +25,10 @@ use beale_swarm::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone)]
 pub struct Service {
@@ -40,6 +43,8 @@ pub struct Service {
 struct Template {
     root: Assignment,
     profile: Profile,
+    #[serde(default)]
+    continuations: BTreeMap<String, Assignment>,
 }
 
 pub(crate) fn native_hosts(
@@ -122,6 +127,19 @@ impl Service {
             "Swarm session workspace is unavailable"
         );
         for definition in beale_swarm::definitions() {
+            if root.role == "task-worker"
+                && matches!(
+                    definition["name"].as_str(),
+                    Some(
+                        beale_swarm::TASK_CREATE
+                            | beale_swarm::TASK_QUEUE
+                            | beale_swarm::TASK_LIST
+                            | beale_swarm::TASK_COMPLETE
+                    )
+                )
+            {
+                continue;
+            }
             let name = definition["name"]
                 .as_str()
                 .context("missing Swarm tool name")?
@@ -154,7 +172,12 @@ impl Service {
         root.features.retain(|f| f.id != beale_swarm::FEATURE_ID);
         root.features.push(FeatureBinding {
             id: beale_swarm::FEATURE_ID.into(),
-            guidance: beale_swarm::GUIDANCE.into(),
+            guidance: if root.role == "task-worker" {
+                beale_swarm::TASK_WORKER_GUIDANCE
+            } else {
+                beale_swarm::GUIDANCE
+            }
+            .into(),
             subagents: true,
         });
         let run = Run {
@@ -177,8 +200,47 @@ impl Service {
                 outcome: None,
             }],
         };
-        self.store
-            .start(run, &serde_json::to_value(Template { root, profile })?)
+        self.store.start(
+            run,
+            &serde_json::to_value(Template {
+                root,
+                profile,
+                continuations: BTreeMap::new(),
+            })?,
+        )
+    }
+    /// Prepare a successor turn for the same worker and task attempt. The
+    /// scheduler dispatches this durable intent using its normal retry path.
+    pub fn continue_task_worker(
+        &self,
+        run_id: &str,
+        worker_id: &str,
+        source_assignment_id: &str,
+        expected_revision: u64,
+        feedback: &str,
+    ) -> Result<beale_swarm::store::WorkerContinuation> {
+        let _guard = self
+            .dispatch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Swarm dispatch lock failed"))?;
+        let run = self.store.get(run_id)?;
+        ensure!(
+            crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
+                && !self.db.session_archived(&run.session_id)?,
+            "Swarm continuation is unavailable"
+        );
+        let source = self
+            .journal
+            .observation(source_assignment_id, crate::runner::now())?
+            .context("source assignment is unavailable")?;
+        ensure!(source.completed, "source assignment has not completed");
+        self.store.continue_task_worker(
+            run_id,
+            worker_id,
+            expected_revision,
+            &source.assignment,
+            feedback,
+        )
     }
     pub fn get(&self, id: &str) -> Result<Run> {
         self.store.get(id)
@@ -379,7 +441,37 @@ impl Service {
         {
             failure = Some(error);
         }
-        self.store.schedule_task_assessments()?;
+        for feedback in self.store.pending_assessor_feedback()? {
+            let run = self.store.get(&feedback.run_id)?;
+            if !crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
+                || self.db.session_archived(&run.session_id)?
+            {
+                continue;
+            }
+            let message = if feedback.answer.trim().is_empty() {
+                "The assessor recorded no decision. Reinspect the task criteria and missing evidence."
+            } else {
+                feedback.answer.as_str()
+            };
+            let mut end = message.len().min(16_384);
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.continue_task_worker(
+                &feedback.run_id,
+                &feedback.worker_agent_id,
+                &feedback.source_assignment_id,
+                run.revision,
+                &message[..end],
+            )?;
+        }
+        let mut enabled_workspaces = Vec::new();
+        for workspace in self.db.workspaces()? {
+            if crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &workspace.id)? {
+                enabled_workspaces.push(workspace.id);
+            }
+        }
+        self.store.schedule_task_assessors(&enabled_workspaces)?;
         let mut manual = std::collections::BTreeMap::new();
         for job in self.store.pending_manual_tasks(crate::runner::now())? {
             pending.push((
@@ -429,6 +521,15 @@ impl Service {
         {
             self.store
                 .cancel(id, &run.root_agent_id, &run.root_agent_id)?;
+        }
+        for agent in run
+            .agents
+            .iter()
+            .filter(|agent| agent.role == "task-assessor" && !agent.status.terminal())
+        {
+            if self.store.assessor_obsolete(id, &agent.id)? {
+                self.store.cancel(id, &run.root_agent_id, &agent.id)?;
+            }
         }
         for agent in run.agents.iter().filter(|a| !a.status.terminal()) {
             if let Some(observation) = self
@@ -484,6 +585,10 @@ impl Service {
                 {
                     return Ok(());
                 }
+                if agent.role == "task-assessor" && self.store.assessor_obsolete(id, &agent_id)? {
+                    self.store.cancel(id, &run.root_agent_id, &agent_id)?;
+                    return Ok(());
+                }
                 if !crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
                     || self.db.session_archived(&run.session_id)?
                 {
@@ -491,7 +596,20 @@ impl Service {
                         .cancel(id, &run.root_agent_id, &run.root_agent_id)?;
                     return Ok(());
                 }
-                let mut assignment = assignment(&template.root, agent);
+                let mut assignment =
+                    assignment(&template.root, agent, template.continuations.get(&agent.id));
+                // Never change a dispatched contract. Old queued templates can
+                // shed adapters the shipped worker cannot execute.
+                if let Some(prior) = self
+                    .journal
+                    .observation(&agent.assignment_id, crate::runner::now())?
+                {
+                    assignment.tools = prior.assignment.tools;
+                    assignment.required_capabilities = prior.assignment.required_capabilities;
+                    assignment.instructions = prior.assignment.instructions;
+                } else {
+                    crate::runner_contract::restrict_worker_execution(&mut assignment);
+                }
                 let runner = match self.allocator.allocate(&assignment).await {
                     Ok(Some(runner)) => runner,
                     Ok(None) => {
@@ -518,6 +636,12 @@ impl Service {
                     // Tool cancellation may arrive while native startup awaits.
                     let fresh = self.store.get(id)?;
                     if fresh.agent(&agent_id).is_none_or(|a| a.cancel_requested) {
+                        return Ok(());
+                    }
+                    if agent.role == "task-assessor"
+                        && self.store.assessor_obsolete(id, &agent_id)?
+                    {
+                        self.store.cancel(id, &run.root_agent_id, &agent_id)?;
                         return Ok(());
                     }
                     if !crate::features::applies(
@@ -557,7 +681,11 @@ impl Service {
         Ok(())
     }
 }
-fn assignment(template: &Assignment, agent: &Agent) -> Assignment {
+fn assignment(
+    template: &Assignment,
+    agent: &Agent,
+    continuation: Option<&Assignment>,
+) -> Assignment {
     let mut value = template.clone();
     value.lease.assignment_id = agent.assignment_id.clone();
     value.lease.epoch = 1;
@@ -580,6 +708,62 @@ fn assignment(template: &Assignment, agent: &Agent) -> Assignment {
         value.checkpoint.state.phase = Phase::Infer {
             operation_id: format!("initial-{}", agent.id),
         };
+    }
+    if agent.role == "task-assessor" {
+        value.instructions = value.instructions.replace(
+            beale_swarm::TASK_WORKER_GUIDANCE,
+            beale_swarm::TASK_ASSESSOR_GUIDANCE,
+        );
+        value.instructions = value
+            .instructions
+            .replace(beale_swarm::GUIDANCE, beale_swarm::TASK_ASSESSOR_GUIDANCE);
+        if !value
+            .instructions
+            .contains(beale_swarm::TASK_ASSESSOR_GUIDANCE)
+        {
+            value.instructions.push('\n');
+            value
+                .instructions
+                .push_str(beale_swarm::TASK_ASSESSOR_GUIDANCE);
+        }
+        value.tools.retain(|tool| match &tool.owner {
+            ToolOwner::Feature(id) if id == beale_swarm::FEATURE_ID => matches!(
+                tool.name.as_str(),
+                beale_swarm::TASK_STATUS
+                    | beale_swarm::TASK_INVALIDATE
+                    | beale_contracts::swarm::artifacts::LIST
+                    | beale_contracts::swarm::artifacts::BROWSE
+                    | beale_contracts::swarm::artifacts::FETCH
+            ),
+            _ => true,
+        });
+        let definition = beale_swarm::definitions()
+            .into_iter()
+            .find(|definition| definition["name"] == beale_swarm::TASK_COMPLETE)
+            .expect("Swarm completion definition");
+        value.tools.push(ToolBinding {
+            name: beale_swarm::TASK_COMPLETE.into(),
+            owner: ToolOwner::Feature(beale_swarm::FEATURE_ID.into()),
+            definition,
+            location: ToolLocation::AppServer,
+            review: Review::Exempt,
+        });
+        if let Some(feature) = value
+            .features
+            .iter_mut()
+            .find(|f| f.id == beale_swarm::FEATURE_ID)
+        {
+            feature.guidance = beale_swarm::TASK_ASSESSOR_GUIDANCE.into();
+        }
+        value.instructions.push_str("\nYou are an independent task assessor. Your prompt contains no worker conversation. Inspect the task record and evidence before deciding. If evidence is insufficient, answer with concrete missing checks for the same worker.");
+    }
+    if let Some(saved) = continuation {
+        value = saved.clone();
+        value.lease.assignment_id = agent.assignment_id.clone();
+        value.lease.epoch = 1;
+        value.lease_expires_at_ms = crate::runner::now() + 300_000;
+        value.agent_id = agent.id.clone();
+        value.parent_agent_id = agent.parent_id.clone();
     }
     value
 }

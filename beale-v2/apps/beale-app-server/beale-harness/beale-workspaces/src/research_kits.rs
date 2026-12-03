@@ -468,6 +468,7 @@ where
         surfaces.push(WorkspaceSurfaceInput {
             id: String::new(),
             definition: Some(SurfaceDefinition {
+                target_snapshots: vec![],
                 research_question: None,
                 type_id: type_id.to_owned(),
                 name: bounded_text(identifier, 200),
@@ -806,6 +807,7 @@ mod tests {
             "url":"https://hackerone.com/example/scopes/1/edit"});
         let mut surface = WorkspaceSurfaceInput {
             definition: Some(SurfaceDefinition {
+                target_snapshots: vec![],
                 research_question: None,
                 description: "First instruction.".to_owned(),
                 evidence_refs: vec![],

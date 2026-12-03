@@ -385,6 +385,35 @@ impl AgentPorts for Ports {
                 )?;
                 // A lost connection before dispatch is not permission to run.
                 self.client.wait_connected(&self.assignment).await?;
+                if self
+                    .journal
+                    .execution_prepared(&execution.payload.execution_id)?
+                {
+                    loop {
+                        self.client.wait_connected(&self.assignment).await?;
+                        let generation = self.client.state.borrow().connection_generation;
+                        let authorization = self
+                            .client
+                            .call(Request::AuthorizeExecution(Operation {
+                                context: execution.context.clone(),
+                                payload: ExecutionAuthorization {
+                                    execution_id: execution.payload.execution_id.clone(),
+                                },
+                            }))
+                            .await?;
+                        ensure!(
+                            matches!(authorization, Response::Accepted),
+                            "guest execution authorization changed or is unavailable; execution was not started"
+                        );
+                        // An acknowledgement from an earlier connection cannot authorize dispatch.
+                        let current = self.client.state.borrow();
+                        if current.leased(&self.assignment, crate::now())
+                            && current.connection_generation == generation
+                        {
+                            break;
+                        }
+                    }
+                }
                 let outcome = match self.journal.dispatch(
                     &self.assignment.lease.assignment_id,
                     id,

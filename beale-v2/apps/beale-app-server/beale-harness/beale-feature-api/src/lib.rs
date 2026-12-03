@@ -8,6 +8,27 @@
 use beale_contracts::workspace_mode::WorkspaceMode;
 use serde_json::Value;
 
+/// Optional host bridge. Implementations must check feature availability before
+/// opening owner storage and resolve only inside the supplied workspace.
+pub trait ReferenceResolver: Send + Sync {
+    fn resolve(
+        &self,
+        workspace: &str,
+        object: &beale_contracts::evidence::ObjectRef,
+    ) -> Result<beale_contracts::evidence::Resolution, String>;
+}
+
+pub struct UnavailableReferences;
+impl ReferenceResolver for UnavailableReferences {
+    fn resolve(
+        &self,
+        _: &str,
+        _: &beale_contracts::evidence::ObjectRef,
+    ) -> Result<beale_contracts::evidence::Resolution, String> {
+        Ok(beale_contracts::evidence::Resolution::Unavailable)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FeatureProfile {
     pub name: &'static str,

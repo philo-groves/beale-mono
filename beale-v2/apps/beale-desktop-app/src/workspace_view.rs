@@ -1370,6 +1370,11 @@ fn commit_surface(state: &mut State) {
         return;
     }
     let definition = SurfaceDefinition {
+        target_snapshots: state
+            .workspace_surface_edit_index
+            .and_then(|i| state.workspace_surface_edits.get(i))
+            .and_then(|s| s.definition.as_ref())
+            .map_or_else(Vec::new, |d| d.target_snapshots.clone()),
         research_question: (!question.is_empty()).then(|| beale_contracts::v1::ResearchQuestion {
             question: question.into(),
             assumptions: state

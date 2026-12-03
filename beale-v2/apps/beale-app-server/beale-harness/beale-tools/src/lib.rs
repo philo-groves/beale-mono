@@ -312,7 +312,26 @@ pub fn bash_executable() -> PathBuf {
             }
         }
     }
-    PathBuf::from("bash")
+    resolve_executable("bash", std::env::var_os("PATH").as_deref())
+        .unwrap_or_else(|| PathBuf::from("bash"))
+}
+
+fn resolve_executable(name: &str, search: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    std::env::split_paths(search?).find_map(|directory| {
+        let path = directory.join(name);
+        let metadata = std::fs::metadata(&path).ok()?;
+        if !metadata.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        path.canonicalize().ok()
+    })
 }
 
 #[cfg(windows)]
@@ -488,6 +507,34 @@ pub fn model_preview(value: &str, files: &AgentFiles) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executable_discovery_searches_path_and_skips_directories() {
+        let root =
+            std::env::temp_dir().join(format!("beale-shell-example-{}", uuid::Uuid::new_v4()));
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(first.join("example-shell")).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        let executable = second.join("example-shell");
+        std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let search = std::env::join_paths([&first, &second]).unwrap();
+        assert_eq!(
+            resolve_executable("example-shell", Some(&search)),
+            Some(executable.canonicalize().unwrap())
+        );
+        assert_eq!(
+            resolve_executable("missing-example-shell", Some(&search)),
+            None
+        );
+        assert_eq!(resolve_executable("example-shell", None), None);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     use uuid::Uuid;
 
     #[tokio::test]
@@ -760,7 +807,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn container_shell_preserves_custom_path_and_skips_login_profile() {
+    async fn nonlogin_shell_preserves_custom_path_and_skips_login_profile() {
         use std::os::unix::fs::PermissionsExt;
         let root =
             std::env::temp_dir().join(format!("beale-container-path-example-{}", Uuid::new_v4()));
@@ -773,7 +820,10 @@ mod tests {
             "export PATH=/unavailable-example\nprintf 'unexpected login profile'\n",
         )
         .unwrap();
-        let mut command = bash_command("example-path-tool", true);
+        // Guest runners construct non-login shells with the shared process API;
+        // the host-only bash_command helper deliberately uses a login shell.
+        let mut command = process::contained_command(bash_executable());
+        command.args(["-c", "example-path-tool"]);
         command.env("HOME", &root).env(
             "PATH",
             std::env::join_paths([

@@ -16,25 +16,8 @@ pub enum Status {
     Rejected,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EvidenceKind {
-    ToolCall,
-    Artifact,
-    Surface,
-    Document,
-    Url,
-    Other,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EvidenceRef {
-    pub kind: EvidenceKind,
-    pub reference: String,
-    #[serde(default)]
-    pub note: Option<String>,
-}
+pub use crate::evidence::{EvidenceKind, EvidenceRef};
+use crate::evidence::{ObjectRef, ReferenceBinding, TargetSnapshot};
 
 /// SHA-256 of a tool result cited when validation completed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +68,19 @@ pub struct VerificationRun {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Verification {
+    #[serde(default)]
+    pub reference_bindings: Vec<ReferenceBinding>,
+    /// Host digest of the hypothesis, validation inputs and target context.
+    #[serde(default)]
+    pub input_sha256: String,
+    #[serde(default)]
+    pub target_snapshots: Vec<TargetSnapshot>,
     pub command: String,
+    /// Host platform and shell family, without host paths or device identity.
+    #[serde(default)]
+    pub execution_platform: String,
+    #[serde(default)]
+    pub execution_tool: String,
     pub oracle: Oracle,
     pub runs: Vec<VerificationRun>,
     pub verified: bool,
@@ -180,6 +175,11 @@ pub struct Screened {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reported {
+    /// Immutable content bindings captured on reporting completion.
+    #[serde(default)]
+    pub artifact_bindings: Vec<ReferenceBinding>,
+    #[serde(default)]
+    pub submitted_revision: Option<u64>,
     pub poc_steps: String,
     pub poc_result: String,
     pub poc_portability_notes: String,
@@ -254,6 +254,15 @@ pub struct Revision {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
+    #[serde(default)]
+    pub target_snapshots: Vec<TargetSnapshot>,
+    #[serde(default)]
+    pub related_objects: Vec<ObjectRef>,
+    /// Host bindings captured at validation or screening completion.
+    #[serde(default)]
+    pub reference_bindings: Vec<ReferenceBinding>,
+    #[serde(default)]
+    pub applicability: Applicability,
     pub id: String,
     pub workspace_id: String,
     pub title: String,
@@ -272,7 +281,50 @@ pub struct Finding {
     pub history: Vec<Revision>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Applicability {
+    #[default]
+    Unchecked,
+    Current,
+    NeedsReview,
+    Unavailable,
+}
+
 impl Finding {
+    pub fn verification_input_digest(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut validation = self.state.validated.clone().unwrap_or_default();
+        validation.verification = None;
+        // Citing this run after it finishes must not change the inputs it tested.
+        validation.evidence_refs = None;
+        validation.evidence_digests.clear();
+        validation.completion = None;
+        validation.revision = 0;
+        let value = serde_json::json!({"candidate_revision":self.state.candidate.revision,
+            "hypothesis":self.state.candidate.hypothesis,"validation":validation,
+            "target_snapshots":self.target_snapshots,"surface_ids":self.surface_ids,
+            "related_objects":self.related_objects});
+        format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
+    }
+
+    pub fn verified(&self) -> bool {
+        self.state.rejected.is_none()
+            && self.applicability == Applicability::Current
+            && self
+                .state
+                .validated
+                .as_ref()
+                .and_then(|v| v.verification.as_ref())
+                .is_some_and(|v| {
+                    v.verified
+                        && v.input_sha256 == self.verification_input_digest()
+                        && v.reference_bindings
+                            .iter()
+                            .all(|b| self.reference_bindings.contains(b))
+                })
+    }
+
     pub fn status(&self) -> Status {
         if self.state.rejected.is_some() {
             return Status::Rejected;
@@ -365,6 +417,8 @@ pub struct CreateResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Summary {
     #[serde(default)]
+    pub applicability: Applicability,
+    #[serde(default)]
     pub impact_score: Option<u8>,
     #[serde(default)]
     pub reachability_score: Option<u8>,
@@ -426,6 +480,7 @@ impl Finding {
 impl From<&Finding> for Summary {
     fn from(value: &Finding) -> Self {
         Self {
+            applicability: value.applicability,
             impact_score: value
                 .state
                 .screened
@@ -444,11 +499,7 @@ impl From<&Finding> for Summary {
             updated_at_ms: value.updated_at_ms,
             revision: value.revision,
             evidence_count: value.evidence_count(),
-            verified: value
-                .state
-                .validated
-                .as_ref()
-                .is_some_and(Validated::verified),
+            verified: value.verified(),
         }
     }
 }
@@ -485,6 +536,11 @@ mod tests {
     #[test]
     fn verification_round_trips_with_tagged_oracles() {
         let verification = Verification {
+            reference_bindings: vec![],
+            execution_platform: "example-platform".into(),
+            execution_tool: "example-shell".into(),
+            input_sha256: String::new(),
+            target_snapshots: vec![],
             command: "./example-proof".to_owned(),
             oracle: Oracle::StderrContains {
                 value: "example-sanitizer-report".to_owned(),
@@ -543,6 +599,14 @@ mod tests {
 }
 
 pub const VERIFY_RUNS: u8 = 2;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReopenCommand {
+    pub id: String,
+    pub expected_revision: u64,
+    pub reason: String,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,4 +1,5 @@
 mod artifacts;
+mod safety;
 use super::*;
 use anyhow::Result;
 use beale_contracts::{
@@ -114,6 +115,10 @@ impl Fake {
     }
 }
 impl Backend for Fake {
+    fn execution_scope(&self, _: &Assignment) -> anyhow::Result<String> {
+        Ok("synthetic-policy".into())
+    }
+
     fn infer<'a>(
         &'a self,
         _: &'a Assignment,
@@ -176,6 +181,7 @@ enum Loss {
     None,
     Execute,
     ExecuteStop,
+    AuthorizationStop,
     Report,
     Renew,
     ArtifactChunk,
@@ -215,7 +221,7 @@ async fn gateway(upstream: String, loss: Loss) -> Gateway {
             let signal = signal.clone();
             let gate = gate.clone();
             children.spawn(async move {
-                if loss==Loss::ExecuteStop && once.load(Ordering::SeqCst) {gate.notified().await;}
+                if matches!(loss,Loss::ExecuteStop|Loss::AuthorizationStop) && once.load(Ordering::SeqCst) {gate.notified().await;}
                 // Peek at the upgrade to forward its runner-scoped token, then
                 // relay frames while injecting one deterministic lost response.
                 let mut bytes=[0u8;8192];
@@ -235,17 +241,19 @@ async fn gateway(upstream: String, loss: Loss) -> Gateway {
                 }).await.unwrap();
                 count.fetch_add(1,Ordering::SeqCst);
                 let mut reports=std::collections::HashSet::new();
+                let mut authorizations=std::collections::HashSet::new();
                 loop {
                     tokio::select! {
                         input=guest.next()=> {
                             let Some(Ok(message))=input else {break;};
                             if let Message::Text(text)=&message && let Ok(frame)=decode_request(text.as_bytes()) && matches!(frame.body,Request::ExecutionReport(_)) {reports.insert(frame.message_id);}
+                            if let Message::Text(text)=&message && let Ok(frame)=decode_request(text.as_bytes()) && matches!(frame.body,Request::AuthorizeExecution(_)) {authorizations.insert(frame.message_id);}
                             if host.send(message).await.is_err(){break;}
                         }
                         input=host.next()=> {
                             let Some(Ok(mut message))=input else {break;};
                             if let Message::Text(text)=&message && let Ok(mut frame)=decode::<Response>(text.as_bytes()) {
-                                let lose=(loss==Loss::ArtifactChunk && matches!(frame.body,Response::ArtifactTransferReply(beale_contracts::swarm::artifacts::Reply::Status{received}) if received>0)) || (loss==Loss::ArtifactCommit && matches!(frame.body,Response::ToolResult(_))) || (loss==Loss::ArtifactDirective && matches!(frame.body,Response::ArtifactTransfer(_))) || (matches!(loss,Loss::Execute|Loss::ExecuteStop) && matches!(frame.body,Response::Execute(_))) || (loss==Loss::Report && reports.contains(&frame.message_id));
+                                let lose=(loss==Loss::AuthorizationStop && authorizations.contains(&frame.message_id)) || (loss==Loss::ArtifactChunk && matches!(frame.body,Response::ArtifactTransferReply(beale_contracts::swarm::artifacts::Reply::Status{received}) if received>0)) || (loss==Loss::ArtifactCommit && matches!(frame.body,Response::ToolResult(_))) || (loss==Loss::ArtifactDirective && matches!(frame.body,Response::ArtifactTransfer(_))) || (matches!(loss,Loss::Execute|Loss::ExecuteStop) && matches!(frame.body,Response::Execute(_))) || (loss==Loss::Report && reports.contains(&frame.message_id));
                                 if lose && !once.swap(true,Ordering::SeqCst) {break;}
                                 if loss==Loss::Renew && let Response::Welcome {credential_expires_at_ms,..}=&mut frame.body && !once.swap(true,Ordering::SeqCst) {
                                     *credential_expires_at_ms=now()+50_000;message=Message::Text(serde_json::to_string(&frame).unwrap().into());
@@ -377,6 +385,7 @@ fn live(
 ) {
     watch::channel(transport::LiveState {
         connected: true,
+        connection_generation: 1,
         confirmed: std::collections::BTreeSet::from([a.lease.assignment_id.clone()]),
         assignments: std::collections::BTreeMap::from([(a.lease.assignment_id.clone(), a.clone())]),
         controls: Default::default(),

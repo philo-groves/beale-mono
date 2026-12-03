@@ -12,6 +12,7 @@ use tokio_tungstenite::{
 #[derive(Clone, Default)]
 pub struct LiveState {
     pub connected: bool,
+    pub connection_generation: u64,
     /// Assignments re-announced after this connection's Welcome/controls.
     pub confirmed: std::collections::BTreeSet<String>,
     pub assignments: BTreeMap<String, Assignment>,
@@ -224,6 +225,7 @@ async fn serve(
         backoff = 250;
         state.send_modify(|s| {
             s.connected = true;
+            s.connection_generation = s.connection_generation.saturating_add(1);
             s.confirmed.clear();
         });
         pending.retain(|_, call| !call.reply.is_closed());

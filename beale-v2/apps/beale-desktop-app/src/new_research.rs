@@ -2120,7 +2120,7 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
     let has_text = !state.new_research_prompt.text.trim().is_empty();
 
     let sending = !state.session_busy;
-    let available = has_workspaces && has_text && sending;
+    let available = has_workspaces && has_text && sending && state.session_recovery.is_none();
     let can_stop = state.session_busy && state.session_stop_id.is_some() && !state.session_stopping;
     let mut button = el()
         .key(if sending {
@@ -2654,6 +2654,9 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                 .color(theme.color("#e07676"))
                 .wrap(),
         );
+    }
+    if let Some(recovery) = crate::session_recovery::view(state, theme) {
+        transcript = transcript.child(recovery);
     }
     let show_transcript = state.active_session.is_some()
         || state.session_pending_prompt.is_some()

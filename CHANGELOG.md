@@ -4,6 +4,10 @@
 
 ### Beale
 
+#### Changed
+
+- V2 Findings shows reference applicability separately from historical lifecycle status, preserves target snapshots during surface edits, and supports audited reopening of rejected findings. Protocol 3.24 requires updating Desktop and app servers together.
+
 #### Removed
 
 - Removed the obsolete Sidebar View metric from v2 feature cards.
@@ -26,7 +30,7 @@
 
 - V2 task details list published files and directories across attempts with producing agent, attempt and run provenance. Downloads preserve directory structure, verify content, and resume saved chunks after interruptions.
 
-- Completed Swarm task executions automatically queue an independent assessment task. Assessments preserve source-attempt provenance, use the source priority and compute choice, and finish without recursive assessment. Missing decisions leave the source Waiting and the assessment Failed for requeue. Protocol 3.16 requires updating Desktop and app servers together.
+- Completed Swarm task work is assessed by a context-isolated subagent in the same run and session. If evidence is missing, feedback resumes the original worker and task attempt with its prior conversation. Protocol 3.16 assessment records remain readable; Swarm migration 14 stores assessor identities.
 
 - Task details add Requeue Task for cancelled or failed work, preserving prior attempts and the selected compute cluster. The harness starts a new attempt when capacity is available. Interrupted requests can be retried safely. Protocol 3.15 requires updating Desktop and app servers together.
 
@@ -143,6 +147,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Desktop offers explicit operator acknowledgement for interrupted session tools with unknown outcomes. Checking effects and closing the turn preserves error records without rerunning tools, allowing the session to continue. Protocol 3.23 requires rebuilding Desktop and app servers together.
 
 - V2 workspace modes remain available in registry listings when files are missing or invalid. Host schema 5 caches registered modes; modern manifests require an explicit mode, and all workspace views share bounded identity validation. Security Research Kits no longer silently change the selected mode.
 
@@ -560,7 +566,20 @@
 
 ### app-server
 
+#### Changed
+
+- V2 task workers no longer receive Swarm task planning, queueing, backlog listing, or premature completion tools in their assignment catalog.
+
+
+- V2 research records bind verification to its tested inputs and optional object revisions. Disabled or absent feature owners leave references unavailable; enabled owners validate workspace ownership and detect stale references. Findings supports target snapshots without Surfaces and records accepted artifact bindings and submitted report revisions.
+- Workspace manifest schema 10 retains target snapshots and multiple typed edges between surfaces; threat-model schema 2 adds finding links while preserving legacy claim IDs. Findings schema 4 protects the expanded record format from older hosts.
+- Memories schema 2 separates entities with different canonical identities despite matching names; extraction keys and entity IDs disambiguate assertion subjects. Migration preserves existing entities, assertions and history.
+
 #### Added
+
+- Swarm migration 13 adds a durable host handoff for continuing a completed task worker in the same run and attempt. It preserves conversation context and replays the same assignment after restart.
+
+- Swarm migration 14 schedules isolated assessor subagents within the worker's run, retries failed assessments up to three times, and routes missing-evidence feedback into the durable worker handoff. Existing assessment task records remain readable.
 
 - Protocol 3.22 adds authenticated surface activity snapshots with revision-aware graph refresh. Harness-owned footprints deduplicate agents and clear on run completion, stopping, uncertainty or lease expiry; Surfaces tools are available to delegated workers under existing review and workspace scope. Activity is ephemeral and requires no storage migration.
 
@@ -620,6 +639,10 @@
 - V2 Swarms and Fleet documentation now describes implemented routing, allocation, pacing, and retention, with a Stage 10 acceptance matrix separating exercised boundaries from remaining platform and deployment validation.
 
 #### Security
+
+- V2 Guardian reviews directly when Auto-Review is disabled; either stage can be used independently. Reviewer failures continue to block execution.
+- V2 guest executions require fresh start authorization against current workspace scope and safety rules, including after reconnect or a lost acknowledgement. Guest protocol 1.6 and guest-runner schema 6 require updating app servers and packaged runners together; legacy pending executions without approval fingerprints cannot start.
+
 
 - V2 Fleet pairing issues each paired client its own revocable control token, stored only as a digest, instead of the host's master token. Peer tokens authenticate only Fleet control, container, allocation, worker-execution and provider-accounting routes; the master token and pairings saved by earlier builds keep working. When this host is the accounting authority, its participant receives an issued token rather than the master token.
 - V2 Fleet pairing locks after 10 consecutive failed codes until the local operator re-arms it or rotates the authenticator secret, and the lockout and redeemed time steps survive a restart. Each time step can be redeemed once, and a later code no longer invalidates an unused earlier one. The master-token-only `POST /v1/fleet/pairing` route reports status and re-arms, rotates the secret, issues labeled tokens and revokes one or all paired tokens (additive messages within protocol 2.51).
@@ -695,6 +718,13 @@
 #### Fixed
 
 - Fixed app-server startup when a database retains receipts from the removed Swarms implementation. Swarm schema 2 uses a distinct lineage-receipt table and preserves existing lineage receipts during upgrade; older Swarms records remain untouched.
+
+- V2 worker catalogs omit unsupported guest verifier and Runbook execution while retaining supported feature tools. Queued assignments receive the same restriction; already dispatched contracts remain stable for replay.
+- V2 Findings accepts successful guest tool receipts as durable, workspace-bound evidence across Security and other workspace modes. Host schema 6 adds evidence provenance; guest-runner schema 5 records admission timestamps. Legacy untimestamped receipts remain retained but cannot become new validation evidence.
+- V2 Auto-Review accepts complete serialized inputs up to 512 KiB instead of 24 KB, preserving supplied scope and arguments. Larger requests fail closed and ask for smaller operations without reducing authorization scope.
+- V2 Unix Bash discovery resolves executable files through `PATH`, fixing guest probe and enrollment failures when Bash is installed.
+- V2 tool reviews reload recorded workspace scope and reject approvals invalidated before execution; Runbooks recheck before each cell.
+- V2 session-recovery schema 2 records idempotent operator acknowledgements for unknown tool outcomes. Protocol 3.23 exposes authenticated inspection and acknowledgement endpoints and a reattachment cursor; acknowledged turns close without repeating effects or treating unknown outcomes as evidence.
 
 - V2 Windows tool subprocesses preserve `COMPUTERNAME`, which Hyper-V cmdlets require to resolve the local host. Guest credentials and provider secrets remain filtered from inherited environments.
 

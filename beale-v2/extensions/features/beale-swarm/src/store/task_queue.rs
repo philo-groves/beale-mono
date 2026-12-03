@@ -177,7 +177,7 @@ impl Store {
         self.db.with_connection(|db| {
             let document: Option<String> = db
                 .query_row(
-                    "SELECT document FROM swarm_task_attempts WHERE assignment_id=?1",
+                    "SELECT document FROM swarm_task_attempts WHERE assignment_id=?1 OR id=(SELECT attempt_id FROM swarm_task_assessors WHERE assessor_assignment_id=?1)",
                     [assignment_id],
                     |r| r.get(0),
                 )

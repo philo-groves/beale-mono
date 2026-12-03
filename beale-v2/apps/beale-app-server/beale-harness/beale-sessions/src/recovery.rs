@@ -6,6 +6,10 @@ use anyhow::{Result, ensure};
 use beale_storage::rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
+#[path = "recovery_ack.rs"]
+mod acknowledgement;
+pub(super) use acknowledgement::{acknowledge, lookup_turn};
+
 const SCHEMA: &str = "
 CREATE TABLE session_recovery(id TEXT PRIMARY KEY, request BLOB NOT NULL, current BLOB NOT NULL,
  automatic INTEGER NOT NULL DEFAULT 0, seed TEXT, session_key TEXT, checkpoint TEXT, committed TEXT,
@@ -19,7 +23,7 @@ CREATE TABLE session_recovery_tools(job TEXT NOT NULL REFERENCES session_recover
 ";
 
 pub(super) fn migrate(db: &HostDatabase) -> Result<()> {
-    db.migrate_schema("session-recovery", &[SCHEMA])
+    db.migrate_schema("session-recovery", &[SCHEMA, "CREATE TABLE session_recovery_acknowledgements(job TEXT PRIMARY KEY REFERENCES session_recovery(id), at_ms INTEGER NOT NULL, tool_ids TEXT NOT NULL, after_event INTEGER NOT NULL);"])
 }
 
 #[derive(Debug)]
@@ -431,14 +435,11 @@ pub(super) async fn lookup(
     let saved = state.db.with_connection(|db| {
         Ok(db.query_row("SELECT id,request FROM session_recovery WHERE session_key=?1 AND (done=0 OR committed IS NULL) ORDER BY rowid DESC LIMIT 1", [&id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).optional()?)
     }).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut result = beale_contracts::v1::SessionRecovery::default();
-    if let Some((id, bytes)) = saved {
-        result.turn_id = id;
-        result.request = Some(
-            SubmitSessionTurnRequest::decode(bytes.as_slice())
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-        );
-    }
+    let result = if let Some((id, _)) = saved {
+        acknowledgement::view(&state, &id)?
+    } else {
+        beale_contracts::v1::SessionRecovery::default()
+    };
     Ok(response(result))
 }
 

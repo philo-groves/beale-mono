@@ -4,6 +4,252 @@ use beale_contracts::inference::{InferenceCall, MessageFormat};
 use beale_storage::{SessionRow, TurnMetadata, TurnRow};
 use tower::ServiceExt;
 
+#[tokio::test]
+async fn operator_acknowledgement_closes_unknown_effect_without_replaying_and_survives_retry() {
+    let (root, state, recovery) = registered_fixture().await;
+    let call = pending();
+    let mut saved = snapshot();
+    saved.state.phase = beale_agent_loop::Phase::Tools {
+        calls: vec![call.clone()],
+        batch: vec![],
+        prior_input_len: Some(1),
+    };
+    recovery.save(&saved).unwrap();
+    recovery.begin_tool(&call).unwrap();
+    assert!(
+        recovery
+            .acknowledge_tools(std::slice::from_ref(&call.publish_id))
+            .is_err()
+    );
+    assert_eq!(
+        engine::run_recoverable(state.clone(), None, None, &recovery)
+            .await
+            .err(),
+        Some(TurnError::Uncertain)
+    );
+    recovery
+        .append_status(
+            &SessionStreamEvent {
+                kind: SessionStreamKind::Failed as i32,
+                text: "Unknown synthetic tool outcome".into(),
+                ..Default::default()
+            },
+            true,
+            412,
+        )
+        .unwrap();
+    let app = session_router(state.clone());
+    let path = beale_contracts::SESSION_RECOVERY_ACKNOWLEDGE_PATH.replace("{id}", &recovery.id);
+    let request = |auth: bool, ids: Vec<String>| {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE);
+        if auth {
+            builder = builder.header("authorization", "Bearer example-token");
+        }
+        builder
+            .body(Body::from(
+                beale_contracts::v1::AcknowledgeSessionRecoveryRequest { tool_ids: ids }
+                    .encode_to_vec(),
+            ))
+            .unwrap()
+    };
+    let ids = vec![call.publish_id.clone()];
+    assert_eq!(
+        app.clone()
+            .oneshot(request(false, ids.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        app.clone()
+            .oneshot(request(true, vec!["wrong-example-tool".into()]))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let before = acknowledgement::view(&state, &recovery.id).unwrap();
+    assert_eq!(before.unresolved_tools.len(), 1);
+    let turn_id = Uuid::parse_str(&recovery.id).unwrap();
+    let (stop, _receiver) = watch::channel(false);
+    state.turn_stops.lock().await.insert(turn_id, stop);
+    assert_eq!(
+        app.clone()
+            .oneshot(request(true, ids.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    state.turn_stops.lock().await.remove(&turn_id);
+    let reply = app
+        .clone()
+        .oneshot(request(true, ids.clone()))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let resumed = beale_contracts::v1::SessionRecovery::decode(
+        axum::body::to_bytes(reply.into_body(), 65536)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(resumed.unresolved_tools.is_empty());
+    assert_eq!(resumed.after_event, 1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !recovery.events(resumed.after_event).unwrap().1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let session = recovery.committed().unwrap().unwrap();
+    let turns = state.db.session(&session).unwrap().unwrap();
+    assert_eq!(turns.turns.len(), 1);
+    let tool = state
+        .db
+        .tool_call(&session, &call.publish_id)
+        .unwrap()
+        .unwrap();
+    assert!(tool.is_error && tool.output.contains("Outcome unknown"));
+    let events = recovery.events(resumed.after_event).unwrap().0;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.kind == SessionStreamKind::Completed as i32)
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == SessionStreamKind::Failed as i32)
+    );
+    assert_eq!(
+        app.oneshot(request(true, ids)).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let reopened = Recovery {
+        db: HostDatabase::open(state.workspaces.root()).unwrap(),
+        id: recovery.id.clone(),
+    };
+    reopened
+        .acknowledge_tools(std::slice::from_ref(&call.publish_id))
+        .unwrap();
+    assert!(
+        reopened
+            .acknowledge_tools(&["changed-example-tool".into()])
+            .is_err()
+    );
+    let mut next = recovery.current().unwrap().0;
+    next.session_id = session.clone();
+    assert!(Recovery::admit(&state.db, &Uuid::new_v4().to_string(), &next).is_ok());
+    AgentFiles::remove_session(&session).unwrap();
+    drop(reopened);
+    drop(turns);
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn tool_reviews_reload_scope_and_reject_scope_changes_during_review() {
+    let (root, state, recovery) = registered_fixture().await;
+    let workspace = recovery.current().unwrap().0.workspace_id;
+    let before = tool_runtime::live_review_context(&state, &workspace).unwrap();
+    assert!(before.contains("Only inspect synthetic fixtures"));
+    let app = beale_workspaces::router("example-token".into(), state.workspaces.clone());
+    let path = beale_contracts::WORKSPACE_RULES_PATH.replace("{id}", &workspace);
+    let decision = tool_runtime::review_current_scope(&state, &workspace, |context| async move {
+        assert!(context.contains("Only inspect synthetic fixtures"));
+        let reply = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("PUT")
+                    .uri(path)
+                    .header("authorization", "Bearer example-token")
+                    .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
+                    .body(Body::from(
+                        beale_contracts::v1::UpdateWorkspaceRulesRequest {
+                            expected_revision: 1,
+                            rules: vec![
+                                "All example.test target operations are now out of scope.".into(),
+                            ],
+                        }
+                        .encode_to_vec(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        beale_safety::ReviewDecision {
+            approved: true,
+            reviewed: true,
+            reason: "Synthetic initial approval".into(),
+        }
+    })
+    .await;
+    assert!(!decision.approved && !decision.reviewed);
+    let decision = tool_runtime::review_current_scope(&state, &workspace, |context| async move {
+        assert!(context.contains("now out of scope"));
+        beale_safety::ReviewDecision {
+            approved: false,
+            reviewed: true,
+            reason: "Synthetic current-scope denial".into(),
+        }
+    })
+    .await;
+    assert!(!decision.approved && decision.reviewed);
+    // An approval obtained before waiting for another tool must not run after
+    // a scope edit, even when the current model would otherwise have permission.
+    let directory = state.workspaces.directory(&workspace).unwrap();
+    let definitions = beale_tools::definitions();
+    let plugins = HashSet::new();
+    let redactor = tool_runtime::host_redactor(&state);
+    let runtime = tool_runtime::ToolRuntime {
+        #[cfg(feature = "surfaces")]
+        surface_assignment: None,
+        state: &state,
+        workspace_id: &workspace,
+        session_id: "session-example",
+        agent_id: "main",
+        agent_role: "main",
+        workspace: &directory,
+        review: tool_runtime::ReviewTarget {
+            provider: Provider::OpenAi,
+            mode: AuthMode::ApiKey,
+            model: "model-example",
+        },
+        definitions: &definitions,
+        callable_plugins: &plugins,
+        redactor: &redactor,
+        mutation_lock: None,
+        progress: None,
+    };
+    let result = runtime
+        .execute(
+            "call-example",
+            "write",
+            Ok(json!({"path":"example-output.txt","content":"Synthetic result"})),
+            tool_runtime::Approval {
+                reviewed: true,
+                context: Some(before),
+            },
+            &[],
+            &mut None,
+        )
+        .await;
+    assert!(result.is_error && result.review_unavailable);
+    assert!(!directory.join("example-output.txt").exists());
+    assert!(tool_runtime::live_review_context(&state, &Uuid::new_v4().to_string()).is_err());
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn request() -> SubmitSessionTurnRequest {
     SubmitSessionTurnRequest {
         workspace_id: Uuid::new_v4().to_string(),

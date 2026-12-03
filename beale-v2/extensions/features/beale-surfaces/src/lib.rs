@@ -10,6 +10,7 @@ use beale_workspaces::WorkspaceStore;
 use serde_json::{Value, json};
 
 mod profile;
+mod references;
 mod threat_model;
 pub use profile::for_mode;
 
@@ -57,9 +58,10 @@ pub const SAVE: &str = "surface_save";
 pub fn definitions() -> Vec<Value> {
     let evidence = json!({"type":"object","properties":{"kind":{"type":"string"},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false});
     let locator = json!({"type":"object","properties":{"kind":{"type":"string","description":"Use repository_path or freeform for code.module, code.package, and code.file; use url, git_url, or freeform for repository. Other surface types accept their matching locator kinds."},"value":{"type":"string"}},"required":["kind","value"],"additionalProperties":false});
-    let definition = json!({"type":"object","properties":{"type_id":{"type":"string","description":"Built-in types: repository, code.module, code.package, code.file, documentation, binary, service, api.endpoint, domain, host, container, configuration, other. Extensions use kit.* or custom.*. Use code.module for a module, not module."},"name":{"type":"string"},"locator":locator,"scope":{"type":"string","enum":["in_scope","out_of_scope"]},"description":{"type":"string"},"out_of_scope_reason":{"type":"string"},"evidence_refs":{"type":"array","items":evidence}},"additionalProperties":false});
+    let mut definition = json!({"type":"object","properties":{"type_id":{"type":"string","description":"Built-in types: repository, code.module, code.package, code.file, documentation, binary, service, api.endpoint, domain, host, container, configuration, other. Extensions use kit.* or custom.*. Use code.module for a module, not module."},"name":{"type":"string"},"locator":locator,"scope":{"type":"string","enum":["in_scope","out_of_scope"]},"description":{"type":"string"},"out_of_scope_reason":{"type":"string"},"evidence_refs":{"type":"array","items":evidence}},"additionalProperties":false});
+    definition["properties"]["target_snapshots"] = beale_contracts::evidence::snapshot_schema();
     let relationship = json!({"type":"object","properties":{"target_id":{"type":"string"},"label":{"type":"string"},"type_id":{"type":"string"},"evidence_refs":{"type":"array","items":evidence}},"required":["target_id","label"],"additionalProperties":false});
-    let scenario = json!({"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"attacker_position":{"type":"string"},"preconditions":{"type":"array","items":{"type":"string"}},"suspected_failure":{"type":"string"},"invariant_at_risk":{"type":"string"},"potential_impact":{"type":"string"},"validation_question":{"type":"string"},"evidence_refs":{"type":"array","items":evidence},"disposition":{"type":"string","enum":["open","dismissed"]},"disposition_reason":{"type":"string"},"related_claim_ids":{"type":"array","items":{"type":"string"}}},"required":["title","attacker_position","preconditions","suspected_failure","invariant_at_risk","potential_impact","validation_question"],"additionalProperties":false});
+    let scenario = json!({"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"attacker_position":{"type":"string"},"preconditions":{"type":"array","items":{"type":"string"}},"suspected_failure":{"type":"string"},"invariant_at_risk":{"type":"string"},"potential_impact":{"type":"string"},"validation_question":{"type":"string"},"evidence_refs":{"type":"array","items":evidence},"disposition":{"type":"string","enum":["open","dismissed"]},"disposition_reason":{"type":"string"},"related_finding_ids":{"type":"array","items":{"type":"string"}}},"required":["title","attacker_position","preconditions","suspected_failure","invariant_at_risk","potential_impact","validation_question"],"additionalProperties":false});
     let mut create_definition = definition.clone();
     create_definition["required"] = json!(["type_id", "locator", "scope"]);
     vec![
@@ -222,6 +224,10 @@ fn definition(
         .context(ToolError::invalid("definition must be an object"))?;
     for (key, value) in fields {
         match key.as_str() {
+            "target_snapshots" => {
+                result.target_snapshots = serde_json::from_value(value.clone())
+                    .map_err(|_| ToolError::invalid("invalid target snapshots"))?;
+            }
             "research_question" => {
                 result.research_question = serde_json::from_value(value.clone())
                     .map_err(|_| ToolError::invalid("invalid research question"))?
@@ -357,7 +363,7 @@ fn surface_json(surface: &WorkspaceSurface, include_lineage: bool) -> Value {
     let definition = surface.definition.as_ref().map(|item| {
         let scope_name = if item.scope == SurfaceScope::InScope as i32 { "in_scope" } else { "out_of_scope" };
         let scope_state = match SurfaceScopeState::try_from(item.scope_state) { Ok(SurfaceScopeState::Approved) => "approved", Ok(SurfaceScopeState::Candidate) => "candidate", _ => "unknown" };
-        json!({"research_question":item.research_question,"type_id":item.type_id,"name":item.name,"locator":item.locator.as_ref().map(|locator| json!({"kind":locator.kind,"value":locator.value})),"scope":scope_name,"scope_state":scope_state,"description":item.description,"out_of_scope_reason":item.out_of_scope_reason,"evidence_refs":item.evidence_refs.iter().map(evidence_json).collect::<Vec<_>>()})
+        json!({"target_snapshots":item.target_snapshots,"research_question":item.research_question,"type_id":item.type_id,"name":item.name,"locator":item.locator.as_ref().map(|locator| json!({"kind":locator.kind,"value":locator.value})),"scope":scope_name,"scope_state":scope_state,"description":item.description,"out_of_scope_reason":item.out_of_scope_reason,"evidence_refs":item.evidence_refs.iter().map(evidence_json).collect::<Vec<_>>()})
     });
     let lineage = if include_lineage {
         surface.lineage.iter().map(|event| json!({"number":event.number,"at_ms":event.at_ms,"actor":event.actor,"action":event.action,"changes":event.changes.iter().map(|change| json!({"field":change.field,"before":serde_json::from_str::<Value>(&change.before_json).unwrap_or(Value::Null),"after":serde_json::from_str::<Value>(&change.after_json).unwrap_or(Value::Null)})).collect::<Vec<_>>()})).collect::<Vec<_>>()
@@ -365,6 +371,28 @@ fn surface_json(surface: &WorkspaceSurface, include_lineage: bool) -> Value {
         Vec::new()
     };
     json!({"id":surface.id,"definition":definition,"relationships":surface.relationships.iter().map(|item| json!({"target_id":item.target_id,"label":item.label,"type_id":item.type_id,"evidence_refs":item.evidence_refs.iter().map(evidence_json).collect::<Vec<_>>()})).collect::<Vec<_>>(),"lineage":lineage})
+}
+
+pub fn execute_with_references(
+    store: &WorkspaceStore,
+    workspace_id: &str,
+    name: &str,
+    args: &Value,
+    reviewed: bool,
+    resolver: &dyn beale_feature_api::ReferenceResolver,
+) -> Result<String> {
+    let checks = references::check(resolver, workspace_id, args, true)?;
+    let mut output: Value =
+        serde_json::from_str(&execute(store, workspace_id, name, args, reviewed)?)?;
+    let checks = if checks.is_empty() {
+        references::check(resolver, workspace_id, &output, false)?
+    } else {
+        checks
+    };
+    if !checks.is_empty() {
+        output["reference_checks"] = json!(checks);
+    }
+    Ok(output.to_string())
 }
 
 pub fn execute(

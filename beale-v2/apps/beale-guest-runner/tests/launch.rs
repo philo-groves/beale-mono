@@ -10,6 +10,10 @@ struct Answer {
     attempts: std::sync::atomic::AtomicUsize,
 }
 impl Backend for Answer {
+    fn execution_scope(&self, _: &Assignment) -> anyhow::Result<String> {
+        Ok("synthetic-policy".into())
+    }
+
     fn infer<'a>(
         &'a self,
         _: &'a Assignment,

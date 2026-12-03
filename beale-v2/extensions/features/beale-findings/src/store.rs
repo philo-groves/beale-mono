@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Ordered Findings schema versions.
-pub const MIGRATIONS: &[&str] = &[V1, V2, crate::research::MIGRATION];
+pub const MIGRATIONS: &[&str] = &[V1, V2, crate::research::MIGRATION, V4];
 
 const V1: &str = "
 CREATE TABLE finding_counters (
@@ -59,6 +59,9 @@ CREATE TABLE finding_tool_sources (
 
 // Reserved migration version for databases created by earlier builds.
 const V2: &str = "";
+
+// New JSON record fields and reopening semantics must not be rewritten by older hosts.
+const V4: &str = "";
 
 /// Creates or upgrades the Findings tables.
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -120,7 +123,7 @@ fn validate_evidence(refs: &[EvidenceRef]) -> Result<()> {
     let mut seen = HashSet::new();
     for item in refs {
         ensure!(
-            !item.reference.trim().is_empty()
+            item.valid()
                 && item.reference.len() <= 512
                 && item.note.as_ref().is_none_or(|note| note.len() <= 1_000)
                 && seen.insert((item.kind as u8, item.reference.as_str())),
@@ -145,6 +148,22 @@ fn validate_attack_path_list(items: &[String], limit: usize, item_limit: usize) 
 }
 
 fn validate(finding: &Finding) -> Result<()> {
+    ensure!(
+        finding.target_snapshots.len() <= 16 && finding.target_snapshots.iter().all(|s| s.valid()),
+        ToolError::invalid("invalid target snapshots")
+    );
+    ensure!(
+        finding.related_objects.len() <= 32 && finding.related_objects.iter().all(|r| r.valid()),
+        ToolError::invalid("invalid object references")
+    );
+    let mut objects = HashSet::new();
+    ensure!(
+        finding
+            .related_objects
+            .iter()
+            .all(|r| objects.insert((r.kind as u8, &r.reference))),
+        ToolError::invalid("duplicate object reference")
+    );
     ensure!(
         !finding.workspace_id.is_empty(),
         ToolError::invalid("workspace is required")
@@ -427,7 +446,7 @@ impl<T: FindingConnection> FindingStore for T {
                 && !source.output.is_empty()
                 && source.output.len() <= 8_000_000
                 && EVIDENCE_TOOLS.contains(&source.name),
-            "only successful read, host command tool, or verified findings_verify output can validate a finding"
+            "only successful read, command tool, or verified findings_verify output can validate a finding"
         );
         ensure!(
             !workspace_id.is_empty()
@@ -598,7 +617,12 @@ impl<T: FindingConnection> FindingStore for T {
             let prior_json: String = tx.query_row("SELECT record_json FROM findings WHERE workspace_id=?1 AND id=?2", params![finding.workspace_id, finding.id], |row| row.get(0)).optional()?.context(ToolError::missing("finding not found"))?;
             let prior: Finding = serde_json::from_str(&prior_json)?;
             ensure!(prior.revision == expected_revision, ToolError::conflict("finding revision conflict"));
-            ensure!(prior.state.rejected.is_none(), ToolError::rejected("rejected finding cannot be changed"));
+            ensure!(prior.state.rejected.is_none() || (finding.state.rejected.is_none()
+                && finding.state.candidate.revision == prior.state.candidate.revision + 1
+                && finding.state.validated.as_ref().is_none_or(|s| s.completion.is_none())
+                && finding.state.screened.as_ref().is_none_or(|s| s.completion.is_none())
+                && finding.state.reported.as_ref().is_none_or(|s| s.completion.is_none())),
+                ToolError::rejected("reopening must withdraw previous assessments"));
             ensure!(prior.id == finding.id && prior.workspace_id == finding.workspace_id && prior.created_at_ms == finding.created_at_ms, "finding identity cannot change");
             finding.revision = prior.revision.checked_add(1).context("finding revision overflow")?;
             finding.updated_at_ms = now_ms()?.max(prior.updated_at_ms.saturating_add(1));
@@ -633,9 +657,14 @@ impl<T: FindingConnection> FindingStore for T {
                         |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
                     )
                     .optional()?;
-                let (sha256, role, created_at_ms) = match recorded {
-                    Some(source) => source,
-                    None => {
+                let guest = if recorded.is_none() { beale_storage::tool_evidence::lookup(connection, workspace_id, id)? } else { None };
+                let (sha256, role, created_at_ms) = match (recorded, guest) {
+                    (Some(source), _) => source,
+                    (None, Some(source)) => {
+                        ensure!(EVIDENCE_TOOLS.contains(&source.name.as_str()), ToolError::rejected("tool is not validation evidence"));
+                        (source.output_sha256, source.agent_role, source.started_at_ms)
+                    }
+                    (None, None) => {
                         let saved = connection
                             .query_row(
                                 "SELECT call.output, call.agent_role, call.created_at_ms FROM session_tool_calls call JOIN sessions session ON session.id=call.session_id WHERE call.id=?1 AND session.workspace_id=?2 AND call.name IN ('read','bash','powershell','findings_verify') AND call.is_error=0 AND call.output<>''",
@@ -643,7 +672,7 @@ impl<T: FindingConnection> FindingStore for T {
                                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
                             )
                             .optional()?
-                            .with_context(|| ToolError::rejected(format!("validation evidence {id} must cite a durable successful read, host command tool, or verified findings_verify result in this workspace")))?;
+                            .with_context(|| ToolError::rejected(format!("validation evidence {id} must cite a durable successful read, command tool, or verified findings_verify result in this workspace")))?;
                         (format!("{:x}", Sha256::digest(saved.0.as_bytes())), saved.1, saved.2)
                     }
                 };

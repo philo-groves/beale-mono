@@ -1,11 +1,11 @@
-# Guest runner contract v1.5
+# Guest runner contract v1.6
 
 This is the contract for a Beale agent loop in an operator-managed VM or container. The Rust schema is `beale_contracts::runner`; checkpoint state is `beale_contracts::agent_state`. The session-side `runner_contract::catalog` projects existing tool and feature descriptors into assignments. `beale_sessions::runner` implements the app-server WebSocket proxy and durable journal. The [guest executable](../../beale-guest-runner/README.md) now implements AgentPorts, local base tools, staging and its recovery journal. Swarm lineage orchestration allocates cluster capacity, launches compatible guest runners, and dispatches durable assignments. New Research/session UI integration remains separate. Hive clusters provide infrastructure; Swarm owns guest launch, scheduling and session lifecycle orchestration.
 
 ## Implemented boundary
 
 - `SessionRuntime::runner_proxy()` exposes host-only enrollment, assignment and lease-fencing APIs. Guests use the served `/v1/runners/connect` route with `beale.runner.v1`; enrollment credentials last 60 seconds, reconnect credentials 24 hours, and assignment heartbeat renewals five minutes. Reconnecting fences the prior socket without cancelling an already dispatched host operation.
-- The `guest-runner` schema migrations (currently version 4) own tables in the canonical host database for runner/token digests, assignments and private inference profiles, operation requests and receipts, execution outcomes, progress and checkpoints. No guest database access or provider configuration is required.
+- The `guest-runner` schema migrations (currently version 6) own tables in the canonical host database for runner/token digests, assignments and private inference profiles, operation requests and receipts, execution outcomes, progress and checkpoints. Version 5 timestamps operation admission on the host. Successful evidence-producing tool receipts atomically register their redacted output digest, workspace, session, assignment, role, and original admission time in host schema 6, and return a `tool_call` citation. Legacy receipts without timestamps are not backfilled into evidence. Version 6 binds guest executions to a host-only fingerprint of the reviewed workspace scope and safety rules. Legacy pending executions without that fingerprint cannot receive start authorization. No guest database access or provider configuration is required.
 - Inference uses the existing provider client and host credentials. Host tools use existing review, workspace scope, feature dispatch, plugin runtime, mutation locks and output redaction. Base guest tools produce journaled execution tasks after host review. Explicit Hive machine calls retain the existing host-owned dispatch semantics.
 - The journal commits replies before sending them. Duplicate requests return the same reply, including usage and tool receipts. Socket disconnects leave dispatched host work running. Service restart marks unfinished tool effects indeterminate; matching execution reports can reconcile guest work without dispatching it again. Interrupted provider inference is recorded as retryable so the shared loop can resume from its saved input. Lease fencing still preserves uncertainty for unreported execution. Known outcomes cannot be overwritten. Provider retries require an explicitly retryable result and the next attempt number with unchanged input.
 - Checkpoints validate revision, committed operation receipts, completed-call outputs and pending provider calls. Answer completion requires a recorded provider answer. Unresolved effects block checkpoint advancement. These checks do not yet reconstruct the entire provider conversation from canonical loop transitions.
@@ -40,7 +40,7 @@ There is no new Can Run toggle or per-agent provider setup. Existing optional fe
 ## Transport and automatic bootstrap
 
 - `/v1/runners/connect` accepts an outbound guest WebSocket connection, subprotocol `beale.runner.v1`. Each text message is one bounded UTF-8 JSON `Frame<Request>` or `Frame<Response>`, at most 32 MiB. JSON is deliberate: provider continuation items, tool definitions, and the existing resumable loop state already use JSON. This is separate from the desktop protobuf API.
-- Version 1.5 is exact-match for now. Unknown fields, variants, or versions are rejected. A new required operation needs a protocol revision; an unknown required executor capability fails assignment negotiation. Native feature availability is not inferred from guest capabilities.
+- Version 1.6 is exact-match for now. Unknown fields, variants, or versions are rejected. A new required operation needs a protocol revision; an unknown required executor capability fails assignment negotiation. Native feature availability is not inferred from guest capabilities.
 - The app server injects `Bootstrap` when it launches the runner: reachable endpoint, short-lived enrollment token, and expiry. The token is bound to the owning compute resource and exchanged once, through the upgrade Authorization header. It is never a host master token, provider credential, URL parameter, model tool argument, or JSON frame field.
 - A successful upgrade returns an expiring runner-scoped reconnect credential in `beale-runner-token`; Welcome supplies its expiry. Keep it in runner process memory. Reconnection uses that credential in Authorization. Before expiry, the guest reconnects through an authenticated upgrade to renew the scoped credential for 24 hours. The token remains stable during renewal so a lost upgrade reply is recoverable. After expiry or process replacement, the app server injects a fresh enrollment bootstrap. No manual runner configuration file or per-agent login is required. Transport code must redact both credentials and restrict runner credentials to runner operations.
 - Hello reports a fresh process instance ID, guest OS/architecture/environment, and versioned executor capabilities. The server chooses the durable runner identity from enrollment, not guest-supplied resource claims. TLS and endpoint trust belong to the deployment transport; no certificate-verification bypass is part of the contract.
@@ -137,7 +137,7 @@ Uploads are candidates, not accepted artifacts. `PublishArtifact` requires an ow
 Swarm schema 6 owns versioned flow selection, parent/child identities, workspace task plans, attempts, decisions and replay receipts. Guest-runner schema 4 adds atomic assignment-dispatch receipts for host restart replay. Swarm delegation, task and control intents can resume their outer proxy receipts after interruption because the feature commits its effects atomically; guest process effects retain their existing uncertainty rules. Task tools execute through the app-server proxy; the harness owns dispatch and cancellation. See [Swarm](../../../extensions/features/beale-swarm/README.md) for the implemented host API and boundaries.
 
 
-## Swarm filesystem transfer adapter (1.5)
+## Swarm filesystem transfer adapter (introduced in 1.5)
 
 `ArtifactTransfer` is a durable tool intent, separate from process execution.
 The guest exchanges typed `SwarmArtifact` requests for manifest entries/pages,
@@ -156,3 +156,32 @@ The shared `beale-artifact-io` crate contains bounded streaming and filesystem
 operations only. Swarm owns its schema/catalog/tools; the guest owns only the
 private transfer recovery cache and local materialization. Existing startup
 blob limits remain unchanged; this new path supports large on-demand resources.
+
+## Guest tool authorization
+
+Guest protocol 1.6 requires updating app servers and packaged runners together.
+A prepared base-tool execution must call `AuthorizeExecution` immediately before
+local dispatch, including after receiving a replayed execution instruction. The
+host checks the runner, assignment lease, configuration, operation and execution
+identity against canonical storage, then compares current workspace scope and
+safety rules with the fingerprint captured around the original review. A changed
+or unavailable policy blocks execution. Authorization acknowledgements are never
+replayed from the operation journal; a lost acknowledgement triggers a fresh
+check. The guest also requires a confirmed connection and rejects acknowledgements
+from a previous connection generation. Already-started or completed local effects
+retain their recovery behavior and are not executed again. These checks authorize
+starting work; they do not retroactively stop a process after a later scope edit.
+
+Auto-Review and Guardian can each be disabled independently. With both enabled,
+Auto-Review runs first and Guardian reconsiders denials. With only Guardian enabled,
+it directly reviews the request using its enabled rules and lead model. With only
+Auto-Review enabled, its decision is final. With neither enabled, model review is
+skipped while lease, identity and current-scope checks still apply. Reviewer failures
+block execution; Guardian failure after an Auto-Review denial preserves the denial.
+
+The guest safety integration tests run the actual guest loop, WebSocket proxy,
+host backend and provider adapter against a synthetic streaming HTTP provider.
+They cover all four enablement combinations, approvals, denials, reviewer errors,
+and scope or policy edits after losing an execution instruction or start-authorization
+acknowledgement. Windows process behavior is exercised natively; other OS process
+behavior remains the responsibility of their native CI runners.

@@ -1,5 +1,7 @@
 # Beale desktop preview
 
+Interrupted session tools whose results were lost display their names and arguments for operator inspection. After checking their effects, select **Effects checked — close turn**. The host retains their outcomes as unknown error records and closes the interrupted turn without rerunning them; the session can then continue. Acknowledgement survives retries and restarts. Protocol 3.23 requires rebuilding Desktop and app servers together.
+
 HackerOne and Bugcrowd Research Kits are enabled globally by default in Settings > Research Kits. New Workspace accepts a public program identifier or URL. HackerOne imports its policy and structured scope; Bugcrowd imports a published brief and grouped scope for an in-progress engagement. The default large model reviews the draft, with progress in Quick Chat. Guidance, candidate surfaces, and rules remain editable before workspace creation. The imported source snapshot is saved as `references/hackerone-policy.md` or `references/bugcrowd-policy.md`, with shorter guidance in `AGENTS.md`.
 
 The desktop writes timestamped diagnostics to `logs/desktop.log` beneath `BEALE_V2_HOME` or `~/.beale/v2` and prints the path at startup. The file rotates at 5 MiB with three backups; errors also appear on stderr. Connection changes and session load or turn failures are recorded without prompts or transcripts.
@@ -207,27 +209,18 @@ new attempt starts. Task and guest wire schemas and Swarm-compute schema 4 are
 unchanged. Rebuild Desktop and app servers together.
 
 
-The harness automatically queues one assessment task per completed ordinary task
-attempt. It inherits the source priority, compute purpose and effective cluster,
-starts an independent run through the normal capacity queue, and needs no active
-parent. Existing waiting completions are recovered on the next scheduler pass.
-Source links and startup intents commit atomically; repeated ticks or restarts
-cannot create another assessment for the same attempt.
+The harness schedules an isolated assessor subagent in the completed task worker's
+run and session. Its prompt contains the task and attempt IDs without the
+worker's conversation. It independently inspects the plan, report and evidence,
+then records a revision-checked completion or invalidation decision when
+supported. If more work is needed, its answer becomes feedback to the same
+worker, preserving that worker's conversation and task attempt. Failed
+assessors retry in the same run up to three times; after that the task is
+Failed and eligible for requeue. Assessment is not a verifier verdict.
 
-An assessment reads the source plan, exact attempt and evidence, then records a
-revision-checked completion or invalidation decision on the source task. The
-source stays Waiting until that decision. A successful assessment execution moves
-its own task directly to Completed if the source is resolved; it never schedules
-another assessment. Finishing without a decision instead marks the assessment
-Failed and leaves the source Waiting. Failed or cancelled assessments can be
-requeued with their source link and history intact. Unstarted assessments are
-retired if another agent has already resolved the source. Assessment is not a
-verifier verdict or independent proof of a vulnerability.
-
-Protocol 3.16 adds harness-derived `Origin::Assessment` provenance with source
-task and attempt IDs. Agents cannot request this exemption through task creation.
-Swarm migration 10 persists unique assessment links; task document schema 1 and
-guest wire versions remain unchanged. Rebuild Desktop and app servers together.
+Swarm migration 14 records assessor identities per worker segment. Existing
+assessment tasks and migration 10 links remain readable, but no new assessment
+tasks are scheduled. Task document schema 1 and guest wire versions are unchanged.
 
 
 Task details include a separately paginated Published artifacts section across
@@ -292,3 +285,5 @@ activity, and cached markers expire after ten seconds without a fresh snapshot.
 Agent-created or edited graph records refresh alongside activity when no operator
 draft or graph editor is open. Unsaved edits are preserved. Protocol 3.22 requires
 updated Desktop and app-server builds; activity is not stored in workspace files.
+
+Findings displays reference applicability independently of lifecycle status and shows recorded target snapshots. Surface edits preserve snapshots supplied by research tools. These contracts require protocol 3.24; rebuild Desktop and app servers together.

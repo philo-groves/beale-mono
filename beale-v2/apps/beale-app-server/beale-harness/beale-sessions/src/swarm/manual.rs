@@ -207,13 +207,34 @@ async fn prepare_with_profile(
     if plugins.iter().any(|p| p.manifest.has_tools) {
         definitions.push(beale_tools::plugin_call_definition());
     }
-    let catalog = crate::runner_contract::catalog_for_mode(
+    // This root executes one already admitted task. Planning and queueing other
+    // tasks, browsing the workspace backlog, or marking its own still-running
+    // attempt complete are not actions available in this assignment.
+    definitions.retain(|definition| {
+        !matches!(
+            definition["name"].as_str(),
+            Some(
+                beale_swarm::TASK_CREATE
+                    | beale_swarm::TASK_QUEUE
+                    | beale_swarm::TASK_LIST
+                    | beale_swarm::TASK_COMPLETE
+            )
+        )
+    });
+    let mut catalog = crate::runner_contract::worker_catalog_for_mode(
         workspace_mode,
         &definitions,
         &enabled,
         GuestOs::Linux,
     )
     .map_err(anyhow::Error::msg)?;
+    if let Some(swarm) = catalog
+        .features
+        .iter_mut()
+        .find(|feature| feature.id == beale_swarm::FEATURE_ID)
+    {
+        swarm.guidance = beale_swarm::TASK_WORKER_GUIDANCE.into();
+    }
     let old = journal.workspace_snapshot(&job.task.workspace_id).ok();
     let mut paths = Vec::new();
     let root = state
@@ -285,7 +306,11 @@ async fn prepare_with_profile(
             state: LoopState::new(format, vec![json!({"role":"user","content":prompt})]),
         },
     };
-    Ok(Template { root, profile })
+    Ok(Template {
+        root,
+        profile,
+        continuations: std::collections::BTreeMap::new(),
+    })
 }
 
 #[cfg(test)]
@@ -417,8 +442,22 @@ mod tests {
                 .root
                 .tools
                 .iter()
-                .any(|t| t.name == beale_swarm::TASK_CREATE)
+                .any(|t| t.name == beale_swarm::TASK_STATUS)
         );
+        for irrelevant in [
+            beale_swarm::TASK_CREATE,
+            beale_swarm::TASK_QUEUE,
+            beale_swarm::TASK_LIST,
+            beale_swarm::TASK_COMPLETE,
+        ] {
+            assert!(
+                !template
+                    .root
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == irrelevant)
+            );
+        }
         assert!(template.root.files.iter().any(|f| f.path == "AGENTS.md"));
         assert!(
             template
@@ -432,7 +471,11 @@ mod tests {
             os: GuestOs::Linux,
             architecture: Architecture::X86_64,
             environment: Environment::Container,
-            capabilities: template.root.required_capabilities.clone(),
+            capabilities: vec![
+                beale_contracts::runner::LOOP_CAPABILITY.into(),
+                beale_contracts::runner::TOOLS_CAPABILITY.into(),
+                beale_contracts::swarm::artifacts::CAPABILITY.into(),
+            ],
         };
         template.root.validate(&hello).unwrap();
         assert!(state.db.session(&job.session_id).unwrap().is_none());

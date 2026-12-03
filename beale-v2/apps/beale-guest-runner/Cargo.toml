@@ -26,3 +26,10 @@ beale-swarm = { path = "../../extensions/features/beale-swarm" }
 axum = { workspace = true, features = ["ws"] }
 beale-sessions = { path = "../beale-app-server/beale-harness/beale-sessions", features = ["swarm"] }
 beale-storage = { path = "../beale-app-server/beale-harness/beale-storage" }
+
+beale-safety = { path = "../beale-app-server/beale-harness/beale-safety" }
+beale-providers = { path = "../beale-app-server/beale-harness/beale-providers" }
+beale-workspaces = { path = "../beale-app-server/beale-harness/beale-workspaces" }
+beale-extender = { path = "../beale-app-server/beale-harness/beale-extender" }
+prost.workspace = true
+tower = { version = "0.5", features = ["util"] }

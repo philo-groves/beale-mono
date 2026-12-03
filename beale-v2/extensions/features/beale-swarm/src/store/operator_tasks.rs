@@ -46,7 +46,7 @@ fn task_cluster(db: &Connection, task: &str) -> Result<Option<Uuid>> {
 /// Manual task placement follows the task even when a later attempt uses another run.
 /// None means an agent-created task that inherits its session selection.
 pub fn assignment_cluster(db: &Connection, assignment: &str) -> Result<Option<Option<Uuid>>> {
-    let id: Option<Option<String>> = db.query_row("SELECT c.cluster_id FROM swarm_task_compute c JOIN swarm_task_attempts a ON a.task_id=c.task_id WHERE a.assignment_id=?1", [assignment], |r| r.get(0)).optional()?;
+    let id: Option<Option<String>> = db.query_row("SELECT c.cluster_id FROM swarm_task_compute c JOIN swarm_task_attempts a ON a.task_id=c.task_id WHERE a.assignment_id=?1 OR a.id=(SELECT s.attempt_id FROM swarm_task_assessors s WHERE s.assessor_assignment_id=?1)", [assignment], |r| r.get(0)).optional()?;
     id.map(|id| Ok(id.map(|id| Uuid::parse_str(&id)).transpose()?))
         .transpose()
 }

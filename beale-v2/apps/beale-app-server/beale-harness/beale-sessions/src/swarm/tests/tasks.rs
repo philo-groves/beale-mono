@@ -254,7 +254,7 @@ async fn lost_dispatch_ack_reconciles_task_without_overwriting_advanced_guest() 
             .unwrap(),
     )
     .unwrap();
-    let mut intent = assignment(&template.root, &admitted.agent);
+    let mut intent = assignment(&template.root, &admitted.agent, None);
     intent.runner_id = f.root.runner_id.clone();
     f.service.journal.assign_once(&intent, &profile()).unwrap();
     f.complete(&admitted.agent.assignment_id, Ending::Answer);

@@ -18,7 +18,7 @@ for provider in claude codex zcode; do
     chmod 700 "$test_home/bin/$provider"
 done
 if [[ $# == 0 ]]; then
-    set -- test -p beale-tools -p beale-storage -p beale-sessions --all-features
+    set -- test -p beale-tools -p beale-storage -p beale-sessions -p beale-guest-runner --all-features
 fi
 cd -- "$repo_root"
 env -i \

@@ -76,3 +76,11 @@ pub fn hello(instance: String, environment: Environment) -> anyhow::Result<Hello
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+#[test]
+fn installed_bash_passes_native_worker_probe_and_enrollment() {
+    assert!(beale_tools::bash_executable().is_absolute());
+    assert!(probe().bash);
+    assert!(hello("instance-example".into(), Environment::Container).is_ok());
+}

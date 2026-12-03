@@ -215,6 +215,8 @@ struct StoredEvidence {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredDefinition {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    target_snapshots: Vec<beale_contracts::evidence::TargetSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     research_question: Option<beale_contracts::v1::ResearchQuestion>,
     type_id: String,
@@ -548,7 +550,7 @@ impl WorkspaceStore {
         let manifest: StoredManifest = serde_json::from_slice(&bytes)
             .map_err(|_| WorkspaceError::Internal("decode workspace manifest"))?;
         let manifest = normalize_manifest(manifest)?;
-        if manifest.schema_version != 9
+        if manifest.schema_version != 10
             || Uuid::parse_str(&manifest.workspace_id).is_err()
             || !valid_text(&manifest.name, 200, false)
             || !beale_contracts::workspace_logo::valid(&manifest.logo_rgba)
@@ -919,7 +921,7 @@ impl WorkspaceStore {
         }
         let id = Uuid::new_v4().to_string();
         let manifest = WorkspaceManifest {
-            schema_version: 9,
+            schema_version: 10,
             mode: input.mode,
             workspace_id: id.clone(),
             name: input.name.clone(),
@@ -1287,6 +1289,7 @@ fn retire_surface(surface: &StoredSurface, actor: &str) -> Result<StoredSurface,
 
 fn legacy_definition(kind: &str, value: &str) -> StoredDefinition {
     StoredDefinition {
+        target_snapshots: vec![],
         research_question: None,
         type_id: kind.to_owned(),
         name: default_surface_name(value),
@@ -1334,6 +1337,7 @@ fn definition_dto(definition: StoredDefinition) -> Result<SurfaceDefinition, Wor
         }
     };
     Ok(SurfaceDefinition {
+        target_snapshots: definition.target_snapshots,
         research_question: definition.research_question,
         type_id: definition.type_id,
         name: definition.name,
@@ -1383,7 +1387,8 @@ fn validate_evidence_refs(
     input
         .into_iter()
         .map(|item| {
-            if item.kind.is_empty()
+            if !beale_contracts::evidence::EvidenceRef::from(&item).valid()
+                || item.kind.is_empty()
                 || item.kind.len() > 64
                 || !item.kind.bytes().all(|byte| {
                     byte.is_ascii_lowercase()
@@ -1471,6 +1476,9 @@ pub fn surface_definition_hint(input: &SurfaceDefinition) -> Option<&'static str
 }
 
 fn validate_definition(input: SurfaceDefinition) -> Result<StoredDefinition, WorkspaceError> {
+    if input.target_snapshots.len() > 16 || input.target_snapshots.iter().any(|s| !s.valid()) {
+        return Err(WorkspaceError::Invalid);
+    }
     if let Some(q) = &input.research_question
         && (!valid_text(&q.question, 4000, true)
             || !valid_text(&q.validation_plan, 4000, true)
@@ -1521,6 +1529,7 @@ fn validate_definition(input: SurfaceDefinition) -> Result<StoredDefinition, Wor
         return Err(WorkspaceError::Invalid);
     }
     Ok(StoredDefinition {
+        target_snapshots: input.target_snapshots,
         research_question: input.research_question,
         type_id: type_id.to_owned(),
         name,
@@ -1673,10 +1682,13 @@ fn normalize_manifest(mut manifest: StoredManifest) -> Result<StoredManifest, Wo
     if manifest.schema_version == 8 {
         manifest.schema_version = 9;
     }
+    if manifest.schema_version == 9 {
+        manifest.schema_version = 10;
+    }
     if !beale_contracts::workspace_logo::valid(&manifest.logo_rgba) {
         return Err(WorkspaceError::Internal("invalid workspace logo"));
     }
-    if manifest.schema_version != 9 {
+    if manifest.schema_version != 10 {
         return Err(WorkspaceError::Internal(
             "invalid workspace manifest version",
         ));
@@ -1755,7 +1767,10 @@ fn normalize_manifest(mut manifest: StoredManifest) -> Result<StoredManifest, Wo
         if surface.relationships.iter().any(|relationship| {
             relationship.target_id == surface.id
                 || !active_ids.contains(relationship.target_id.as_str())
-                || !targets.insert(relationship.target_id.as_str())
+                || !targets.insert((
+                    relationship.target_id.as_str(),
+                    relationship.type_id.as_str(),
+                ))
                 || !valid_text(&relationship.label, 80, false)
                 || !valid_optional_text(&relationship.type_id, 64, false)
                 || !relationship.type_id.bytes().all(|byte| {
@@ -1927,7 +1942,7 @@ fn validate_surface_update_with_counter(
         for relationship in &surface.relationships {
             if relationship.target_id == surface.id
                 || !ids.contains(&relationship.target_id)
-                || !targets.insert(&relationship.target_id)
+                || !targets.insert((&relationship.target_id, &relationship.type_id))
                 || !valid_text(&relationship.label, 80, false)
                 || !valid_optional_text(&relationship.type_id, 64, false)
                 || !relationship.type_id.bytes().all(|byte| {
@@ -2526,6 +2541,54 @@ mod tests {
     }
 
     #[test]
+    fn multiple_relationship_types_and_snapshot_lineage_are_preserved() {
+        let mut first = example_input("example.test", SurfaceScope::InScope);
+        first.id = "first".into();
+        let mut second = example_input("other.example.test", SurfaceScope::InScope);
+        second.id = "second".into();
+        for kind in ["contains", "calls"] {
+            first.relationships.push(SurfaceRelationship {
+                target_id: "second".into(),
+                type_id: kind.into(),
+                label: kind.into(),
+                evidence_refs: vec![],
+            });
+        }
+        let snapshot = beale_contracts::evidence::TargetSnapshot {
+            kind: "deployment".into(),
+            locator: "https://example.test".into(),
+            version: "build-example-001".into(),
+            environment: "Synthetic deployment".into(),
+            observed_at_ms: 1,
+        };
+        first
+            .definition
+            .as_mut()
+            .unwrap()
+            .target_snapshots
+            .push(snapshot.clone());
+        let mut saved = validate_surface_update(vec![first.clone(), second.clone()], &[]).unwrap();
+        stamp_lineage(&mut saved, &[], "operator").unwrap();
+        assert_eq!(saved[0].relationships.len(), 2);
+        assert_eq!(
+            surface_dto(saved[0].clone())
+                .unwrap()
+                .definition
+                .unwrap()
+                .target_snapshots,
+            vec![snapshot]
+        );
+        first.relationships.push(first.relationships[1].clone());
+        assert!(validate_surface_update(vec![first, second], &[]).is_err());
+        assert!(
+            saved[0].lineage[0]
+                .changes
+                .iter()
+                .any(|c| c.after_json.contains("build-example-001"))
+        );
+    }
+
+    #[test]
     fn hackerone_workspace_saves_full_policy_outside_guidance() {
         let base =
             std::env::temp_dir().join(format!("beale-kit-policy-example-{}", Uuid::new_v4()));
@@ -2669,7 +2732,7 @@ mod tests {
             let path = directory.join("workspace.json");
             let manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(manifest["schemaVersion"], 9);
+            assert_eq!(manifest["schemaVersion"], 10);
             assert_eq!(manifest["mode"], serde_json::to_value(mode).unwrap());
             assert_eq!(
                 store.details(&created.id).unwrap().summary.unwrap().mode,
@@ -3165,7 +3228,7 @@ mod tests {
         });
         let manifest: StoredManifest = serde_json::from_value(value).unwrap();
         let migrated = normalize_manifest(manifest).unwrap();
-        assert_eq!(migrated.schema_version, 9);
+        assert_eq!(migrated.schema_version, 10);
         assert_eq!(migrated.surfaces[0].relationships[0].target_id, "S2");
         assert_eq!(
             migrated.surfaces[1]
@@ -3199,7 +3262,7 @@ mod tests {
         });
         let manifest: StoredManifest = serde_json::from_value(value).unwrap();
         let migrated = normalize_manifest(manifest).unwrap();
-        assert_eq!(migrated.schema_version, 9);
+        assert_eq!(migrated.schema_version, 10);
         assert_eq!(migrated.surfaces[0].id, "S1");
         assert_eq!(migrated.surfaces[0].relationships[0].target_id, "S2");
         assert_eq!(
@@ -3240,7 +3303,7 @@ mod tests {
         assert_eq!(updated.surfaces[0].lineage.len(), 2);
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join("workspace.json")).unwrap()).unwrap();
-        assert_eq!(manifest["schemaVersion"], 9);
+        assert_eq!(manifest["schemaVersion"], 10);
         assert_eq!(
             manifest["surfaces"][0]["definition"]["description"],
             "Updated example description"

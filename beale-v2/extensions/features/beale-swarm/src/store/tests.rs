@@ -330,7 +330,7 @@ fn removed_swarms_receipts_do_not_collide_with_new_lineage_or_change() {
     for _ in 0..2 {
         Store::open(db.clone(), Registry::default()).unwrap();
     }
-    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 12);
+    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 14);
     assert_eq!(db.schema_version("swarms").unwrap(), 1);
     db.with_connection(|connection| {
         let row: (String, String) = connection.query_row(
@@ -374,7 +374,7 @@ fn schema_one_upgrade_preserves_lineage_and_delegation_replay() {
             )
             .unwrap();
         assert_eq!(replay, child);
-        assert_eq!(store.db.schema_version(crate::FEATURE_ID).unwrap(), 12);
+        assert_eq!(store.db.schema_version(crate::FEATURE_ID).unwrap(), 14);
     }
 }
 

@@ -487,6 +487,17 @@ fn finding_meta(glyph: &'static rune::Icon, label: String, color: Color) -> El {
         .child(text(label).font(ui_font(11.0, 500.0)).color(color))
 }
 
+fn applicability_label(value: findings::Applicability) -> &'static str {
+    match value {
+        findings::Applicability::Unchecked => "References not assessed",
+        findings::Applicability::Current => "References current",
+        findings::Applicability::NeedsReview => "Needs review: referenced research changed",
+        findings::Applicability::Unavailable => {
+            "References unavailable: linked feature is off or unavailable"
+        }
+    }
+}
+
 fn finding_row(record: &Summary, theme: ThemeStyle<'_>) -> El {
     let id = record.id.clone();
     let surface_count = record.surface_ids.len();
@@ -515,7 +526,7 @@ fn finding_row(record: &Summary, theme: ThemeStyle<'_>) -> El {
         1 => "1 evidence ref".to_owned(),
         count => format!("{count} evidence refs"),
     };
-    col()
+    let mut card = col()
         .key(format!("finding-row-{}", record.id))
         .role("button")
         .label(format!(
@@ -586,7 +597,20 @@ fn finding_row(record: &Summary, theme: ThemeStyle<'_>) -> El {
                         .color(muted),
                 ),
         )
-        .on_press(move |state: &mut State| open_record(state, id.clone()))
+        .on_press(move |state: &mut State| open_record(state, id.clone()));
+    if matches!(
+        record.applicability,
+        findings::Applicability::NeedsReview | findings::Applicability::Unavailable
+    ) {
+        card = card.child(
+            text(applicability_label(record.applicability))
+                .w_full()
+                .wrap()
+                .font(ui_font(11.0, 500.0))
+                .color(theme.color("#dca15f")),
+        );
+    }
+    card
 }
 
 fn finding_separator(before: &str, theme: ThemeStyle<'_>) -> El {
@@ -1061,6 +1085,11 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
             )
             .child(detail_line("Summary", &record.summary, theme))
             .child(detail_line(
+                "Applicability",
+                applicability_label(record.applicability),
+                theme,
+            ))
+            .child(detail_line(
                 "Surfaces",
                 &record.surface_ids.join(" · "),
                 theme,
@@ -1070,6 +1099,16 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
                 &record.state.candidate.hypothesis,
                 theme,
             ));
+        for snapshot in &record.target_snapshots {
+            body = body.child(detail_line(
+                "Tested target",
+                &format!(
+                    "{} @ {}; {}",
+                    snapshot.locator, snapshot.version, snapshot.environment
+                ),
+                theme,
+            ));
+        }
         if let Some(root) = &record.root_cause {
             body = body.child(detail_line("Root cause", &root.summary, theme));
         }
@@ -1248,6 +1287,7 @@ mod tests {
                 revision: 1,
                 evidence_count: 0,
                 verified: false,
+                applicability: findings::Applicability::Unchecked,
             });
         }
         let mut runtime = Runtime::new(state, crate::view, (1800.0, 900.0), Env::new(true, 1.0));

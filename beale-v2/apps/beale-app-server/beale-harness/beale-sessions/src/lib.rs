@@ -95,6 +95,7 @@ use beale_workspaces::WorkspaceStore;
 mod automations;
 
 pub mod features;
+pub mod references;
 
 #[cfg(feature = "memories")]
 mod memory_worker;
@@ -703,6 +704,14 @@ fn session_router(state: SessionState) -> Router {
             get(recovery::lookup),
         )
         .route(SESSION_ARCHIVE_PATH, post(archive))
+        .route(
+            beale_contracts::SESSION_TURN_RECOVERY_PATH,
+            get(recovery::lookup_turn),
+        )
+        .route(
+            beale_contracts::SESSION_RECOVERY_ACKNOWLEDGE_PATH,
+            post(recovery::acknowledge),
+        )
         .route(SESSION_RESTORE_PATH, post(restore))
         .route(ARCHIVE_PATH, get(list_archive))
         .route(SESSION_TOOL_DETAIL_PATH, get(tool_details))
@@ -2257,7 +2266,7 @@ mod tests {
             + beale_webfetch::TOOL_COUNT as usize
             + beale_fleet::TOOL_COUNT as usize
             + beale_goals::TOOL_COUNT as usize;
-        assert_eq!(all, 37);
+        assert_eq!(all, 38);
     }
 
     #[test]

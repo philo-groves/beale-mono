@@ -398,6 +398,18 @@ fn evidence(
         if r.kind != EvidenceKind::ToolCall {
             continue;
         }
+        if let Some(source) = beale_storage::tool_evidence::lookup(db, workspace, &r.reference)? {
+            ensure!(
+                ["read", "bash", "powershell", "web_fetch", "runbook_status"]
+                    .contains(&source.name.as_str()),
+                ToolError::rejected("tool is not assessment evidence")
+            );
+            digests.push(beale_contracts::findings::EvidenceDigest {
+                reference: r.reference.clone(),
+                sha256: source.output_sha256,
+            });
+            continue;
+        }
         let output = if let Some(p) = pending.iter().find(|p| {
             p.id == r.reference
                 && !p.is_error
@@ -637,6 +649,52 @@ pub(super) fn execute_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assessment_accepts_durable_guest_evidence_but_rejects_other_workspaces_and_tools() {
+        let (root, db) = setup(WorkspaceMode::Mathematics);
+        db.with_connection(|connection| {
+            let mut source = beale_storage::tool_evidence::Source {
+                id: "guest-tool-example".into(),
+                workspace_id: "workspace-example".into(),
+                session_id: "session-example".into(),
+                assignment_id: "assignment-example".into(),
+                name: "bash".into(),
+                output_sha256: beale_storage::tool_evidence::digest("Synthetic calculation result"),
+                agent_role: "worker".into(),
+                started_at_ms: 100,
+            };
+            beale_storage::tool_evidence::record(connection, &source)?;
+            let refs = vec![EvidenceRef {
+                kind: EvidenceKind::ToolCall,
+                reference: source.id.clone(),
+                note: None,
+            }];
+            let accepted = evidence(connection, "workspace-example", &refs, &[])?;
+            assert_eq!(accepted[0].sha256, source.output_sha256);
+            assert!(evidence(connection, "workspace-other", &refs, &[]).is_err());
+            source.id = "metadata-tool-example".into();
+            source.name = "findings_read".into();
+            beale_storage::tool_evidence::record(connection, &source)?;
+            assert!(
+                evidence(
+                    connection,
+                    "workspace-example",
+                    &[EvidenceRef {
+                        kind: EvidenceKind::ToolCall,
+                        reference: source.id,
+                        note: None
+                    }],
+                    &[]
+                )
+                .is_err()
+            );
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     fn setup(mode: WorkspaceMode) -> (std::path::PathBuf, HostDatabase) {
         let root =
             std::env::temp_dir().join(format!("beale-domain-example-{}", uuid::Uuid::new_v4()));
@@ -653,6 +711,7 @@ mod tests {
     }
     fn ctx<'a>(pending: &'a [PendingSource<'a>]) -> ToolContext<'a> {
         ToolContext {
+            references: None,
             workspace_id: "workspace-example",
             session_id: "session-example",
             evidence_role: None,
@@ -1097,6 +1156,7 @@ mod tests {
             1
         );
         let foreign = ToolContext {
+            references: None,
             workspace_id: "foreign-example",
             session_id: "session-example",
             evidence_role: None,
