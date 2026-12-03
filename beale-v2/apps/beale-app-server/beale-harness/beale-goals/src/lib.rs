@@ -14,6 +14,7 @@ pub const TOOL_COUNT: u32 = 1;
 
 /// Harness descriptor for Goal Mode sessions.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
+    profile: None,
     id: FEATURE_ID,
     name: FEATURE_NAME,
     description: FEATURE_DESCRIPTION,

@@ -1080,7 +1080,7 @@ fn transcript_message_sized(
 }
 
 fn webfetch_input(tool: &SessionToolSummary) -> Option<(&'static str, &str)> {
-    if tool.name != "webfetch" {
+    if !matches!(tool.name.as_str(), "webfetch" | "web_search" | "web_fetch") {
         return None;
     }
     let body = tool
@@ -1123,15 +1123,22 @@ fn tool_series_kind(tool: &SessionToolSummary) -> Option<&'static str> {
         "write" => Some("write"),
         "edit" => Some("edit"),
         "bash" | "powershell" => Some("command"),
-        "webfetch" => webfetch_input(tool).map(|(kind, _)| kind),
+        "webfetch" | "web_search" | "web_fetch" => webfetch_input(tool).map(|(kind, _)| kind),
         "surface_query" => Some("surface_query"),
-        "surface_read" => Some("surface_read"),
-        "surface_save" => Some("surface_save"),
-        "surface_threat_model_edit" => Some("surface_threat_model_edit"),
+        "surface_read" | "surface_get" | "surface_threat_model_get" => Some("surface_read"),
+        "surface_save" | "surface_add" | "surface_edit" => Some("surface_save"),
+        "surface_threat_model_edit" | "surface_threat_model_remove" => {
+            Some("surface_threat_model_edit")
+        }
         "findings_query" => Some("findings_query"),
-        "findings_read" => Some("findings_read"),
+        "findings_read" | "findings_history" => Some("findings_read"),
         "findings_create" => Some("findings_create"),
-        "findings_update" => Some("findings_update"),
+        "findings_update"
+        | "findings_update_details"
+        | "findings_update_candidate"
+        | "findings_update_validation"
+        | "findings_update_screening"
+        | "findings_update_report" => Some("findings_update"),
         "findings_complete_state" => Some("findings_complete_state"),
         "findings_reject" => Some("findings_reject"),
         "memory_session_query" => Some("memory_session_query"),
@@ -1193,12 +1200,12 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
         );
     }
     let surface_verb = match (tool.name.as_str(), active) {
-        ("surface_read", true) => Some("Inspecting"),
-        ("surface_read", false) => Some("Inspected"),
-        ("surface_save", true) => Some("Persisting"),
-        ("surface_save", false) => Some("Persisted"),
-        ("surface_threat_model_edit", true) => Some("Modeling"),
-        ("surface_threat_model_edit", false) => Some("Modeled"),
+        ("surface_read" | "surface_get" | "surface_threat_model_get", true) => Some("Inspecting"),
+        ("surface_read" | "surface_get" | "surface_threat_model_get", false) => Some("Inspected"),
+        ("surface_save" | "surface_add" | "surface_edit", true) => Some("Persisting"),
+        ("surface_save" | "surface_add" | "surface_edit", false) => Some("Persisted"),
+        ("surface_threat_model_edit" | "surface_threat_model_remove", true) => Some("Modeling"),
+        ("surface_threat_model_edit" | "surface_threat_model_remove", false) => Some("Modeled"),
         _ => None,
     };
     if let Some(verb) = surface_verb {
@@ -1219,12 +1226,28 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
         );
     }
     let finding_verb = match (tool.name.as_str(), active) {
-        ("findings_read", true) => Some("Inspecting"),
-        ("findings_read", false) => Some("Inspected"),
+        ("findings_read" | "findings_history", true) => Some("Inspecting"),
+        ("findings_read" | "findings_history", false) => Some("Inspected"),
         ("findings_create", true) => Some("Creating"),
         ("findings_create", false) => Some("Created"),
-        ("findings_update", true) => Some("Updating"),
-        ("findings_update", false) => Some("Updated"),
+        (
+            "findings_update"
+            | "findings_update_details"
+            | "findings_update_candidate"
+            | "findings_update_validation"
+            | "findings_update_screening"
+            | "findings_update_report",
+            true,
+        ) => Some("Updating"),
+        (
+            "findings_update"
+            | "findings_update_details"
+            | "findings_update_candidate"
+            | "findings_update_validation"
+            | "findings_update_screening"
+            | "findings_update_report",
+            false,
+        ) => Some("Updated"),
         ("findings_complete_state", true) => Some("Transitioning"),
         ("findings_complete_state", false) => Some("Transitioned"),
         ("findings_reject", true) => Some("Rejecting"),
@@ -2977,12 +3000,12 @@ mod tests {
     #[test]
     fn webfetch_series_labels_distinguish_queries_and_pages() {
         let query = SessionToolSummary {
-            name: "webfetch".to_owned(),
+            name: "web_search".to_owned(),
             summary: "Web search example research".to_owned(),
             ..Default::default()
         };
         let page = SessionToolSummary {
-            name: "webfetch".to_owned(),
+            name: "web_fetch".to_owned(),
             summary: "Web view https://example.test/a".to_owned(),
             ..Default::default()
         };

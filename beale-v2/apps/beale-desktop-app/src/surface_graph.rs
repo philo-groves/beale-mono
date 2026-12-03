@@ -231,14 +231,20 @@ pub(super) fn filter_menu(state: &State, theme: ThemeStyle<'_>) -> El {
     let search_font = ui_font(12.0, 400.0);
     let search = text_input(&state.workspace_surface_query, search_font)
         .key("workspace-surface-search")
-        .label("Find a surface; combine words, type:repository, scope:in, scope:out, or id:S1")
+        .label(format!(
+            "Find an item; combine words, type:{}, scope:in, scope:out, or id:S1",
+            state.workspace_mode().map_types()[0]
+        ))
         .single_line()
         .w_full()
         .h(32.0)
         .px(10.0)
         .py(((32.0 - search_font.line_px()) * 0.5).max(0.0))
         .font(search_font)
-        .placeholder("Search surfaces…", theme.color("#888888"))
+        .placeholder(
+            format!("Search {}…", state.workspace_mode().map_items_label()),
+            theme.color("#888888"),
+        )
         .radius(8.0)
         .fill(theme.color("#191919"))
         .border(1.0, theme.color("#303030"))
@@ -255,7 +261,10 @@ pub(super) fn filter_menu(state: &State, theme: ThemeStyle<'_>) -> El {
         col()
             .key("selection-menu")
             .role("dialog")
-            .label("Filter surfaces")
+            .label(format!(
+                "Filter {}",
+                state.workspace_mode().map_items_label()
+            ))
             .w(230.0)
             .h(294.0)
             .padding(6.0)
@@ -353,7 +362,7 @@ pub(super) fn view_toggle(state: &State, labeled: bool, theme: ThemeStyle<'_>) -
     let selected = state.workspace_surface_explorer.view();
     let mut tabs = crate::design::segmented_control(theme)
         .key("workspace-surface-view-toggle")
-        .label("Surface views")
+        .label(state.workspace_mode().map_label())
         .min_w(view_toggle_width(labeled));
     for (mode, label, glyph) in [
         (atlas::View::Graph, "Graph", &WORKSPACE_SURFACES),
@@ -551,13 +560,13 @@ fn inventory(
         );
         let edit = icon_action_button(
             format!("saved-workspace-surface-edit-{index}"),
-            "Edit surface",
+            state.workspace_mode().map_edit_label(),
             &PEN,
             theme,
         );
         let remove = icon_action_button(
             format!("saved-workspace-surface-remove-{index}"),
-            "Remove surface",
+            state.workspace_mode().map_remove_label(),
             &TRASH,
             theme,
         );
@@ -705,16 +714,27 @@ pub(super) fn render(
     }
     actions = actions
         .child(
-            text(format!("{} / {} surfaces", matching.len(), surfaces.len()))
-                .key("workspace-surface-match-count")
-                .font(ui_font(12.0, 550.0))
-                .color(theme.color("#b8b8b8")),
+            text(format!(
+                "{} / {} {}",
+                matching.len(),
+                surfaces.len(),
+                state.workspace_mode().map_items_label()
+            ))
+            .key("workspace-surface-match-count")
+            .font(ui_font(12.0, 550.0))
+            .color(theme.color("#b8b8b8")),
         )
         .child(
             el().key("workspace-surface-filter-control")
                 .role("button")
-                .label("Filter surfaces")
-                .help("Filter surfaces")
+                .label(format!(
+                    "Filter {}",
+                    state.workspace_mode().map_items_label()
+                ))
+                .help(format!(
+                    "Filter {}",
+                    state.workspace_mode().map_items_label()
+                ))
                 .size(30.0, 30.0)
                 .center()
                 .radius(8.0)

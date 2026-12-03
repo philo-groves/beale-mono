@@ -160,7 +160,7 @@ fn title(state: &State, theme: ThemeStyle<'_>, index: usize, center_x: f32, top:
                 .key(format!("workspace-surface-web-title-{index}"))
                 .role("button")
                 .label(format!("Open {name} details"))
-                .help(format!("Surface type: {type_name}"))
+                .help(format!("Type: {type_name}"))
                 .shrink()
                 .min_h(32.0)
                 .px(8.0)
@@ -411,32 +411,35 @@ pub(super) fn render(
                         }),
                 )
                 .child(
-                    button("All surfaces", theme)
-                        .key("workspace-surface-web-all")
-                        .on_press_tx(|state: &mut State, tx| {
-                            if state.workspace_surface_explorer.return_to.is_some() {
-                                super::surface_graph::back_to_surfaces(state);
-                            } else {
-                                state.workspace_surface_explorer.focus_path.clear();
-                                let scroll = state
-                                    .workspace_surface_explorer
-                                    .focus_scroll
-                                    .first()
-                                    .copied()
-                                    .unwrap_or(0.0);
-                                state.workspace_surface_explorer.focus_scroll.clear();
-                                tx.scroll_to_y(SCROLL_KEY, scroll);
-                            }
-                        }),
+                    button(
+                        &format!("All {}", state.workspace_mode().map_items_label()),
+                        theme,
+                    )
+                    .key("workspace-surface-web-all")
+                    .on_press_tx(|state: &mut State, tx| {
+                        if state.workspace_surface_explorer.return_to.is_some() {
+                            super::surface_graph::back_to_surfaces(state);
+                        } else {
+                            state.workspace_surface_explorer.focus_path.clear();
+                            let scroll = state
+                                .workspace_surface_explorer
+                                .focus_scroll
+                                .first()
+                                .copied()
+                                .unwrap_or(0.0);
+                            state.workspace_surface_explorer.focus_scroll.clear();
+                            tx.scroll_to_y(SCROLL_KEY, scroll);
+                        }
+                    }),
                 ),
         );
     }
     if roots.is_empty() {
         page_el = page_el.child(
             text(if surfaces.is_empty() {
-                "Add a surface to start the graph"
+                "Add an item to start the map"
             } else {
-                "No surfaces match the filter"
+                "No items match the filter"
             })
             .absolute(24.0, 145.0)
             .color(theme.color("#999999")),
@@ -485,16 +488,27 @@ pub(super) fn render(
     }
     footer = footer
         .child(
-            text(format!("{} / {} surfaces", matches.len(), surfaces.len()))
-                .key("workspace-surface-match-count")
-                .font(ui_font(12.0, 550.0))
-                .color(theme.color("#b8b8b8")),
+            text(format!(
+                "{} / {} {}",
+                matches.len(),
+                surfaces.len(),
+                state.workspace_mode().map_items_label()
+            ))
+            .key("workspace-surface-match-count")
+            .font(ui_font(12.0, 550.0))
+            .color(theme.color("#b8b8b8")),
         )
         .child(
             el().key("workspace-surface-filter-control")
                 .role("button")
-                .label("Filter surfaces")
-                .help("Filter surfaces")
+                .label(format!(
+                    "Filter {}",
+                    state.workspace_mode().map_items_label()
+                ))
+                .help(format!(
+                    "Filter {}",
+                    state.workspace_mode().map_items_label()
+                ))
                 .size(30.0, 30.0)
                 .center()
                 .radius(8.0)

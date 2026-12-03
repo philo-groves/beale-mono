@@ -1,4 +1,5 @@
 use crate::design::FadeText;
+use beale_contracts::workspace_mode::WorkspaceMode;
 use rune::{El, FileDialogOptions, ScrollSpec, TextEdit, Tx, col, el, icon, row, text, text_input};
 
 use crate::{
@@ -308,6 +309,7 @@ pub(crate) struct ImportTranscriptEntry {
 }
 
 pub(crate) struct WorkspaceDraft {
+    pub(crate) mode: WorkspaceMode,
     pub(crate) tab: CreationTab,
     unlocked: usize,
     pub(crate) import_source: ImportSource,
@@ -349,6 +351,7 @@ pub(crate) struct WorkspaceDraft {
 impl Default for WorkspaceDraft {
     fn default() -> Self {
         Self {
+            mode: WorkspaceMode::Security,
             tab: CreationTab::Import,
             unlocked: 0,
             import_source: ImportSource::None,
@@ -390,6 +393,17 @@ impl Default for WorkspaceDraft {
 }
 
 impl WorkspaceDraft {
+    pub(crate) fn select_mode(&mut self, mode: WorkspaceMode) {
+        if self.import_pending_id.is_some()
+            || self.mode == mode
+            || (self.import_source == ImportSource::ResearchKit && mode != WorkspaceMode::Security)
+        {
+            return;
+        }
+        self.mode = mode;
+        self.import_completed = false;
+        self.error = None;
+    }
     pub(crate) fn select_research_kit(&mut self, kit: ResearchKit) {
         if self.import_pending_id.is_some() || self.research_kit == kit {
             return;
@@ -604,6 +618,9 @@ impl WorkspaceDraft {
     }
 
     fn validate_tab(&self, tab: CreationTab) -> Option<&'static str> {
+        if self.mode != WorkspaceMode::Security && self.import_source == ImportSource::ResearchKit {
+            return Some("Security Research Kits require Security Mode.");
+        }
         match tab {
             CreationTab::Import
                 if self.import_source == ImportSource::ResearchKit
@@ -693,7 +710,12 @@ impl WorkspaceDraft {
         if value.is_empty() {
             self.surface_error = Some("Enter a surface.");
         } else if self.surfaces.iter().any(|surface| {
-            surface.kind == self.surface_kind && surface.value.eq_ignore_ascii_case(value)
+            surface.kind == self.surface_kind
+                && if self.surface_kind == SurfaceKind::Domain {
+                    surface.value.eq_ignore_ascii_case(value)
+                } else {
+                    surface.value == value
+                }
         }) {
             self.surface_error = Some("That surface is already listed.");
         } else {
@@ -711,6 +733,7 @@ impl WorkspaceDraft {
                 self.surface_type_id.text.trim().to_owned()
             };
             let definition = SurfaceDefinition {
+                research_question: None,
                 type_id,
                 name: self.surface_name.text.trim().to_owned(),
                 locator: Some(SurfaceLocator {
@@ -810,9 +833,17 @@ pub(crate) fn advance(state: &mut State, tx: &mut Tx) {
 
 fn import_source_option(state: &State, source: ImportSource, theme: ThemeStyle<'_>) -> El {
     let selected = state.workspace_draft.import_source == source;
-    let description = source.description();
+    let compatible = source != ImportSource::ResearchKit
+        || state.workspace_draft.mode == WorkspaceMode::Security;
+    let description = if compatible {
+        source.description()
+    } else {
+        "Available in Security Mode. Change Mode above to use a security Research Kit."
+    };
     let kit_selected = source == ImportSource::ResearchKit && selected;
-    let option = form_item_row().key(format!("workspace-import-source-{}", source.label()));
+    let option = form_item_row()
+        .key(format!("workspace-import-source-{}", source.label()))
+        .disabled(!compatible);
     let option = if kit_selected {
         option
     } else {
@@ -883,6 +914,11 @@ fn import_source_option(state: &State, source: ImportSource, theme: ThemeStyle<'
     } else {
         option.on_press(move |s: &mut State| {
             if s.workspace_draft.import_pending_id.is_none() && !s.workspace_create_busy {
+                if source == ImportSource::ResearchKit
+                    && s.workspace_draft.mode != WorkspaceMode::Security
+                {
+                    return;
+                }
                 if s.workspace_draft.import_source != source {
                     s.workspace_draft.import_completed = false;
                     s.workspace_draft.import_policy.clear();
@@ -918,6 +954,19 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
             .map(|source| import_source_option(state, source, theme)),
         theme,
     )];
+    if state.workspace_draft.import_source != ImportSource::LocalDirectory {
+        forms.insert(
+            0,
+            settings_form(
+                FormSpec {
+                    key: "workspace-import-mode-form",
+                    heading: "Research Domain",
+                },
+                [mode_control(state, theme)],
+                theme,
+            ),
+        );
+    }
     match state.workspace_draft.import_source {
         ImportSource::None => {}
         ImportSource::LocalDirectory => {
@@ -1072,6 +1121,26 @@ pub(crate) fn field(
         .on_edit(update)
 }
 
+fn mode_control(state: &State, theme: ThemeStyle<'_>) -> El {
+    row_with_control(
+        "Mode",
+        if state.workspace_draft.import_source == ImportSource::ResearchKit {
+            "Security Research Kits require Security Mode. Choose another import source to change mode."
+        } else {
+            "The research domain shared by every session in this workspace."
+        },
+        selection_button(
+            state.workspace_draft.mode.label(),
+            state.selection_menu == Some(SelectionMenu::WorkspaceMode),
+            |s| toggle_selection_menu(s, SelectionMenu::WorkspaceMode),
+            theme,
+        )
+        .key("workspace-mode-control")
+        .disabled(state.workspace_create_busy || state.workspace_draft.import_pending_id.is_some()),
+        theme,
+    )
+}
+
 fn foundation(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
     let details = settings_form(
         FormSpec {
@@ -1079,6 +1148,7 @@ fn foundation(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
             heading: "Basic Information",
         },
         [
+            mode_control(state, theme),
             row_with_control(
                 "Workspace Name",
                 "The name shown throughout Beale.",
@@ -1939,6 +2009,75 @@ mod tests {
     }
 
     #[test]
+    fn workspace_mode_picker_updates_identity_and_respects_import_state() {
+        use rune::{Env, Runtime};
+        let mut state = State::default();
+        state.start_workspace_creation();
+        let mut runtime = Runtime::new(state, crate::view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("workspace-mode-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(
+            runtime.state.selection_menu,
+            Some(SelectionMenu::WorkspaceMode)
+        );
+        let items = crate::selection_menu_items(&runtime.state, SelectionMenu::WorkspaceMode);
+        assert_eq!(items.len(), 6);
+        runtime.update(|state, tx| {
+            crate::choose_selection_menu_item(
+                state,
+                SelectionMenu::WorkspaceMode,
+                (WorkspaceMode::Mathematics as i32).to_string(),
+                tx,
+            );
+        });
+        assert_eq!(
+            runtime.state.workspace_draft.mode,
+            WorkspaceMode::Mathematics
+        );
+        runtime.update(|_, tx| {
+            tx.instant();
+            tx.scroll_into_view("workspace-import-source-Research Kit");
+        });
+        runtime.frame(0.0);
+        let (x, y) = runtime
+            .find("workspace-import-source-Research Kit")
+            .unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(
+            runtime.state.workspace_draft.mode,
+            WorkspaceMode::Mathematics
+        );
+        assert_eq!(
+            runtime.state.workspace_draft.import_source,
+            ImportSource::None
+        );
+        runtime.state.workspace_draft.import_source = ImportSource::CustomInstructions;
+        runtime.state.workspace_draft.import_completed = true;
+        runtime
+            .state
+            .workspace_draft
+            .select_mode(WorkspaceMode::History);
+        assert!(!runtime.state.workspace_draft.import_completed);
+        runtime.state.workspace_draft.import_pending_id = Some(uuid::Uuid::new_v4());
+        runtime
+            .state
+            .workspace_draft
+            .select_mode(WorkspaceMode::Ciphers);
+        assert_eq!(runtime.state.workspace_draft.mode, WorkspaceMode::History);
+        runtime.state.workspace_draft.import_pending_id = None;
+        runtime.state.workspace_draft.import_source = ImportSource::ResearchKit;
+        assert_eq!(
+            crate::selection_menu_items(&runtime.state, SelectionMenu::WorkspaceMode).len(),
+            1
+        );
+    }
+
+    #[test]
     fn research_kit_selection_routes_bugcrowd_and_invalidates_old_imports() {
         use rune::{Env, Runtime};
         let mut state = State::default();
@@ -2085,6 +2224,7 @@ mod tests {
                 surfaces: vec![WorkspaceSurfaceInput {
                     id: "draft-domain".to_owned(),
                     definition: Some(SurfaceDefinition {
+                        research_question: None,
                         type_id: "domain".to_owned(),
                         name: "Example domain".to_owned(),
                         locator: Some(SurfaceLocator {

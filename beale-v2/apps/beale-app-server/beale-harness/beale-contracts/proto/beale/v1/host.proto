@@ -237,7 +237,14 @@ message SurfaceLocator {
   string value = 2;
 }
 
+message ResearchQuestion {
+  string question = 1;
+  repeated string assumptions = 2;
+  repeated string alternatives = 3;
+  string validation_plan = 4;
+}
 message SurfaceDefinition {
+  ResearchQuestion research_question = 9;
   string type_id = 1;
   string name = 2;
   SurfaceLocator locator = 3;
@@ -270,7 +277,16 @@ message RemoveWorkspaceRequest {
   string name = 1;
 }
 
+enum WorkspaceMode {
+  WORKSPACE_MODE_SECURITY = 0;
+  WORKSPACE_MODE_MATHEMATICS = 1;
+  WORKSPACE_MODE_HISTORY = 2;
+  WORKSPACE_MODE_PUZZLES = 3;
+  WORKSPACE_MODE_INVESTIGATIONS = 4;
+  WORKSPACE_MODE_CIPHERS = 5;
+}
 message CreateWorkspaceRequest {
+  WorkspaceMode mode = 10;
   string name = 1;
   string directory = 2;
   string guidance = 3;
@@ -284,6 +300,7 @@ message CreateWorkspaceRequest {
 }
 
 message WorkspaceImportRequest {
+  WorkspaceMode mode = 7;
   ProviderId provider = 1;
   AuthMethod method = 2;
   string model = 3;
@@ -340,6 +357,7 @@ message WorkspaceImportEvent {
 }
 
 message WorkspaceSummary {
+  WorkspaceMode mode = 5;
   // Empty or 64 x 64 straight-alpha sRGB RGBA bytes.
   bytes logo_rgba = 4;
   string id = 1;

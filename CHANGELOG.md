@@ -14,6 +14,12 @@
 
 #### Added
 
+- V2 Findings now uses domain-specific records, evidence-backed assessments and revision history outside Security. Research Map replaces threat-model workflows with domain entities and exploration questions; Desktop shows domain details instead of impact/reachability plots.
+
+- V2 workspaces select Security, Mathematics, History, Puzzles, Investigations, or Ciphers Mode at creation. Mode is saved with workspace identity and inherited by research sessions and delegated tasks; existing workspaces default to Security. Protocol 3.21 and workspace manifest schema 9 require updating Desktop and app servers together.
+
+- V2 features default to enabled when no preference exists, preserving explicit disables and workspace scopes. Feature catalogs and activity labels reflect the expanded tool set.
+
 - V2 artifact downloads now retain their destination and saved file/directory progress across Desktop restarts. Task details offer Resume download; durable completion receipts recover interrupted installation acknowledgements and cache cleanup.
 
 - V2 task details list published files and directories across attempts with producing agent, attempt and run provenance. Downloads preserve directory structure, verify content, and resume saved chunks after interruptions.
@@ -51,6 +57,8 @@
 - V2 adds a globally enabled HackerOne Research Kit in Extensions and New Workspace, with streamed import and model review progress in the workspace quick chat.
 
 #### Changed
+
+- V2 system prompts now use a domain-neutral base with mode-specific research methods, evidence standards, and result guidance across imports, sessions, Quick Chats, and delegated work. Stock prompts upgrade automatically; custom host prompts and existing workspace guidance are preserved.
 
 - New Task uses shared form card styling, field labels, separators, right-aligned actions, and anchored popup menus with keyboard navigation.
 
@@ -133,6 +141,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 workspace modes remain available in registry listings when files are missing or invalid. Host schema 5 caches registered modes; modern manifests require an explicit mode, and all workspace views share bounded identity validation. Security Research Kits no longer silently change the selected mode.
 
 - V2 Hive removes the hidden Can Run gate. Registered, enabled, running VMs are available within their saved workspace scope. VM capacity is operator-managed, while container scaling preferences remain available. Protocol 3.2 retires VM run-allowance and scaling fields; update Desktop and app servers together.
 
@@ -549,6 +559,10 @@
 ### app-server
 
 #### Added
+
+- V2 native feature profiles derive tools and guidance from workspace mode and enforce the same contract at execution. Findings schema 3 adds typed research records with evidence digests and revision-bound dependencies; manifest schema 9 and protocol 3.21 add Research Map questions. Memory extraction and delegated assessment guidance use the workspace domain. Existing Security records retain their lifecycle.
+
+- Protocol 3.19 separates overloaded Surface, Findings, web retrieval and Swarm task tools into focused actions and state-specific schemas. Review, revision, evidence, scope and harness-dispatch boundaries remain intact. Update Desktop and app servers together; no database migration is required.
 
 - Protocol 3.18 adds authenticated, workspace-scoped task artifact listing, manifest paging and bounded file downloads from durable publications. Delegated agents inherit the nearest task attempt for provenance. Rebuild Desktop and app servers together; guest protocol 1.5 is unchanged.
 

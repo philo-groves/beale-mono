@@ -251,6 +251,7 @@ enum ModelRole {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectionMenu {
+    WorkspaceMode,
     GoalMode,
     Repeat,
     ResearchWorkspace,
@@ -762,6 +763,10 @@ struct State {
     workspace_surface_locator_kind: TextEdit,
     workspace_surface_locator_value: TextEdit,
     workspace_surface_description: TextEdit,
+    workspace_research_question: TextEdit,
+    workspace_research_assumptions: TextEdit,
+    workspace_research_alternatives: TextEdit,
+    workspace_research_plan: TextEdit,
     workspace_surface_dialog_scope: Option<workspace_creation::SurfaceScope>,
     workspace_surface_edit_index: Option<usize>,
     workspace_surface_delete_index: Option<usize>,
@@ -1053,6 +1058,10 @@ impl Default for State {
             workspace_surface_locator_kind: TextEdit::new("freeform"),
             workspace_surface_locator_value: TextEdit::new(""),
             workspace_surface_description: TextEdit::new(""),
+            workspace_research_question: TextEdit::new(""),
+            workspace_research_assumptions: TextEdit::new(""),
+            workspace_research_alternatives: TextEdit::new(""),
+            workspace_research_plan: TextEdit::new(""),
             workspace_surface_dialog_scope: None,
             workspace_surface_edit_index: None,
             workspace_surface_delete_index: None,
@@ -1192,6 +1201,14 @@ impl Default for State {
 }
 
 impl State {
+    pub(crate) fn workspace_mode(&self) -> beale_contracts::workspace_mode::WorkspaceMode {
+        self.workspaces
+            .iter()
+            .find(|w| self.workspace_id.is_some_and(|id| w.id == id.to_string()))
+            .and_then(|w| beale_contracts::workspace_mode::WorkspaceMode::try_from(w.mode).ok())
+            .unwrap_or_default()
+    }
+
     /// Collapses the sidenav when the window crosses below the auto-collapse width and restores
     /// it on crossing back, unless the operator toggled it in between. Only crossings act, so
     /// the operator can still open the sidenav in a narrow window.
@@ -3142,6 +3159,7 @@ fn start_workspace_import(state: &mut State) {
     };
     let id = uuid::Uuid::new_v4();
     let request = beale_contracts::v1::WorkspaceImportRequest {
+        mode: state.workspace_draft.mode as i32,
         provider: model.provider.id() as i32,
         method: model.method as i32,
         model: model.id,
@@ -3594,6 +3612,19 @@ fn start_model_save(
 
 fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu::MenuItem> {
     match menu {
+        SelectionMenu::WorkspaceMode => beale_contracts::workspace_mode::WorkspaceMode::ALL
+            .into_iter()
+            .filter(|mode| {
+                state.workspace_draft.import_source != workspace_creation::ImportSource::ResearchKit
+                    || *mode == beale_contracts::workspace_mode::WorkspaceMode::Security
+            })
+            .map(|mode| in_place_menu::MenuItem {
+                value: (mode as i32).to_string(),
+                label: mode.label().to_owned(),
+                detail: None,
+                selected: state.workspace_draft.mode == mode,
+            })
+            .collect(),
         SelectionMenu::ResearchCompute(purpose) => new_research::compute_menu_items(state, purpose),
         SelectionMenu::ClusterUsage => hive_inventory_view::cluster_usage_items(state),
         SelectionMenu::ClusterMembers(field) => {
@@ -3814,6 +3845,7 @@ fn selection_menu_anchor(menu: SelectionMenu) -> String {
         SelectionMenu::Container(field) => field.key(),
         SelectionMenu::Task(picker) => picker.key(),
         SelectionMenu::ResearchKit => "workspace-research-kit-control",
+        SelectionMenu::WorkspaceMode => "workspace-mode-control",
         SelectionMenu::SurfaceFilter => "workspace-surface-filter-control",
         SelectionMenu::Repeat => "new-research-repeat-control",
         SelectionMenu::GoalMode => "new-research-goal-control",
@@ -3925,6 +3957,14 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
         SelectionMenu::Task(picker) => task_form::select(state, picker, value),
         SelectionMenu::Container(field) => {
             hive_inventory_view::select_container_field(state, field, value)
+        }
+        SelectionMenu::WorkspaceMode => {
+            if !state.workspace_create_busy
+                && let Ok(value) = value.parse::<i32>()
+                && let Ok(mode) = beale_contracts::workspace_mode::WorkspaceMode::try_from(value)
+            {
+                state.workspace_draft.select_mode(mode);
+            }
         }
         SelectionMenu::ResearchKit => {
             if let Some(kit) = workspace_creation::ResearchKit::ALL
@@ -6976,6 +7016,18 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(menu) = state.selection_menu
         && match menu {
+            SelectionMenu::WorkspaceMode => {
+                state.primary_view == PrimaryView::WorkspaceCreation
+                    && matches!(
+                        state.workspace_draft.tab,
+                        workspace_creation::CreationTab::Foundation
+                            | workspace_creation::CreationTab::Import
+                    )
+                    && state.workspace_draft.import_source
+                        != workspace_creation::ImportSource::LocalDirectory
+                    && state.workspace_draft.import_pending_id.is_none()
+                    && !state.workspace_create_busy
+            }
             SelectionMenu::Task(_) => task_form::is_open(state),
             SelectionMenu::ResearchKit => {
                 state.primary_view == PrimaryView::WorkspaceCreation
@@ -7084,6 +7136,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::Container(field) => (field.label(), 220.0),
                     SelectionMenu::Task(picker) => (picker.label(), 280.0),
                     SelectionMenu::ResearchKit => ("Research Kit", 170.0),
+                    SelectionMenu::WorkspaceMode => ("Workspace Mode", 220.0),
                     SelectionMenu::Repeat => ("Repeat schedule", 190.0),
                     SelectionMenu::GoalMode => ("Goal Mode", 150.0),
                     SelectionMenu::ResearchWorkspace => ("Workspace", 280.0),

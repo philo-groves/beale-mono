@@ -272,14 +272,30 @@ impl Service {
                     self.store.queue_task(&id, &agent, operation, &request)?,
                 )?)
             }
-            beale_swarm::TASK_STATUS => {
-                let request: swarm::tasks::TaskQuery = serde_json::from_value(arguments)?;
+            beale_swarm::TASK_STATUS | beale_swarm::TASK_LIST => {
+                let request: swarm::tasks::TaskQuery = if name == beale_swarm::TASK_LIST {
+                    beale_swarm::task_list(arguments)?
+                } else {
+                    serde_json::from_value(arguments)?
+                };
+                ensure!(
+                    name == beale_swarm::TASK_LIST || !request.task_id.is_empty(),
+                    "use swarm_task_list to list tasks"
+                );
                 Ok(serde_json::to_value(
                     self.store.task_status(&run.workspace_id, &request)?,
                 )?)
             }
-            beale_swarm::TASK_DECIDE => {
-                let request: swarm::tasks::DecideTask = serde_json::from_value(arguments)?;
+            // Previously admitted assignments may still replay the canonical decision call.
+            // New descriptors expose only the explicit completion and invalidation tools.
+            beale_swarm::TASK_DECIDE
+            | beale_swarm::TASK_COMPLETE
+            | beale_swarm::TASK_INVALIDATE => {
+                let request: swarm::tasks::DecideTask = if name == beale_swarm::TASK_DECIDE {
+                    serde_json::from_value(arguments)?
+                } else {
+                    beale_swarm::task_assessment(name, arguments)?
+                };
                 Ok(serde_json::to_value(
                     self.store.decide_task(&id, &agent, operation, &request)?,
                 )?)

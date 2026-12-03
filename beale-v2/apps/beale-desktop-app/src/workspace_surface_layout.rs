@@ -346,6 +346,7 @@ mod tests {
             surface("S4", None),
         ];
         surfaces[1].definition = Some(SurfaceDefinition {
+            research_question: None,
             scope: SurfaceScope::OutOfScope as i32,
             ..Default::default()
         });
@@ -402,6 +403,7 @@ mod tests {
             ("Beta", "binary"),
         ]) {
             surface.definition = Some(SurfaceDefinition {
+                research_question: None,
                 name: name.into(),
                 type_id: kind.into(),
                 ..Default::default()
@@ -429,6 +431,7 @@ mod tests {
         use beale_contracts::v1::{SurfaceDefinition, SurfaceLocator};
         let mut record = surface("S1", None);
         record.definition = Some(SurfaceDefinition {
+            research_question: None,
             name: "Example parser".into(),
             type_id: "code.module".into(),
             locator: Some(SurfaceLocator {
@@ -471,6 +474,7 @@ mod tests {
         let mut record = surface("S1", None);
         assert!(needs_review(&record));
         record.definition = Some(SurfaceDefinition {
+            research_question: None,
             scope: SurfaceScope::InScope as i32,
             scope_state: SurfaceScopeState::Approved as i32,
             ..Default::default()
@@ -498,6 +502,7 @@ mod tests {
         };
         let mut record = surface("S1", Some("S2"));
         record.definition = Some(SurfaceDefinition {
+            research_question: None,
             evidence_refs: vec![reference.clone(), SurfaceEvidence::default()],
             ..Default::default()
         });
@@ -517,6 +522,7 @@ mod tests {
         use beale_contracts::v1::{SurfaceDefinition, SurfaceLocator};
         let mut record = surface("S1", None);
         record.definition = Some(SurfaceDefinition {
+            research_question: None,
             name: "Example parser".into(),
             type_id: "code.module".into(),
             description: "Decodes example requests".into(),

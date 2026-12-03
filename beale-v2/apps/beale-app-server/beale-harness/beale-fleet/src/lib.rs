@@ -37,6 +37,7 @@ pub const TOOL_COUNT: u32 = 0;
 
 /// Harness descriptor for Hive session guidance.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
+    profile: None,
     id: FEATURE_ID,
     name: FEATURE_NAME,
     description: FEATURE_DESCRIPTION,

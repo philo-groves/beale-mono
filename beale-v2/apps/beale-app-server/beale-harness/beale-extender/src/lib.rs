@@ -1314,6 +1314,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(db.installed_plugin_names().unwrap(), ["meta-skills"]);
 
         db.replace_workspaces(&[WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: "workspace-example".to_owned(),
             name: "Example workspace".to_owned(),
             directory: "example-directory".to_owned(),

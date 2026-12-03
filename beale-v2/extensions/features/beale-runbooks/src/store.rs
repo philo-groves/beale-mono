@@ -788,6 +788,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         migrate(&db).unwrap();
         db.replace_workspaces(&[WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: "workspace-example".into(),
             name: "Example".into(),
             directory: "example-directory".into(),
@@ -913,6 +914,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         migrate(&db).unwrap();
         db.replace_workspaces(&[WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: "workspace-example".into(),
             name: "Example".into(),
             directory: "example-directory".into(),
@@ -975,6 +977,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         migrate(&db).unwrap();
         db.replace_workspaces(&[WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: "workspace-example".into(),
             name: "Example".into(),
             directory: "example-directory".into(),

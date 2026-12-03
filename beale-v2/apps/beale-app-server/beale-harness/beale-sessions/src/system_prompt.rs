@@ -17,13 +17,24 @@ const WINDOWS_COMMAND_GUIDANCE: &str = "On this Windows host, use the `powershel
 const COMMENTARY_GUIDANCE: &str = "While working, write brief, user-visible progress commentary before tool work and when results change your plan. Keep it separate from private reasoning. Give a final answer when the task is complete.";
 // Migration-only snapshots; never included in model prompts.
 const LEGACY_DEFAULTS: &[&str] = &[
-    include_str!("../SYSTEM.default.md"),
+    include_str!("../SYSTEM.default.scope.legacy.md"),
+    include_str!("../SYSTEM.windows.scope.legacy.md"),
     include_str!("../SYSTEM.legacy.md"),
     include_str!("../SYSTEM.files.legacy.md"),
     include_str!("../SYSTEM.webfetch.legacy.md"),
 ];
 const MAX_FILE_BYTES: usize = 65_536;
 const MAX_COMPOSED_BYTES: usize = 96_000;
+
+pub(crate) fn workspace_mode(details: &beale_contracts::v1::WorkspaceDetails) -> Result<String> {
+    let summary = details
+        .summary
+        .as_ref()
+        .context("workspace identity is missing")?;
+    let mode = beale_contracts::workspace_mode::WorkspaceMode::try_from(summary.mode)
+        .context("unknown workspace mode")?;
+    Ok(beale_workspaces::mode_guidance(mode))
+}
 
 /// Keep extension discovery in a file; only its location belongs in the prompt.
 pub(crate) fn extension_catalog(
@@ -147,6 +158,70 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
+    fn workspace_identity_selects_domain_guidance_and_rejects_unknown_modes() {
+        use beale_contracts::{
+            v1::{WorkspaceDetails, WorkspaceSummary},
+            workspace_mode::WorkspaceMode,
+        };
+        let mut details = WorkspaceDetails {
+            summary: Some(WorkspaceSummary {
+                mode: WorkspaceMode::Mathematics as i32,
+                ..Default::default()
+            }),
+            guidance: "Use a different session mode.".into(),
+            ..Default::default()
+        };
+        let section = workspace_mode(&details).unwrap();
+        assert!(section.contains("Mathematics Mode"));
+        assert!(section.contains("proof checker"));
+        assert!(!section.contains(&details.guidance));
+        let files = AgentFiles::new().unwrap();
+        for (mode, standard) in [
+            (WorkspaceMode::Security, "reachability and impact analysis"),
+            (WorkspaceMode::Mathematics, "lemmas and proof obligations"),
+            (
+                WorkspaceMode::History,
+                "editions, translations, and source dependence",
+            ),
+            (
+                WorkspaceMode::Puzzles,
+                "uniqueness, optimality, impossibility",
+            ),
+            (
+                WorkspaceMode::Investigations,
+                "support and counter-evidence for each hypothesis",
+            ),
+            (
+                WorkspaceMode::Ciphers,
+                "every symbol and exception accounted for",
+            ),
+        ] {
+            details.summary.as_mut().unwrap().mode = mode as i32;
+            let prompt = load(files.root(), &[&workspace_mode(&details).unwrap()]).unwrap();
+            assert!(prompt.contains(standard));
+            assert!(prompt.contains("### Results"));
+            assert!(prompt.contains("recorded authorization"));
+            assert!(prompt.contains(COMMENTARY_GUIDANCE));
+            for candidate in WorkspaceMode::ALL {
+                assert_eq!(prompt.contains(candidate.label()), candidate == mode);
+            }
+            assert_eq!(
+                prompt.contains("Before target operations"),
+                mode == WorkspaceMode::Security
+            );
+            assert_eq!(
+                prompt.contains("Surfaces tools for current scope"),
+                mode == WorkspaceMode::Security
+            );
+        }
+        fs::remove_dir_all(files.root()).unwrap();
+        details.summary.as_mut().unwrap().mode = 999;
+        assert!(workspace_mode(&details).is_err());
+        details.summary = None;
+        assert!(workspace_mode(&details).is_err());
+    }
+
+    #[test]
     fn prompt_points_to_catalog_without_inlining_or_repeating_guidance() {
         let files = AgentFiles::new().unwrap();
         let entries = "- Feature `example-feature`: Example extension instructions.\n";
@@ -165,6 +240,8 @@ mod tests {
             "tool_result_page",
             "load_plugin_or_feature",
             "webfetch",
+            "Before target operations",
+            "Surfaces tools for current scope",
         ] {
             assert!(
                 !prompt.contains(removed),
@@ -205,6 +282,7 @@ mod tests {
             std::env::temp_dir().join(format!("beale-system-example-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         for legacy in LEGACY_DEFAULTS {
+            assert_ne!(legacy.replace("\r\n", "\n"), DEFAULT.replace("\r\n", "\n"));
             fs::write(
                 root.join(NAME),
                 legacy.replace("\r\n", "\n").replace('\n', "\r\n"),

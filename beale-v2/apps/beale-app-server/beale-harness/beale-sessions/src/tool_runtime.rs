@@ -53,7 +53,7 @@ async fn await_tool_review(
 /// Whether concurrent agents sharing a workspace must serialize this call.
 fn takes_mutation_lock(name: &str) -> bool {
     #[cfg(feature = "webfetch")]
-    if name == beale_webfetch::TOOL_NAME {
+    if beale_webfetch::is_tool(name) {
         return false;
     }
     name != "read"
@@ -264,7 +264,10 @@ impl ToolRuntime<'_> {
         let _ = (call_id, reviewed, pending);
 
         #[cfg(feature = "webfetch")]
-        if name == beale_webfetch::TOOL_NAME {
+        if beale_webfetch::is_tool(name) {
+            if let Err(error) = beale_webfetch::validate_tool_arguments(name, &arguments) {
+                return ToolResult::error(error.to_string());
+            }
             return match until_stopped(
                 super::execute_webfetch(&self.state.db, self.workspace_id, &arguments),
                 stop,
@@ -707,7 +710,7 @@ mod tests {
             assert!(takes_mutation_lock(name), "{name}");
         }
         #[cfg(feature = "webfetch")]
-        assert!(!takes_mutation_lock(beale_webfetch::TOOL_NAME));
+        assert!(!takes_mutation_lock(beale_webfetch::FETCH));
         assert!(defers_mutation_lock("plugin_call"));
         assert!(defers_mutation_lock("runbook_run"));
         assert!(!defers_mutation_lock(beale_tools::COMMAND_TOOL_NAME));

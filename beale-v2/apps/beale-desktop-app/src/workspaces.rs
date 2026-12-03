@@ -161,6 +161,7 @@ pub(crate) fn request_from_draft(
         return Err("Every surface needs a definition.");
     }
     Ok(CreateWorkspaceRequest {
+        mode: draft.mode as i32,
         name: draft.name.text.trim().to_owned(),
         directory: draft.directory.text.trim().to_owned(),
         guidance: draft.guidance.text.clone(),
@@ -237,7 +238,8 @@ async fn bounded_body(mut response: Response, max: usize) -> Result<Vec<u8>, Str
 }
 
 fn valid_summary(summary: &WorkspaceSummary) -> bool {
-    beale_contracts::workspace_logo::valid(&summary.logo_rgba)
+    beale_contracts::workspace_mode::WorkspaceMode::try_from(summary.mode).is_ok()
+        && beale_contracts::workspace_logo::valid(&summary.logo_rgba)
         && uuid::Uuid::parse_str(&summary.id).is_ok()
         && !summary.name.trim().is_empty()
         && summary.name.chars().count() <= 200
@@ -572,10 +574,37 @@ mod tests {
     use rune::TextEdit;
 
     #[test]
+    fn creation_sends_workspace_mode_and_rejects_unknown_summary_modes() {
+        use beale_contracts::workspace_mode::WorkspaceMode;
+        let mut draft = WorkspaceDraft::default();
+        draft.name = TextEdit::new("Example study");
+        draft.directory =
+            TextEdit::new(std::env::temp_dir().join("example-study").to_string_lossy());
+        draft.rules = vec!["Use the supplied example corpus.".into()];
+        for mode in WorkspaceMode::ALL {
+            draft.mode = mode;
+            assert_eq!(request_from_draft(&draft).unwrap().mode, mode as i32);
+        }
+        let mut summary = WorkspaceSummary {
+            id: "00000000-0000-4000-8000-000000000003".into(),
+            name: "Example study".into(),
+            directory: draft.directory.text.clone(),
+            mode: WorkspaceMode::Ciphers as i32,
+            ..Default::default()
+        };
+        assert!(valid_summary(&summary));
+        summary.mode = 999;
+        assert!(!valid_summary(&summary));
+        draft.import_source = crate::workspace_creation::ImportSource::ResearchKit;
+        assert!(request_from_draft(&draft).is_err());
+    }
+
+    #[test]
     fn creation_response_budget_accepts_a_full_logo_and_maximum_identity_text() {
         let base = std::env::temp_dir().to_string_lossy().into_owned();
         let directory = format!("{}{}", base, "a".repeat(4_096 - base.len()));
         let summary = WorkspaceSummary {
+            mode: 0,
             id: "00000000-0000-4000-8000-000000000003".to_owned(),
             name: "\u{10348}".repeat(200),
             directory,
@@ -592,6 +621,7 @@ mod tests {
     fn list_accepts_complete_logos_and_rejects_malformed_thumbnails() {
         let mut reply = ListWorkspacesResponse {
             workspaces: vec![WorkspaceSummary {
+                mode: 0,
                 id: "00000000-0000-4000-8000-000000000003".to_owned(),
                 name: "Example Workspace".to_owned(),
                 directory: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -625,6 +655,7 @@ mod tests {
                 out_of_scope_reason: None,
                 id: String::new(),
                 definition: Some(beale_contracts::v1::SurfaceDefinition {
+                    research_question: None,
                     type_id: "domain".to_owned(),
                     locator: Some(beale_contracts::v1::SurfaceLocator {
                         kind: "domain".to_owned(),
@@ -643,6 +674,7 @@ mod tests {
                 out_of_scope_reason: Some("Set at workspace creation".to_owned()),
                 id: String::new(),
                 definition: Some(beale_contracts::v1::SurfaceDefinition {
+                    research_question: None,
                     type_id: "documentation".to_owned(),
                     locator: Some(beale_contracts::v1::SurfaceLocator {
                         kind: "freeform".to_owned(),
@@ -756,6 +788,7 @@ mod tests {
         assert!(request_from_draft(&draft).unwrap().surfaces.is_empty());
         let invalid = ListWorkspacesResponse {
             workspaces: vec![WorkspaceSummary {
+                mode: 0,
                 logo_rgba: Vec::new(),
                 id: "not-a-uuid".to_owned(),
                 name: "Example Workspace".to_owned(),
@@ -770,6 +803,7 @@ mod tests {
         let id = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000003").unwrap();
         let mut details = WorkspaceDetails {
             summary: Some(WorkspaceSummary {
+                mode: 0,
                 logo_rgba: Vec::new(),
                 id: id.to_string(),
                 name: "Example Workspace".to_owned(),
@@ -778,6 +812,7 @@ mod tests {
             guidance: "Use only example.test.\n".to_owned(),
             surfaces: vec![beale_contracts::v1::WorkspaceSurface {
                 definition: Some(beale_contracts::v1::SurfaceDefinition {
+                    research_question: None,
                     type_id: "domain".to_owned(),
                     locator: Some(beale_contracts::v1::SurfaceLocator {
                         kind: "domain".to_owned(),

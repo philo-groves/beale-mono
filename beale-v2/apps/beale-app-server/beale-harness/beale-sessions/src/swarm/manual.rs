@@ -182,6 +182,7 @@ async fn prepare_with_profile(
         .map_err(|_| anyhow::anyhow!("workspace context unavailable"))?;
     let context =
         crate::review_workspace_context(&details.guidance, &details.rules, &details.surfaces, true);
+    let workspace_mode = state.db.registered_workspace_mode(&job.task.workspace_id)?;
     let mut enabled = Vec::new();
     let mut definitions = beale_tools::definitions();
     for feature in crate::features::native_features() {
@@ -191,9 +192,7 @@ async fn prepare_with_profile(
         }
         if crate::features::applies(&state.db, feature.id, &job.task.workspace_id)? {
             enabled.push(feature.id.to_owned());
-            if let Some(tools) = feature.definitions {
-                definitions.extend(tools());
-            }
+            definitions.extend(feature.for_mode(workspace_mode).definitions);
         }
     }
     let mut plugins = Vec::new();
@@ -208,8 +207,13 @@ async fn prepare_with_profile(
     if plugins.iter().any(|p| p.manifest.has_tools) {
         definitions.push(beale_tools::plugin_call_definition());
     }
-    let catalog = crate::runner_contract::catalog(&definitions, &enabled, GuestOs::Linux)
-        .map_err(anyhow::Error::msg)?;
+    let catalog = crate::runner_contract::catalog_for_mode(
+        workspace_mode,
+        &definitions,
+        &enabled,
+        GuestOs::Linux,
+    )
+    .map_err(anyhow::Error::msg)?;
     let old = journal.workspace_snapshot(&job.task.workspace_id).ok();
     let mut paths = Vec::new();
     let root = state
@@ -234,11 +238,13 @@ async fn prepare_with_profile(
         .map(|f| f.guidance.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
+    let mode_section = crate::system_prompt::workspace_mode(&details)?;
     let instructions = crate::system_prompt::load(
         state.workspaces.root(),
         &[
             &context,
             &guidance,
+            &mode_section,
             "This task runs in a managed guest. Use only the assigned guest base tools and staged relative paths. Use the shell in the assigned tool catalog; host OS guidance does not describe this guest. The app server retains credentials and canonical records. Assess the task's completion and invalidation criteria using evidence.",
         ],
     )?;
@@ -295,7 +301,7 @@ mod tests {
         let workspace = path.join("example-workspace");
         std::fs::create_dir_all(workspace.join(".beale")).unwrap();
         let id = uuid::Uuid::new_v4().to_string();
-        std::fs::write(workspace.join("workspace.json"),serde_json::to_vec(&json!({"schemaVersion":7,"workspaceId":id,"name":"Example workspace","directories":[],"surfaces":[],"rules":["Only synthetic fixtures are in scope."]})).unwrap()).unwrap();
+        std::fs::write(workspace.join("workspace.json"),serde_json::to_vec(&json!({"schemaVersion":8,"mode":"mathematics","workspaceId":id,"name":"Example workspace","directories":[],"surfaces":[],"rules":["Only synthetic fixtures are in scope."]})).unwrap()).unwrap();
         std::fs::write(workspace.join("AGENTS.md"), "Synthetic workspace guidance.").unwrap();
         let state = crate::build_state(
             "example-token".into(),
@@ -305,6 +311,7 @@ mod tests {
         state
             .db
             .replace_workspaces(&[beale_storage::WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Mathematics),
                 id: id.clone(),
                 name: "Example workspace".into(),
                 directory: workspace.to_string_lossy().into(),
@@ -370,6 +377,20 @@ mod tests {
         .await
         .unwrap();
         assert!(template.root.parent_agent_id.is_none());
+        assert!(template.root.instructions.contains("Mathematics Mode"));
+        assert!(template.root.instructions.contains("proof checker"));
+        assert!(
+            template
+                .root
+                .instructions
+                .contains("remaining proof obligations")
+        );
+        assert!(
+            !template
+                .root
+                .instructions
+                .contains("Conduct authorized vulnerability research")
+        );
         assert!(!template.root.files.contains(&prior.files[0]));
         assert!(
             journal

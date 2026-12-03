@@ -155,7 +155,7 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             id: beale_agent_feedback::FEATURE_ID.to_owned(),
             name: beale_agent_feedback::FEATURE_NAME.to_owned(),
             description: beale_agent_feedback::FEATURE_DESCRIPTION.to_owned(),
-            enabled: false,
+            enabled: true,
             has_prompt_extension: beale_agent_feedback::HAS_PROMPT_EXTENSION,
             tool_count: beale_agent_feedback::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -165,7 +165,7 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             id: beale_webfetch::FEATURE_ID.to_owned(),
             name: beale_webfetch::FEATURE_NAME.to_owned(),
             description: beale_webfetch::FEATURE_DESCRIPTION.to_owned(),
-            enabled: false,
+            enabled: true,
             has_prompt_extension: beale_webfetch::HAS_PROMPT_EXTENSION,
             tool_count: beale_webfetch::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -175,7 +175,7 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             id: beale_findings::FEATURE_ID.to_owned(),
             name: beale_findings::FEATURE_NAME.to_owned(),
             description: beale_findings::FEATURE_DESCRIPTION.to_owned(),
-            enabled: false,
+            enabled: true,
             has_prompt_extension: beale_findings::HAS_PROMPT_EXTENSION,
             tool_count: beale_findings::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -185,7 +185,7 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             id: beale_memories::FEATURE_ID.to_owned(),
             name: beale_memories::FEATURE_NAME.to_owned(),
             description: beale_memories::FEATURE_DESCRIPTION.to_owned(),
-            enabled: false,
+            enabled: true,
             has_prompt_extension: beale_memories::HAS_PROMPT_EXTENSION,
             tool_count: beale_memories::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -195,7 +195,7 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             id: beale_surfaces::FEATURE_ID.to_owned(),
             name: beale_surfaces::FEATURE_NAME.to_owned(),
             description: beale_surfaces::FEATURE_DESCRIPTION.to_owned(),
-            enabled: false,
+            enabled: true,
             has_prompt_extension: false,
             tool_count: beale_surfaces::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -205,7 +205,7 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             id: beale_runbooks::FEATURE_ID.to_owned(),
             name: beale_runbooks::FEATURE_NAME.to_owned(),
             description: beale_runbooks::FEATURE_DESCRIPTION.to_owned(),
-            enabled: false,
+            enabled: true,
             has_prompt_extension: true,
             tool_count: beale_runbooks::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -2570,15 +2570,15 @@ mod tests {
     }
 
     #[test]
-    fn webfetch_is_an_optional_single_tool_feature() {
+    fn webfetch_defaults_enabled_with_search_and_fetch_tools() {
         let features = bundled_features();
         let feature = features
             .iter()
             .find(|feature| feature.id == beale_webfetch::FEATURE_ID)
             .unwrap();
         assert_eq!(feature.name, "Webfetch");
-        assert_eq!(feature.tool_count, 1);
-        assert!(!feature.enabled);
+        assert_eq!(feature.tool_count, 2);
+        assert!(feature.enabled);
         assert!(feature.has_prompt_extension);
         assert!(feature.all_workspaces);
     }
@@ -2593,13 +2593,13 @@ mod tests {
         assert_eq!(state.feature_tab, FeatureTab::All);
         assert_eq!(feature_rows(&state).count(), total);
         state.feature_tab = FeatureTab::Available;
-        assert_eq!(feature_rows(&state).count(), total);
-        state.feature_tab = FeatureTab::Enabled;
         assert_eq!(feature_rows(&state).count(), 0);
-        state.features[0].enabled = true;
-        assert_eq!(feature_rows(&state).count(), 1);
-        state.feature_tab = FeatureTab::Available;
+        state.feature_tab = FeatureTab::Enabled;
+        assert_eq!(feature_rows(&state).count(), total);
+        state.features[0].enabled = false;
         assert_eq!(feature_rows(&state).count(), total - 1);
+        state.feature_tab = FeatureTab::Available;
+        assert_eq!(feature_rows(&state).count(), 1);
         state.feature_tab = FeatureTab::All;
         assert_eq!(feature_rows(&state).count(), total);
     }
@@ -2623,6 +2623,7 @@ mod tests {
         state.workspaces = [(&first, "Example A"), (&second, "Example B")]
             .into_iter()
             .map(|(id, name)| beale_contracts::v1::WorkspaceSummary {
+                mode: 0,
                 logo_rgba: Vec::new(),
                 id: id.clone(),
                 name: name.to_owned(),

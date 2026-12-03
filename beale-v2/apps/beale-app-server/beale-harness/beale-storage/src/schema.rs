@@ -14,7 +14,35 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const HOST_OWNER: &str = "host";
 
 /// Ordered host migrations; version N is `HOST_MIGRATIONS[N - 1]`.
-pub const HOST_MIGRATIONS: &[&str] = &[HOST_V1, HOST_V2, HOST_V3, HOST_V4];
+pub const HOST_MIGRATIONS: &[&str] = &[HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5];
+
+const HOST_V5: &str = "
+ALTER TABLE workspaces ADD COLUMN mode INTEGER
+    CHECK (mode IS NULL OR (typeof(mode) = 'integer' AND mode BETWEEN 0 AND 5));
+";
+
+#[test]
+fn workspace_mode_migration_preserves_legacy_identity_and_rejects_unknown_modes() {
+    let mut db = Connection::open_in_memory().unwrap();
+    ensure_registry(&db).unwrap();
+    apply(&mut db, HOST_OWNER, &HOST_MIGRATIONS[..4]).unwrap();
+    db.execute("INSERT INTO workspaces(id,name,directory,ordinal) VALUES ('workspace-example','Example','example-directory',0)", []).unwrap();
+    for _ in 0..2 {
+        apply(&mut db, HOST_OWNER, HOST_MIGRATIONS).unwrap();
+        let identity: (String, String, Option<i32>) = db
+            .query_row(
+                "SELECT name,directory,mode FROM workspaces WHERE id='workspace-example'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            identity,
+            ("Example".into(), "example-directory".into(), None)
+        );
+    }
+    assert!(db.execute("UPDATE workspaces SET mode=999", []).is_err());
+}
 
 const HOST_V4: &str = "
 CREATE TABLE workspace_agent_names (

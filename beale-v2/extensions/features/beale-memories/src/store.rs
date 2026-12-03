@@ -52,7 +52,16 @@ fn valid_text(value: &str, max: usize) -> bool {
 fn valid_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "target_behavior"
+        "mathematical_result"
+            | "assumption"
+            | "source_claim"
+            | "chronology"
+            | "interpretation"
+            | "constraint"
+            | "solution_attempt"
+            | "transcription"
+            | "decoding_attempt"
+            | "target_behavior"
             | "environment_or_configuration"
             | "control_or_boundary"
             | "research_method"
@@ -667,6 +676,41 @@ mod tests {
         root
     }
 
+    #[test]
+    fn domain_memory_categories_persist_without_security_relabeling() {
+        let root = root();
+        let store = MemoryStore::open(&root).unwrap();
+        let mut id = 0;
+        for mode in beale_contracts::workspace_mode::WorkspaceMode::ALL {
+            for kind in crate::memory_kinds(mode) {
+                id += 1;
+                let extraction: Extraction = serde_json::from_value(json!({"entities":[{"name":"Example source","kind":"source"}],"assertions":[{"kind":kind,"subject":"Example source","predicate":"states","value":format!("Example observation {id}"),"statement":format!("Synthetic {kind} {id}"),"status":"provisional"}]})).unwrap();
+                store
+                    .commit(
+                        &MemoryTurnJob {
+                            id,
+                            workspace_id: "workspace-example".into(),
+                            session_id: "session-example".into(),
+                            turn_number: id,
+                            agent_id: "agent-example".into(),
+                        },
+                        "example-small",
+                        extraction,
+                    )
+                    .unwrap();
+            }
+        }
+        store
+            .with_connection(|db| {
+                let count: i64 =
+                    db.query_row("SELECT count(*) FROM assertions", [], |r| r.get(0))?;
+                assert_eq!(count, id);
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn malformed_history_and_graph_records_remain_storage_failures() {
         let root = root();

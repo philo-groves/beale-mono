@@ -7,7 +7,7 @@ authenticated, workspace-scoped task inspection through
 workspace. The read-only version 1 JSON envelope publishes bounded task plans,
 cross-run attempt history and recorded assessments. See the
 [Swarm documentation](../../extensions/features/beale-swarm/README.md#desktop-inspection).
-Update Desktop and app servers together; Swarm database schema is 8.
+Update Desktop and app servers together; the current protocol is 3.21 and Swarm database schema is 12.
 
 The app server is Beale's host process. It owns provider credentials, research sessions, workspace records, durable storage, Hive coordination, and research execution. Desktop and other clients connect to it; they do not open its database or run the research engine.
 
@@ -146,7 +146,7 @@ another assessment. Finishing without a decision instead marks the assessment
 Failed and leaves the source Waiting. Failed or cancelled assessments can be
 requeued with their source link and history intact. Unstarted assessments are
 retired if another agent has already resolved the source. Assessment is not a
-verifier verdict or independent proof of a vulnerability.
+verifier verdict or independent proof of a research conclusion.
 
 Protocol 3.16 adds harness-derived `Origin::Assessment` provenance with source
 task and attempt IDs. Agents cannot request this exemption through task creation.
@@ -168,7 +168,7 @@ destination and install through a final rename; they do not merge trees.
 The optional Swarm feature owns the catalog, receipts and provenance. Hive only
 supplies infrastructure. Publication records retain workspace, run, agent,
 assignment, operation and available task/attempt identities. An `artifact:`
-reference means bytes were durably accepted, not that a vulnerability was
+reference means bytes were durably accepted, not that a research conclusion was
 verified. Artifacts are discoverable across runs within the same workspace;
 there is no global search or cloud synchronization.
 
@@ -223,3 +223,97 @@ to 1 MiB with 64-bit offsets. Published content remains available after guest
 completion, without a live runner or lease. Protocol 3.18 requires rebuilding
 Desktop and app servers together; guest protocol 1.5 and Swarm schema 12 remain
 unchanged.
+
+
+All compiled features now default to enabled for unconfigured installations and
+features without a stored toggle. Explicit disables and workspace scopes survive
+restart and upgrade. Features absent from a build remain unavailable. Standard
+server builds already compile every feature; Swarm tools still require a harness
+assignment and do not implicitly turn ordinary sessions into Swarm runs.
+
+Protocol 3.19 expands the advertised feature tools without changing storage or
+guest wire schemas. In Security Mode, Surfaces exposes query/get/add/edit and separate threat-model
+read/upsert/removal tools; edits still require the observed workspace revision.
+Findings exposes separate metadata, candidate, validation, screening and report
+updates with state-specific patch fields, plus revision history. Completion and
+verification keep their existing evidence and predecessor checks. Webfetch exposes
+`web_search` and `web_fetch`. Swarm separates task listing from task details and
+completion from invalidation; dispatch and recovery remain harness-owned. Review
+policy, workspace scope and guest app-server routing apply to the new names.
+The ordinary tool catalog grows from 28 to 37 tools (including Goal Mode when
+active); Swarm adds its own 13 tools on assigned workers. Update Desktop and app
+servers together.
+
+## Workspace modes
+
+Mode is selected at creation: Security, Mathematics, History, Puzzles, Investigations,
+or Ciphers. Protocol 3.21 carries it in creation, import, and summary messages.
+Manifest schema 9 requires an explicit `mode`; older manifests without it resolve
+to Security and gain the field on their next normal write. Registration preserves
+workspace files. Identity edits preserve mode, and sessions have no mode override.
+
+Host schema 5 caches mode in the workspace registry. Older registrations resolve
+it from valid manifests when available. An unavailable or invalid manifest does
+not break workspace listing or change a cached mode; operations on that workspace
+still require its manifest to validate and agree with its registered identity.
+Unresolved legacy registrations display Security until their manifest is available.
+
+Research sessions, selected-workspace quick chats, and manually queued Swarm tasks
+receive host-supplied domain guidance; delegated agents inherit their assignment
+instructions. Existing Research Kits require Security Mode. Mode selects native feature profiles without changing feature enablement or adding
+per-session configuration. The host advertises and enforces the same profile in
+ordinary sessions and assigned workers.
+
+The shared stock system prompt is domain-neutral. Each mode supplies its research
+focus, method, evidence and validation standards, and expected results: vulnerability
+reachability and impact for Security; proof obligations for Mathematics; source
+criticism for History; constraint and completeness checks for Puzzles; corroboration
+and alternative hypotheses for Investigations; and reproducible decoding and
+ambiguity checks for Ciphers. The same guidance is used in custom imports, sessions,
+selected-workspace quick chats, and delegated work. New default workspace guidance
+also uses general research terms.
+
+Stock host prompts from before domain modes upgrade automatically; customized
+`SYSTEM.md` and existing workspace `AGENTS.md` files are preserved. Recorded authorization still applies to third-party testing and restricted
+resources in every mode.
+
+### Domain features
+
+Security retains the Findings validation, screening, verification and reporting
+lifecycle and the Surfaces threat-model tools. Other modes use six
+`research_findings_*` tools with typed details and mode-specific assessments:
+
+| Mode | Finding details and assessment |
+| --- | --- |
+| Mathematics | Statements, assumptions, proof obligations, derivations and counterexamples; reviewed proof or counterexample |
+| History | Claims, periods, cited passages, provenance, source independence, interpretations and contradictions; sourced, corroborated or disputed |
+| Puzzles | Rules, solution steps, validity, uniqueness, optimality and search completeness; valid solution or refuted |
+| Investigations | Claims, sourced timelines, hypotheses, corroboration and contradictions; supported, disputed or refuted |
+| Ciphers | Ciphertext, transcription assumptions, plaintext, keys, transformations and unresolved symbols; reproducible decode or refuted |
+
+All research modes also support inconclusive assessments. Research Findings require
+successful workspace-owned source or execution tool evidence and retain its
+content digest. Earlier source retrievals can be cited. Assessments record a
+reasoned judgment, not an automatic truth guarantee. Updates withdraw assessments;
+revision-bound dependencies become stale when their supporting record changes.
+Circular dependencies and unsupported prerequisites are rejected. Findings schema
+3 adds separate research records and immutable revision history; existing Security
+records retain their lifecycle. The authenticated `/v1/research-findings` route
+uses the shared typed JSON contract and the existing feature enablement and
+workspace-scope checks.
+
+Outside Security, Surfaces becomes Research Map with four `research_map_*` tools.
+Domain entity types and suggested relationships accompany structured exploration
+questions, assumptions, alternatives and validation plans. Inclusion is distinct
+from evidential support and access authorization. Exact symbols and transcriptions
+remain case-sensitive; domain names retain case-insensitive identity. Manifest
+schema 9 stores questions, upgrades older manifests on normal writes, and preserves
+surface IDs and lineage. Protocol 3.21 adds the question DTO; update clients and
+hosts together.
+
+Memory extraction uses the workspace's domain categories and preserves the
+distinction between a source's statement and an established conclusion. Runbooks,
+Goals and Swarm retain their execution and coordination semantics with domain
+research guidance. A completed run or published artifact is not a completed
+research assessment. No new formal proof checker or automatic publication workflow
+is supplied; reviewed proofs, command results and publication remain distinct.

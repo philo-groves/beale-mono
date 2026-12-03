@@ -160,10 +160,22 @@ fn tab_icon(tab: WorkspaceTab) -> &'static Icon {
 }
 
 /// Width the labeled workspace view tabs need.
-fn labeled_tabs_width(tabs: &[WorkspaceTab]) -> f32 {
+fn labeled_tabs_width(
+    tabs: &[WorkspaceTab],
+    mode: beale_contracts::workspace_mode::WorkspaceMode,
+) -> f32 {
     let widths: Vec<f32> = tabs
         .iter()
-        .map(|tab| crate::design::segmented_tab_width(tab.label(), true))
+        .map(|tab| {
+            crate::design::segmented_tab_width(
+                if *tab == WorkspaceTab::Surfaces {
+                    mode.map_label()
+                } else {
+                    tab.label()
+                },
+                true,
+            )
+        })
         .collect();
     crate::design::segmented_group_width(&widths)
 }
@@ -172,16 +184,22 @@ fn labeled_tabs_width(tabs: &[WorkspaceTab]) -> f32 {
 const TITLE_MIN_WIDTH_BESIDE_LABELS: f32 = 280.0;
 
 fn tab_button(
+    mode: beale_contracts::workspace_mode::WorkspaceMode,
     tab: WorkspaceTab,
     selected: bool,
     labeled: bool,
     id: uuid::Uuid,
     theme: ThemeStyle<'_>,
 ) -> El {
-    let button = if labeled {
-        crate::design::segmented_tab(tab.label(), Some(tab_icon(tab)), selected, true, theme)
+    let label = if tab == WorkspaceTab::Surfaces {
+        mode.map_label()
     } else {
-        crate::design::segmented_icon_tab(tab.label(), tab_icon(tab), selected, theme)
+        tab.label()
+    };
+    let button = if labeled {
+        crate::design::segmented_tab(label, Some(tab_icon(tab)), selected, true, theme)
+    } else {
+        crate::design::segmented_icon_tab(label, tab_icon(tab), selected, theme)
     };
     button
         .key(tab.key())
@@ -292,17 +310,37 @@ fn approve_surface_scope(state: &mut State, index: usize) {
 }
 
 fn open_surface_editor(state: &mut State, index: Option<usize>, scope: DraftScope) {
+    let mode = state.workspace_mode();
     state.workspace_surface_edit_index = index;
     state.workspace_surface_dialog_scope = Some(scope);
     state.workspace_surface_error.clear();
     let surface = index.and_then(|index| state.workspace_surface_edits.get(index));
-    state.workspace_surface_kind = surface.map_or(DraftKind::default(), |surface| {
-        draft_kind(surface_kind(surface))
-    });
+    state.workspace_surface_kind = surface.map_or(
+        if mode == beale_contracts::workspace_mode::WorkspaceMode::Security {
+            DraftKind::default()
+        } else {
+            DraftKind::Other
+        },
+        |surface| draft_kind(surface_kind(surface)),
+    );
     state.workspace_surface_value = TextEdit::new(surface.map_or("", surface_value));
     let definition = surface.and_then(|surface| surface.definition.as_ref());
-    state.workspace_surface_type_id =
-        TextEdit::new(definition.map_or("", |item| item.type_id.as_str()));
+    state.workspace_surface_type_id = TextEdit::new(definition.map_or(
+        if mode == beale_contracts::workspace_mode::WorkspaceMode::Security {
+            ""
+        } else {
+            mode.map_types()[0]
+        },
+        |item| item.type_id.as_str(),
+    ));
+    let question = definition.and_then(|d| d.research_question.as_ref());
+    state.workspace_research_question = TextEdit::new(question.map_or("", |q| q.question.as_str()));
+    state.workspace_research_assumptions =
+        TextEdit::new(question.map_or(String::new(), |q| q.assumptions.join("\n")));
+    state.workspace_research_alternatives =
+        TextEdit::new(question.map_or(String::new(), |q| q.alternatives.join("\n")));
+    state.workspace_research_plan =
+        TextEdit::new(question.map_or("", |q| q.validation_plan.as_str()));
     state.workspace_surface_name = TextEdit::new(definition.map_or("", |item| item.name.as_str()));
     state.workspace_surface_locator_kind = TextEdit::new(
         definition
@@ -356,6 +394,18 @@ fn foundation(state: &State, details: &WorkspaceDetails, theme: ThemeStyle<'_>) 
                     "Workspace Name",
                     "The name shown throughout Beale.",
                     name,
+                    theme,
+                ),
+                row_with_control(
+                    "Mode",
+                    "The research domain selected when this workspace was created.",
+                    read_only_value(
+                        beale_contracts::workspace_mode::WorkspaceMode::try_from(summary.mode)
+                            .map_or("Unknown Mode", |mode| mode.label())
+                            .to_owned(),
+                        200.0,
+                        theme,
+                    ),
                     theme,
                 ),
                 row_with_control(
@@ -763,7 +813,7 @@ pub(crate) fn surface_canvas_details(state: &State, theme: ThemeStyle<'_>) -> El
     }
     if state.workspace_surface_connecting == Some(index) {
         details = details.child(
-            text("Select the other surface in the network.")
+            text("Select the other item in the network.")
                 .font(ui_font(12.0, 400.0))
                 .color(theme.color("#a6a6a6")),
         );
@@ -772,6 +822,29 @@ pub(crate) fn surface_canvas_details(state: &State, theme: ThemeStyle<'_>) -> El
     if let Some(definition) = &surface.definition {
         definition_rows =
             definition_rows.child(surface_detail("Specific type", &definition.type_id, theme));
+        if let Some(question) = &definition.research_question {
+            definition_rows = definition_rows
+                .child(surface_detail(
+                    "Research question",
+                    &question.question,
+                    theme,
+                ))
+                .child(surface_detail(
+                    "Assumptions",
+                    &question.assumptions.join("\n"),
+                    theme,
+                ))
+                .child(surface_detail(
+                    "Alternatives",
+                    &question.alternatives.join("\n"),
+                    theme,
+                ))
+                .child(surface_detail(
+                    "Validation plan",
+                    &question.validation_plan,
+                    theme,
+                ));
+        }
         if let Some(locator) = &definition.locator {
             definition_rows = definition_rows.child(surface_detail(
                 "Locator",
@@ -839,7 +912,7 @@ pub(crate) fn surface_canvas_details(state: &State, theme: ThemeStyle<'_>) -> El
                 .workspace_surface_edits
                 .iter()
                 .find(|candidate| candidate.id == relationship.target_id)
-                .map_or("Unknown surface", surface_value);
+                .map_or("Unknown entity", surface_value);
             let label = if relationship.label.is_empty() {
                 if relationship.type_id.is_empty() {
                     "Connection"
@@ -1272,14 +1345,49 @@ fn commit_surface(state: &mut State) {
         .enumerate()
         .any(|(index, item)| {
             Some(index) != state.workspace_surface_edit_index
-                && surface_kind(item) == kind as i32
-                && surface_value(item).eq_ignore_ascii_case(value)
+                && item.definition.as_ref().is_some_and(|d| {
+                    d.type_id
+                        == if state.workspace_surface_type_id.text.trim().is_empty() {
+                            surface_type_id(kind as i32)
+                        } else {
+                            state.workspace_surface_type_id.text.trim()
+                        }
+                })
+                && if kind == SurfaceKind::Domain {
+                    surface_value(item).eq_ignore_ascii_case(value)
+                } else {
+                    surface_value(item) == value
+                }
         })
     {
         state.workspace_surface_error = "That surface is already listed.".to_owned();
         return;
     }
+    let question = state.workspace_research_question.text.trim();
+    if !question.is_empty() && state.workspace_research_plan.text.trim().is_empty() {
+        state.workspace_surface_error =
+            "Record a validation plan for the research question.".into();
+        return;
+    }
     let definition = SurfaceDefinition {
+        research_question: (!question.is_empty()).then(|| beale_contracts::v1::ResearchQuestion {
+            question: question.into(),
+            assumptions: state
+                .workspace_research_assumptions
+                .text
+                .lines()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .collect(),
+            alternatives: state
+                .workspace_research_alternatives
+                .text
+                .lines()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .collect(),
+            validation_plan: state.workspace_research_plan.text.trim().into(),
+        }),
         type_id: if state.workspace_surface_type_id.text.trim().is_empty() {
             surface_type_id(kind as i32).to_owned()
         } else {
@@ -1300,7 +1408,7 @@ fn commit_surface(state: &mut State) {
                             .is_some_and(|locator| {
                                 locator.value == state.workspace_surface_locator_value.text.trim()
                             })
-                            && !surface_value(surface).eq_ignore_ascii_case(value)
+                            && surface_value(surface) != value
                     })
             {
                 value.to_owned()
@@ -1399,18 +1507,24 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         [
             row_with_control(
                 "Scope",
-                "Recorded authorization boundary.",
+                if state.workspace_mode()
+                    == beale_contracts::workspace_mode::WorkspaceMode::Security
+                {
+                    "Recorded authorization boundary."
+                } else {
+                    "Research inclusion; separate from evidence and access permissions."
+                },
                 scope_picker,
                 theme,
             ),
-            row_with_control("Type", "Kind of target or source material.", kind, theme),
+            row_with_control("Type", "Kind of research material.", kind, theme),
             row_with_control(
-                "Surface",
+                state.workspace_mode().map_item_label(),
                 "Identifier, URL, or path.",
                 field(
                     &state.workspace_surface_value,
                     "saved-workspace-surface-input",
-                    "Enter surface",
+                    "Enter identifier",
                     theme,
                     |state| &mut state.workspace_surface_value,
                 ),
@@ -1418,11 +1532,11 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
             ),
             row_with_control(
                 "Specific type",
-                "For example code.module or api.endpoint.",
+                state.workspace_mode().map_type_hint(),
                 field(
                     &state.workspace_surface_type_id,
                     "saved-workspace-surface-type-id",
-                    "repository",
+                    state.workspace_mode().map_types()[0],
                     theme,
                     |state| &mut state.workspace_surface_type_id,
                 ),
@@ -1489,6 +1603,37 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         })
         .gap(10.0)
         .child(form);
+    if state.workspace_mode() != beale_contracts::workspace_mode::WorkspaceMode::Security {
+        body = body.child(text(state.workspace_mode().question_label()).font(ui_font(15.0, 550.0)));
+        body = body.child(field(
+            &state.workspace_research_question,
+            "map-question",
+            "Research question (optional)",
+            theme,
+            |s| &mut s.workspace_research_question,
+        ));
+        body = body.child(field(
+            &state.workspace_research_assumptions,
+            "map-assumptions",
+            "Assumptions, one per line",
+            theme,
+            |s| &mut s.workspace_research_assumptions,
+        ));
+        body = body.child(field(
+            &state.workspace_research_alternatives,
+            "map-alternatives",
+            "Alternatives, one per line",
+            theme,
+            |s| &mut s.workspace_research_alternatives,
+        ));
+        body = body.child(field(
+            &state.workspace_research_plan,
+            "map-validation-plan",
+            "How would this question be resolved?",
+            theme,
+            |s| &mut s.workspace_research_plan,
+        ));
+    }
     if !state.workspace_surface_error.is_empty() {
         body = body.child(
             text(state.workspace_surface_error.clone())
@@ -1509,9 +1654,9 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         .child(
             form_button(
                 if editing {
-                    "Save Surface"
+                    "Save Changes"
                 } else {
-                    "Add Surface"
+                    state.workspace_mode().map_add_label()
                 },
                 theme,
             )
@@ -1525,11 +1670,21 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
     modal_dialog::render(
         modal_dialog::DialogSpec {
             key: "saved-workspace-surface-dialog",
-            title: match (editing, scope) {
-                (true, DraftScope::InScope) => "Edit an In-Scope Surface",
-                (true, DraftScope::OutOfScope) => "Edit an Out-of-Scope Surface",
-                (false, DraftScope::InScope) => "Add an In-Scope Surface",
-                (false, DraftScope::OutOfScope) => "Add an Out-of-Scope Surface",
+            title: if state.workspace_mode()
+                != beale_contracts::workspace_mode::WorkspaceMode::Security
+            {
+                if editing {
+                    "Edit Research Entity"
+                } else {
+                    "Add Research Entity"
+                }
+            } else {
+                match (editing, scope) {
+                    (true, DraftScope::InScope) => "Edit an In-Scope Surface",
+                    (true, DraftScope::OutOfScope) => "Edit an Out-of-Scope Surface",
+                    (false, DraftScope::InScope) => "Add an In-Scope Surface",
+                    (false, DraftScope::OutOfScope) => "Add an Out-of-Scope Surface",
+                }
             },
             width: 540.0,
             focus_return: "saved-workspace-add-in-scope-surface",
@@ -1588,7 +1743,7 @@ pub(crate) fn surface_delete_dialog(state: &State, theme: ThemeStyle<'_>) -> [El
                 .color(theme.color("#e2e2e2")),
         )
         .child(
-            text("Remove this surface from the list? Save Changes to apply the deletion to the workspace.")
+            text("Remove this item from the map? Save Changes to apply the deletion to the workspace.")
                 .w_full()
                 .wrap()
                 .font(ui_font(14.0, 400.0))
@@ -1604,7 +1759,7 @@ pub(crate) fn surface_delete_dialog(state: &State, theme: ThemeStyle<'_>) -> [El
                 .on_press(close_surface_delete_dialog),
         )
         .child(
-            form_button("Remove Surface", theme)
+            form_button(state.workspace_mode().map_remove_label(), theme)
                 .key("saved-workspace-surface-delete-confirm")
                 .fill(theme.color("#e07676").alpha(0.14))
                 .hover(theme.color("#e07676").alpha(0.22))
@@ -1613,7 +1768,13 @@ pub(crate) fn surface_delete_dialog(state: &State, theme: ThemeStyle<'_>) -> [El
     modal_dialog::render(
         modal_dialog::DialogSpec {
             key: "saved-workspace-surface-delete-dialog",
-            title: "Remove Surface?",
+            title: if state.workspace_mode()
+                == beale_contracts::workspace_mode::WorkspaceMode::Security
+            {
+                "Remove Surface?"
+            } else {
+                "Remove Entity?"
+            },
             width: 480.0,
             focus_return: "workspace-tab-surfaces",
         },
@@ -1669,7 +1830,12 @@ pub(crate) fn render(
     let Some(id) = state.workspace_id else {
         return col();
     };
-    let title = state.workspace_tab.label().to_owned();
+    let title = if state.workspace_tab == WorkspaceTab::Surfaces {
+        state.workspace_mode().map_label()
+    } else {
+        state.workspace_tab.label()
+    }
+    .to_owned();
     let surface_graph_open = graph_open(state);
     let visible_tabs: Vec<WorkspaceTab> = WorkspaceTab::ALL
         .into_iter()
@@ -1683,9 +1849,18 @@ pub(crate) fn render(
             _ => true,
         })
         .collect();
-    let labeled_width = labeled_tabs_width(&visible_tabs);
+    let labeled_width = labeled_tabs_width(&visible_tabs, state.workspace_mode());
     let secondary_toggle_width = match state.workspace_tab {
         WorkspaceTab::Surfaces if surface_graph_open => surface_graph::view_toggle_width(true),
+        WorkspaceTab::Findings
+            if state.workspace_mode()
+                != beale_contracts::workspace_mode::WorkspaceMode::Security =>
+        {
+            crate::design::segmented_group_width(&[
+                crate::design::segmented_tab_width("Ledger", true),
+                crate::design::segmented_tab_width("Details", true),
+            ])
+        }
         WorkspaceTab::Findings => crate::findings_view::mode_toggle_width(true),
         WorkspaceTab::Rules => guidance_toggle_width(true),
         _ => 0.0,
@@ -1702,7 +1877,7 @@ pub(crate) fn render(
         };
     let add_action_width = match state.workspace_tab {
         WorkspaceTab::Surfaces if surface_graph_open => {
-            crate::design::segmented_tab_width("Add Surface", true)
+            crate::design::segmented_tab_width(state.workspace_mode().map_add_label(), true)
         }
         WorkspaceTab::Findings => crate::design::segmented_tab_width("Add Finding", true),
         WorkspaceTab::Rules if guidance_rules => {
@@ -1728,6 +1903,7 @@ pub(crate) fn render(
         .min_w(tabs_width);
     for tab in visible_tabs {
         tabs = tabs.child(tab_button(
+            state.workspace_mode(),
             tab,
             state.workspace_tab == tab,
             labeled,
@@ -1765,13 +1941,16 @@ pub(crate) fn render(
     if surface_graph_open {
         header = header.child(surface_graph::view_toggle(state, labeled, theme));
         let help = if state.workspace_surface_explorer.focus_path.is_empty() {
-            "Add Surface"
-        } else {
+            state.workspace_mode().map_add_label()
+        } else if state.workspace_mode() == beale_contracts::workspace_mode::WorkspaceMode::Security
+        {
             "Add Child Surface"
+        } else {
+            "Add Child Entity"
         };
         header = header.child(header_add_button(
             "saved-workspace-add-in-scope-surface",
-            "Add Surface",
+            state.workspace_mode().map_add_label(),
             help,
             add_action_width,
             theme,
@@ -1819,7 +1998,7 @@ pub(crate) fn render(
                 .min_h(resource_height)
                 .center()
                 .child(
-                    crate::design::empty_state(&TARGET, "Keep your research connected", "Open Surfaces or Findings above, or a session runbook in Canvas, to review this workspace's research. Enable additional capabilities in Extensions.", theme),
+                    crate::design::empty_state(&TARGET, "Keep your research connected", "Open the research map or Findings above, or a session runbook in Canvas, to review this workspace's research. Enable additional capabilities in Extensions.", theme),
                 ),
         );
     }
@@ -1986,6 +2165,7 @@ mod scope_state_tests {
         let mut state = State {
             workspace_surface_edits: vec![WorkspaceSurface {
                 definition: Some(SurfaceDefinition {
+                    research_question: None,
                     scope_state: SurfaceScopeState::Candidate as i32,
                     ..Default::default()
                 }),

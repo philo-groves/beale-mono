@@ -36,6 +36,88 @@ fn query(task_id: &str) -> TaskQuery {
 }
 
 #[tokio::test]
+async fn split_task_tools_bind_their_action_and_replay_assessments() {
+    let f = Fixture::new().await;
+    let task = create(&f, "split-tools-example", Priority::Normal, vec![]);
+    let request = json!({"task_id":task.id,"expected_revision":task.revision,"reason":"Synthetic prerequisite was removed.","evidence_refs":[]});
+    assert!(
+        f.service
+            .tool(
+                &f.root,
+                "premature-complete",
+                beale_swarm::TASK_COMPLETE,
+                request.clone()
+            )
+            .is_err()
+    );
+    let mut ambiguous = request.clone();
+    ambiguous["decision"] = json!("complete");
+    assert!(
+        f.service
+            .tool(
+                &f.root,
+                "ambiguous",
+                beale_swarm::TASK_INVALIDATE,
+                ambiguous
+            )
+            .is_err()
+    );
+    let result: DecisionResult = call(
+        &f,
+        "invalidate-split",
+        beale_swarm::TASK_INVALIDATE,
+        request.clone(),
+    );
+    assert_eq!(result.task.status, TaskStatus::Invalidated);
+    let replay = restart(&f)
+        .tool(
+            &f.root,
+            "invalidate-split",
+            beale_swarm::TASK_INVALIDATE,
+            request.clone(),
+        )
+        .unwrap();
+    assert_eq!(serde_json::to_value(&result).unwrap(), replay);
+    assert!(
+        f.service
+            .tool(
+                &f.root,
+                "invalidate-split",
+                beale_swarm::TASK_COMPLETE,
+                request
+            )
+            .is_err()
+    );
+    assert!(
+        f.service
+            .tool(
+                &f.root,
+                "empty-status",
+                beale_swarm::TASK_STATUS,
+                serde_json::to_value(query("")).unwrap()
+            )
+            .is_err()
+    );
+    let list: TaskObservation = call(
+        &f,
+        "list-split",
+        beale_swarm::TASK_LIST,
+        json!({"after_id":"","limit":5}),
+    );
+    assert!(matches!(list, TaskObservation::List { .. }));
+    assert!(
+        f.service
+            .tool(
+                &f.root,
+                "bad-list",
+                beale_swarm::TASK_LIST,
+                json!({"task_id":task.id,"after_id":"","limit":5})
+            )
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn tools_create_queue_inspect_and_assess_without_dispatching_in_the_tool() {
     let f = Fixture::with_limit(2).await;
     let seed = create(&f, "seed", Priority::Normal, vec![]);
@@ -69,7 +151,7 @@ async fn tools_create_queue_inspect_and_assess_without_dispatching_in_the_tool()
         child
             .tools
             .iter()
-            .any(|tool| tool.name == beale_swarm::TASK_DECIDE)
+            .any(|tool| tool.name == beale_swarm::TASK_COMPLETE)
     );
     assert!(admitted.agent.task.contains(&task.id));
     let reopened = restart(&f);
@@ -288,7 +370,12 @@ async fn task_tools_reject_foreign_workspace_stale_revision_and_forged_identity(
             .unwrap()
             .is_empty()
     );
-    let list: TaskObservation = call(&f, "list", beale_swarm::TASK_STATUS, query(""));
+    let list: TaskObservation = call(
+        &f,
+        "list",
+        beale_swarm::TASK_LIST,
+        json!({"after_id":"","limit":5}),
+    );
     let TaskObservation::List { tasks, .. } = list else {
         panic!("expected list")
     };
@@ -310,16 +397,20 @@ async fn task_tools_reject_foreign_workspace_stale_revision_and_forged_identity(
 }
 
 #[tokio::test]
-async fn task_status_pages_are_fresh_and_workspace_scoped() {
+async fn task_list_pages_are_fresh_and_workspace_scoped() {
     let f = Fixture::new().await;
     for index in 0..7 {
         create(&f, &format!("plan-{index}"), Priority::Normal, vec![]);
     }
     let mut seen = std::collections::BTreeSet::new();
-    let mut request = query("");
-    request.limit = 2;
+    let mut after_id = String::new();
     loop {
-        let page: TaskObservation = call(&f, "read", beale_swarm::TASK_STATUS, &request);
+        let page: TaskObservation = call(
+            &f,
+            "read",
+            beale_swarm::TASK_LIST,
+            json!({"after_id":after_id,"limit":2}),
+        );
         let TaskObservation::List {
             tasks,
             next_after_id,
@@ -332,7 +423,7 @@ async fn task_status_pages_are_fresh_and_workspace_scoped() {
             assert!(seen.insert(task.id));
         }
         if let Some(cursor) = next_after_id {
-            request.after_id = cursor;
+            after_id = cursor;
         } else {
             break;
         }

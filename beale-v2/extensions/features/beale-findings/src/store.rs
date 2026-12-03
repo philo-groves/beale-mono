@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Ordered Findings schema versions.
-pub const MIGRATIONS: &[&str] = &[V1, V2];
+pub const MIGRATIONS: &[&str] = &[V1, V2, crate::research::MIGRATION];
 
 const V1: &str = "
 CREATE TABLE finding_counters (
@@ -314,6 +314,16 @@ fn validate(finding: &Finding) -> Result<()> {
 
 /// Findings operations on the host database.
 pub trait FindingStore {
+    fn workspace_mode(
+        &self,
+        workspace_id: &str,
+    ) -> Result<beale_contracts::workspace_mode::WorkspaceMode>;
+    fn research_command(
+        &self,
+        context: &crate::ToolContext<'_>,
+        command: beale_contracts::research::Command,
+    ) -> Result<beale_contracts::research::Response>;
+
     /// Saves a current-turn tool result offered as validation evidence before
     /// its turn is committed, keeping its digest, role, and execution time.
     fn finding_record_tool_source(
@@ -392,6 +402,20 @@ pub fn transaction_store<'a>(
 }
 
 impl<T: FindingConnection> FindingStore for T {
+    fn workspace_mode(
+        &self,
+        workspace_id: &str,
+    ) -> Result<beale_contracts::workspace_mode::WorkspaceMode> {
+        self.read(|db| crate::research::mode(db, workspace_id))
+    }
+    fn research_command(
+        &self,
+        context: &crate::ToolContext<'_>,
+        command: beale_contracts::research::Command,
+    ) -> Result<beale_contracts::research::Response> {
+        self.mutate(|db| crate::research::execute_connection(db, context, command))
+    }
+
     fn finding_record_tool_source(
         &self,
         workspace_id: &str,

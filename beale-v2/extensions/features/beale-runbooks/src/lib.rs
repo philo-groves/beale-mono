@@ -32,6 +32,7 @@ pub const TOOL_COUNT: u32 = 6;
 
 /// Catalog and session descriptor for this feature.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
+    profile: None,
     id: FEATURE_ID,
     name: FEATURE_NAME,
     description: FEATURE_DESCRIPTION,
@@ -44,7 +45,7 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     migrations: MIGRATIONS,
     startup: STARTUP,
 };
-pub const PROMPT_EXTENSION: &str = "## Runbooks\n\nUse runbook_query before creating a reusable procedure. A runbook is an ordered document of Markdown and code cells. Keep titles to 64 characters or fewer. Each cell may have a short name; code cells also declare a language, so one runbook can contain multiple languages. Use runbook_get before editing; supply expected_revision and a reason. When editing cells, send the complete ordered cell list: keep existing cell IDs, omit removed cells, and use an empty ID for a new cell. Use runbook_run to execute supported code cells in order, then runbook_status to inspect the recorded result. Code runs with the current host user's privileges in the workspace; use an external VM or container when isolation is needed. Execution output is a candidate artifact, not a verified finding.";
+pub const PROMPT_EXTENSION: &str = "## Runbooks\n\nUse runbook_query before creating a reusable procedure. A runbook is an ordered document of Markdown and code cells. Keep titles to 64 characters or fewer. Each cell may have a short name; code cells also declare a language, so one runbook can contain multiple languages. Use runbook_get before editing; supply expected_revision and a reason. When editing cells, send the complete ordered cell list: keep existing cell IDs, omit removed cells, and use an empty ID for a new cell. Use runbook_run to execute supported code cells in order, then runbook_status to inspect the recorded result. Code runs with the current host user's privileges in the workspace; use an external VM or container when isolation is needed. Execution output is a candidate artifact, not an established domain conclusion.";
 
 const QUERY: &str = "runbook_query";
 const GET: &str = "runbook_get";
@@ -485,11 +486,13 @@ mod tests {
         migrate(&db).unwrap();
         db.replace_workspaces(&[
             WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: "workspace-example-a".into(),
                 name: "Example A".into(),
                 directory: "example-a".into(),
             },
             WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: "workspace-example-b".into(),
                 name: "Example B".into(),
                 directory: "example-b".into(),
@@ -503,6 +506,7 @@ mod tests {
     fn mixed_languages_revision_and_workspace_boundaries() {
         let db = database();
         assert_eq!(definitions().len(), TOOL_COUNT as usize);
+        db.set_feature_enabled(FEATURE_ID, false).unwrap();
         let create = json!({"title":"Example procedure","purpose":"Review synthetic input handling","cells":[
             {"kind":"markdown","id":"","source":"## Setup"},
             {"kind":"code","id":"","language":"Python","source":"print('example')"},

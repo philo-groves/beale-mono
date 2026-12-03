@@ -186,7 +186,7 @@ async fn execute_webfetch(
 
 fn tool_summary(name: &str, arguments: &Value) -> String {
     #[cfg(feature = "webfetch")]
-    if name == beale_webfetch::TOOL_NAME {
+    if beale_webfetch::is_tool(name) {
         return beale_webfetch::summary(arguments);
     }
 
@@ -1894,6 +1894,7 @@ mod tests {
         let surface = WorkspaceSurface {
             id: "S7".to_owned(),
             definition: Some(beale_contracts::v1::SurfaceDefinition {
+                research_question: None,
                 type_id: "repository".to_owned(),
                 name: "Authorized repository tier".to_owned(),
                 locator: Some(beale_contracts::v1::SurfaceLocator {
@@ -1920,6 +1921,7 @@ mod tests {
             .map(|number| WorkspaceSurface {
                 id: format!("S{number}"),
                 definition: Some(beale_contracts::v1::SurfaceDefinition {
+                    research_question: None,
                     type_id: if number == 1 {
                         "repository"
                     } else {
@@ -2070,6 +2072,8 @@ mod tests {
         let id = beale_webfetch::FEATURE_ID;
         let workspace = "workspace-example-a";
         let unavailable = "Webfetch is disabled or unavailable in this workspace";
+        assert!(webfetch_feature_enabled(&db, workspace).unwrap());
+        db.set_feature_enabled(id, false).unwrap();
         assert!(!webfetch_feature_enabled(&db, workspace).unwrap());
         assert_eq!(
             execute_webfetch(&db, workspace, &json!({}))
@@ -2080,6 +2084,7 @@ mod tests {
             unavailable
         );
         db.replace_workspaces(&[WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: workspace.to_owned(),
             name: "Example A".to_owned(),
             directory: "example-a".to_owned(),
@@ -2140,16 +2145,20 @@ mod tests {
         ));
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
+        db.set_feature_enabled(beale_agent_feedback::FEATURE_ID, false)
+            .unwrap();
         assert!(
             !feature_applies(&db, beale_agent_feedback::FEATURE_ID, "workspace-example-a").unwrap()
         );
         db.replace_workspaces(&[
             WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: "workspace-example-a".to_owned(),
                 name: "Example A".to_owned(),
                 directory: "example-a".to_owned(),
             },
             WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: "workspace-example-b".to_owned(),
                 name: "Example B".to_owned(),
                 directory: "example-b".to_owned(),
@@ -2181,9 +2190,7 @@ mod tests {
             assert!(tool_runtime::requires_call_review(name), "{name}");
         }
         #[cfg(feature = "webfetch")]
-        assert!(tool_runtime::requires_call_review(
-            beale_webfetch::TOOL_NAME
-        ));
+        assert!(tool_runtime::requires_call_review(beale_webfetch::FETCH));
         #[cfg(feature = "surfaces")]
         for tool in beale_surfaces::definitions() {
             assert!(tool_runtime::requires_call_review(
@@ -2237,7 +2244,7 @@ mod tests {
             + beale_webfetch::TOOL_COUNT as usize
             + beale_fleet::TOOL_COUNT as usize
             + beale_goals::TOOL_COUNT as usize;
-        assert_eq!(all, 28);
+        assert_eq!(all, 37);
     }
 
     #[test]
@@ -2496,6 +2503,7 @@ mod tests {
         crate::features::migrate(&db).unwrap();
         let workspace_id = Uuid::new_v4().to_string();
         db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: workspace_id.clone(),
             name: "Example Workspace".into(),
             directory: "example-directory".into(),
@@ -2970,6 +2978,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
         db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: workspace_id.clone(),
             name: "Example Workspace".to_owned(),
             directory: "example-directory".to_owned(),
@@ -3058,6 +3067,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
         db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: workspace_id.clone(),
             name: "Example Workspace".to_owned(),
             directory: "example-directory".to_owned(),
@@ -3161,6 +3171,7 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
         db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: workspace_id.clone(),
             name: "Example Workspace".to_owned(),
             directory: "example-directory".to_owned(),
@@ -3495,6 +3506,7 @@ mod tests {
         crate::features::migrate(&db).unwrap();
         let workspace_id = Uuid::new_v4().to_string();
         db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: workspace_id.clone(),
             name: "Example".to_owned(),
             directory: workspace.to_string_lossy().into_owned(),

@@ -77,14 +77,16 @@ The harness does not execute those conditions as predicates or infer new scope.
 
 ### Agent task tools
 
-Swarm assignments expose four task tools; ordinary sessions do not expose them:
+Swarm assignments expose six task tools; ordinary sessions do not expose them:
 
 | Tool | Behavior |
 | --- | --- |
 | `swarm_task_create` | Creates a planned workspace task with criteria, priority, purpose and dependencies; does not admit or launch work. |
 | `swarm_task_queue` | Admits the task as a child of the authenticated caller in its current run, using the observed task revision. The harness handles priority, dependencies, capacity and dispatch. |
-| `swarm_task_status` | Empty `task_id` lists workspace tasks. A task ID returns its current plan, decision and paginated attempts with recorded agent reports, including prior runs. |
-| `swarm_task_decide` | Records a revision-checked `complete` or `invalidate` assessment with reason, supporting references and host-derived run/agent provenance. |
+| `swarm_task_list` | Lists workspace tasks across runs using `after_id` and `limit`. |
+| `swarm_task_status` | A task ID returns its current plan, decision and paginated attempts with recorded agent reports, including prior runs. |
+| `swarm_task_complete` | Records a revision-checked completion assessment after a known completed attempt, with reason and supporting references. |
+| `swarm_task_invalidate` | Records a revision-checked invalidation; active execution remains blocked until cancellation is reconciled. |
 
 Workspace and actor identity come from the authenticated assignment. Status and
 decisions are workspace-scoped across runs; lineage tools retain their descendant
@@ -399,3 +401,7 @@ Protocol 3.16 adds harness-derived `Origin::Assessment` provenance with source
 task and attempt IDs. Agents cannot request this exemption through task creation.
 Swarm migration 10 persists unique assessment links; task document schema 1 and
 guest wire versions remain unchanged. Rebuild Desktop and app servers together.
+
+Swarm is enabled by default when compiled, unless a saved toggle disables it.
+Protocol 3.19 advertises separate task-list and assessment tools; workspace scoping,
+canonical decisions and replay receipts are unchanged.

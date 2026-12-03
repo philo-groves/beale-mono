@@ -164,11 +164,13 @@ mod tests {
         migrate(&db).unwrap();
         db.replace_workspaces(&[
             WorkspaceRow {
+                mode: Default::default(),
                 id: "workspace-a".to_owned(),
                 name: "Example A".to_owned(),
                 directory: "example-a".to_owned(),
             },
             WorkspaceRow {
+                mode: Default::default(),
                 id: "workspace-b".to_owned(),
                 name: "Example B".to_owned(),
                 directory: "example-b".to_owned(),

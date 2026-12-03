@@ -167,6 +167,18 @@ impl Backend for HostBackend {
                     .iter()
                     .find(|f| f.id == id)
                     .ok_or_else(|| fault(ErrorCode::UnsupportedCapability))?;
+                let workspace_mode = self
+                    .0
+                    .db
+                    .registered_workspace_mode(&assignment.workspace_id)?;
+                ensure_code(
+                    feature
+                        .for_mode(workspace_mode)
+                        .definitions
+                        .iter()
+                        .any(|tool| tool["name"] == call.name),
+                    ErrorCode::ConfigChanged,
+                )?;
                 ensure_code(
                     assignment.parent_agent_id.is_none() || feature.subagents,
                     ErrorCode::UnsupportedCapability,
@@ -222,13 +234,14 @@ impl Backend for HostBackend {
                 .workspaces
                 .details_for_host(&assignment.workspace_id)
                 .map_err(|_| fault(ErrorCode::StaleLease))?;
-            let review_context = crate::review_workspace_context(
+            let mut review_context = crate::review_workspace_context(
                 &details.guidance,
                 &details.rules,
                 &details.surfaces,
                 crate::surface_feature_enabled(&self.0.db, &assignment.workspace_id)
                     .map_err(|_| fault(ErrorCode::Unavailable))?,
             );
+            review_context.push_str(&crate::system_prompt::workspace_mode(&details)?);
             let (provider, mode) = route(profile)?;
             let model = model(profile, provider)?;
             let redactor = host_redactor(&self.0);

@@ -22,6 +22,8 @@ pub struct HostDatabase(Arc<Mutex<Connection>>, bool);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkspaceRow {
+    /// None is an old registration awaiting a successful manifest read.
+    pub mode: Option<beale_contracts::workspace_mode::WorkspaceMode>,
     pub id: String,
     pub name: String,
     pub directory: String,
@@ -1076,12 +1078,39 @@ impl HostDatabase {
         })
     }
 
+    /// Workspace identity owns feature selection; no session override exists.
+    pub fn registered_workspace_mode(
+        &self,
+        id: &str,
+    ) -> Result<beale_contracts::workspace_mode::WorkspaceMode> {
+        self.with_connection(|db| {
+            let mode: Option<i32> =
+                db.query_row("SELECT mode FROM workspaces WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })?;
+            Ok(beale_contracts::workspace_mode::WorkspaceMode::try_from(
+                mode.unwrap_or(0),
+            )?)
+        })
+    }
+
     pub fn workspaces(&self) -> Result<Vec<WorkspaceRow>> {
         self.with_connection(|connection| {
             let mut statement = connection
-                .prepare("SELECT id, name, directory FROM workspaces ORDER BY ordinal")?;
+                .prepare("SELECT id, name, directory, mode FROM workspaces ORDER BY ordinal")?;
             let rows = statement.query_map([], |row| {
                 Ok(WorkspaceRow {
+                    mode: row
+                        .get::<_, Option<i32>>(3)?
+                        .map(beale_contracts::workspace_mode::WorkspaceMode::try_from)
+                        .transpose()
+                        .map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                3,
+                                rusqlite::types::Type::Integer,
+                                Box::new(error),
+                            )
+                        })?,
                     id: row.get(0)?,
                     name: row.get(1)?,
                     directory: row.get(2)?,
@@ -1098,11 +1127,26 @@ impl HostDatabase {
             transaction.execute("DELETE FROM workspaces", [])?;
             for (ordinal, row) in rows.iter().enumerate() {
                 transaction.execute(
-                    "INSERT INTO workspaces(id, name, directory, ordinal) VALUES (?1, ?2, ?3, ?4)",
-                    params![row.id, row.name, row.directory, i64::try_from(ordinal)?],
+                    "INSERT INTO workspaces(id, name, directory, ordinal, mode) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![row.id, row.name, row.directory, i64::try_from(ordinal)?, row.mode.map(|mode| mode as i32)],
                 )?;
             }
             // Unregistering a workspace must preserve its settings for re-import.
+            transaction.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Refresh cached modes without replacing concurrently added or removed registrations.
+    pub fn refresh_workspace_modes(&self, rows: &[WorkspaceRow]) -> Result<()> {
+        self.with_connection(|connection| {
+            let transaction = connection.transaction()?;
+            for row in rows {
+                transaction.execute(
+                    "UPDATE workspaces SET mode = ?1 WHERE id = ?2 AND name = ?3 AND directory = ?4 AND mode IS NULL",
+                    params![row.mode.map(|mode| mode as i32), row.id, row.name, row.directory],
+                )?;
+            }
             transaction.commit()?;
             Ok(())
         })
@@ -1338,7 +1382,7 @@ impl HostDatabase {
                     "SELECT EXISTS(SELECT 1 FROM session_tool_calls
                  WHERE session_id = ?1 AND (name = 'runbook_run'
                  OR (is_error = 0 AND name IN ('memory_create', 'memory_save', 'lead_create',
-                     'finding_create', 'findings_create', 'claim_create', 'runbook_create', 'runbook_edit', 'surface_add', 'surface_save',
+                     'finding_create', 'findings_create', 'claim_create', 'runbook_create', 'runbook_edit', 'surface_add', 'surface_save', 'surface_edit', 'surface_threat_model_remove',
                      'surface_threat_model_edit'))))",
                     [id],
                     |row| row.get(0),
@@ -1356,7 +1400,7 @@ impl HostDatabase {
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?
-                .unwrap_or(false))
+                .unwrap_or(true))
         })
     }
 
@@ -2687,6 +2731,7 @@ mod tests {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         let workspace = WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: "workspace-example".to_owned(),
             name: "Example Workspace".to_owned(),
             directory: "example-directory".to_owned(),
@@ -2905,6 +2950,7 @@ mod tests {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
         db.replace_workspaces(&[WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: "workspace-example".into(),
             name: "Example".into(),
             directory: "example-directory".into(),
@@ -3206,14 +3252,14 @@ mod tests {
     }
 
     #[test]
-    fn features_default_off_and_persist_enablement() {
+    fn features_default_on_and_persist_explicit_disablement() {
         let root = root();
         let db = HostDatabase::open(&root).unwrap();
-        assert!(!db.feature_enabled("example-feature").unwrap());
-        db.set_feature_enabled("example-feature", true).unwrap();
+        assert!(db.feature_enabled("example-feature").unwrap());
+        db.set_feature_enabled("example-feature", false).unwrap();
         drop(db);
         let reopened = HostDatabase::open(&root).unwrap();
-        assert!(reopened.feature_enabled("example-feature").unwrap());
+        assert!(!reopened.feature_enabled("example-feature").unwrap());
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3224,11 +3270,13 @@ mod tests {
         let db = HostDatabase::open(&root).unwrap();
         db.replace_workspaces(&[
             WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: "workspace-a".to_owned(),
                 name: "Example A".to_owned(),
                 directory: "example-a".to_owned(),
             },
             WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: "workspace-b".to_owned(),
                 name: "Example B".to_owned(),
                 directory: "example-b".to_owned(),
@@ -3290,6 +3338,7 @@ mod tests {
                 .is_err()
         );
         db.replace_workspaces(&[WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: "workspace-b".to_owned(),
             name: "Example B".to_owned(),
             directory: "example-b".to_owned(),

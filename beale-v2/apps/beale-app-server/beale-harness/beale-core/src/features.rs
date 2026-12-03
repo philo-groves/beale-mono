@@ -22,7 +22,7 @@ struct FeatureSpec {
     description: &'static str,
     has_prompt_extension: bool,
     tool_count: u32,
-    prompt_extension: &'static str,
+    prompt_extension: String,
     tool_names: Vec<String>,
 }
 
@@ -49,18 +49,38 @@ fn feature_specs() -> Vec<FeatureSpec> {
     features
         .into_iter()
         .filter(|feature| !matches!(feature.id, "goal-mode" | "fleet" | "tracking"))
-        .map(|feature| FeatureSpec {
-            id: feature.id,
-            name: feature.name,
-            description: feature.description,
-            has_prompt_extension: feature.has_prompt_extension(),
-            tool_count: feature.tool_count(),
-            prompt_extension: feature.prompt_extension,
-            tool_names: feature
-                .tool_names
-                .iter()
-                .map(|name| (*name).to_owned())
-                .collect(),
+        .map(|feature| {
+            let mut tool_names = Vec::new();
+            let mut prompt_extension = String::new();
+            let modes = if feature.profile.is_some() {
+                beale_contracts::workspace_mode::WorkspaceMode::ALL.as_slice()
+            } else {
+                &[beale_contracts::workspace_mode::WorkspaceMode::Security]
+            };
+            for mode in modes {
+                let profile = feature.for_mode(*mode);
+                if feature.profile.is_some() {
+                    prompt_extension.push_str(&format!("### {}\n\n", mode.label()));
+                }
+                prompt_extension.push_str(profile.guidance);
+                prompt_extension.push_str("\n\n");
+                for definition in profile.definitions {
+                    if let Some(name) = definition["name"].as_str()
+                        && !tool_names.iter().any(|existing| existing == name)
+                    {
+                        tool_names.push(name.to_owned());
+                    }
+                }
+            }
+            FeatureSpec {
+                id: feature.id,
+                name: feature.name,
+                description: feature.description,
+                has_prompt_extension: !prompt_extension.trim().is_empty(),
+                tool_count: tool_names.len() as u32,
+                prompt_extension,
+                tool_names,
+            }
         })
         .collect()
 }
@@ -373,8 +393,11 @@ mod tests {
                     .iter()
                     .find(|feature| feature.id == beale_surfaces::FEATURE_ID)
                     .unwrap();
-                assert!(!surfaces.enabled);
-                assert_eq!(surfaces.tool_count, beale_surfaces::TOOL_COUNT);
+                assert!(surfaces.enabled);
+                assert_eq!(
+                    surfaces.tool_count,
+                    feature_spec(beale_surfaces::FEATURE_ID).unwrap().tool_count
+                );
             }
 
             let feature = catalog
@@ -382,9 +405,9 @@ mod tests {
                 .iter()
                 .find(|feature| feature.id == id)
                 .unwrap();
-            assert!(!feature.enabled);
+            assert!(feature.enabled);
             assert!(feature.has_prompt_extension);
-            assert_eq!(feature.tool_count, 1);
+            assert_eq!(feature.tool_count, feature_spec(id).unwrap().tool_count);
             let denied = app
                 .clone()
                 .oneshot(
@@ -442,7 +465,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-            assert!(!db.feature_enabled(id).unwrap());
+            assert!(db.feature_enabled(id).unwrap());
             let response = app
                 .clone()
                 .oneshot(
@@ -466,6 +489,7 @@ mod tests {
             assert!(db.feature_enabled(id).unwrap());
             let workspace_id = uuid::Uuid::new_v4().to_string();
             db.replace_workspaces(&[WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: workspace_id.clone(),
                 name: "Example workspace".to_owned(),
                 directory: "example-directory".to_owned(),

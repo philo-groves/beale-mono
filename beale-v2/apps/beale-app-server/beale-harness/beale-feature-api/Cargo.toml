@@ -7,3 +7,5 @@ license.workspace = true
 
 [dependencies]
 serde_json.workspace = true
+
+beale-contracts = { path = "../beale-contracts" }

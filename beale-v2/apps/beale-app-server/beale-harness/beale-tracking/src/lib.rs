@@ -25,6 +25,7 @@ pub const TOOL_COUNT: u32 = 0;
 
 /// Host descriptor for Tracking schema migrations.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
+    profile: None,
     id: FEATURE_ID,
     name: FEATURE_NAME,
     description: FEATURE_DESCRIPTION,

@@ -7,11 +7,13 @@ pub mod hive;
 pub mod inference;
 pub mod memories;
 pub mod plugins;
+pub mod research;
 pub mod runbooks;
 pub mod runner;
 pub mod runner_package;
 pub mod swarm;
 pub mod workspace_logo;
+pub mod workspace_mode;
 
 pub mod v1 {
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -398,8 +400,23 @@ pub mod v1 {
         pub value: String,
     }
 
+    #[derive(Clone, PartialEq, ::prost::Message, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct ResearchQuestion {
+        #[prost(string, tag = "1")]
+        pub question: String,
+        #[prost(string, repeated, tag = "2")]
+        pub assumptions: Vec<String>,
+        #[prost(string, repeated, tag = "3")]
+        pub alternatives: Vec<String>,
+        #[prost(string, tag = "4")]
+        pub validation_plan: String,
+    }
+
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SurfaceDefinition {
+        #[prost(message, optional, tag = "9")]
+        pub research_question: Option<ResearchQuestion>,
         #[prost(string, tag = "1")]
         pub type_id: String,
         #[prost(string, tag = "2")]
@@ -456,6 +473,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct CreateWorkspaceRequest {
+        #[prost(enumeration = "crate::workspace_mode::WorkspaceMode", tag = "10")]
+        pub mode: i32,
         #[prost(string, tag = "1")]
         pub name: String,
         #[prost(string, tag = "2")]
@@ -478,6 +497,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct WorkspaceImportRequest {
+        #[prost(enumeration = "crate::workspace_mode::WorkspaceMode", tag = "7")]
+        pub mode: i32,
         #[prost(enumeration = "ProviderId", tag = "1")]
         pub provider: i32,
         #[prost(enumeration = "AuthMethod", tag = "2")]
@@ -567,6 +588,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct WorkspaceSummary {
+        #[prost(enumeration = "crate::workspace_mode::WorkspaceMode", tag = "5")]
+        pub mode: i32,
         #[prost(bytes = "vec", tag = "4")]
         pub logo_rgba: Vec<u8>,
         #[prost(string, tag = "1")]
@@ -1742,7 +1765,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 18;
+pub const PROTOCOL_MINOR: u32 = 21;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";

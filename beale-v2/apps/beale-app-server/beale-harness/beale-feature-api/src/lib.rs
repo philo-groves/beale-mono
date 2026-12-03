@@ -5,7 +5,16 @@
 //! and subagent availability. Feature execution stays behind narrow, typed
 //! harness hooks because features need different host resources.
 
+use beale_contracts::workspace_mode::WorkspaceMode;
 use serde_json::Value;
+
+#[derive(Clone, Debug)]
+pub struct FeatureProfile {
+    pub name: &'static str,
+    pub use_case: &'static str,
+    pub guidance: &'static str,
+    pub definitions: Vec<Value>,
+}
 
 /// How a feature's model tools pass Auto-Review.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +27,7 @@ pub enum ToolReview {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Feature {
+    pub profile: Option<fn(WorkspaceMode) -> FeatureProfile>,
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
@@ -25,7 +35,7 @@ pub struct Feature {
     pub prompt_extension: &'static str,
     /// One-line use case listed in the session extension catalog.
     pub use_case: &'static str,
-    /// Every model tool name the feature can offer.
+    /// Default model tool names; mode profiles can offer additional names.
     pub tool_names: &'static [&'static str],
     /// Static tool definitions, or `None` when the session builds them from
     /// runtime state (such as the selected graph).
@@ -42,8 +52,30 @@ pub struct Feature {
 }
 
 impl Feature {
+    pub fn for_mode(&self, mode: WorkspaceMode) -> FeatureProfile {
+        self.profile.map_or_else(
+            || FeatureProfile {
+                name: self.name,
+                use_case: self.use_case,
+                guidance: self.prompt_extension,
+                definitions: self
+                    .definitions
+                    .map_or_else(Vec::new, |definitions| definitions()),
+            },
+            |resolve| resolve(mode),
+        )
+    }
+
     pub fn owns_tool(&self, name: &str) -> bool {
         self.tool_names.contains(&name)
+            || self.profile.is_some_and(|resolve| {
+                WorkspaceMode::ALL.iter().any(|mode| {
+                    resolve(*mode)
+                        .definitions
+                        .iter()
+                        .any(|tool| tool["name"] == name)
+                })
+            })
     }
 
     pub fn has_prompt_extension(&self) -> bool {
@@ -80,6 +112,7 @@ mod tests {
     }
 
     const EXAMPLE: Feature = Feature {
+        profile: None,
         id: "example",
         name: "Example",
         description: "Synthetic feature.",

@@ -42,7 +42,8 @@ pub fn retarget_shell(tools: &mut [ToolBinding], guest_os: GuestOs) -> Result<()
 
 /// Projects existing descriptors, without requiring feature crates in a guest.
 /// Unsupported tools are errors rather than quietly dropped capabilities.
-pub fn catalog(
+pub fn catalog_for_mode(
+    mode: beale_contracts::workspace_mode::WorkspaceMode,
     definitions: &[Value],
     enabled_features: &[String],
     guest_os: GuestOs,
@@ -64,13 +65,22 @@ pub fn catalog(
         }
         catalog.features.push(FeatureBinding {
             id: id.clone(),
-            guidance: feature.prompt_extension.to_owned(),
+            guidance: feature.for_mode(mode).guidance.to_owned(),
             subagents: feature.subagents,
         });
     }
     let mut seen_tools = HashSet::new();
     for definition in definitions {
         let name = definition["name"].as_str().ok_or("tool name missing")?;
+        if let Some(feature) = native.iter().find(|f| f.owns_tool(name))
+            && !feature
+                .for_mode(mode)
+                .definitions
+                .iter()
+                .any(|t| t["name"] == name)
+        {
+            return Err("tool does not belong to workspace mode");
+        }
         let (owner, location, review) = match name {
             "read" | "write" | "edit" | "bash" | "powershell" => {
                 (ToolOwner::Base, ToolLocation::Guest, Review::Required)
@@ -166,6 +176,66 @@ fn feature_location(_name: &str) -> ToolLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn catalog(
+        definitions: &[Value],
+        enabled: &[String],
+        os: GuestOs,
+    ) -> Result<Catalog, &'static str> {
+        catalog_for_mode(
+            beale_contracts::workspace_mode::WorkspaceMode::Security,
+            definitions,
+            enabled,
+            os,
+        )
+    }
+
+    #[test]
+    fn domain_catalogs_advertise_and_enforce_the_same_profile() {
+        use beale_contracts::workspace_mode::WorkspaceMode;
+        for mode in WorkspaceMode::ALL {
+            let features = crate::features::native_features();
+            let ids = features.iter().map(|f| f.id.to_owned()).collect::<Vec<_>>();
+            let definitions = features
+                .iter()
+                .flat_map(|f| f.for_mode(mode).definitions)
+                .collect::<Vec<_>>();
+            let catalog = catalog_for_mode(mode, &definitions, &ids, GuestOs::Linux).unwrap();
+            assert_eq!(catalog.tools.len(), definitions.len());
+            #[cfg(feature = "findings")]
+            {
+                assert_eq!(
+                    definitions.iter().any(|t| t["name"] == "findings_verify"),
+                    mode == WorkspaceMode::Security
+                );
+                assert_eq!(
+                    definitions
+                        .iter()
+                        .any(|t| t["name"] == "research_findings_assess"),
+                    mode != WorkspaceMode::Security
+                );
+                if mode != WorkspaceMode::Security {
+                    assert!(
+                        catalog_for_mode(
+                            mode,
+                            &beale_findings::definitions(),
+                            &ids,
+                            GuestOs::Linux
+                        )
+                        .is_err()
+                    );
+                }
+            }
+            #[cfg(feature = "surfaces")]
+            {
+                assert_eq!(
+                    definitions
+                        .iter()
+                        .any(|t| t["name"] == "surface_threat_model_edit"),
+                    mode == WorkspaceMode::Security
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_compiled_feature_has_a_route_without_guest_feature_configuration() {
@@ -194,6 +264,14 @@ mod tests {
                         .unwrap();
                     assert_eq!(binding.owner, ToolOwner::Feature(feature.id.to_owned()));
                     assert_ne!(binding.location, ToolLocation::Guest);
+                    assert_eq!(
+                        binding.review,
+                        if feature.review == ToolReview::Required {
+                            Review::Required
+                        } else {
+                            Review::Exempt
+                        }
+                    );
                 }
             }
             let shell = if os == GuestOs::Windows {

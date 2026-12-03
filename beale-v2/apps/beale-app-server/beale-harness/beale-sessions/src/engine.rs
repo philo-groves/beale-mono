@@ -366,10 +366,15 @@ async fn assemble_extensions(
     dynamic: &DynamicFeatures<'_>,
 ) -> Result<Extensions, TurnError> {
     let _ = dynamic;
+    let workspace_mode = state
+        .db
+        .registered_workspace_mode(workspace_id)
+        .map_err(|_| TurnError::Internal)?;
     let mut definitions = definitions();
     let mut entries = String::new();
 
     for feature in features::native_features() {
+        let profile = feature.for_mode(workspace_mode);
         let (enabled, tools, guidance): (bool, Vec<Value>, &str) = match feature.id {
             // Swarm tools require a durable agent identity from its coordinator.
             // Ordinary session turns are not implicitly converted into Swarms.
@@ -390,10 +395,8 @@ async fn assemble_extensions(
 
             _ => (
                 feature_applies(&state.db, feature.id, workspace_id)?,
-                feature
-                    .definitions
-                    .map_or_else(Vec::new, |definitions| definitions()),
-                feature.prompt_extension,
+                profile.definitions,
+                profile.guidance,
             ),
         };
         if !enabled || (tools.is_empty() && guidance.is_empty()) {
@@ -405,7 +408,7 @@ async fn assemble_extensions(
             .map_err(|_| TurnError::Internal)?;
         let entry = format!(
             "- Feature `{id}`: {} Read {}.\n",
-            feature.use_case,
+            profile.use_case,
             json!(path.to_string_lossy())
         );
         entries.push_str(&entry);
@@ -639,11 +642,14 @@ pub(crate) async fn run_one_turn(
     #[cfg(not(feature = "memories"))]
     let _ = memories_tools_enabled;
 
-    let review_context = review_workspace_context(
+    let mut review_context = review_workspace_context(
         &workspace_details.guidance,
         &workspace_details.rules,
         &workspace_details.surfaces,
         surface_tools_enabled,
+    );
+    review_context.push_str(
+        &system_prompt::workspace_mode(&workspace_details).map_err(|_| TurnError::Internal)?,
     );
 
     let mut input = input_messages(&messages);
@@ -726,7 +732,13 @@ pub(crate) async fn run_one_turn(
     };
     #[cfg(not(feature = "memories"))]
     let memory_section = String::new();
-    let sections = [catalog_section.as_str(), memory_section.as_str()];
+    let mode_section =
+        system_prompt::workspace_mode(&workspace_details).map_err(|_| TurnError::Internal)?;
+    let sections = [
+        catalog_section.as_str(),
+        memory_section.as_str(),
+        mode_section.as_str(),
+    ];
     let system = system_prompt::load(state.workspaces.root(), &sections).map_err(|error| {
         beale_host_log::error!("session system prompt failed: {error:#}");
         TurnError::Internal

@@ -192,21 +192,21 @@ mod tests {
     fn host_v3_sessions_receive_names_on_upgrade() {
         let root =
             std::env::temp_dir().join(format!("beale-agent-names-test-{}", uuid::Uuid::new_v4()));
-        let db = HostDatabase::open(&root).unwrap();
-        db.with_connection(|connection| {
-            connection.execute_batch(
-                "DROP TABLE workspace_agent_names;
-                 DROP TABLE workspace_agent_name_migrations;
-                 UPDATE schema_versions SET version=3 WHERE owner='host';
-                 INSERT INTO sessions(id,workspace_id,title,created_at_ms,last_message_at_ms)
-                 VALUES('session-existing-example','workspace-example','Existing example',1,1);",
-            )?;
-            Ok(())
-        })
+        std::fs::create_dir_all(&root).unwrap();
+        let mut db = rusqlite::Connection::open(root.join("state.sqlite")).unwrap();
+        crate::schema::ensure_registry(&db).unwrap();
+        crate::schema::apply(&mut db, crate::HOST_OWNER, &crate::HOST_MIGRATIONS[..3]).unwrap();
+        db.execute_batch(
+            "INSERT INTO sessions(id,workspace_id,title,created_at_ms,last_message_at_ms)
+             VALUES('session-existing-example','workspace-example','Existing example',1,1);",
+        )
         .unwrap();
         drop(db);
         let reopened = HostDatabase::open(&root).unwrap();
-        assert_eq!(reopened.schema_version("host").unwrap(), 4);
+        assert_eq!(
+            reopened.schema_version("host").unwrap(),
+            crate::HOST_MIGRATIONS.len() as i64
+        );
         let session = reopened
             .session("session-existing-example")
             .unwrap()

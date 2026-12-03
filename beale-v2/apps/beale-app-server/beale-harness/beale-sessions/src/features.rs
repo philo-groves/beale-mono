@@ -80,6 +80,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compiled_features_default_on_without_overriding_saved_preferences_or_scope() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-feature-defaults-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        migrate(&db).unwrap();
+        db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
+            id: "workspace-example".into(),
+            name: "Example workspace".into(),
+            directory: "example-directory".into(),
+        }])
+        .unwrap();
+        for feature in native_features() {
+            assert!(applies(&db, feature.id, "workspace-example").unwrap());
+            if matches!(feature.id, "fleet" | "goal-mode") {
+                continue;
+            }
+            db.set_feature_enabled(feature.id, false).unwrap();
+            migrate(&db).unwrap();
+            assert!(!applies(&db, feature.id, "workspace-example").unwrap());
+            db.set_feature_enabled(feature.id, true).unwrap();
+            db.set_extension_scope("feature", feature.id, false, &["workspace-example".into()])
+                .unwrap();
+            assert!(applies(&db, feature.id, "workspace-example").unwrap());
+            assert!(!applies(&db, feature.id, "workspace-other").unwrap());
+        }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn descriptors_are_unique_and_match_their_static_definitions() {
         let features = native_features();
         let mut ids = std::collections::HashSet::new();

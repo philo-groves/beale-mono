@@ -270,6 +270,7 @@ mod tests {
     fn identity_state() -> State {
         let id = Uuid::parse_str("00000000-0000-4000-8000-000000000003").unwrap();
         let summary = WorkspaceSummary {
+            mode: 0,
             id: id.to_string(),
             name: "Example Workspace".into(),
             directory: std::env::temp_dir()

@@ -1,5 +1,7 @@
 #[path = "findings_plot.rs"]
 mod plot;
+#[path = "research_findings_view.rs"]
+mod research;
 
 use crate::icons::{EVIDENCE, SESSION_SIDENAV, TRACKING, WORKSPACE_SURFACES};
 use crate::settings_scroll::SettingsScroll;
@@ -37,6 +39,7 @@ pub(crate) enum FindingsMode {
 
 #[derive(Default)]
 pub(crate) struct FindingsBoard {
+    research: research::Board,
     pub(crate) records: Vec<Summary>,
     pub(crate) mode: FindingsMode,
     pub(crate) plot_selection: Option<(u8, u8)>,
@@ -221,6 +224,10 @@ async fn get_record(
 }
 
 pub(crate) fn start_load(state: &mut State, workspace_id: uuid::Uuid) {
+    if research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security {
+        research::load(state, workspace_id);
+        return;
+    }
     state.workspace_findings.generation = state.workspace_findings.generation.wrapping_add(1);
     let generation = state.workspace_findings.generation;
     state.workspace_findings.loading = true;
@@ -287,6 +294,8 @@ fn open_record(state: &mut State, id: String) {
 }
 
 pub(crate) fn close_record(state: &mut State) {
+    state.workspace_findings.research.selected = None;
+    state.workspace_findings.research.history.clear();
     state.workspace_findings.detail_generation =
         state.workspace_findings.detail_generation.wrapping_add(1);
     state.workspace_findings.selected_id = None;
@@ -352,6 +361,10 @@ async fn post_create(
 }
 
 fn start_create(state: &mut State) {
+    if research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security {
+        research::create(state);
+        return;
+    }
     let Some(workspace_id) = state.workspace_id else {
         return;
     };
@@ -672,6 +685,9 @@ fn lane(
 }
 
 pub(crate) fn mode_toggle(state: &State, labeled: bool, theme: ThemeStyle<'_>) -> El {
+    if research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security {
+        return research::toggle(state, theme, labeled);
+    }
     let board = &state.workspace_findings;
     let ledger = if labeled {
         crate::design::segmented_tab(
@@ -736,6 +752,9 @@ pub(crate) fn render(
     page_width: f32,
     page_height: f32,
 ) -> El {
+    if research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security {
+        return research::render(state, theme, page_height);
+    }
     let board = &state.workspace_findings;
     let rejected: Vec<_> = board
         .records
@@ -957,7 +976,11 @@ fn create_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         ))
         .child(create_field(
             &board.create_hypothesis,
-            "Candidate hypothesis",
+            if research::mode(state) == beale_contracts::workspace_mode::WorkspaceMode::Security {
+                "Candidate hypothesis"
+            } else {
+                "Research question or claim"
+            },
             "finding-create-hypothesis",
             "What should research test?",
             false,
@@ -1014,6 +1037,9 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
     let board = &state.workspace_findings;
     if board.create_open {
         return Some(create_dialog(state, theme));
+    }
+    if research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security {
+        return research::dialog(state, theme);
     }
     let id = board.selected_id.as_deref()?;
     let mut body = col()
@@ -1178,6 +1204,7 @@ mod tests {
             workspace_id: Some(workspace_id),
             workspace_tab: WorkspaceTab::Findings,
             workspaces: vec![WorkspaceSummary {
+                mode: 0,
                 logo_rgba: Vec::new(),
                 id: workspace_id.to_string(),
                 name: "Example Workspace".to_owned(),

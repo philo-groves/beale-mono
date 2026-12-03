@@ -353,6 +353,7 @@ pub(crate) fn preview_sidebar(state: &mut State) {
     state
         .workspaces
         .push(beale_contracts::v1::WorkspaceSummary {
+            mode: 0,
             id: "workspace-second-example".into(),
             name: "Second example workspace".into(),
             directory: "example-second-workspace".into(),
@@ -904,6 +905,7 @@ fn assessment_label(task: &Task, decision: &DecisionRecord) -> &'static str {
 pub(crate) fn preview(state: &mut State, pending: bool) {
     let workspace = "workspace-example".to_owned();
     state.workspaces = vec![beale_contracts::v1::WorkspaceSummary {
+        mode: 0,
         id: workspace.clone(),
         name: "Example workspace".into(),
         directory: "example-workspace".into(),

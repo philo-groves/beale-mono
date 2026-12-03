@@ -67,6 +67,8 @@ fn workspace_context(
     details: WorkspaceDetails,
     surfaces_enabled: bool,
 ) -> Result<String, StatusCode> {
+    let mode_section =
+        system_prompt::workspace_mode(&details).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let relationships = if surfaces_enabled {
         super::surface_relationship_lines(&details.surfaces)
     } else {
@@ -74,7 +76,7 @@ fn workspace_context(
     };
     let summary = details.summary.ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut context = format!(
-        "## Selected Workspace\n\nName: {}\n\nGuidance:\n{}\n",
+        "{mode_section}\n\n## Selected Workspace\n\nName: {}\n\nGuidance:\n{}\n",
         summary.name, details.guidance
     );
     if !details.rules.is_empty() {
@@ -418,6 +420,7 @@ mod tests {
         let context = workspace_context(
             WorkspaceDetails {
                 summary: Some(WorkspaceSummary {
+                    mode: beale_contracts::workspace_mode::WorkspaceMode::History as i32,
                     logo_rgba: Vec::new(),
                     id: Uuid::new_v4().to_string(),
                     name: "Example Workspace".to_owned(),
@@ -428,6 +431,7 @@ mod tests {
                     WorkspaceSurface {
                         id: "boundary-surface".to_owned(),
                         definition: Some(SurfaceDefinition {
+                            research_question: None,
                             type_id: "repository".to_owned(),
                             locator: Some(SurfaceLocator {
                                 kind: "freeform".to_owned(),
@@ -442,6 +446,7 @@ mod tests {
                     WorkspaceSurface {
                         id: "service-surface".to_owned(),
                         definition: Some(SurfaceDefinition {
+                            research_question: None,
                             type_id: "service".to_owned(),
                             locator: Some(SurfaceLocator {
                                 kind: "freeform".to_owned(),
@@ -465,6 +470,11 @@ mod tests {
         )
         .unwrap();
         assert!(context.contains("Example Workspace"));
+        assert!(context.contains("History Mode"));
+        assert!(context.contains("specific sources and passages"));
+        assert!(context.contains("### Evidence and validation"));
+        assert!(context.contains("gaps in the record"));
+        assert!(!context.contains("Conduct authorized vulnerability research"));
         assert!(context.contains("Use synthetic examples."));
         assert!(context.contains("boundary-surface [out of scope; unknown] example.test"));
         assert!(context.contains("exclusion Excluded by operator"));
@@ -480,6 +490,7 @@ mod tests {
         let context = workspace_context(
             WorkspaceDetails {
                 summary: Some(WorkspaceSummary {
+                    mode: 0,
                     logo_rgba: Vec::new(),
                     id: Uuid::new_v4().to_string(),
                     name: "Example Workspace".to_owned(),
@@ -488,6 +499,7 @@ mod tests {
                 guidance: "Follow recorded rules.".to_owned(),
                 surfaces: vec![WorkspaceSurface {
                     definition: Some(SurfaceDefinition {
+                        research_question: None,
                         locator: Some(SurfaceLocator {
                             kind: "freeform".to_owned(),
                             value: "example.test".to_owned(),

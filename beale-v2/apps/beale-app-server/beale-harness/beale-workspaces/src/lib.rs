@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::get,
 };
+use beale_contracts::workspace_mode::WorkspaceMode;
 use beale_contracts::{
     WORKSPACE_CAMPAIGN_PATH, WORKSPACE_DETAILS_PATH, WORKSPACE_FOUNDATION_PATH,
     WORKSPACE_RULES_PATH, WORKSPACE_SURFACE_THREAT_MODEL_PATH, WORKSPACE_SURFACES_PATH,
@@ -35,10 +36,12 @@ use uuid::Uuid;
 mod bugcrowd;
 mod http;
 mod import;
+mod mode;
 mod research_kits;
 mod surface_operations;
 mod threat_model;
 use http::{authorized, checked_body, response};
+pub use mode::mode_guidance;
 pub use surface_operations::{SurfaceTarget, SurfaceWriter};
 
 const DIRECTORIES: [&str; 10] = [
@@ -53,7 +56,7 @@ const DIRECTORIES: [&str; 10] = [
     "scratch",
     "cache",
 ];
-const DEFAULT_GUIDANCE: &str = "# Beale research workspace\n\nRead RULES.md before target operations. Use the Surfaces tools when enabled to inspect recorded scope.\n";
+const DEFAULT_GUIDANCE: &str = "# Beale research workspace\n\nRead RULES.md before research. Follow the workspace research boundaries, operating constraints, and the host-supplied guidance for the selected mode.\n";
 const MAX_MANIFEST_BYTES: usize = 8_000_000;
 
 #[derive(Clone)]
@@ -70,6 +73,7 @@ struct Registry {
 
 #[derive(Clone)]
 struct RegistryEntry {
+    mode: Option<WorkspaceMode>,
     id: String,
     name: String,
     directory: String,
@@ -79,6 +83,7 @@ struct RegistryEntry {
 #[serde(rename_all = "camelCase")]
 struct WorkspaceManifest {
     schema_version: u32,
+    mode: WorkspaceMode,
     workspace_id: String,
     name: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -105,6 +110,8 @@ fn initial_revision() -> u64 {
 #[serde(rename_all = "camelCase")]
 struct StoredManifest {
     schema_version: u32,
+    #[serde(default)]
+    mode: Option<WorkspaceMode>,
     workspace_id: String,
     name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -208,6 +215,8 @@ struct StoredEvidence {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    research_question: Option<beale_contracts::v1::ResearchQuestion>,
     type_id: String,
     name: String,
     locator: StoredLocator,
@@ -239,6 +248,7 @@ struct StoredLocator {
 }
 
 struct ValidatedWorkspace {
+    mode: WorkspaceMode,
     name: String,
     directory: PathBuf,
     guidance: String,
@@ -340,6 +350,14 @@ impl WorkspaceStore {
                 summary(&entry, logo)
             })
             .collect())
+    }
+
+    pub fn mode_for_host(&self, id: &str) -> Result<WorkspaceMode, StatusCode> {
+        let entry = self.entry(id).map_err(|e| e.status())?;
+        Self::manifest(&entry)
+            .map_err(|e| e.status())?
+            .mode
+            .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
 
     pub fn contains(&self, id: &str) -> Result<bool, StatusCode> {
@@ -471,24 +489,7 @@ impl WorkspaceStore {
             .find(|entry| entry.id == id)
             .ok_or(WorkspaceError::NotFound)?;
         let directory = Path::new(&entry.directory);
-        let manifest_bytes = fs::read(directory.join("workspace.json"))
-            .map_err(|_| WorkspaceError::Internal("read workspace manifest"))?;
-        if manifest_bytes.len() > MAX_MANIFEST_BYTES {
-            return Err(WorkspaceError::Internal(
-                "workspace manifest exceeds size limit",
-            ));
-        }
-        let manifest: StoredManifest = serde_json::from_slice(&manifest_bytes)
-            .map_err(|_| WorkspaceError::Internal("decode workspace manifest"))?;
-        let manifest = normalize_manifest(manifest)?;
-        if manifest.schema_version != 7
-            || manifest.workspace_id != entry.id
-            || manifest.name != entry.name
-            || manifest.surfaces.len() > 256
-            || manifest.rules.len() > 128
-        {
-            return Err(WorkspaceError::Internal("invalid workspace manifest"));
-        }
+        let manifest = Self::manifest(&entry)?;
         let guidance = Self::guidance(&entry)?;
         sync_rules_file(directory, &manifest.rules)?;
         let surfaces = manifest
@@ -497,12 +498,7 @@ impl WorkspaceStore {
             .map(surface_dto)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(WorkspaceDetails {
-            summary: Some(WorkspaceSummary {
-                logo_rgba: manifest.logo_rgba,
-                id: entry.id,
-                name: entry.name,
-                directory: entry.directory,
-            }),
+            summary: Some(summary(&entry, manifest.logo_rgba)),
             guidance,
             surfaces,
             rules: manifest.rules,
@@ -527,7 +523,10 @@ impl WorkspaceStore {
 
     fn manifest(entry: &RegistryEntry) -> Result<StoredManifest, WorkspaceError> {
         let manifest = Self::read_manifest(Path::new(&entry.directory))?;
-        if manifest.workspace_id != entry.id || manifest.name != entry.name {
+        if manifest.workspace_id != entry.id
+            || manifest.name != entry.name
+            || manifest.mode != entry.mode
+        {
             return Err(WorkspaceError::Internal("workspace identity mismatch"));
         }
         Ok(manifest)
@@ -549,7 +548,7 @@ impl WorkspaceStore {
         let manifest: StoredManifest = serde_json::from_slice(&bytes)
             .map_err(|_| WorkspaceError::Internal("decode workspace manifest"))?;
         let manifest = normalize_manifest(manifest)?;
-        if manifest.schema_version != 7
+        if manifest.schema_version != 9
             || Uuid::parse_str(&manifest.workspace_id).is_err()
             || !valid_text(&manifest.name, 200, false)
             || !beale_contracts::workspace_logo::valid(&manifest.logo_rgba)
@@ -562,6 +561,10 @@ impl WorkspaceStore {
         {
             return Err(WorkspaceError::Internal("invalid workspace manifest"));
         }
+        validate_map_mode(
+            manifest.mode.ok_or(WorkspaceError::Invalid)?,
+            &manifest.surfaces,
+        )?;
         for surface in manifest.surfaces.iter().chain(&manifest.retired_surfaces) {
             surface_dto(surface.clone())?;
         }
@@ -612,6 +615,9 @@ impl WorkspaceStore {
         surface_id: &str,
     ) -> Result<WorkspaceSurfaceThreatModel, WorkspaceError> {
         let entry = self.entry(id)?;
+        if entry.mode != Some(WorkspaceMode::Security) {
+            return Err(WorkspaceError::Invalid);
+        }
         let manifest = Self::manifest(&entry)?;
         if !manifest
             .surfaces
@@ -653,6 +659,9 @@ impl WorkspaceStore {
             None
         };
         let entry = self.entry(id)?;
+        if entry.mode != Some(WorkspaceMode::Security) {
+            return Err(WorkspaceError::Invalid);
+        }
         let manifest = Self::manifest(&entry)?;
         if !manifest.surfaces.iter().any(|item| item.id == surface_id) {
             return Err(WorkspaceError::Tool(
@@ -805,6 +814,7 @@ impl WorkspaceStore {
                 ),
             ));
         }
+        validate_map_mode(manifest.mode.ok_or(WorkspaceError::Invalid)?, &surfaces)?;
         stamp_lineage(&mut surfaces, &manifest.surfaces, actor)?;
         for old in &manifest.surfaces {
             if !surfaces.iter().any(|item| item.id == old.id) {
@@ -909,7 +919,8 @@ impl WorkspaceStore {
         }
         let id = Uuid::new_v4().to_string();
         let manifest = WorkspaceManifest {
-            schema_version: 7,
+            schema_version: 9,
+            mode: input.mode,
             workspace_id: id.clone(),
             name: input.name.clone(),
             research_kit_id: input.research_kit_id,
@@ -975,12 +986,14 @@ impl WorkspaceStore {
         manifest_bytes.push(b'\n');
         write_new(&input.directory.join("workspace.json"), &manifest_bytes)?;
         let summary = WorkspaceSummary {
+            mode: input.mode as i32,
             logo_rgba: input.logo_rgba,
             id: id.clone(),
             name: input.name.clone(),
             directory: directory.clone(),
         };
         registry.workspaces.push(RegistryEntry {
+            mode: Some(input.mode),
             id,
             name: input.name,
             directory,
@@ -1022,6 +1035,7 @@ impl WorkspaceStore {
         // Read and validate existing metadata without rewriting any workspace files.
         let manifest = Self::read_manifest(&directory).map_err(|_| WorkspaceError::Invalid)?;
         let entry = RegistryEntry {
+            mode: manifest.mode,
             id: manifest.workspace_id,
             name: manifest.name,
             directory: directory.to_string_lossy().into_owned(),
@@ -1041,18 +1055,39 @@ impl WorkspaceStore {
     }
 
     fn read_registry(&self) -> Result<Registry, WorkspaceError> {
-        let workspaces = self
+        let mut rows = self
             .db
             .workspaces()
-            .map_err(|_| WorkspaceError::Internal("read workspace registry"))?
-            .into_iter()
-            .map(|row| RegistryEntry {
-                id: row.id,
-                name: row.name,
-                directory: row.directory,
-            })
-            .collect();
-        Ok(Registry { workspaces })
+            .map_err(|_| WorkspaceError::Internal("read workspace registry"))?;
+        let mut refreshed = Vec::new();
+        for row in &mut rows {
+            // Resolve only old registrations. Preserve missing cache entries until
+            // their files return, and never overwrite an established mode.
+            if row.mode.is_none()
+                && let Ok(manifest) = Self::read_manifest(Path::new(&row.directory))
+                && manifest.workspace_id == row.id
+                && manifest.name == row.name
+            {
+                row.mode = manifest.mode;
+                refreshed.push(row.clone());
+            }
+        }
+        if !refreshed.is_empty() {
+            self.db
+                .refresh_workspace_modes(&refreshed)
+                .map_err(|_| WorkspaceError::Internal("refresh workspace registry modes"))?;
+        }
+        Ok(Registry {
+            workspaces: rows
+                .into_iter()
+                .map(|row| RegistryEntry {
+                    mode: row.mode,
+                    id: row.id,
+                    name: row.name,
+                    directory: row.directory,
+                })
+                .collect(),
+        })
     }
 
     fn write_registry(&self, registry: &Registry) -> Result<(), WorkspaceError> {
@@ -1060,6 +1095,7 @@ impl WorkspaceStore {
             .workspaces
             .iter()
             .map(|entry| WorkspaceRow {
+                mode: entry.mode,
                 id: entry.id.clone(),
                 name: entry.name.clone(),
                 directory: entry.directory.clone(),
@@ -1073,6 +1109,7 @@ impl WorkspaceStore {
 
 fn summary(entry: &RegistryEntry, logo_rgba: Vec<u8>) -> WorkspaceSummary {
     WorkspaceSummary {
+        mode: entry.mode.unwrap_or_default() as i32,
         logo_rgba,
         id: entry.id.clone(),
         name: entry.name.clone(),
@@ -1250,6 +1287,7 @@ fn retire_surface(surface: &StoredSurface, actor: &str) -> Result<StoredSurface,
 
 fn legacy_definition(kind: &str, value: &str) -> StoredDefinition {
     StoredDefinition {
+        research_question: None,
         type_id: kind.to_owned(),
         name: default_surface_name(value),
         locator: StoredLocator {
@@ -1296,6 +1334,7 @@ fn definition_dto(definition: StoredDefinition) -> Result<SurfaceDefinition, Wor
         }
     };
     Ok(SurfaceDefinition {
+        research_question: definition.research_question,
         type_id: definition.type_id,
         name: definition.name,
         locator: Some(SurfaceLocator {
@@ -1384,6 +1423,10 @@ pub fn surface_definition_hint(input: &SurfaceDefinition) -> Option<&'static str
             | "configuration"
             | "other"
     );
+    let known = known
+        || WorkspaceMode::ALL
+            .iter()
+            .any(|mode| mode.map_types().contains(&type_id));
     let extension = (type_id.starts_with("kit.") || type_id.starts_with("custom."))
         && type_id.split('.').all(|part| !part.is_empty());
     if type_id.len() > 64
@@ -1428,6 +1471,18 @@ pub fn surface_definition_hint(input: &SurfaceDefinition) -> Option<&'static str
 }
 
 fn validate_definition(input: SurfaceDefinition) -> Result<StoredDefinition, WorkspaceError> {
+    if let Some(q) = &input.research_question
+        && (!valid_text(&q.question, 4000, true)
+            || !valid_text(&q.validation_plan, 4000, true)
+            || q.assumptions.len() > 32
+            || q.alternatives.len() > 32
+            || q.assumptions
+                .iter()
+                .chain(&q.alternatives)
+                .any(|v| !valid_text(v, 2000, true)))
+    {
+        return Err(WorkspaceError::Invalid);
+    }
     if surface_definition_hint(&input).is_some() {
         return Err(WorkspaceError::Invalid);
     }
@@ -1466,6 +1521,7 @@ fn validate_definition(input: SurfaceDefinition) -> Result<StoredDefinition, Wor
         return Err(WorkspaceError::Invalid);
     }
     Ok(StoredDefinition {
+        research_question: input.research_question,
         type_id: type_id.to_owned(),
         name,
         locator: StoredLocator {
@@ -1503,6 +1559,13 @@ fn surface_number(id: &str) -> Option<u64> {
 }
 
 fn normalize_manifest(mut manifest: StoredManifest) -> Result<StoredManifest, WorkspaceError> {
+    // Only pre-mode manifests may omit mode. An incomplete modern identity is invalid.
+    if manifest.mode.is_none() {
+        if manifest.schema_version >= 8 {
+            return Err(WorkspaceError::Internal("missing workspace mode"));
+        }
+        manifest.mode = Some(WorkspaceMode::Security);
+    }
     if manifest.schema_version == 3 {
         let mut renamed = std::collections::HashMap::new();
         for (index, surface) in manifest.surfaces.iter_mut().enumerate() {
@@ -1604,12 +1667,23 @@ fn normalize_manifest(mut manifest: StoredManifest) -> Result<StoredManifest, Wo
     if manifest.schema_version == 6 {
         manifest.schema_version = 7;
     }
+    if manifest.schema_version == 7 {
+        manifest.schema_version = 8;
+    }
+    if manifest.schema_version == 8 {
+        manifest.schema_version = 9;
+    }
     if !beale_contracts::workspace_logo::valid(&manifest.logo_rgba) {
         return Err(WorkspaceError::Internal("invalid workspace logo"));
     }
-    if manifest.schema_version != 7 {
+    if manifest.schema_version != 9 {
         return Err(WorkspaceError::Internal(
             "invalid workspace manifest version",
+        ));
+    }
+    if manifest.mode != Some(WorkspaceMode::Security) && !manifest.research_kit_id.is_empty() {
+        return Err(WorkspaceError::Internal(
+            "research kit requires security mode",
         ));
     }
     surface_operations::validate_receipts(&manifest.surface_receipts)?;
@@ -1717,6 +1791,28 @@ fn normalize_manifest(mut manifest: StoredManifest) -> Result<StoredManifest, Wo
     Ok(manifest)
 }
 
+fn locator_identity(definition: &StoredDefinition) -> String {
+    if definition.type_id == "domain" || definition.locator.kind == "domain" {
+        definition.locator.value.to_lowercase()
+    } else {
+        definition.locator.value.clone()
+    }
+}
+fn validate_map_mode(
+    mode: WorkspaceMode,
+    surfaces: &[StoredSurface],
+) -> Result<(), WorkspaceError> {
+    for surface in surfaces {
+        if let Some(d) = &surface.definition
+            && (!mode.accepts_map_type(&d.type_id)
+                || (mode == WorkspaceMode::Security && d.research_question.is_some()))
+        {
+            return Err(WorkspaceError::Invalid);
+        }
+    }
+    Ok(())
+}
+
 fn validate_surface_update_with_counter(
     inputs: Vec<WorkspaceSurfaceInput>,
     existing: &[StoredSurface],
@@ -1740,7 +1836,7 @@ fn validate_surface_update_with_counter(
             _ => "other",
         };
         let value = definition.locator.value.clone();
-        if !seen.insert((definition.type_id.clone(), value.to_lowercase())) {
+        if !seen.insert((definition.type_id.clone(), locator_identity(&definition))) {
             return Err(WorkspaceError::Invalid);
         }
         let previous = existing
@@ -1780,7 +1876,10 @@ fn validate_surface_update_with_counter(
         let unchanged = previous.is_some_and(|prior| {
             prior.kind == kind
                 && prior.scope == definition.scope
-                && prior.value.eq_ignore_ascii_case(&value)
+                && prior
+                    .definition
+                    .as_ref()
+                    .is_some_and(|old| locator_identity(old) == locator_identity(&definition))
         });
         let created_by = if unchanged {
             previous.map_or("user", |prior| prior.created_by.as_str())
@@ -1991,6 +2090,10 @@ fn valid_text(value: &str, max: usize, multiline: bool) -> bool {
 }
 
 fn validate(request: CreateWorkspaceRequest) -> Result<ValidatedWorkspace, WorkspaceError> {
+    let mode = WorkspaceMode::try_from(request.mode).map_err(|_| WorkspaceError::Invalid)?;
+    if mode != WorkspaceMode::Security && !request.research_kit_id.is_empty() {
+        return Err(WorkspaceError::Invalid);
+    }
     let name = request.name.trim();
     let guidance = request.guidance.replace("\r\n", "\n").replace('\r', "\n");
     if !valid_text(name, 200, false)
@@ -2034,6 +2137,7 @@ fn validate(request: CreateWorkspaceRequest) -> Result<ValidatedWorkspace, Works
                 .clone_from(&definition.out_of_scope_reason);
         }
     }
+    validate_map_mode(mode, &surfaces)?;
     stamp_lineage(&mut surfaces, &[], "operator")?;
     let mut rules = Vec::with_capacity(request.rules.len());
     let mut seen_rules = HashSet::new();
@@ -2048,6 +2152,7 @@ fn validate(request: CreateWorkspaceRequest) -> Result<ValidatedWorkspace, Works
         return Err(WorkspaceError::Invalid);
     }
     Ok(ValidatedWorkspace {
+        mode,
         name: name.to_owned(),
         directory,
         guidance: guidance.trim().to_owned(),
@@ -2382,6 +2487,7 @@ mod tests {
         WorkspaceSurfaceInput {
             id: String::new(),
             definition: Some(SurfaceDefinition {
+                research_question: None,
                 type_id: "domain".to_owned(),
                 name: value.to_owned(),
                 locator: Some(SurfaceLocator {
@@ -2403,6 +2509,7 @@ mod tests {
 
     fn example_request(directory: &Path) -> CreateWorkspaceRequest {
         CreateWorkspaceRequest {
+            mode: WorkspaceMode::Security as i32,
             name: "Example Workspace".to_owned(),
             directory: directory.to_string_lossy().into_owned(),
             guidance: "Stay within recorded scope.".to_owned(),
@@ -2455,6 +2562,330 @@ mod tests {
         assert_eq!(
             manifest["logoRgba"].as_array().unwrap().len(),
             beale_contracts::workspace_logo::BYTE_LEN
+        );
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn research_maps_preserve_symbols_and_questions_and_reject_wrong_mode_types() {
+        let base =
+            std::env::temp_dir().join(format!("beale-domain-map-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        for mode in WorkspaceMode::ALL
+            .into_iter()
+            .filter(|m| *m != WorkspaceMode::Security)
+        {
+            let mut request = example_request(&base.join(format!("study-{}", mode as i32)));
+            request.mode = mode as i32;
+            let mut first = request.surfaces[0].clone();
+            let d = first.definition.as_mut().unwrap();
+            d.type_id = mode.map_types()[0].into();
+            d.locator = Some(beale_contracts::v1::SurfaceLocator {
+                kind: "freeform".into(),
+                value: "ExampleSymbol".into(),
+            });
+            d.research_question = Some(beale_contracts::v1::ResearchQuestion {
+                question: "Which example interpretation is supported?".into(),
+                assumptions: vec!["Synthetic corpus".into()],
+                alternatives: vec!["Example alternative".into()],
+                validation_plan: "Compare the supplied examples.".into(),
+            });
+            let mut second = first.clone();
+            second.id = String::new();
+            second
+                .definition
+                .as_mut()
+                .unwrap()
+                .locator
+                .as_mut()
+                .unwrap()
+                .value = "examplesymbol".into();
+            request.surfaces = vec![first, second];
+            let summary = store.create(request).unwrap();
+            let details = store.details(&summary.id).unwrap();
+            assert_eq!(details.surfaces.len(), 2);
+            assert!(
+                details.surfaces[0]
+                    .definition
+                    .as_ref()
+                    .unwrap()
+                    .research_question
+                    .is_some()
+            );
+            assert!(store.threat_model(&summary.id, "S1").is_err());
+            let mut wrong = details
+                .surfaces
+                .into_iter()
+                .map(|s| WorkspaceSurfaceInput {
+                    id: s.id,
+                    definition: s.definition,
+                    relationships: s.relationships,
+                })
+                .collect::<Vec<_>>();
+            wrong[0].definition.as_mut().unwrap().type_id = if mode == WorkspaceMode::Mathematics {
+                "cipher.ciphertext"
+            } else {
+                "math.object"
+            }
+            .into();
+            assert!(
+                store
+                    .update_surfaces(
+                        &summary.id,
+                        UpdateWorkspaceSurfacesRequest {
+                            expected_revision: 1,
+                            surfaces: wrong
+                        }
+                    )
+                    .is_err()
+            );
+        }
+        drop(store);
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        assert_eq!(store.list().unwrap().len(), 5);
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn modes_survive_creation_reload_identity_edits_and_registration() {
+        let base = std::env::temp_dir().join(format!("beale-modes-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        for mode in WorkspaceMode::ALL {
+            let directory = base.join(format!("workspace-{}", mode as i32));
+            let mut request = example_request(&directory);
+            request.mode = mode as i32;
+            request.guidance.clear();
+            let created = store.create(request).unwrap();
+            assert_eq!(created.mode, mode as i32);
+            assert_eq!(
+                store.details(&created.id).unwrap().guidance,
+                DEFAULT_GUIDANCE
+            );
+            assert!(!DEFAULT_GUIDANCE.contains("target operations"));
+            let path = directory.join("workspace.json");
+            let manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(manifest["schemaVersion"], 9);
+            assert_eq!(manifest["mode"], serde_json::to_value(mode).unwrap());
+            assert_eq!(
+                store.details(&created.id).unwrap().summary.unwrap().mode,
+                mode as i32
+            );
+            assert_eq!(
+                store
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s.id == created.id)
+                    .unwrap()
+                    .mode,
+                mode as i32
+            );
+            let saved = store
+                .update_foundation(
+                    &created.id,
+                    UpdateWorkspaceFoundationRequest {
+                        expected_revision: 1,
+                        name: created.name.clone(),
+                        guidance: "Updated example guidance.".into(),
+                        logo_rgba: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(saved.summary.unwrap().mode, mode as i32);
+            store.remove(&created.id, &created.name).unwrap();
+            let before = fs::read(&path).unwrap();
+            let registered = store.register(&directory.to_string_lossy()).unwrap();
+            assert_eq!(registered.mode, mode as i32);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        }
+        drop(store);
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        assert_eq!(store.list().unwrap().len(), WorkspaceMode::ALL.len());
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn missing_legacy_mode_defaults_to_security_but_unknown_modes_are_rejected() {
+        let base =
+            std::env::temp_dir().join(format!("beale-mode-compat-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let directory = base.join("workspace");
+        let mut invalid = example_request(&directory);
+        invalid.mode = 999;
+        assert!(matches!(
+            store.create(invalid),
+            Err(WorkspaceError::Invalid)
+        ));
+        assert!(!directory.exists());
+        let mut kit = example_request(&directory);
+        kit.mode = WorkspaceMode::History as i32;
+        kit.research_kit_id = "hackerone".into();
+        assert!(matches!(store.create(kit), Err(WorkspaceError::Invalid)));
+        let created = store.create(example_request(&directory)).unwrap();
+        let path = directory.join("workspace.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        manifest["schemaVersion"] = 7.into();
+        manifest.as_object_mut().unwrap().remove("mode");
+        let legacy = serde_json::to_vec(&manifest).unwrap();
+        fs::write(&path, &legacy).unwrap();
+        assert_eq!(
+            store.details(&created.id).unwrap().summary.unwrap().mode,
+            WorkspaceMode::Security as i32
+        );
+        assert_eq!(
+            store.foundation(&created.id).unwrap().summary.unwrap().mode,
+            0
+        );
+        assert_eq!(store.list().unwrap()[0].mode, 0);
+        store.remove(&created.id, &created.name).unwrap();
+        assert_eq!(
+            store.register(&directory.to_string_lossy()).unwrap().mode,
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+        manifest["mode"] = "unknown".into();
+        fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(store.details(&created.id).is_err());
+        assert_eq!(
+            store.list().unwrap()[0].mode,
+            WorkspaceMode::Security as i32
+        );
+        store.remove(&created.id, &created.name).unwrap();
+        assert!(matches!(
+            store.register(&directory.to_string_lossy()),
+            Err(WorkspaceError::Invalid)
+        ));
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn registry_preserves_mode_when_manifest_is_unavailable_or_corrupt() {
+        let base =
+            std::env::temp_dir().join(format!("beale-mode-registry-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let mut request = example_request(&base.join("study"));
+        request.mode = WorkspaceMode::Mathematics as i32;
+        let study = store.create(request).unwrap();
+        let other = store.create(example_request(&base.join("other"))).unwrap();
+        let path = base.join("study/workspace.json");
+        let valid = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        drop(store);
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(
+            listed
+                .iter()
+                .find(|entry| entry.id == study.id)
+                .unwrap()
+                .mode,
+            study.mode
+        );
+        assert!(store.details(&study.id).is_err());
+        assert!(store.details(&other.id).is_ok());
+        fs::write(&path, b"invalid").unwrap();
+        assert_eq!(store.list().unwrap().len(), 2);
+        assert!(store.details(&study.id).is_err());
+        // Modern missing mode and identity changes must fail on every manifest reader.
+        let original: serde_json::Value = serde_json::from_slice(&valid).unwrap();
+        for (key, value) in [
+            ("mode", serde_json::Value::Null),
+            ("mode", "history".into()),
+            ("foundationRevision", 0.into()),
+        ] {
+            let mut manifest = original.clone();
+            if value.is_null() {
+                manifest.as_object_mut().unwrap().remove(key);
+            } else {
+                manifest[key] = value;
+            }
+            fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(store.details(&study.id).is_err());
+            assert!(store.foundation(&study.id).is_err());
+            assert!(store.surfaces(&study.id).is_err());
+            assert_eq!(
+                store
+                    .list()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry.id == study.id)
+                    .unwrap()
+                    .mode,
+                study.mode
+            );
+        }
+        fs::write(&path, &valid).unwrap();
+        assert_eq!(
+            store.details(&study.id).unwrap().summary.unwrap().mode,
+            study.mode
+        );
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn old_registry_recovers_modes_from_valid_manifests_without_rewriting_files() {
+        let base =
+            std::env::temp_dir().join(format!("beale-mode-upgrade-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let mut request = example_request(&base.join("study"));
+        request.mode = WorkspaceMode::History as i32;
+        let created = store.create(request).unwrap();
+        let path = base.join("study/workspace.json");
+        let before = fs::read(&path).unwrap();
+        // Simulate an older registration awaiting mode resolution after host schema 5.
+        store
+            .db
+            .with_connection(|db| Ok(db.execute("UPDATE workspaces SET mode=NULL", [])?))
+            .unwrap();
+        drop(store);
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            store.list().unwrap()[0].mode,
+            WorkspaceMode::Security as i32
+        );
+        // An unrelated registry write must preserve the unresolved mode so it can
+        // be recovered when the original workspace becomes available again.
+        let other = store.create(example_request(&base.join("other"))).unwrap();
+        assert_eq!(store.db.workspaces().unwrap()[0].mode, None);
+        fs::write(&path, &before).unwrap();
+        assert_eq!(store.list().unwrap()[0].mode, created.mode);
+        assert_eq!(
+            store.db.workspaces().unwrap()[0].mode,
+            Some(WorkspaceMode::History)
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // A stale refresh must not restore removed rows or overwrite a new registration.
+        let mut old = store.db.workspaces().unwrap();
+        old[0].mode = Some(WorkspaceMode::Ciphers);
+        store.db.refresh_workspace_modes(&old).unwrap();
+        assert_eq!(
+            store.db.workspaces().unwrap()[0].mode,
+            Some(WorkspaceMode::History)
+        );
+        store.remove(&created.id, &created.name).unwrap();
+        store.db.refresh_workspace_modes(&old).unwrap();
+        assert_eq!(
+            store
+                .list()
+                .unwrap()
+                .iter()
+                .map(|s| &s.id)
+                .collect::<Vec<_>>(),
+            vec![&other.id]
         );
         drop(store);
         fs::remove_dir_all(base).unwrap();
@@ -2734,7 +3165,7 @@ mod tests {
         });
         let manifest: StoredManifest = serde_json::from_value(value).unwrap();
         let migrated = normalize_manifest(manifest).unwrap();
-        assert_eq!(migrated.schema_version, 7);
+        assert_eq!(migrated.schema_version, 9);
         assert_eq!(migrated.surfaces[0].relationships[0].target_id, "S2");
         assert_eq!(
             migrated.surfaces[1]
@@ -2768,7 +3199,7 @@ mod tests {
         });
         let manifest: StoredManifest = serde_json::from_value(value).unwrap();
         let migrated = normalize_manifest(manifest).unwrap();
-        assert_eq!(migrated.schema_version, 7);
+        assert_eq!(migrated.schema_version, 9);
         assert_eq!(migrated.surfaces[0].id, "S1");
         assert_eq!(migrated.surfaces[0].relationships[0].target_id, "S2");
         assert_eq!(
@@ -2809,7 +3240,7 @@ mod tests {
         assert_eq!(updated.surfaces[0].lineage.len(), 2);
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join("workspace.json")).unwrap()).unwrap();
-        assert_eq!(manifest["schemaVersion"], 7);
+        assert_eq!(manifest["schemaVersion"], 9);
         assert_eq!(
             manifest["surfaces"][0]["definition"]["description"],
             "Updated example description"

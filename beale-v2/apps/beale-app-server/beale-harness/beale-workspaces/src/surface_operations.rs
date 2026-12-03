@@ -249,6 +249,7 @@ mod tests {
             vec![WorkspaceSurfaceInput {
                 id: String::new(),
                 definition: Some(SurfaceDefinition {
+                    research_question: None,
                     type_id: "domain".into(),
                     name: "Example domain".into(),
                     locator: Some(SurfaceLocator {

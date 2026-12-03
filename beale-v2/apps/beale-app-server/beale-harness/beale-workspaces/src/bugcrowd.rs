@@ -293,6 +293,7 @@ fn parse_brief(slug: &str, document: &Value) -> Result<ResearchKitImport, String
             surfaces.push(WorkspaceSurfaceInput {
                 id: String::new(),
                 definition: Some(SurfaceDefinition {
+                    research_question: None,
                     type_id: type_id.to_owned(),
                     name: research_kits::bounded_text(&label, 200),
                     locator: Some(SurfaceLocator {

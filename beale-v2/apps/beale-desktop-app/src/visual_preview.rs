@@ -119,6 +119,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         .enumerate()
     {
         s.workspaces.push(WorkspaceSummary {
+            mode: 0,
             logo_rgba: Vec::new(),
             id: format!("00000000-0000-4000-8000-{:012}", i + 1),
             name: name.to_string(),
@@ -310,6 +311,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         s.workspace_surface_edits.push(WorkspaceSurface {
             id: format!("S{}", i + 1),
             definition: Some(SurfaceDefinition {
+                research_question: None,
                 name: name.into(),
                 type_id: type_id.into(),
                 scope: if excluded {

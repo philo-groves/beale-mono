@@ -84,6 +84,8 @@ fn activates_sidenav(name: &str) -> bool {
             | "runbook_run"
             | "surface_add"
             | "surface_save"
+            | "surface_edit"
+            | "surface_threat_model_remove"
             | "surface_threat_model_edit"
     )
 }

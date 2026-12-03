@@ -9,23 +9,33 @@ use beale_contracts::v1::{
 use beale_workspaces::WorkspaceStore;
 use serde_json::{Value, json};
 
+mod profile;
 mod threat_model;
+pub use profile::for_mode;
 
 pub const FEATURE_ID: &str = "surfaces";
 pub const FEATURE_NAME: &str = "Surfaces";
-pub const FEATURE_DESCRIPTION: &str =
-    "Record surfaces and their parent-child and other relationships.";
+pub const FEATURE_DESCRIPTION: &str = "Map Security surfaces or domain research entities, questions, and evidence-linked relationships.";
 pub const HAS_PROMPT_EXTENSION: bool = false;
-pub const TOOL_COUNT: u32 = 4;
+pub const TOOL_COUNT: u32 = 7;
 
 /// Catalog and session descriptor for this feature.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
+    profile: Some(for_mode),
     id: FEATURE_ID,
     name: FEATURE_NAME,
     description: FEATURE_DESCRIPTION,
     prompt_extension: PROMPT_EXTENSION,
     use_case: "Use to inspect or maintain the workspace surface map and relationships.",
-    tool_names: &[QUERY, READ, SAVE, THREAT_MODEL_EDIT],
+    tool_names: &[
+        QUERY,
+        GET,
+        ADD,
+        EDIT,
+        THREAT_MODEL_GET,
+        THREAT_MODEL_EDIT,
+        THREAT_MODEL_REMOVE,
+    ],
     definitions: Some(definitions),
     review: beale_feature_api::ToolReview::Required,
     subagents: false,
@@ -40,6 +50,7 @@ pub const GET: &str = "surface_get";
 pub const QUERY: &str = "surface_query";
 pub const THREAT_MODEL_GET: &str = "surface_threat_model_get";
 pub const THREAT_MODEL_EDIT: &str = "surface_threat_model_edit";
+pub const THREAT_MODEL_REMOVE: &str = "surface_threat_model_remove";
 pub const READ: &str = "surface_read";
 pub const SAVE: &str = "surface_save";
 
@@ -49,16 +60,21 @@ pub fn definitions() -> Vec<Value> {
     let definition = json!({"type":"object","properties":{"type_id":{"type":"string","description":"Built-in types: repository, code.module, code.package, code.file, documentation, binary, service, api.endpoint, domain, host, container, configuration, other. Extensions use kit.* or custom.*. Use code.module for a module, not module."},"name":{"type":"string"},"locator":locator,"scope":{"type":"string","enum":["in_scope","out_of_scope"]},"description":{"type":"string"},"out_of_scope_reason":{"type":"string"},"evidence_refs":{"type":"array","items":evidence}},"additionalProperties":false});
     let relationship = json!({"type":"object","properties":{"target_id":{"type":"string"},"label":{"type":"string"},"type_id":{"type":"string"},"evidence_refs":{"type":"array","items":evidence}},"required":["target_id","label"],"additionalProperties":false});
     let scenario = json!({"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"attacker_position":{"type":"string"},"preconditions":{"type":"array","items":{"type":"string"}},"suspected_failure":{"type":"string"},"invariant_at_risk":{"type":"string"},"potential_impact":{"type":"string"},"validation_question":{"type":"string"},"evidence_refs":{"type":"array","items":evidence},"disposition":{"type":"string","enum":["open","dismissed"]},"disposition_reason":{"type":"string"},"related_claim_ids":{"type":"array","items":{"type":"string"}}},"required":["title","attacker_position","preconditions","suspected_failure","invariant_at_risk","potential_impact","validation_question"],"additionalProperties":false});
+    let mut create_definition = definition.clone();
+    create_definition["required"] = json!(["type_id", "locator", "scope"]);
     vec![
         json!({"type":"function","name":QUERY,"description":"Query surfaces in this workspace by type, scope, or text. Returns at most 50 surfaces.","parameters":{"type":"object","properties":{"type_id":{"type":"string"},"scope":{"type":"string","enum":["in_scope","out_of_scope"]},"text":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}}),
-        json!({"type":"function","name":READ,"description":"Read one surface record and lineage, or its threat scenarios.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"section":{"type":"string","enum":["record","threat_model"]},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["surface_id","section"],"additionalProperties":false}}),
-        json!({"type":"function","name":SAVE,"description":"Create or revise a surface and its relationships. Set parent_id to place a child beneath exactly one parent; omit it for a top-level surface. Create requires type_id, locator, and scope; revise requires id and workspace_surfaces_revision from surface_read.","parameters":{"type":"object","properties":{"operation":{"type":"string","enum":["create","revise"]},"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"parent_id":{"type":"string"},"definition":definition,"relationships":{"type":"array","items":relationship}},"required":["operation"],"additionalProperties":false}}),
-        json!({"type":"function","name":THREAT_MODEL_EDIT,"description":"Add or replace a plausible failure for this surface, or remove a scenario. Record investigation results as Knowledge claims.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"scenario":scenario,"remove_id":{"type":"string"}},"required":["surface_id"],"additionalProperties":false}}),
+        json!({"type":"function","name":GET,"description":"Read one surface, its lineage, and workspace_surfaces_revision for subsequent edits.","parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
+        json!({"type":"function","name":ADD,"description":"Create a surface with optional relationships. Set parent_id to place it beneath one parent. New scope is a candidate until reviewed.","parameters":{"type":"object","properties":{"parent_id":{"type":"string"},"definition":create_definition,"relationships":{"type":"array","items":relationship}},"required":["definition"],"additionalProperties":false}}),
+        json!({"type":"function","name":EDIT,"description":"Revise a surface or its relationships using workspace_surfaces_revision from surface_get. Omitted fields remain unchanged; an empty parent_id moves it to the top level.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"parent_id":{"type":"string"},"definition":definition,"relationships":{"type":"array","items":relationship}},"required":["id","expected_revision"],"additionalProperties":false}}),
+        json!({"type":"function","name":THREAT_MODEL_GET,"description":"Read a paginated set of threat scenarios for a surface.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["surface_id"],"additionalProperties":false}}),
+        json!({"type":"function","name":THREAT_MODEL_EDIT,"description":"Add or replace a threat scenario. Omit scenario.id to create; retain its ID to replace. A scenario is an investigation hypothesis, not a verified finding.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"scenario":scenario},"required":["surface_id","scenario"],"additionalProperties":false}}),
+        json!({"type":"function","name":THREAT_MODEL_REMOVE,"description":"Remove a threat scenario by its ID, preserving the surface itself.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"scenario_id":{"type":"string"}},"required":["surface_id","scenario_id"],"additionalProperties":false}}),
     ]
 }
 
 pub fn is_tool(name: &str) -> bool {
-    matches!(name, QUERY | READ | SAVE | THREAT_MODEL_EDIT)
+    FEATURE.owns_tool(name)
 }
 
 fn summary_value(value: &str) -> String {
@@ -85,14 +101,14 @@ pub fn summary(store: &WorkspaceStore, workspace_id: &str, name: &str, args: &Va
                 |value| format!("Surface query: {value}"),
             );
     }
-    let selected_name = (name == SAVE)
+    let selected_name = (matches!(name, SAVE | ADD | EDIT))
         .then(|| args.get("definition")?.get("name")?.as_str())
         .flatten()
         .map(summary_value)
         .filter(|value| !value.is_empty());
     let id = match name {
-        SAVE => args.get("id"),
-        READ | THREAT_MODEL_EDIT => args.get("surface_id"),
+        SAVE | GET | EDIT => args.get("id"),
+        READ | THREAT_MODEL_GET | THREAT_MODEL_EDIT | THREAT_MODEL_REMOVE => args.get("surface_id"),
         _ => None,
     }
     .and_then(Value::as_str);
@@ -189,6 +205,10 @@ fn definition(
         .context(ToolError::invalid("definition must be an object"))?;
     for (key, value) in fields {
         match key.as_str() {
+            "research_question" => {
+                result.research_question = serde_json::from_value(value.clone())
+                    .map_err(|_| ToolError::invalid("invalid research question"))?
+            }
             "type_id" => {
                 result.type_id = value
                     .as_str()
@@ -320,7 +340,7 @@ fn surface_json(surface: &WorkspaceSurface, include_lineage: bool) -> Value {
     let definition = surface.definition.as_ref().map(|item| {
         let scope_name = if item.scope == SurfaceScope::InScope as i32 { "in_scope" } else { "out_of_scope" };
         let scope_state = match SurfaceScopeState::try_from(item.scope_state) { Ok(SurfaceScopeState::Approved) => "approved", Ok(SurfaceScopeState::Candidate) => "candidate", _ => "unknown" };
-        json!({"type_id":item.type_id,"name":item.name,"locator":item.locator.as_ref().map(|locator| json!({"kind":locator.kind,"value":locator.value})),"scope":scope_name,"scope_state":scope_state,"description":item.description,"out_of_scope_reason":item.out_of_scope_reason,"evidence_refs":item.evidence_refs.iter().map(evidence_json).collect::<Vec<_>>()})
+        json!({"research_question":item.research_question,"type_id":item.type_id,"name":item.name,"locator":item.locator.as_ref().map(|locator| json!({"kind":locator.kind,"value":locator.value})),"scope":scope_name,"scope_state":scope_state,"description":item.description,"out_of_scope_reason":item.out_of_scope_reason,"evidence_refs":item.evidence_refs.iter().map(evidence_json).collect::<Vec<_>>()})
     });
     let lineage = if include_lineage {
         surface.lineage.iter().map(|event| json!({"number":event.number,"at_ms":event.at_ms,"actor":event.actor,"action":event.action,"changes":event.changes.iter().map(|change| json!({"field":change.field,"before":serde_json::from_str::<Value>(&change.before_json).unwrap_or(Value::Null),"after":serde_json::from_str::<Value>(&change.after_json).unwrap_or(Value::Null)})).collect::<Vec<_>>()})).collect::<Vec<_>>()
@@ -331,6 +351,86 @@ fn surface_json(surface: &WorkspaceSurface, include_lineage: bool) -> Value {
 }
 
 pub fn execute(
+    store: &WorkspaceStore,
+    workspace_id: &str,
+    name: &str,
+    args: &Value,
+    review_approved: bool,
+) -> Result<String> {
+    let mode = store
+        .mode_for_host(workspace_id)
+        .map_err(|_| ToolError::rejected("workspace mode unavailable"))?;
+    ensure!(
+        for_mode(mode)
+            .definitions
+            .iter()
+            .any(|tool| tool["name"] == name),
+        ToolError::rejected("tool does not belong to workspace mode")
+    );
+    let name = match name {
+        "research_map_query" => QUERY,
+        "research_map_get" => GET,
+        "research_map_add" => ADD,
+        "research_map_edit" => EDIT,
+        other => other,
+    };
+    ensure!(is_tool(name), ToolError::invalid("unknown surface tool"));
+    let mut input = args
+        .as_object()
+        .context(ToolError::invalid("arguments must be an object"))?
+        .clone();
+    let allowed: &[&str] = match name {
+        GET => &["id"],
+        ADD => &["definition", "parent_id", "relationships"],
+        EDIT => &[
+            "id",
+            "expected_revision",
+            "definition",
+            "parent_id",
+            "relationships",
+        ],
+        THREAT_MODEL_EDIT => &["surface_id", "scenario"],
+        THREAT_MODEL_REMOVE => &["surface_id", "scenario_id"],
+        _ => return execute_impl(store, workspace_id, name, args, review_approved),
+    };
+    ensure!(
+        input.keys().all(|key| allowed.contains(&key.as_str())),
+        ToolError::invalid("unknown tool argument")
+    );
+    let operation = match name {
+        GET => {
+            let id = required(args, "id")?;
+            input = json!({"surface_id":id,"section":"record"})
+                .as_object()
+                .unwrap()
+                .clone();
+            READ
+        }
+        ADD | EDIT => {
+            input.insert(
+                "operation".into(),
+                json!(if name == ADD { "create" } else { "revise" }),
+            );
+            SAVE
+        }
+        THREAT_MODEL_REMOVE => {
+            let id = required(args, "scenario_id")?;
+            input.remove("scenario_id");
+            input.insert("remove_id".into(), json!(id));
+            THREAT_MODEL_EDIT
+        }
+        _ => name,
+    };
+    execute_impl(
+        store,
+        workspace_id,
+        operation,
+        &Value::Object(input),
+        review_approved,
+    )
+}
+
+fn execute_impl(
     store: &WorkspaceStore,
     workspace_id: &str,
     name: &str,
@@ -621,9 +721,9 @@ mod tests {
     fn tool_contract_requires_definition_and_exposes_typed_evidence() {
         let tools = definitions();
         assert_eq!(tools[0]["name"], QUERY);
-        assert_eq!(tools[1]["name"], READ);
-        assert_eq!(tools[2]["name"], SAVE);
-        assert_eq!(tools[2]["parameters"]["required"], json!(["operation"]));
+        assert_eq!(tools[1]["name"], GET);
+        assert_eq!(tools[2]["name"], ADD);
+        assert_eq!(tools[2]["parameters"]["required"], json!(["definition"]));
         assert!(
             tools[2]["parameters"]["properties"]
                 .get("parent_id")
@@ -640,11 +740,106 @@ mod tests {
                 .is_some()
         );
         assert_eq!(tools.len(), TOOL_COUNT as usize);
-        assert_eq!(tools[3]["name"], THREAT_MODEL_EDIT);
-        assert!(!is_tool(GET));
-        assert!(!is_tool(THREAT_MODEL_GET));
+        assert_eq!(tools[5]["name"], THREAT_MODEL_EDIT);
+        assert!(is_tool(GET));
+        assert!(is_tool(THREAT_MODEL_GET));
+        assert!(!is_tool(SAVE));
+        assert!(!is_tool(READ));
     }
 
+    #[tokio::test]
+    async fn research_maps_enforce_mode_and_round_trip_questions() {
+        use beale_contracts::workspace_mode::WorkspaceMode;
+        for mode in WorkspaceMode::ALL
+            .into_iter()
+            .filter(|m| *m != WorkspaceMode::Security)
+        {
+            let base = std::env::temp_dir().join(format!("beale-map-example-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&base).unwrap();
+            let store = WorkspaceStore::at(base.join("host")).unwrap();
+            let token = "ab".repeat(32);
+            let response = beale_workspaces::router(token.clone(), store.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(WORKSPACES_PATH)
+                        .header("authorization", format!("Bearer {token}"))
+                        .header("content-type", "application/x-protobuf")
+                        .body(Body::from(
+                            CreateWorkspaceRequest {
+                                name: "Example study".into(),
+                                directory: base.join("workspace").to_string_lossy().into_owned(),
+                                mode: mode as i32,
+                                rules: vec![
+                                    "Use only the supplied synthetic research inputs.".into(),
+                                ],
+                                ..Default::default()
+                            }
+                            .encode_to_vec(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), axum::http::StatusCode::CREATED);
+            let workspace =
+                WorkspaceSummary::decode(to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            for tool in [
+                QUERY,
+                GET,
+                ADD,
+                THREAT_MODEL_GET,
+                THREAT_MODEL_EDIT,
+                THREAT_MODEL_REMOVE,
+            ] {
+                assert!(execute(&store, &workspace.id, tool, &json!({}), true).is_err());
+            }
+            let question = json!({"question":"Which interpretation fits the example?","assumptions":["Synthetic input"],"alternatives":["Example alternative"],"validation_plan":"Compare the example evidence"});
+            let added: Value = serde_json::from_str(&execute(&store,&workspace.id,"research_map_add",&json!({"definition":{"type_id":mode.map_types()[0],"locator":{"kind":"freeform","value":"ExampleSymbol"},"scope":"in_scope","research_question":question}}),true).unwrap()).unwrap();
+            assert_eq!(added["definition"]["research_question"], question);
+            let read: Value = serde_json::from_str(
+                &execute(
+                    &store,
+                    &workspace.id,
+                    "research_map_get",
+                    &json!({"id":"S1"}),
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let revision = read["workspace_surfaces_revision"].as_u64().unwrap();
+            execute(&store,&workspace.id,"research_map_edit",&json!({"id":"S1","expected_revision":revision,"definition":{"description":"Example clarification"}}),true).unwrap();
+            let read: Value = serde_json::from_str(
+                &execute(
+                    &store,
+                    &workspace.id,
+                    "research_map_get",
+                    &json!({"id":"S1"}),
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(read["surface"]["definition"]["research_question"], question);
+            execute(&store,&workspace.id,"research_map_edit",&json!({"id":"S1","expected_revision":read["workspace_surfaces_revision"],"definition":{"research_question":null}}),true).unwrap();
+            let read: Value = serde_json::from_str(
+                &execute(
+                    &store,
+                    &workspace.id,
+                    "research_map_get",
+                    &json!({"id":"S1"}),
+                    true,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(read["surface"]["definition"]["research_question"].is_null());
+            drop(store);
+            std::fs::remove_dir_all(base).unwrap();
+        }
+    }
     #[tokio::test]
     async fn tools_add_edit_get_and_query_workspace_surfaces() {
         let base =
@@ -673,7 +868,37 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::CREATED);
         let workspace =
             WorkspaceSummary::decode(to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
-        let invalid_type = execute(
+        assert!(
+            execute(
+                &store,
+                &workspace.id,
+                ADD,
+                &json!({"operation":"revise"}),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &store,
+                &workspace.id,
+                GET,
+                &json!({"id":"S1","section":"threat_model"}),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            execute(
+                &store,
+                &workspace.id,
+                THREAT_MODEL_EDIT,
+                &json!({"surface_id":"S1","remove_id":"T1"}),
+                false
+            )
+            .is_err()
+        );
+        let invalid_type = execute_impl(
             &store,
             &workspace.id,
             SAVE,
@@ -686,7 +911,7 @@ mod tests {
                 .to_string()
                 .contains("use repository, code.module")
         );
-        let invalid_locator = execute(
+        let invalid_locator = execute_impl(
             &store,
             &workspace.id,
             SAVE,
@@ -699,7 +924,13 @@ mod tests {
                 .to_string()
                 .contains("locator kind is incompatible")
         );
-        let added: Value = serde_json::from_str(&execute(&store, &workspace.id, SAVE, &json!({"operation":"create","definition":{"type_id":"repository","name":"Example repository","locator":{"kind":"freeform","value":"example repository"},"scope":"in_scope","description":"Example research code.","evidence_refs":[{"kind":"artifact","reference":"artifact-example-001"}]} }), false).unwrap()).unwrap();
+        let added: Value = serde_json::from_str(&execute(&store, &workspace.id, ADD, &json!({"definition":{"type_id":"repository","name":"Example repository","locator":{"kind":"freeform","value":"example repository"},"scope":"in_scope","description":"Example research code.","evidence_refs":[{"kind":"artifact","reference":"artifact-example-001"}]} }), false).unwrap()).unwrap();
+        let read: Value = serde_json::from_str(
+            &execute(&store, &workspace.id, GET, &json!({"id":"S1"}), false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(read["workspace_surfaces_revision"], 2);
+        assert!(execute(&store,&workspace.id,EDIT,&json!({"id":"S1","expected_revision":1,"definition":{"description":"Example stale edit"}}),false).is_err());
         assert_eq!(
             summary(&store, &workspace.id, QUERY, &json!({"text":"parser"})),
             "Surface query: parser"
@@ -738,7 +969,7 @@ mod tests {
             "artifact-example-001"
         );
         assert!(
-            execute(
+            execute_impl(
                 &store,
                 &workspace.id,
                 SAVE,
@@ -748,7 +979,7 @@ mod tests {
             .is_err()
         );
         let edited: Value = serde_json::from_str(
-            &execute(
+            &execute_impl(
                 &store,
                 &workspace.id,
                 SAVE,
@@ -762,7 +993,7 @@ mod tests {
         assert_eq!(edited["definition"]["scope_state"], "approved");
         assert_eq!(edited["lineage"][1]["actor"], "agent");
         let fetched: Value = serde_json::from_str(
-            &execute(
+            &execute_impl(
                 &store,
                 &workspace.id,
                 READ,
@@ -777,9 +1008,9 @@ mod tests {
             "Example parser repository."
         );
         assert_eq!(fetched["workspace_surfaces_revision"], 3);
-        assert!(execute(&store, &workspace.id, SAVE, &json!({"operation":"revise","id":"S1","expected_revision":2,"definition":{"description":"Stale edit"}}), false).is_err());
+        assert!(execute_impl(&store, &workspace.id, SAVE, &json!({"operation":"revise","id":"S1","expected_revision":2,"definition":{"description":"Stale edit"}}), false).is_err());
         let queried: Value = serde_json::from_str(
-            &execute(
+            &execute_impl(
                 &store,
                 &workspace.id,
                 QUERY,
@@ -791,7 +1022,7 @@ mod tests {
         .unwrap();
         assert_eq!(queried["surfaces"].as_array().unwrap().len(), 1);
         assert!(
-            execute(
+            execute_impl(
                 &store,
                 &workspace.id,
                 EDIT,
@@ -800,14 +1031,14 @@ mod tests {
             )
             .is_err()
         );
-        let child: Value = serde_json::from_str(&execute(
+        let child: Value = serde_json::from_str(&execute_impl(
             &store, &workspace.id, SAVE,
             &json!({"operation":"create","parent_id":"S1","definition":{"type_id":"repository","name":"Example child","locator":{"kind":"freeform","value":"example child"},"scope":"in_scope"}}),
             false,
         ).unwrap()).unwrap();
         assert_eq!(child["id"], "S2");
         let parent: Value = serde_json::from_str(
-            &execute(
+            &execute_impl(
                 &store,
                 &workspace.id,
                 READ,
@@ -828,8 +1059,8 @@ mod tests {
             &execute(
                 &store,
                 &workspace.id,
-                READ,
-                &json!({"surface_id":"S2","section":"threat_model"}),
+                THREAT_MODEL_GET,
+                &json!({"surface_id":"S2"}),
                 false,
             )
             .unwrap(),
@@ -839,6 +1070,26 @@ mod tests {
             model["scenarios"][0]["title"],
             "Example trust-boundary failure"
         );
+        execute(
+            &store,
+            &workspace.id,
+            THREAT_MODEL_REMOVE,
+            &json!({"surface_id":"S2","scenario_id":"T1"}),
+            false,
+        )
+        .unwrap();
+        let removed: Value = serde_json::from_str(
+            &execute(
+                &store,
+                &workspace.id,
+                THREAT_MODEL_GET,
+                &json!({"surface_id":"S2"}),
+                false,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(removed["total_scenarios"], 0);
         drop(store);
         std::fs::remove_dir_all(base).unwrap();
     }

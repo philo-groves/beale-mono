@@ -11,6 +11,7 @@ fn router(f: &Fixture) -> Router {
     f.service
         .db
         .replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
             id: f.root.workspace_id.clone(),
             name: "Example workspace".into(),
             directory: "example-workspace".into(),
@@ -46,11 +47,13 @@ async fn sidebar_counts_and_pages_cover_all_registered_scoped_workspaces() {
         .db
         .replace_workspaces(&[
             beale_storage::WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: f.root.workspace_id.clone(),
                 name: "Example".into(),
                 directory: "example-workspace".into(),
             },
             beale_storage::WorkspaceRow {
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
                 id: "workspace-second".into(),
                 name: "Second example".into(),
                 directory: "example-second".into(),

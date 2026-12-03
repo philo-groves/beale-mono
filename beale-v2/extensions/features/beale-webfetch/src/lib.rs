@@ -11,16 +11,17 @@ pub const FEATURE_NAME: &str = "Webfetch";
 pub const FEATURE_DESCRIPTION: &str =
     "Search the web and retrieve readable text and links from HTTP(S) pages.";
 pub const HAS_PROMPT_EXTENSION: bool = true;
-pub const TOOL_COUNT: u32 = 1;
+pub const TOOL_COUNT: u32 = 2;
 
 /// Catalog and session descriptor for this feature.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
+    profile: None,
     id: FEATURE_ID,
     name: FEATURE_NAME,
     description: FEATURE_DESCRIPTION,
     prompt_extension: PROMPT_EXTENSION,
     use_case: "Use to search the web or retrieve readable page text and links.",
-    tool_names: &[TOOL_NAME],
+    tool_names: &[SEARCH, FETCH],
     definitions: Some(feature_tools),
     review: beale_feature_api::ToolReview::Required,
     subagents: true,
@@ -28,14 +29,30 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     startup: &[],
 };
 
-fn feature_tools() -> Vec<Value> {
-    vec![definition()]
-}
-pub const TOOL_NAME: &str = "webfetch";
+pub const SEARCH: &str = "web_search";
+pub const FETCH: &str = "web_fetch";
 pub const PROMPT_EXTENSION: &str = include_str!("../FEATURE.md");
-
-pub fn definition() -> Value {
-    json!({"type":"function","name":TOOL_NAME,"description":"Search the web with a query or fetch a page by URL. Returns readable text and links without executing JavaScript. Supply exactly one of query or url.","parameters":{"type":"object","properties":{"query":{"type":"string"},"url":{"type":"string"}},"additionalProperties":false}})
+pub fn is_tool(name: &str) -> bool {
+    matches!(name, SEARCH | FETCH)
+}
+fn feature_tools() -> Vec<Value> {
+    vec![
+        json!({"type":"function","name":SEARCH,"description":"Search the web and return readable search results and source links. Does not execute JavaScript.","parameters":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":500}},"required":["query"],"additionalProperties":false}}),
+        json!({"type":"function","name":FETCH,"description":"Retrieve readable text and links from one HTTP(S) page without executing JavaScript.","parameters":{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":4096}},"required":["url"],"additionalProperties":false}}),
+    ]
+}
+pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<()> {
+    let fields = args.as_object().context("arguments must be an object")?;
+    let field = match name {
+        SEARCH => "query",
+        FETCH => "url",
+        _ => bail!("unknown web tool"),
+    };
+    ensure!(
+        fields.len() == 1 && fields.contains_key(field),
+        "invalid arguments for {name}"
+    );
+    validate_arguments(args)
 }
 
 pub fn summary(args: &Value) -> String {
@@ -440,11 +457,22 @@ mod tests {
     };
 
     #[test]
-    fn feature_exposes_one_webfetch_tool() {
-        assert_eq!(TOOL_COUNT, 1);
-        assert_eq!(definition()["name"], TOOL_NAME);
-        assert_eq!(definition()["parameters"]["additionalProperties"], false);
-        assert!(PROMPT_EXTENSION.contains("`webfetch`"));
+    fn feature_exposes_distinct_search_and_fetch_tools() {
+        let tools = feature_tools();
+        assert_eq!(tools.len(), TOOL_COUNT as usize);
+        assert_eq!(tools[0]["parameters"]["required"], json!(["query"]));
+        assert_eq!(tools[1]["parameters"]["required"], json!(["url"]));
+        assert!(validate_tool_arguments(SEARCH, &json!({"query":"example documentation"})).is_ok());
+        assert!(validate_tool_arguments(FETCH, &json!({"url":"https://example.test"})).is_ok());
+        assert!(validate_tool_arguments(SEARCH, &json!({"url":"https://example.test"})).is_err());
+        assert!(validate_tool_arguments(FETCH, &json!({"query":"example"})).is_err());
+        assert!(
+            validate_tool_arguments(
+                FETCH,
+                &json!({"url":"https://example.test","query":"example"})
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -354,6 +354,7 @@ dependencies = [
 name = "beale-feature-api"
 version = "0.1.0"
 dependencies = [
+ "beale-contracts",
  "serde_json",
 ]
 
