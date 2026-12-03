@@ -129,6 +129,8 @@ impl ToolResult {
 /// are read only by optional features.
 #[allow(dead_code)]
 pub(crate) struct ToolRuntime<'a> {
+    #[cfg(feature = "surfaces")]
+    pub surface_assignment: Option<&'a beale_contracts::runner::Assignment>,
     pub state: &'a SessionState,
     pub workspace_id: &'a str,
     pub session_id: &'a str,
@@ -345,7 +347,18 @@ impl ToolRuntime<'_> {
                 &arguments,
                 reviewed,
             ) {
-                Ok(value) => ToolResult::new(value, false),
+                Ok(value) => {
+                    if let Some(surface) = beale_surfaces::touched_surface(name, &value) {
+                        self.state.surface_activity.touch(
+                            self.workspace_id,
+                            self.session_id,
+                            self.agent_id,
+                            self.surface_assignment,
+                            &surface,
+                        );
+                    }
+                    ToolResult::new(value, false)
+                }
                 Err(error) => ToolResult::error(format!("Surface tool error: {error}")),
             };
         }

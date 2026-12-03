@@ -277,3 +277,18 @@ Surfaces is labeled Research Map outside Security. Its entity editor accepts dom
 types and exploration questions with assumptions, alternatives and validation plans.
 Security threat-model tools are unavailable in those workspaces. Existing Security
 records, workspace scope and feature toggles are preserved.
+
+### Surface activity
+
+The workspace surface graph (including Research Map) refreshes harness activity
+while visible. A surface touched by an active agent has a blue circle; a badge
+above its top-right edge counts distinct active delegated workers. Main-session
+activity also turns the circle blue and does not add to the subagent badge.
+Successful individual reads, creates and updates establish activity automatically;
+repeated calls do not inflate the count. Broad queries do not activate their results.
+
+Completed, stopped and expired runs clear their footprints. Failed refreshes clear
+activity, and cached markers expire after ten seconds without a fresh snapshot.
+Agent-created or edited graph records refresh alongside activity when no operator
+draft or graph editor is open. Unsaved edits are preserved. Protocol 3.22 requires
+updated Desktop and app-server builds; activity is not stored in workspace files.

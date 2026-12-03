@@ -772,6 +772,10 @@ pub(crate) async fn run_one_turn(
     let loop_config = beale_agent_loop::LoopConfig::session(provider == Provider::Anthropic);
     let mut loop_state =
         beale_agent_loop::LoopState::new(beale_providers::message_format(provider, mode), input);
+    #[cfg(feature = "surfaces")]
+    let _surface_activity = state
+        .surface_activity
+        .start_session(&request.workspace_id, &session.id);
     let mut ports = ports::EnginePorts {
         recovery,
         state,

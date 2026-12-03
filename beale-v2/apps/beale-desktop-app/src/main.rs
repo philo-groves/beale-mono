@@ -42,6 +42,7 @@ mod session_sidenav;
 mod sessions;
 mod settings_scroll;
 mod subagent_canvas;
+mod surface_activity;
 mod surface_canvas;
 mod task_artifact_client;
 mod task_client;
@@ -728,6 +729,7 @@ struct State {
     workspace_tab: workspace_view::WorkspaceTab,
     workspace_guidance_view: workspace_view::GuidanceView,
     workspace_details: Option<WorkspaceDetails>,
+    surface_activity: surface_activity::Cache,
     workspace_details_loading: bool,
     workspace_details_error: String,
     workspace_findings: findings_view::FindingsBoard,
@@ -1023,6 +1025,7 @@ impl Default for State {
             workspace_tab: workspace_view::WorkspaceTab::default(),
             workspace_guidance_view: workspace_view::GuidanceView::default(),
             workspace_details: None,
+            surface_activity: surface_activity::Cache::default(),
             workspace_details_loading: false,
             workspace_details_error: String::new(),
             workspace_findings: findings_view::FindingsBoard::default(),
@@ -1413,6 +1416,7 @@ impl State {
                     self.workspace_surface_selected = None;
                     self.workspace_id = Some(id);
                     self.workspace_details = None;
+                    self.surface_activity = surface_activity::Cache::default();
                     self.workspace_findings.reset();
                     self.findings_lane_scrolls = findings_view::lane_scrolls();
                     load_workspace = Some(id);
@@ -7652,6 +7656,15 @@ fn main() -> std::process::ExitCode {
                         state.sign_in_prompt = None;
                     }
                     true
+                }
+            });
+            handle.update(|state, _| {
+                if state.primary_view == PrimaryView::Workspace
+                    && state.workspace_tab == workspace_view::WorkspaceTab::Surfaces
+                    && let Some(id) = state.workspace_id
+                    && extensions_view::surfaces_enabled(state, &id.to_string())
+                {
+                    surface_activity::start_load(state, id);
                 }
             });
             if poll_archive {

@@ -1488,3 +1488,59 @@ async fn turn_lock_does_not_block_tool_mutation_lock_and_mutations_still_seriali
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(feature = "surfaces")]
+#[test]
+fn surface_activity_tracks_worker_lifecycle_without_assigning_surfaces() {
+    let f = Fixture::new(FakeBackend::default());
+    let activity = crate::surface_activity::Activity::new(f.proxy.journal.clone());
+    let a = &f.assignment;
+    let ids = std::collections::HashSet::from(["S1"]);
+    activity.touch(&a.workspace_id, &a.session_id, &a.agent_id, Some(a), "S1");
+    activity.touch(&a.workspace_id, &a.session_id, &a.agent_id, Some(a), "S1");
+    let counts = activity.counts(&a.workspace_id, &ids, now());
+    assert_eq!(counts[0].active_agents, 1);
+    assert_eq!(counts[0].active_subagents, 1);
+    assert!(activity.counts("workspace-other", &ids, now()).is_empty());
+    f.proxy
+        .journal
+        .control(&a.lease, Control::Continue)
+        .unwrap();
+    assert_eq!(activity.counts(&a.workspace_id, &ids, now()).len(), 1);
+    f.proxy.journal.control(&a.lease, Control::Stop).unwrap();
+    assert!(activity.counts(&a.workspace_id, &ids, now()).is_empty());
+    f.proxy
+        .journal
+        .control(&a.lease, Control::Continue)
+        .unwrap();
+    assert!(activity.counts(&a.workspace_id, &ids, now()).is_empty());
+    activity.touch(&a.workspace_id, &a.session_id, &a.agent_id, Some(a), "S1");
+    assert!(
+        activity
+            .counts(&a.workspace_id, &ids, a.lease_expires_at_ms)
+            .is_empty()
+    );
+    activity.touch(&a.workspace_id, &a.session_id, &a.agent_id, Some(a), "S1");
+    let mut wrong_lease = a.lease.clone();
+    wrong_lease.epoch += 1;
+    assert!(
+        !f.proxy
+            .journal
+            .surface_actor_active(&wrong_lease, &a.workspace_id, now())
+            .unwrap()
+    );
+    f.proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE runner_assignments SET completed=1 WHERE id=?1",
+                [&a.lease.assignment_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(activity.counts(&a.workspace_id, &ids, now()).is_empty());
+    drop(activity);
+    f.cleanup();
+}

@@ -439,6 +439,19 @@ message WorkspaceSurfaces {
   uint64 revision = 2;
 }
 
+// Ephemeral host activity, separate from surface definitions and lineage.
+message SurfaceActivity {
+  string surface_id = 1;
+  uint32 active_agents = 2;
+  uint32 active_subagents = 3;
+}
+message WorkspaceSurfaceActivity {
+  uint64 revision = 4;
+  string workspace_id = 1;
+  WorkspaceSurfaces surfaces = 2;
+  repeated SurfaceActivity activity = 3;
+}
+
 message UpdateWorkspaceSurfacesRequest {
   uint64 expected_revision = 1;
   repeated WorkspaceSurfaceInput surfaces = 2;

@@ -442,6 +442,8 @@ impl AgentPorts for EnginePorts<'_> {
         }
         let mutation_lock = crate::mutation_lock(self.state, self.session_id).await;
         let runtime = tool_runtime::ToolRuntime {
+            #[cfg(feature = "surfaces")]
+            surface_assignment: None,
             state: self.state,
             workspace_id: self.workspace_id,
             session_id: self.session_id,

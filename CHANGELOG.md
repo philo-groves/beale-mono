@@ -14,6 +14,8 @@
 
 #### Added
 
+- V2 surface graphs show blue active-agent circles and a top-right subagent count, derived automatically from successful individual surface tool calls. Live refresh includes agent-created graph records while preserving unsaved operator edits.
+
 - V2 Findings now uses domain-specific records, evidence-backed assessments and revision history outside Security. Research Map replaces threat-model workflows with domain entities and exploration questions; Desktop shows domain details instead of impact/reachability plots.
 
 - V2 workspaces select Security, Mathematics, History, Puzzles, Investigations, or Ciphers Mode at creation. Mode is saved with workspace identity and inherited by research sessions and delegated tasks; existing workspaces default to Security. Protocol 3.21 and workspace manifest schema 9 require updating Desktop and app servers together.
@@ -559,6 +561,8 @@
 ### app-server
 
 #### Added
+
+- Protocol 3.22 adds authenticated surface activity snapshots with revision-aware graph refresh. Harness-owned footprints deduplicate agents and clear on run completion, stopping, uncertainty or lease expiry; Surfaces tools are available to delegated workers under existing review and workspace scope. Activity is ephemeral and requires no storage migration.
 
 - V2 native feature profiles derive tools and guidance from workspace mode and enforce the same contract at execution. Findings schema 3 adds typed research records with evidence digests and revision-bound dependencies; manifest schema 9 and protocol 3.21 add Research Map questions. Memory extraction and delegated assessment guidance use the workspace domain. Existing Security records retain their lifecycle.
 

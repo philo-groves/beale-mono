@@ -723,6 +723,28 @@ pub mod v1 {
         pub revision: u64,
     }
 
+    /// Ephemeral harness activity; never part of a workspace manifest.
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SurfaceActivity {
+        #[prost(string, tag = "1")]
+        pub surface_id: String,
+        #[prost(uint32, tag = "2")]
+        pub active_agents: u32,
+        #[prost(uint32, tag = "3")]
+        pub active_subagents: u32,
+    }
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct WorkspaceSurfaceActivity {
+        #[prost(uint64, tag = "4")]
+        pub revision: u64,
+        #[prost(string, tag = "1")]
+        pub workspace_id: String,
+        #[prost(message, optional, tag = "2")]
+        pub surfaces: Option<WorkspaceSurfaces>,
+        #[prost(message, repeated, tag = "3")]
+        pub activity: Vec<SurfaceActivity>,
+    }
+
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct UpdateWorkspaceSurfacesRequest {
         #[prost(uint64, tag = "1")]
@@ -1765,7 +1787,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 21;
+pub const PROTOCOL_MINOR: u32 = 22;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1791,6 +1813,7 @@ pub const RESEARCH_KIT_SET_ENABLED_PATH: &str = "/v1/research-kits/set-enabled";
 pub const WORKSPACE_DETAILS_PATH: &str = "/v1/workspaces/{id}";
 pub const WORKSPACE_CAMPAIGN_PATH: &str = "/v1/workspaces/{id}/campaign";
 pub const WORKSPACE_FOUNDATION_PATH: &str = "/v1/workspaces/{id}/foundation";
+pub const WORKSPACE_SURFACE_ACTIVITY_PATH: &str = "/v1/workspaces/{id}/surfaces/activity";
 pub const WORKSPACE_SURFACES_PATH: &str = "/v1/workspaces/{id}/surfaces";
 pub const WORKSPACE_SURFACE_THREAT_MODEL_PATH: &str =
     "/v1/workspaces/{id}/surfaces/{surface_id}/threat-model";

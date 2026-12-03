@@ -696,6 +696,24 @@ impl Journal {
         })
     }
 
+    /// Activity is visible only for a current, running, unblocked worker lease.
+    #[cfg(feature = "surfaces")]
+    pub(crate) fn surface_actor_active(
+        &self,
+        lease: &Lease,
+        workspace: &str,
+        time: u64,
+    ) -> anyhow::Result<bool> {
+        self.db.with_connection(|db| {
+            let row: Option<(String, bool)> = db.query_row("SELECT document,completed FROM runner_assignments WHERE id=?1", [&lease.assignment_id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((document, completed)) = row else { return Ok(false); };
+            let assignment: Assignment = serde_json::from_str(&document)?;
+            if completed || assignment.workspace_id != workspace || assignment.lease != *lease || assignment.lease_expires_at_ms <= time || matches!(assignment.checkpoint.state.phase, beale_contracts::agent_state::Phase::Done { .. }) { return Ok(false); }
+            let blocked: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runner_controls WHERE assignment_id=?1 AND epoch=?2 AND command<>?3) OR EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND state='indeterminate')", params![lease.assignment_id, i64::try_from(lease.epoch)?, encode(&Control::Continue)?], |r| r.get(0))?;
+            Ok(!blocked)
+        })
+    }
+
     pub fn observation(
         &self,
         id: &str,

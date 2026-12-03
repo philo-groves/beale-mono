@@ -7,7 +7,7 @@ authenticated, workspace-scoped task inspection through
 workspace. The read-only version 1 JSON envelope publishes bounded task plans,
 cross-run attempt history and recorded assessments. See the
 [Swarm documentation](../../extensions/features/beale-swarm/README.md#desktop-inspection).
-Update Desktop and app servers together; the current protocol is 3.21 and Swarm database schema is 12.
+Update Desktop and app servers together; the current protocol is 3.22 and Swarm database schema is 12.
 
 The app server is Beale's host process. It owns provider credentials, research sessions, workspace records, durable storage, Hive coordination, and research execution. Desktop and other clients connect to it; they do not open its database or run the research engine.
 
@@ -317,3 +317,21 @@ Goals and Swarm retain their execution and coordination semantics with domain
 research guidance. A completed run or published artifact is not a completed
 research assessment. No new formal proof checker or automatic publication workflow
 is supplied; reviewed proofs, command results and publication remain distinct.
+
+### Live surface activity
+
+Protocol 3.22 adds an authenticated, workspace-scoped surface activity snapshot at
+`/v1/workspaces/{id}/surfaces/activity`. Successful individual Surfaces and Research
+Map reads, creates and edits leave an ephemeral footprint for the calling agent.
+Threat-model operations count as touching their surface; broad queries do not.
+Repeated calls by one agent count once per surface, and a run can touch multiple
+surfaces. Surfaces tools are available to delegated workers under the existing
+feature scope, mode contract and tool review rules.
+
+Main-session footprints end with the turn, including cancellation. Worker
+footprints require a current lease and disappear on completion, stop/yield,
+uncertain execution or lease expiration. Host restarts clear all footprints. This
+is activity telemetry, not surface assignment, ownership, scope approval, or a
+change to workspace records. No persistence migration or new model tool is added.
+The snapshot returns counts and the graph revision; clients can supply `revision`
+to omit unchanged graph records. Update Desktop and app-server together.

@@ -80,15 +80,32 @@ fn marker(
     let surface = &state.workspace_surface_edits[index];
     let radius = if is_center { 8.0 } else { 6.0 };
     let excluded = atlas::out_of_scope(surface);
-    let dot_color = if excluded {
+    let (agents, subagents) = state
+        .surface_activity
+        .count(state.workspace_id, &surface.id);
+    let blue = theme.color(if matches!(theme.name(), "Light" | "Cream") {
+        "#2563eb"
+    } else {
+        "#78b4f0"
+    });
+    let dot_color = if agents > 0 {
+        blue
+    } else if excluded {
         theme.color("#e07676")
     } else {
         theme.color("#969696")
     };
-    el().key(format!("workspace-surface-web-node-{index}"))
+    let mut marker = el()
+        .key(format!("workspace-surface-web-node-{index}"))
         .role("button")
-        .label(detail(surface))
-        .help(detail(surface))
+        .label(format!(
+            "{}\n{agents} active agents; {subagents} subagents",
+            detail(surface)
+        ))
+        .help(format!(
+            "{}\n{agents} active agents; {subagents} subagents",
+            detail(surface)
+        ))
         .absolute(center[0] - 12.0, center[1] - 12.0)
         .size(24.0, 24.0)
         .center()
@@ -96,7 +113,9 @@ fn marker(
             el().key(format!("workspace-surface-web-dot-{index}"))
                 .size(radius * 2.0, radius * 2.0)
                 .radius(radius)
-                .fill(dot_color.alpha(if is_center {
+                .fill(dot_color.alpha(if agents > 0 {
+                    1.0
+                } else if is_center {
                     0.85
                 } else if excluded {
                     0.8
@@ -129,7 +148,26 @@ fn marker(
                     .push(state.workspace_surface_edits[index].id.clone());
                 tx.scroll_to_y(SCROLL_KEY, 0.0);
             }
-        })
+        });
+    if subagents > 0 {
+        marker = marker.child(
+            el().key(format!("workspace-surface-agent-count-{index}"))
+                .label(format!("{subagents} active subagents"))
+                .absolute(19.0, -12.0)
+                .min_w(18.0)
+                .h(16.0)
+                .px(4.0)
+                .center()
+                .radius(8.0)
+                .fill(blue)
+                .child(
+                    text(subagents.to_string())
+                        .font(ui_font(10.0, 600.0))
+                        .color(theme.color("#0d0d0d")),
+                ),
+        );
+    }
+    marker
 }
 
 fn title(state: &State, theme: ThemeStyle<'_>, index: usize, center_x: f32, top: f32) -> El {
@@ -534,6 +572,73 @@ pub(super) fn render(
 mod tests {
     use super::GraphLayout;
 
+    #[test]
+    fn active_subagent_badge_is_above_and_right_of_the_circle() {
+        use super::*;
+        use beale_contracts::v1::{SurfaceActivity, WorkspaceSurfaceActivity, WorkspaceSurfaces};
+        let id = uuid::Uuid::new_v4();
+        let mut state = State {
+            workspace_id: Some(id),
+            workspace_surface_edits: vec![WorkspaceSurface {
+                id: "S1".into(),
+                ..Default::default()
+            }],
+            ..State::default()
+        };
+        let surfaces = state.workspace_surface_edits.clone();
+        crate::surface_activity::apply(
+            &mut state,
+            id,
+            WorkspaceSurfaceActivity {
+                revision: 1,
+                workspace_id: id.to_string(),
+                surfaces: Some(WorkspaceSurfaces {
+                    surfaces,
+                    revision: 1,
+                }),
+                activity: vec![SurfaceActivity {
+                    surface_id: "S1".into(),
+                    active_agents: 3,
+                    active_subagents: 2,
+                }],
+            },
+        )
+        .unwrap();
+        let mut runtime = rune::Runtime::new(
+            state,
+            |state: &State, _: &mut rune::Cx<State>| {
+                el().w_full().h_full().child(marker(
+                    state,
+                    state.appearance.style(),
+                    0,
+                    [100.0, 100.0],
+                    false,
+                ))
+            },
+            (300.0, 200.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let (dot, _) = runtime.presented("workspace-surface-web-dot-0").unwrap();
+        let (badge, _) = runtime
+            .presented("workspace-surface-agent-count-0")
+            .unwrap();
+        assert!(
+            badge[0] > dot[0] + dot[2] / 2.0,
+            "dot {dot:?}; badge {badge:?}"
+        );
+        assert!(badge[1] + badge[3] <= dot[1]);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some("2"))
+        );
+        runtime
+            .update(|state, _| state.surface_activity = crate::surface_activity::Cache::default());
+        runtime.frame(1.0);
+        assert!(runtime.find("workspace-surface-agent-count-0").is_none());
+    }
     #[test]
     fn columns_fit_the_content_width_without_a_fixed_cap() {
         for (width, expected) in [

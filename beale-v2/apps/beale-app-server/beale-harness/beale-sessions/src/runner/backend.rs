@@ -306,6 +306,8 @@ impl Backend for HostBackend {
                 .collect();
             let mutation_lock = crate::mutation_lock(&self.0, &assignment.session_id).await;
             let runtime = ToolRuntime {
+                #[cfg(feature = "surfaces")]
+                surface_assignment: Some(assignment),
                 state: &self.0,
                 workspace_id: &assignment.workspace_id,
                 session_id: &assignment.session_id,

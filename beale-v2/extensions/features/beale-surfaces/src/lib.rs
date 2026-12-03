@@ -38,7 +38,7 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     ],
     definitions: Some(definitions),
     review: beale_feature_api::ToolReview::Required,
-    subagents: false,
+    subagents: true,
     migrations: &[],
     startup: &[],
 };
@@ -75,6 +75,23 @@ pub fn definitions() -> Vec<Value> {
 
 pub fn is_tool(name: &str) -> bool {
     FEATURE.owns_tool(name)
+}
+
+/// The successful operation's explicit surface, never every result of a broad query.
+/// Call only after execution succeeds; create IDs come from the host result.
+pub fn touched_surface(name: &str, output: &str) -> Option<String> {
+    let path = match name {
+        GET | "research_map_get" => "/surface/id",
+        ADD | EDIT | "research_map_add" | "research_map_edit" => "/id",
+        THREAT_MODEL_GET | THREAT_MODEL_EDIT | THREAT_MODEL_REMOVE => "/surface_id",
+        _ => return None,
+    };
+    let value: Value = serde_json::from_str(output).ok()?;
+    if value["deleted"] == true {
+        return None;
+    }
+    let id = value.pointer(path)?.as_str()?;
+    (id.starts_with('S') && id[1..].parse::<u64>().is_ok_and(|v| v > 0)).then(|| id.to_owned())
 }
 
 fn summary_value(value: &str) -> String {
@@ -717,6 +734,37 @@ mod tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
+    #[test]
+    fn activity_uses_explicit_successful_record_results() {
+        const {
+            assert!(FEATURE.subagents);
+        }
+        for mode in beale_contracts::workspace_mode::WorkspaceMode::ALL {
+            let names: Vec<_> = for_mode(mode)
+                .definitions
+                .iter()
+                .map(|d| d["name"].as_str().unwrap().to_owned())
+                .collect();
+            assert!(touched_surface(&names[0], r#"{"surfaces":[{"id":"S1"}]}"#).is_none());
+            assert_eq!(
+                touched_surface(&names[1], r#"{"surface":{"id":"S1"},"deleted":false}"#).as_deref(),
+                Some("S1")
+            );
+            for name in &names[2..4] {
+                assert_eq!(
+                    touched_surface(name, r#"{"id":"S2"}"#).as_deref(),
+                    Some("S2")
+                );
+            }
+        }
+        assert!(touched_surface(GET, r#"{"surface":{"id":"S1"},"deleted":true}"#).is_none());
+        assert!(touched_surface(GET, r#"{"error":"not found"}"#).is_none());
+        assert!(touched_surface(ADD, r#"{"id":"invalid"}"#).is_none());
+        assert_eq!(
+            touched_surface(THREAT_MODEL_GET, r#"{"surface_id":"S1"}"#).as_deref(),
+            Some("S1")
+        );
+    }
     #[test]
     fn tool_contract_requires_definition_and_exposes_typed_evidence() {
         let tools = definitions();

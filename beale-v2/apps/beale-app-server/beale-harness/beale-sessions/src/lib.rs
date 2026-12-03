@@ -380,6 +380,8 @@ mod engine;
 mod http;
 
 mod quick_chat;
+#[cfg(feature = "surfaces")]
+mod surface_activity;
 mod system_prompt;
 mod tool_runtime;
 #[cfg(test)]
@@ -490,6 +492,8 @@ fn review_failed(decision: &beale_safety::ReviewDecision) -> bool {
 
 #[derive(Clone)]
 struct SessionState {
+    #[cfg(feature = "surfaces")]
+    surface_activity: Arc<surface_activity::Activity>,
     #[cfg(feature = "swarm")]
     swarm: Arc<std::sync::OnceLock<swarm::Service>>,
     token: String,
@@ -584,6 +588,8 @@ impl SessionRuntime {
             state.db.clone(),
             Arc::new(runner::HostBackend(state.clone())),
         )?;
+        #[cfg(feature = "surfaces")]
+        state.surface_activity.attach(runner.journal().clone())?;
         #[cfg(feature = "swarm")]
         let hosts = swarm::native_hosts(state.db.clone(), state.workspaces.root().to_path_buf())?;
         #[cfg(feature = "swarm")]
@@ -708,6 +714,11 @@ fn session_router(state: SessionState) -> Router {
         .route(SESSION_TURN_STOP_PATH, post(stop_turn))
         .route(QUICK_CHAT_TURNS_PATH, post(quick_chat::turn))
         .route(QUICK_CHAT_DETAIL_PATH, get(quick_chat::details));
+    #[cfg(feature = "surfaces")]
+    let router = router.route(
+        beale_contracts::WORKSPACE_SURFACE_ACTIVITY_PATH,
+        get(surface_activity::snapshot),
+    );
     #[cfg(feature = "runbooks")]
     let router = router.route(runbooks::CELL_RUN_PATH, post(run_runbook_cell));
 
@@ -792,6 +803,8 @@ fn build_state_with_runtime(
     let credentials = Arc::new(CredentialStore::at(workspaces.root().to_path_buf()));
     sweep_agent_files_once();
     Ok(SessionState {
+        #[cfg(feature = "surfaces")]
+        surface_activity: Arc::new(surface_activity::Activity::default()),
         #[cfg(feature = "swarm")]
         swarm: Arc::new(std::sync::OnceLock::new()),
         token,
