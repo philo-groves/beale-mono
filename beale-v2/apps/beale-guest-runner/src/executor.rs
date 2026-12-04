@@ -23,6 +23,36 @@ pub async fn execute(
             output: "Execution was not dispatched: connection, lease or control changed.".into(),
         };
     }
+    if let GuestTask::VerificationBatch {
+        command: script,
+        timeout_seconds,
+    } = task
+    {
+        let mut runs = Vec::with_capacity(usize::from(beale_contracts::findings::VERIFY_RUNS));
+        for _ in 0..beale_contracts::findings::VERIFY_RUNS {
+            let args = serde_json::json!({"command":script,"timeout_seconds":timeout_seconds});
+            let shell = if cfg!(windows) {
+                "powershell"
+            } else {
+                beale_tools::preferred_unix_shell().unwrap_or("sh")
+            };
+            match command(shell, &args, workspace, assignment, state.clone()).await {
+                Ok(ExecutionOutcome::Process { result }) => runs.push(result),
+                Ok(other) => return other,
+                Err(error) => {
+                    return ExecutionOutcome::Completed {
+                        output: format!("Guest verification failed: {error}"),
+                        is_error: true,
+                        exit_code: None,
+                    };
+                }
+            }
+        }
+        return ExecutionOutcome::VerificationBatch { runs };
+    }
+    if let GuestTask::RunbookDocument { document } = task {
+        return runbook(document, workspace, assignment, state).await;
+    }
     let GuestTask::Tool { call } = task else {
         return ExecutionOutcome::Completed {
             output: "Guest task capability is unavailable.".into(),
@@ -33,12 +63,33 @@ pub async fn execute(
     let result = async {
         let args: Value = serde_json::from_str(&call.arguments)?;
         ensure!(args.is_object(), "invalid base tool arguments");
-        if call.name == beale_tools::COMMAND_TOOL_NAME {
+        if matches!(
+            call.name.as_str(),
+            "bash" | "sh" | "zsh" | "powershell" | "shell"
+        ) {
             ensure!(
                 args.get("machine").is_none(),
                 "guest-local execution cannot route to another machine"
             );
-            return command(&args, workspace, assignment, state).await;
+            let shell = if call.name == "shell" {
+                args.get("shell")
+                    .and_then(Value::as_str)
+                    .context("shell is required")?
+            } else {
+                call.name.as_str()
+            };
+            if call.name == "shell" {
+                let offered = assignment
+                    .tools
+                    .iter()
+                    .find(|tool| tool.name == "shell")
+                    .and_then(|tool| {
+                        tool.definition["parameters"]["properties"]["shell"]["enum"].as_array()
+                    })
+                    .is_some_and(|names| names.iter().any(|name| name.as_str() == Some(shell)));
+                ensure!(offered, "shell is unavailable in this guest");
+            }
+            return command(shell, &args, workspace, assignment, state).await;
         }
         ensure!(
             matches!(call.name.as_str(), "read" | "write" | "edit"),
@@ -61,6 +112,92 @@ pub async fn execute(
     })
 }
 
+async fn runbook(
+    document: &beale_contracts::runbooks::Document,
+    workspace: &Path,
+    assignment: &Assignment,
+    state: watch::Receiver<LiveState>,
+) -> ExecutionOutcome {
+    let run = async {
+        let mut cells = Vec::new();
+        let mut output = String::new();
+        for (index, cell) in document.cells.iter().enumerate() {
+            if !matches!(cell, beale_contracts::runbooks::Cell::Code { .. }) {
+                continue;
+            }
+            let value =
+                match beale_runbook_execution::run_selected_cell(document, cell.id(), workspace)
+                    .await
+                {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let message = format!("Runbook execution error: {error}");
+                        cells.push(RunbookCellOutcome {
+                            cell_id: cell.id().to_owned(),
+                            cell_number: u32::try_from(index + 1).unwrap_or(0),
+                            success: false,
+                            exit_code: None,
+                            stdout: String::new(),
+                            stderr: message.chars().take(512).collect(),
+                        });
+                        if output.len().saturating_add(message.len()) <= 64_000 {
+                            output.push_str(&message);
+                        } else {
+                            output = "Runbook execution error: output limit".into();
+                        }
+                        return ExecutionOutcome::RunbookDocument {
+                            cells,
+                            output,
+                            success: false,
+                        };
+                    }
+                };
+            let success = value.success;
+            let mut stdout = value.stdout;
+            let mut stderr = value.stderr;
+            truncate(&mut stdout, 20_000);
+            truncate(&mut stderr, 20_000 - stdout.len());
+            cells.push(RunbookCellOutcome {
+                cell_id: cell.id().to_owned(),
+                cell_number: u32::try_from(index + 1).unwrap_or(0),
+                success,
+                exit_code: value.exit_code,
+                stdout,
+                stderr,
+            });
+            if output.len().saturating_add(value.output.len()) > 64_000 {
+                return ExecutionOutcome::RunbookDocument {
+                    cells,
+                    output: "Runbook output is too large".into(),
+                    success: false,
+                };
+            }
+            output.push_str(&value.output);
+            if !success {
+                return ExecutionOutcome::RunbookDocument {
+                    cells,
+                    output,
+                    success: false,
+                };
+            }
+        }
+        if cells.is_empty() {
+            output = "No executable code cells.".into();
+        }
+        ExecutionOutcome::RunbookDocument {
+            cells,
+            output,
+            success: true,
+        }
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(300), run) =>
+            result.unwrap_or_else(|_| ExecutionOutcome::Interrupted {output:"Runbook timed out.".into()}),
+        _ = cancelled(state, assignment) =>
+            ExecutionOutcome::Interrupted {output:"Runbook stopped before completion.".into()},
+    }
+}
+
 async fn cancelled(mut state: watch::Receiver<LiveState>, assignment: &Assignment) {
     loop {
         if !state.borrow().leased(assignment, now())
@@ -76,6 +213,7 @@ async fn cancelled(mut state: watch::Receiver<LiveState>, assignment: &Assignmen
 }
 
 async fn command(
+    shell: &str,
     args: &Value,
     workspace: &Path,
     assignment: &Assignment,
@@ -95,24 +233,7 @@ async fn command(
         (1..=beale_tools::MAX_COMMAND_TIMEOUT_SECONDS).contains(&seconds),
         "invalid timeout_seconds"
     );
-    #[cfg(windows)]
-    let mut process = {
-        let executable = std::path::PathBuf::from(
-            std::env::var_os("SystemRoot").context("Windows system root unavailable")?,
-        )
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-        let mut process = beale_tools::process::contained_command(executable);
-        process
-            .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
-            .arg(beale_tools::powershell_script(script));
-        process
-    };
-    #[cfg(not(windows))]
-    let mut process = {
-        let mut process = beale_tools::process::contained_command(beale_tools::bash_executable());
-        process.args(["-c", script]);
-        process
-    };
+    let mut process = beale_tools::shell_process(shell, script)?;
     process
         .current_dir(workspace)
         .stdin(Stdio::null())

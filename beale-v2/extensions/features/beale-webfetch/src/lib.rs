@@ -24,7 +24,6 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     tool_names: &[SEARCH, FETCH],
     definitions: Some(feature_tools),
     review: beale_feature_api::ToolReview::Required,
-    subagents: true,
     migrations: &[],
     startup: &[],
 };

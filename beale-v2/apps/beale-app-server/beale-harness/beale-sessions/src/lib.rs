@@ -1,10 +1,14 @@
 mod dockerfile_draft;
+mod metrics;
+#[cfg(feature = "swarm")]
+mod object_counts;
 mod recovery;
 pub mod runner;
 pub mod runner_contract;
 mod session_title;
 #[cfg(feature = "swarm")]
 pub mod swarm;
+mod swarm_limit;
 mod time_limit;
 
 #[cfg(feature = "runbooks")]
@@ -21,17 +25,18 @@ use beale_contracts::runbooks::{self, CellRunRequest, CellRunResponse};
 use beale_contracts::{
     ARCHIVE_PATH, AUTOMATIONS_CANCEL_PATH, AUTOMATIONS_PATH, PROTOBUF_STREAM_CONTENT_TYPE,
     QUICK_CHAT_DETAIL_PATH, QUICK_CHAT_TURNS_PATH, SESSION_ARCHIVE_PATH,
-    SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_RESTORE_PATH,
-    SESSION_SUBAGENT_DETAIL_PATH, SESSION_TOOL_DETAIL_PATH, SESSION_TURN_ID_HEADER,
-    SESSION_TURN_STOP_PATH, SESSION_TURN_STREAM_PATH, SESSION_TURNS_PATH, SESSIONS_PATH,
-    session_stream_frame,
+    SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_METRICS_PATH,
+    SESSION_RESTORE_PATH, SESSION_SUBAGENT_DETAIL_PATH, SESSION_SWARM_LIMIT_PATH,
+    SESSION_TOOL_DETAIL_PATH, SESSION_TURN_ID_HEADER, SESSION_TURN_STOP_PATH,
+    SESSION_TURN_STREAM_PATH, SESSION_TURNS_PATH, SESSIONS_PATH, session_stream_frame,
     v1::{
         ArchiveEntry, AuthMethod, GoalStatus, ListArchiveResponse, ListSessionsResponse,
         ProviderId, ReasoningEffort, SessionCommentary, SessionDetail, SessionGoal, SessionMessage,
         SessionModelUsage, SessionReasoningSummary, SessionRole, SessionStreamEvent,
         SessionStreamKind, SessionSubagentDetail, SessionSubagentItem, SessionSubagentSummary,
         SessionSummary, SessionTokenUsage, SessionToolDetailPage, SessionToolSummary,
-        SessionUsageSnapshot, SubmitSessionTurnRequest, SurfaceScopeState, WorkspaceSurface,
+        SessionUsageSnapshot, SubmitSessionTurnRequest, SurfaceScopeState,
+        UpdateSessionSwarmLimitRequest, WorkspaceSurface,
     },
 };
 
@@ -716,6 +721,8 @@ fn session_router(state: SessionState) -> Router {
     let router = Router::new()
         .route(SESSIONS_PATH, get(list))
         .route(SESSION_DETAIL_PATH, get(details))
+        .route(SESSION_METRICS_PATH, get(metrics::get))
+        .route(SESSION_SWARM_LIMIT_PATH, post(update_swarm_limit))
         .route(
             beale_contracts::SESSION_RECOVERY_PATH,
             get(recovery::lookup),
@@ -758,6 +765,10 @@ fn session_router(state: SessionState) -> Router {
 
     #[cfg(feature = "swarm")]
     let router = router
+        .route(
+            beale_contracts::swarm::objects::PATH,
+            post(object_counts::get).layer(DefaultBodyLimit::max(4096)),
+        )
         .route(
             beale_contracts::swarm::artifacts::client::LIST_PATH,
             post(swarm::task_artifacts::list).layer(DefaultBodyLimit::max(4096)),
@@ -846,6 +857,7 @@ fn build_state_with_runtime(
     features::migrate(&db)?;
     recovery::migrate(&db)?;
     time_limit::migrate(&db)?;
+    swarm_limit::migrate(&db)?;
     system_prompt::ensure_file(workspaces.root())?;
     let credentials = Arc::new(CredentialStore::at(workspaces.root().to_path_buf()));
     sweep_agent_files_once();
@@ -1254,6 +1266,8 @@ fn detail(
     let (runbook_count, active_runbook_count, runbooks) = session_runbook_summary(db, session)?;
     #[allow(unused_mut)]
     let mut result = SessionDetail {
+        swarm_max_agents: swarm_limit::get(db, &session.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         finding_score: finding_heat::score(db, &session.workspace_id, &session.id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         compute: Some(
@@ -1492,6 +1506,36 @@ async fn details(
         return Err(StatusCode::NOT_FOUND);
     }
     Ok(response(detail(&snapshot, &session, &turns)?))
+}
+
+async fn update_swarm_limit(
+    State(state): State<SessionState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let id = parse_id(&id)?.to_string();
+    let request: UpdateSessionSwarmLimitRequest = checked_body(&headers, &body)?;
+    swarm_limit::validate(request.max_agents).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let session = state
+        .db
+        .session(&id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if !state.workspaces.contains(&session.session.workspace_id)?
+        || state
+            .db
+            .session_archived(&id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    swarm_limit::set(&state.db, &id, request.max_agents)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(response(request))
 }
 
 async fn subagent_details(
@@ -2336,7 +2380,13 @@ mod tests {
 
     #[test]
     fn feature_and_base_tools_share_one_review_gate() {
-        for name in ["read", "write", "edit", beale_tools::COMMAND_TOOL_NAME] {
+        for name in [
+            "read",
+            "write",
+            "edit",
+            beale_tools::COMMAND_TOOL_NAME,
+            beale_tools::SHELL_TOOL_NAME,
+        ] {
             assert!(tool_runtime::requires_call_review(name), "{name}");
         }
         #[cfg(feature = "webfetch")]
@@ -2461,6 +2511,7 @@ mod tests {
     fn goal_contract_round_trips_as_an_opt_in() {
         let request = SubmitSessionTurnRequest {
             compute: None,
+            swarm_max_agents: 20,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,
@@ -2480,6 +2531,7 @@ mod tests {
         assert_eq!(decoded.goal_max_turns, 12);
         assert_eq!(decoded.goal_max_duration_minutes, 45);
         assert_eq!(decoded.time_limit_minutes, 30);
+        assert_eq!(decoded.swarm_max_agents, 20);
         assert_eq!(decoded.prompt, request.prompt);
     }
 
@@ -2565,6 +2617,7 @@ mod tests {
         assert_eq!(turns[1].prompt, "Internal continuation");
         assert!(turns[1].internal_prompt);
         let transcript = detail(&db, &loaded, &turns).unwrap();
+        assert_eq!(transcript.swarm_max_agents, 20);
         assert_eq!(transcript.messages.len(), 3);
         assert_eq!(transcript.messages[2].role, SessionRole::Assistant as i32);
         assert_eq!(transcript.messages[2].text, "Verified result");
@@ -3108,6 +3161,7 @@ mod tests {
         );
         let request = SubmitSessionTurnRequest {
             compute: None,
+            swarm_max_agents: 0,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,
@@ -3236,6 +3290,215 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         assert!(!files.root().exists());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn metrics_route_requires_auth_and_returns_bounded_session_facts() {
+        let root =
+            std::env::temp_dir().join(format!("beale-metrics-route-example-{}", Uuid::new_v4()));
+        let workspace_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let db = HostDatabase::open(&root).unwrap();
+        db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
+            id: workspace_id.clone(),
+            name: "Example workspace".into(),
+            directory: "example-directory".into(),
+        }])
+        .unwrap();
+        db.append_turn(
+            &SessionRow {
+                agent_name: String::new(),
+                id: session_id.clone(),
+                workspace_id,
+                title: "Example session".into(),
+                created_at_ms: 1,
+                last_message_at_ms: 401,
+            },
+            &TurnRow {
+                number: 1,
+                provider: ProviderId::Openai as i32,
+                method: AuthMethod::ApiKey as i32,
+                model: "model-example".into(),
+                prompt: "Example question".into(),
+                answer: "Example answer".into(),
+                duration_ms: 400,
+                internal_prompt: false,
+            },
+            true,
+        )
+        .unwrap();
+        let app = router(
+            "example-token".into(),
+            WorkspaceStore::at(root.clone()).unwrap(),
+        )
+        .unwrap();
+        let path = SESSION_METRICS_PATH.replace("{id}", &session_id);
+        let request = |uri: &str, auth: bool| {
+            let mut builder = Request::builder().uri(uri);
+            if auth {
+                builder = builder.header("authorization", "Bearer example-token");
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&path, false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(request(&format!("{path}?limit=0"), true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let first = app
+            .clone()
+            .oneshot(request(&format!("{path}?limit=1"), true))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first = beale_contracts::v1::SessionMetricsResponse::decode(
+            to_bytes(first.into_body(), 1 << 20).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first.session_id, session_id);
+        assert_eq!(first.events.len(), 1);
+        assert!(first.more_events && first.event_history_complete);
+        assert!(
+            first
+                .values
+                .iter()
+                .any(|metric| metric.name == "turn.committed"
+                    && metric.value == 1
+                    && metric.unit == "count")
+        );
+        let second = app
+            .oneshot(request(
+                &format!("{path}?limit=1&after_event={}", first.next_event_id),
+                true,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
+        let second = beale_contracts::v1::SessionMetricsResponse::decode(
+            to_bytes(second.into_body(), 1 << 20).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert!(second.next_event_id > first.next_event_id);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn swarm_limit_route_requires_auth_and_updates_session_detail() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-swarm-limit-route-example-{}",
+            Uuid::new_v4()
+        ));
+        let workspace_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let db = HostDatabase::open(&root).unwrap();
+        db.replace_workspaces(&[beale_storage::WorkspaceRow {
+            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
+            id: workspace_id.clone(),
+            name: "Example workspace".into(),
+            directory: "example-directory".into(),
+        }])
+        .unwrap();
+        db.append_turn(
+            &SessionRow {
+                agent_name: String::new(),
+                id: session_id.clone(),
+                workspace_id,
+                title: "Example session".into(),
+                created_at_ms: 1,
+                last_message_at_ms: 1,
+            },
+            &TurnRow {
+                number: 1,
+                provider: ProviderId::Openai as i32,
+                method: AuthMethod::ApiKey as i32,
+                model: "model-example".into(),
+                prompt: "Example question".into(),
+                answer: "Example answer".into(),
+                duration_ms: 1,
+                internal_prompt: false,
+            },
+            true,
+        )
+        .unwrap();
+        let app = router(
+            "example-token".into(),
+            WorkspaceStore::at(root.clone()).unwrap(),
+        )
+        .unwrap();
+        let path = SESSION_SWARM_LIMIT_PATH.replace("{id}", &session_id);
+        let request = |authorized: bool, value: u32| {
+            let mut builder = Request::builder()
+                .method("POST")
+                .uri(&path)
+                .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE);
+            if authorized {
+                builder = builder.header("authorization", "Bearer example-token");
+            }
+            builder
+                .body(Body::from(
+                    UpdateSessionSwarmLimitRequest { max_agents: value }.encode_to_vec(),
+                ))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(request(false, 3))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(request(true, 0))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let updated = app.clone().oneshot(request(true, 3)).await.unwrap();
+        assert_eq!(updated.status(), StatusCode::OK);
+        assert_eq!(
+            UpdateSessionSwarmLimitRequest::decode(
+                to_bytes(updated.into_body(), 4096).await.unwrap()
+            )
+            .unwrap()
+            .max_agents,
+            3
+        );
+        let detail = app
+            .oneshot(
+                Request::builder()
+                    .uri(SESSION_DETAIL_PATH.replace("{id}", &session_id))
+                    .header("authorization", "Bearer example-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        assert_eq!(
+            SessionDetail::decode(to_bytes(detail.into_body(), 1 << 20).await.unwrap())
+                .unwrap()
+                .swarm_max_agents,
+            3
+        );
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3644,6 +3907,7 @@ mod tests {
         .unwrap();
         let request = SubmitSessionTurnRequest {
             compute: None,
+            swarm_max_agents: 0,
             workspace_id: Uuid::new_v4().to_string(),
             session_id: String::new(),
             provider: ProviderId::Openai as i32,

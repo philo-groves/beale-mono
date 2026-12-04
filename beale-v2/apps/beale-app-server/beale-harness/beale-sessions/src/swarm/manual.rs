@@ -471,11 +471,12 @@ mod tests {
                 beale_contracts::runner::LOOP_CAPABILITY.into(),
                 beale_contracts::runner::TOOLS_CAPABILITY.into(),
                 beale_contracts::swarm::artifacts::CAPABILITY.into(),
+                beale_contracts::runner::VERIFIER_CAPABILITY.into(),
+                beale_contracts::runner::RUNBOOK_CAPABILITY.into(),
             ],
         };
         // Templates retain host capabilities until the selected destination is known.
-        let mut guest = template.root.clone();
-        crate::runner_contract::restrict_worker_execution(&mut guest);
+        let guest = template.root.clone();
         guest.validate(&hello).unwrap();
         let mut host = template.root.clone();
         crate::runner::local::prepare(&mut host).unwrap();

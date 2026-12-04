@@ -48,14 +48,13 @@ pub const FEATURE: Feature = Feature {
     ],
     definitions: Some(definitions),
     review: ToolReview::Exempt,
-    subagents: true,
     migrations: store::MIGRATIONS,
     startup: &[],
 };
 pub fn definitions() -> Vec<Value> {
     let mut definitions = vec![
         json!({"type":"function","name":DELEGATE,"description":"Start an independent child task. Returns immediately with its identity; use swarm_status to retrieve results.","parameters":{"type":"object","properties":{"purpose":{"type":"string","enum":["discovery","validation"]},"role":{"type":"string","minLength":1,"maxLength":80},"task":{"type":"string","minLength":1,"maxLength":16384}},"required":["role","task","purpose"],"additionalProperties":false}}),
-        json!({"type":"function","name":STATUS,"description":"Read your own or a descendant's lineage and known results. An empty agent_id selects yourself. This is a fresh observation.","parameters":{"type":"object","properties":{"agent_id":{"type":"string","maxLength":128}},"required":["agent_id"],"additionalProperties":false}}),
+        json!({"type":"function","name":STATUS,"description":"Read your own or a descendant's lineage, known results, and current session concurrency maximum. An empty agent_id selects yourself. This is a fresh observation.","parameters":{"type":"object","properties":{"agent_id":{"type":"string","maxLength":128}},"required":["agent_id"],"additionalProperties":false}}),
         json!({"type":"function","name":CANCEL,"description":"Request cancellation of a descendant and its children. Cancellation is complete only after execution is reconciled.","parameters":{"type":"object","properties":{"agent_id":{"type":"string","minLength":1,"maxLength":128}},"required":["agent_id"],"additionalProperties":false}}),
     ];
     definitions.extend(task_definitions::definitions());

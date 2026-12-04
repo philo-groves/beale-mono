@@ -416,7 +416,10 @@ impl Backend for FakeBackend {
                 output, is_error, ..
             } => (output.clone(), *is_error),
             ExecutionOutcome::Interrupted { output } => (output.clone(), true),
-            ExecutionOutcome::Indeterminate | ExecutionOutcome::Process { .. } => {
+            ExecutionOutcome::Indeterminate
+            | ExecutionOutcome::Process { .. }
+            | ExecutionOutcome::VerificationBatch { .. }
+            | ExecutionOutcome::RunbookDocument { .. } => {
                 return error_response(ErrorCode::Indeterminate);
             }
         };
@@ -526,7 +529,7 @@ fn profile() -> Profile {
         custom_provider_id: String::new(),
     }
 }
-fn assignment(runner_id: String) -> Assignment {
+pub(super) fn assignment(runner_id: String) -> Assignment {
     Assignment {
         lease: Lease {
             assignment_id: Uuid::new_v4().to_string(),

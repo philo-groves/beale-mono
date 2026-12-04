@@ -617,6 +617,69 @@ async fn session_time_limit_winds_down_and_then_cancels_swarm() {
 }
 
 #[tokio::test]
+async fn session_swarm_max_drains_on_decrease_and_admits_queued_work_on_increase() {
+    let f = Fixture::new().await;
+    crate::swarm_limit::set(&f.service.db, "session-example", 2).unwrap();
+    let status = f
+        .service
+        .tool(
+            &f.root,
+            "status-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":""}),
+        )
+        .unwrap();
+    assert_eq!(status["max_concurrent_agents"], 2);
+    let children: Vec<_> = (0..4)
+        .map(|index| f.child(&f.root, &format!("delegate-example-{index}")))
+        .collect();
+    let started = || {
+        children
+            .iter()
+            .filter(|agent| {
+                f.service
+                    .journal
+                    .observation(&agent.assignment_id, crate::runner::now())
+                    .unwrap()
+                    .is_some()
+            })
+            .count()
+    };
+    for _ in 0..5 {
+        f.service.tick().await.unwrap();
+    }
+    assert_eq!(started(), 1); // Lead plus one child.
+    crate::swarm_limit::set(&f.service.db, "session-example", 1).unwrap();
+    let status = f
+        .service
+        .tool(
+            &f.root,
+            "status-decreased-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":""}),
+        )
+        .unwrap();
+    assert_eq!(status["max_concurrent_agents"], 1);
+    for _ in 0..3 {
+        f.service.tick().await.unwrap();
+    }
+    assert_eq!(started(), 1);
+    assert!(
+        !f.service
+            .get("assignment-example")
+            .unwrap()
+            .agent(&children[0].id)
+            .unwrap()
+            .cancel_requested
+    );
+    crate::swarm_limit::set(&f.service.db, "session-example", 4).unwrap();
+    for _ in 0..5 {
+        f.service.tick().await.unwrap();
+    }
+    assert_eq!(started(), 3); // The fourth child remains queued.
+}
+
+#[tokio::test]
 async fn dispatch_restart_reuses_assignments_and_reconciles_nested_results() {
     let f = Fixture::new().await;
     let child = f.child(&f.root, "delegate-example");
@@ -799,18 +862,18 @@ async fn queued_cancellation_and_sibling_scope_do_not_dispatch_work() {
     assert!(!result.to_string().contains("profile-example"));
 }
 #[tokio::test]
-async fn children_inherit_scope_and_only_subagent_enabled_features() {
+async fn children_inherit_scope_and_all_enabled_feature_tools() {
     let f = Fixture::new().await;
     let mut template = f.root.clone();
     template.features.push(FeatureBinding {
-        id: "lead-only".into(),
+        id: "example-feature".into(),
         guidance: "Example guidance".into(),
         subagents: false,
     });
     template.tools.push(ToolBinding {
-        name: "lead_tool".into(),
-        owner: ToolOwner::Feature("lead-only".into()),
-        definition: json!({"name":"lead_tool"}),
+        name: "example_tool".into(),
+        owner: ToolOwner::Feature("example-feature".into()),
+        definition: json!({"name":"example_tool"}),
         location: ToolLocation::AppServer,
         review: Review::Required,
     });
@@ -820,8 +883,13 @@ async fn children_inherit_scope_and_only_subagent_enabled_features() {
     assert_eq!(assignment.session_id, f.root.session_id);
     assert_eq!(assignment.runner_id, f.root.runner_id);
     assert_eq!(assignment.inference_profile_id, f.root.inference_profile_id);
-    assert!(assignment.tools.iter().all(|t| t.name != "lead_tool"));
-    assert!(assignment.features.iter().all(|t| t.id != "lead-only"));
+    assert!(assignment.tools.iter().any(|t| t.name == "example_tool"));
+    assert!(
+        assignment
+            .features
+            .iter()
+            .any(|t| t.id == "example-feature")
+    );
     assert_eq!(
         assignment.checkpoint.state.input,
         vec![json!({"role":"user","content":"Independent example task"})]

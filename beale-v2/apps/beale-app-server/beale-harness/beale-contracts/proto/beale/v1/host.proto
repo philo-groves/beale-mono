@@ -609,6 +609,7 @@ message ListArchiveResponse {
 }
 
 message SessionDetail {
+  uint32 swarm_max_agents = 32; // Session-wide concurrent Swarm agent ceiling; includes the lead.
   optional uint32 finding_score = 31; // Highest current finding score (0–200); absent means no findings.
   ComputeSelection compute = 30;
   uint64 committed_turn_number = 29;
@@ -641,6 +642,56 @@ message SessionDetail {
   reserved 24;
   reserved 27;
   reserved 28;
+}
+
+message UpdateSessionSwarmLimitRequest {
+  uint32 max_agents = 1;
+}
+
+message SessionMetricValue {
+  string name = 1; // Stable measurement name, not a composite score.
+  string unit = 2; // count or milliseconds or tokens.
+  uint64 value = 3;
+  string scope = 4; // session, swarm, or swarm_run.
+}
+
+message SessionMetricEvent {
+  uint64 id = 1; // Cursor within this session's committed turn measurements.
+  uint64 at_ms = 2;
+  string name = 3;
+  string unit = 4;
+  uint64 value = 5;
+  string role = 6;
+}
+
+message SwarmMetricSample {
+  uint64 id = 1; // Cursor within this session's Swarm transition samples.
+  string run_id = 2;
+  uint64 revision = 3;
+  uint64 at_ms = 4;
+  uint64 queued = 5;
+  uint64 dispatching = 6;
+  uint64 running = 7;
+  uint64 joining = 8;
+  uint64 uncertain = 9;
+  uint64 completed = 10;
+  uint64 failed = 11;
+  uint64 cancelled = 12;
+}
+
+message SessionMetricsResponse {
+  string session_id = 1;
+  string run_id = 2; // Empty for session-wide Swarm measurements.
+  uint64 observed_at_ms = 3;
+  repeated SessionMetricValue values = 4;
+  repeated SessionMetricEvent events = 5;
+  uint64 next_event_id = 6;
+  bool more_events = 7;
+  bool event_history_complete = 8;
+  repeated SwarmMetricSample swarm_samples = 9;
+  uint64 next_swarm_sample_id = 10;
+  bool more_swarm_samples = 11;
+  bool swarm_history_complete = 12;
 }
 
 message SessionSubagentSummary {
@@ -755,6 +806,7 @@ message ComputeSelection {
 }
 
 message SubmitSessionTurnRequest {
+  uint32 swarm_max_agents = 23; // Zero uses the default on a new session; later turns retain the saved value.
   ComputeSelection compute = 21; // Omit on later turns to retain the saved selection.
   uint64 time_limit_minutes = 22; // Zero means no limit; accepted only on the first turn.
   string workspace_id = 1;

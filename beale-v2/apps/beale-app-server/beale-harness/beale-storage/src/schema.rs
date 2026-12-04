@@ -14,7 +14,23 @@ use rusqlite::{Connection, OptionalExtension, params};
 pub const HOST_OWNER: &str = "host";
 
 /// Ordered host migrations; version N is `HOST_MIGRATIONS[N - 1]`.
-pub const HOST_MIGRATIONS: &[&str] = &[HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5, HOST_V6];
+pub const HOST_MIGRATIONS: &[&str] = &[
+    HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5, HOST_V6, HOST_V7,
+];
+
+const HOST_V7: &str = "
+CREATE TABLE session_metric_events (
+ id INTEGER PRIMARY KEY,
+ session_id TEXT NOT NULL,
+ turn_number INTEGER NOT NULL,
+ at_ms INTEGER NOT NULL CHECK(at_ms >= 0),
+ kind TEXT NOT NULL,
+ role TEXT NOT NULL,
+ value INTEGER NOT NULL CHECK(value >= 0),
+ FOREIGN KEY(session_id,turn_number) REFERENCES session_turns(session_id,number) ON DELETE CASCADE
+);
+CREATE INDEX session_metric_events_page ON session_metric_events(session_id,id);
+";
 
 const HOST_V6: &str = "
 CREATE TABLE tool_evidence (

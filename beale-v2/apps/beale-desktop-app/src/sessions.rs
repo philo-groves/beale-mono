@@ -1,12 +1,14 @@
 use beale_contracts::{
     PROTOBUF_CONTENT_TYPE, PROTOBUF_STREAM_CONTENT_TYPE, SESSION_ARCHIVE_PATH,
-    SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_STREAM_MAX_FRAME_BYTES,
-    SESSION_SUBAGENT_DETAIL_PATH, SESSION_TOOL_DETAIL_PATH, SESSION_TURN_ID_HEADER,
-    SESSION_TURN_STOP_PATH, SESSION_TURN_STREAM_PATH, SESSIONS_PATH,
+    SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_METRICS_PATH,
+    SESSION_STREAM_MAX_FRAME_BYTES, SESSION_SUBAGENT_DETAIL_PATH, SESSION_SWARM_LIMIT_PATH,
+    SESSION_TOOL_DETAIL_PATH, SESSION_TURN_ID_HEADER, SESSION_TURN_STOP_PATH,
+    SESSION_TURN_STREAM_PATH, SESSIONS_PATH,
     v1::{
-        GoalStatus, ListSessionsResponse, SessionDetail, SessionRole, SessionStreamEvent,
-        SessionStreamKind, SessionSubagentDetail, SessionSubagentSummary, SessionSummary,
-        SessionToolDetailPage, SubmitSessionTurnRequest,
+        GoalStatus, ListSessionsResponse, SessionDetail, SessionMetricsResponse, SessionRole,
+        SessionStreamEvent, SessionStreamKind, SessionSubagentDetail, SessionSubagentSummary,
+        SessionSummary, SessionToolDetailPage, SubmitSessionTurnRequest,
+        UpdateSessionSwarmLimitRequest,
     },
 };
 use prost::Message;
@@ -342,7 +344,8 @@ fn valid_scoped_snapshots(detail: &SessionDetail) -> bool {
 }
 
 pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
-    if detail.finding_score.is_some_and(|score| score > 200)
+    if detail.swarm_max_agents > beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS
+        || detail.finding_score.is_some_and(|score| score > 200)
         || detail.committed_turn_number > i64::MAX as u64
         || (detail.committed_turn_number > 0
             && detail.committed_turn_number < detail.first_turn_number)
@@ -784,6 +787,93 @@ pub(crate) async fn load(
         return Err("Invalid app-server session detail".to_owned());
     }
     Ok(reply)
+}
+
+pub(crate) async fn load_metrics(
+    client: &Client,
+    addr: SocketAddr,
+    id: &str,
+) -> Result<SessionMetricsResponse, String> {
+    const PAGE: usize = 256;
+    const MAX_SAMPLES: usize = 8_192;
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let path = SESSION_METRICS_PATH.replace("{id}", id);
+    let mut result: Option<SessionMetricsResponse> = None;
+    loop {
+        let after_event = result.as_ref().map_or(0, |page| page.next_event_id);
+        let after_swarm = result.as_ref().map_or(0, |page| page.next_swarm_sample_id);
+        let request =
+            format!("{path}?after_event={after_event}&after_swarm={after_swarm}&limit={PAGE}");
+        let page: SessionMetricsResponse = decode(
+            client
+                .get(url(addr, &request))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .map_err(|_| "Could not load session metrics".to_owned())?,
+        )
+        .await?;
+        if page.session_id != id
+            || !page.run_id.is_empty()
+            || page.events.len() > PAGE
+            || page.swarm_samples.len() > PAGE
+        {
+            return Err("Invalid app-server session metrics".to_owned());
+        }
+        if let Some(all) = &mut result {
+            if (all.more_events && page.next_event_id <= after_event)
+                || (all.more_swarm_samples && page.next_swarm_sample_id <= after_swarm)
+            {
+                return Err("Session metrics did not advance".to_owned());
+            }
+            all.events.extend(page.events);
+            all.swarm_samples.extend(page.swarm_samples);
+            all.values = page.values;
+            all.observed_at_ms = page.observed_at_ms;
+            all.next_event_id = page.next_event_id;
+            all.next_swarm_sample_id = page.next_swarm_sample_id;
+            all.more_events = page.more_events;
+            all.more_swarm_samples = page.more_swarm_samples;
+            all.event_history_complete &= page.event_history_complete;
+            all.swarm_history_complete &= page.swarm_history_complete;
+        } else {
+            result = Some(page);
+        }
+        let all = result.as_ref().unwrap();
+        if (!all.more_events && !all.more_swarm_samples)
+            || all.events.len() >= MAX_SAMPLES
+            || all.swarm_samples.len() >= MAX_SAMPLES
+        {
+            break;
+        }
+    }
+    result.ok_or_else(|| "Session metrics are unavailable".to_owned())
+}
+
+pub(crate) async fn update_swarm_limit(
+    client: &Client,
+    addr: SocketAddr,
+    id: &str,
+    max_agents: u32,
+) -> Result<u32, String> {
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let path = SESSION_SWARM_LIMIT_PATH.replace("{id}", id);
+    let request = UpdateSessionSwarmLimitRequest { max_agents };
+    let reply: UpdateSessionSwarmLimitRequest = decode(
+        client
+            .post(url(addr, &path))
+            .bearer_auth(token)
+            .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+            .body(request.encode_to_vec())
+            .send()
+            .await
+            .map_err(|_| "Could not update Swarm maximum".to_owned())?,
+    )
+    .await?;
+    if reply.max_agents != max_agents {
+        return Err("Invalid app-server Swarm maximum response".to_owned());
+    }
+    Ok(reply.max_agents)
 }
 
 pub(crate) async fn recovery(

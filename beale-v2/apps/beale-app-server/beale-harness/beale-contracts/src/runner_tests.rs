@@ -372,3 +372,34 @@ fn process_reports_and_sequenced_progress_have_strict_versioned_contracts() {
         task
     );
 }
+
+#[test]
+fn feature_execution_reports_require_bounded_structured_results() {
+    let task = GuestTask::VerificationBatch {
+        command: "printf example".into(),
+        timeout_seconds: 10,
+    };
+    task.validate().unwrap();
+    let run = ProcessResult {
+        stdout: "example".into(),
+        stderr: String::new(),
+        exit_code: Some(0),
+        duration_ms: 5,
+        termination: Termination::Exited,
+    };
+    let request = frame(Request::ExecutionReport(Operation {
+        context: context(),
+        payload: ExecutionReport {
+            execution_id: "execution-example".into(),
+            outcome: ExecutionOutcome::VerificationBatch {
+                runs: vec![run.clone(), run],
+            },
+        },
+    }));
+    assert!(decode_request(&serde_json::to_vec(&request).unwrap()).is_ok());
+    let mut invalid = request;
+    if let Request::ExecutionReport(op) = &mut invalid.body {
+        op.payload.outcome = ExecutionOutcome::VerificationBatch { runs: vec![] };
+    }
+    assert!(decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+}

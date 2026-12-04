@@ -4,6 +4,8 @@ Swarm owns agent orchestration. Hive supplies infrastructure. The optional
 `swarm` Cargo feature is included in the default app server and publishes the
 Swarm feature descriptor; workspace enablement still applies.
 
+Swarm schema 16 records content-free status counts in the same transaction as each lineage revision. The authenticated session metrics endpoint exposes current agent status counts, paged samples, and a per-run sampled peak running count. Existing runs remain queryable through their current state; the history-complete flag is false when their initial revision was not sampled. Samples are discrete state transitions rather than a continuous concurrency trace.
+
 ## Tasks and execution attempts
 
 Tasks are workspace-owned planned actions and can span multiple Swarm runs.
@@ -39,6 +41,8 @@ is constrained in storage. No existing string-only agent task is silently
 converted into a planned task with invented invalidation or completion criteria.
 
 ### Harness admission and scheduling
+
+The harness enforces a durable session-wide concurrent agent ceiling, including the lead. The default is 20, and New Research or the session composer can adjust it from 1 to 1024. At most two new agents per session are admitted per scheduler pass. A lower ceiling lets active and uncertain assignments retain ownership while queued agents wait. A higher ceiling permits further queued admissions on the next pass. Models receive the initial ceiling in Swarm guidance and can read the current ceiling through `swarm_status`; task creation should follow independent authorized work rather than fill idle slots with invented tasks.
 
 After choosing an active run and accepting parent in the task's workspace, call
 `Service::queue_task(run_id, parent_id, operation_id, &QueueTask)`. The host checks
@@ -189,6 +193,14 @@ model arguments cannot choose a workspace, provider or runner. Status queries
 are scoped to the caller and descendants. New tool-call identities obtain fresh
 observations; retries of the same operation reuse its receipt. Aggregate results
 are bounded, and individual descendants can be queried directly.
+
+Subagents inherit enabled, workspace-scoped feature tools and guidance from
+their parent assignment. Task-worker and assessor role restrictions on Swarm
+orchestration tools still apply. The app server checks current feature enablement,
+workspace scope, workspace mode and tool review on each call. The legacy
+`FeatureBinding.subagents` field in saved runner assignments is ignored. Guest
+runners execute `findings_verify` and `runbook_run` in their assigned VM or
+container and return process facts for app-server review and storage.
 
 Local Only executes the main agent and subagents in the app-server process with
 the current user's host privileges. It does not select local VMs or containers

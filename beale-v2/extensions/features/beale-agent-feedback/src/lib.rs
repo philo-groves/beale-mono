@@ -33,7 +33,6 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     tool_names: &[TOOL_NAME],
     definitions: Some(feature_tools),
     review: beale_feature_api::ToolReview::Exempt,
-    subagents: true,
     migrations: &[],
     startup: &[],
 };

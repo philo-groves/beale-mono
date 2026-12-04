@@ -47,6 +47,7 @@ mod settings_scroll;
 mod subagent_canvas;
 mod surface_activity;
 mod surface_canvas;
+mod swarm_graph;
 mod task_artifact_client;
 mod task_client;
 mod task_download_journal;
@@ -608,6 +609,7 @@ enum ViewLocation {
     Automations,
     Tracking,
     NewResearch,
+    Swarm,
     WorkspaceCreation(workspace_creation::CreationTab),
     Workspace(uuid::Uuid, workspace_view::WorkspaceTab),
     Extensions(
@@ -659,6 +661,10 @@ struct State {
     new_research_goal_max_turns: TextEdit,
     new_research_goal_max_duration_minutes: TextEdit,
     new_research_time_limit_minutes: TextEdit,
+    new_research_swarm_max_agents: TextEdit,
+    session_swarm_limit_open: bool,
+    session_swarm_limit_edit: TextEdit,
+    session_swarm_limit_busy: bool,
     quick_chat_open: bool,
     quick_chat_draft: TextEdit,
     quick_chat_input_history: input_history::InputHistory,
@@ -701,6 +707,7 @@ struct State {
     session_live_events: Vec<SessionStreamEvent>,
     session_agent_role: String,
     session_agent_tab_manual: bool,
+    session_swarm_graph_open: bool,
     hovered_header_tab: Option<String>,
     session_elapsed_ms: u64,
     session_turn_started: Option<Instant>,
@@ -710,6 +717,16 @@ struct State {
     session_usage_menu: Option<session_sidenav::UsageMenu>,
     session_insights_open: bool,
     session_insights_filter: tracking_data::AgentFilter,
+    session_insights_tab: session_insights::Tab,
+    session_insights_metrics: Option<beale_contracts::v1::SessionMetricsResponse>,
+    session_insights_metrics_loading: bool,
+    session_insights_metrics_error: String,
+    session_insights_metrics_generation: u64,
+    session_insights_compare_id: Option<String>,
+    session_insights_compare_metrics: Option<beale_contracts::v1::SessionMetricsResponse>,
+    session_insights_compare_loading: bool,
+    session_insights_compare_error: String,
+    session_insights_compare_generation: u64,
     session_usage_row_hovered: Option<session_sidenav::UsageMenu>,
     session_usage_popup_hovered: bool,
     session_execution: Option<beale_contracts::swarm::execution::Response>,
@@ -718,6 +735,9 @@ struct State {
     session_execution_hovered: Option<String>,
     session_execution_popup: Option<String>,
     session_execution_popup_hovered: bool,
+    swarm_object_counts: Option<beale_contracts::swarm::objects::Response>,
+    swarm_object_counts_loading: bool,
+    swarm_object_counts_requested_at: Option<std::time::Instant>,
     session_usage_snapshot_index: usize,
     session_runbook_expanded: [bool; 3],
     session_subagent_expanded: [bool; 3],
@@ -908,6 +928,7 @@ struct State {
     settings_scroll: SettingsScroll,
     workspace_scroll: SettingsScroll,
     workspace_surface_graph_scroll: SettingsScroll,
+    swarm_graph_scroll: SettingsScroll,
     findings_lane_scrolls: [SettingsScroll; 4],
 }
 
@@ -965,6 +986,14 @@ impl Default for State {
             new_research_goal_max_turns: TextEdit::new(""),
             new_research_goal_max_duration_minutes: TextEdit::new(""),
             new_research_time_limit_minutes: TextEdit::new(""),
+            new_research_swarm_max_agents: TextEdit::new(
+                beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string(),
+            ),
+            session_swarm_limit_open: false,
+            session_swarm_limit_edit: TextEdit::new(
+                beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string(),
+            ),
+            session_swarm_limit_busy: false,
             quick_chat_open: false,
             quick_chat_draft: TextEdit::new(""),
             quick_chat_input_history: input_history::InputHistory::default(),
@@ -1007,6 +1036,7 @@ impl Default for State {
             session_live_events: Vec::new(),
             session_agent_role: "main".to_owned(),
             session_agent_tab_manual: false,
+            session_swarm_graph_open: false,
             hovered_header_tab: None,
             session_elapsed_ms: 0,
             session_turn_started: None,
@@ -1016,6 +1046,16 @@ impl Default for State {
             session_usage_menu: None,
             session_insights_open: false,
             session_insights_filter: tracking_data::AgentFilter::All,
+            session_insights_tab: session_insights::Tab::Overview,
+            session_insights_metrics: None,
+            session_insights_metrics_loading: false,
+            session_insights_metrics_error: String::new(),
+            session_insights_metrics_generation: 0,
+            session_insights_compare_id: None,
+            session_insights_compare_metrics: None,
+            session_insights_compare_loading: false,
+            session_insights_compare_error: String::new(),
+            session_insights_compare_generation: 0,
             session_usage_row_hovered: None,
             session_usage_popup_hovered: false,
             session_execution: None,
@@ -1024,6 +1064,9 @@ impl Default for State {
             session_execution_hovered: None,
             session_execution_popup: None,
             session_execution_popup_hovered: false,
+            swarm_object_counts: None,
+            swarm_object_counts_loading: false,
+            swarm_object_counts_requested_at: None,
             session_usage_snapshot_index: 0,
             session_runbook_expanded: [false; 3],
             session_subagent_expanded: [false; 3],
@@ -1221,6 +1264,7 @@ impl Default for State {
             workspace_surface_graph_scroll: SettingsScroll::for_key(
                 "workspace-surface-network-scroll",
             ),
+            swarm_graph_scroll: SettingsScroll::for_key("session-swarm-graph-scroll"),
             findings_lane_scrolls: findings_view::lane_scrolls(),
         }
     }
@@ -1340,7 +1384,11 @@ impl State {
             return ViewLocation::Home;
         }
         if self.primary_view == PrimaryView::NewResearch {
-            return ViewLocation::NewResearch;
+            return if self.session_swarm_graph_open {
+                ViewLocation::Swarm
+            } else {
+                ViewLocation::NewResearch
+            };
         }
         if self.primary_view == PrimaryView::Automations {
             return ViewLocation::Automations;
@@ -1402,7 +1450,23 @@ impl State {
     fn apply_view_location(&mut self, location: ViewLocation) {
         self.close_sidenav_flyout();
         self.session_insights_open = false;
+        self.session_insights_metrics_generation =
+            self.session_insights_metrics_generation.wrapping_add(1);
+        self.session_insights_metrics = None;
+        self.session_insights_metrics_loading = false;
+        self.session_insights_metrics_error.clear();
+        self.session_insights_compare_generation =
+            self.session_insights_compare_generation.wrapping_add(1);
+        self.session_insights_compare_id = None;
+        self.session_insights_compare_metrics = None;
+        self.session_insights_compare_loading = false;
+        self.session_insights_compare_error.clear();
         let mut load_workspace = None;
+        self.session_swarm_graph_open = location == ViewLocation::Swarm;
+        if self.session_swarm_graph_open {
+            self.session_sidenav_visible = false;
+            self.session_usage_menu = None;
+        }
         match location {
             ViewLocation::Home => {
                 self.primary_view = PrimaryView::Home;
@@ -1414,7 +1478,7 @@ impl State {
                 self.automations.loaded = false;
             }
             ViewLocation::Tracking => self.primary_view = PrimaryView::Tracking,
-            ViewLocation::NewResearch => {
+            ViewLocation::NewResearch | ViewLocation::Swarm => {
                 if self.primary_view == PrimaryView::Workspace {
                     self.research_workspace_view =
                         self.workspace_id.map(|id| (id, self.workspace_tab));
@@ -1637,6 +1701,8 @@ impl State {
         self.session_execution_popup = None;
         self.session_execution_hovered = None;
         self.session_execution_popup_hovered = false;
+        self.swarm_object_counts = None;
+        self.swarm_object_counts_requested_at = None;
         self.session_usage_snapshot_index = 0;
         self.session_insights_open = false;
         self.session_runbook_expanded = [false; 3];
@@ -1657,6 +1723,10 @@ impl State {
             self.new_research_goal_max_turns.clear();
             self.new_research_goal_max_duration_minutes.clear();
             self.new_research_time_limit_minutes.clear();
+            self.new_research_swarm_max_agents =
+                TextEdit::new(beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string());
+            self.session_swarm_limit_open = false;
+            self.session_swarm_limit_busy = false;
         }
         self.new_research_workspace_id = if self.primary_view == PrimaryView::Workspace {
             self.workspace_id.map(|id| id.to_string())
@@ -1699,6 +1769,9 @@ impl State {
                     self.new_research_workspace_id = Some(summary.workspace_id.clone());
                 }
                 self.active_session = Some(detail);
+                if self.session_insights_open {
+                    session_insights::refresh(self);
+                }
                 subagent_canvas::refresh(self);
                 runbook_canvas::refresh(self);
                 self.session_pending_prompt = None;
@@ -1990,7 +2063,7 @@ impl State {
     fn activate_session_sidenav(&mut self) {
         if !self.session_sidenav_triggered {
             self.session_sidenav_triggered = true;
-            if !self.canvas_open {
+            if !self.canvas_open && !self.session_swarm_graph_open {
                 self.session_sidenav_visible = true;
             }
         }
@@ -2479,6 +2552,67 @@ fn parse_goal_limit(value: &str) -> Option<u64> {
     }
 }
 
+fn update_session_swarm_limit(state: &mut State) {
+    if state.session_swarm_limit_busy {
+        return;
+    }
+    let Some(id) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+        .map(|summary| summary.id.clone())
+    else {
+        return;
+    };
+    let Some(value) = state
+        .session_swarm_limit_edit
+        .text
+        .parse::<u32>()
+        .ok()
+        .filter(|value| (1..=beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS).contains(value))
+    else {
+        state.session_error = "Swarm maximum must be a whole number from 1 to 1024.".to_owned();
+        return;
+    };
+    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    state.session_swarm_limit_busy = true;
+    state.session_error.clear();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let addr = connection::configured_addr()
+                .map_err(|_| "Invalid local app-server address".to_owned())?;
+            let client = sessions::client()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
+            runtime.block_on(sessions::update_swarm_limit(&client, addr, &id, value))
+        })();
+        handle.update(move |state, _| {
+            if state
+                .active_session
+                .as_ref()
+                .and_then(|detail| detail.summary.as_ref())
+                .is_none_or(|summary| summary.id != id)
+            {
+                return;
+            }
+            state.session_swarm_limit_busy = false;
+            match result {
+                Ok(value) => {
+                    if let Some(detail) = state.active_session.as_mut() {
+                        detail.swarm_max_agents = value;
+                    }
+                    state.session_swarm_limit_open = false;
+                }
+                Err(error) => state.session_error = error,
+            }
+        });
+    });
+}
+
 fn start_session_turn(state: &mut State) {
     if state.session_recovery.is_some() {
         return;
@@ -2558,8 +2692,25 @@ fn start_session_turn(state: &mut State) {
         0
     };
 
+    let swarm_max_agents = if session_id.is_empty() {
+        let Some(value) = state
+            .new_research_swarm_max_agents
+            .text
+            .parse::<u32>()
+            .ok()
+            .filter(|value| (1..=beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS).contains(value))
+        else {
+            state.session_error = "Swarm maximum must be a whole number from 1 to 1024.".to_owned();
+            return;
+        };
+        value
+    } else {
+        0
+    };
+
     let request = SubmitSessionTurnRequest {
         time_limit_minutes,
+        swarm_max_agents,
         compute: session_id.is_empty().then(|| {
             if new_research::swarm_enabled(state)
                 && state.new_research_swarm == new_research::SwarmConfiguration::Subagents
@@ -2748,6 +2899,7 @@ fn stop_session_turn(state: &mut State) {
 
 fn start_session_load(state: &mut State, id: String) {
     state.session_recovery = None;
+    state.session_swarm_limit_open = false;
     if !matches!(state.connection, ConnectionStatus::Connected { .. }) {
         state.session_error = "App-server connection is not ready.".to_owned();
         return;
@@ -2770,6 +2922,17 @@ fn start_session_load(state: &mut State, id: String) {
     state.session_usage_popup_hovered = false;
     state.session_usage_snapshot_index = 0;
     state.session_insights_open = false;
+    state.session_insights_metrics_generation =
+        state.session_insights_metrics_generation.wrapping_add(1);
+    state.session_insights_metrics = None;
+    state.session_insights_metrics_loading = false;
+    state.session_insights_metrics_error.clear();
+    state.session_insights_compare_generation =
+        state.session_insights_compare_generation.wrapping_add(1);
+    state.session_insights_compare_id = None;
+    state.session_insights_compare_metrics = None;
+    state.session_insights_compare_loading = false;
+    state.session_insights_compare_error.clear();
     state.session_turn_started = None;
     state.session_elapsed_ms = 0;
     state.session_error.clear();
@@ -2787,6 +2950,7 @@ fn start_session_load(state: &mut State, id: String) {
         .is_none_or(|summary| summary.id != id)
     {
         state.active_session = None;
+        state.session_swarm_limit_busy = false;
         state.session_live_events.clear();
     }
     state.new_research_prompt.clear();
@@ -6605,7 +6769,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .child(session_sidenav::render(state, theme).w_full()),
         );
     }
-    if state.primary_view == PrimaryView::NewResearch {
+    if state.primary_view == PrimaryView::NewResearch && state.session_swarm_graph_open {
+        let [width, height] = cx.layout_size("content-surface").unwrap_or([840.0, 600.0]);
+        main_content = main_content
+            .clip_rounded(0.0)
+            .child(swarm_graph::render(state, theme, width, height).absolute(0.0, 0.0));
+    } else if state.primary_view == PrimaryView::NewResearch {
         let width = cx
             .layout_size("content-surface")
             .map_or(720.0, |size| size[0]);
@@ -7336,6 +7505,13 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     {
         window = window.child(new_research::model_menu(state, theme));
     }
+    if state.primary_view == PrimaryView::NewResearch && state.session_swarm_limit_open {
+        window = window.child(
+            new_research::swarm_limit_menu(state, theme).modal(true, |state: &mut State| {
+                state.session_swarm_limit_open = false
+            }),
+        );
+    }
     if state.canvas_open
         && let Some(menu) = runbook_canvas::language_popup(state, theme)
     {
@@ -7355,10 +7531,16 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         window = window.child(session_sidenav::popup(state, menu, theme));
     }
     if in_session(state)
-        && state.session_sidenav_visible
+        && (state.session_sidenav_visible || state.session_swarm_graph_open)
         && !state.canvas_open
         && !state.session_insights_open
         && let Some(menu) = session_sidenav::execution_popup(state, theme)
+    {
+        window = window.child(menu);
+    }
+    if in_session(state)
+        && state.session_swarm_graph_open
+        && let Some(menu) = swarm_graph::local_popup(state, theme)
     {
         window = window.child(menu);
     }
@@ -7797,6 +7979,7 @@ fn main() -> std::process::ExitCode {
             handle.update(|state, _| {
                 if in_session(state) {
                     session_sidenav::start_execution_load(state);
+                    swarm_graph::start_object_counts_load(state);
                 }
                 if state.primary_view == PrimaryView::Workspace
                     && state.workspace_tab == workspace_view::WorkspaceTab::Surfaces

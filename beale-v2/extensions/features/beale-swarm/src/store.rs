@@ -14,8 +14,10 @@ mod task_continuation;
 pub use operator_tasks::{ManualTask, assignment_cluster};
 pub use task_assessor::{AssessorFeedback, MAX_FEEDBACK_ROUNDS};
 pub use task_continuation::WorkerContinuation;
+mod metrics;
 mod task_queue;
 mod task_tools;
+pub use metrics::{Metrics, Sample, StatusCounts, session_metrics};
 
 pub const MIGRATION: &str = "
 CREATE TABLE swarm_runs(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, document TEXT NOT NULL, initial TEXT NOT NULL, host_config TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
@@ -45,6 +47,7 @@ pub const MIGRATIONS: &[&str] = &[
     task_continuation::MIGRATION,
     task_assessor::MIGRATION,
     crate::artifacts::USAGE_MIGRATION,
+    metrics::MIGRATION,
 ];
 
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -152,6 +155,7 @@ impl Store {
             "INSERT INTO swarm_members VALUES(?1,?2,?3)",
             params![root.assignment_id, run.id, root.id],
         )?;
+        metrics::record(db, &run)?;
         Ok(run)
     }
     pub fn get(&self, id: &str) -> Result<Run> {
@@ -442,6 +446,7 @@ fn save(db: &Connection, run: &mut Run) -> Result<()> {
         "UPDATE swarm_runs SET document=?2,finished=?3 WHERE id=?1",
         params![run.id, serde_json::to_string(run)?, run.finished()],
     )?;
+    metrics::record(db, run)?;
     Ok(())
 }
 

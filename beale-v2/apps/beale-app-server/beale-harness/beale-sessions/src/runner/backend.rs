@@ -12,6 +12,24 @@ use beale_storage::rusqlite::OptionalExtension;
 use prost::Message;
 use std::collections::HashSet;
 
+#[cfg(feature = "findings")]
+struct SnapshotReferences<'a>(&'a ReportPreparation);
+#[cfg(feature = "findings")]
+impl beale_feature_api::ReferenceResolver for SnapshotReferences<'_> {
+    fn resolve(
+        &self,
+        _workspace: &str,
+        object: &beale_contracts::evidence::ObjectRef,
+    ) -> Result<beale_contracts::evidence::Resolution, String> {
+        self.0
+            .references
+            .iter()
+            .find(|(key, _)| key == object)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| "reference changed during verification".to_owned())
+    }
+}
+
 pub(crate) struct HostBackend(pub(crate) SessionState);
 
 fn current_session_prompt(
@@ -60,6 +78,20 @@ fn result(output: String, is_error: bool, review_unavailable: bool) -> Response 
         committed_operations: Vec::new(),
     })
 }
+
+#[cfg(any(feature = "findings", feature = "runbooks"))]
+fn redact_execution_output(
+    redactor: &beale_tools::Redactor,
+    runner_credential: &str,
+    output: &str,
+) -> String {
+    let output = redactor.redact(output).into_owned();
+    if runner_credential.is_empty() {
+        output
+    } else {
+        output.replace(runner_credential, "[REDACTED]")
+    }
+}
 fn model(profile: &Profile, provider: Provider) -> anyhow::Result<String> {
     if provider == Provider::Custom && !profile.custom_provider_id.is_empty() {
         beale_providers::qualified_model(&profile.custom_provider_id, &profile.model)
@@ -68,6 +100,286 @@ fn model(profile: &Profile, provider: Provider) -> anyhow::Result<String> {
     }
 }
 impl Backend for HostBackend {
+    fn prepare_report(
+        &self,
+        assignment: &Assignment,
+        task: &GuestTask,
+        call: &beale_contracts::agent_state::PendingCall,
+        report: &ExecutionReport,
+    ) -> anyhow::Result<ReportPreparation> {
+        #[cfg(feature = "findings")]
+        if let (GuestTask::VerificationBatch { .. }, ExecutionOutcome::VerificationBatch { .. }) =
+            (task, &report.outcome)
+        {
+            let request =
+                beale_findings::VerifyRequest::parse(&serde_json::from_str(&call.call.arguments)?)?;
+            let resolver = crate::references::ResearchReferences {
+                db: self.0.db.clone(),
+                workspaces: self.0.workspaces.clone(),
+            };
+            let context = beale_findings::ToolContext {
+                references: Some(&resolver),
+                workspace_id: &assignment.workspace_id,
+                session_id: &assignment.session_id,
+                evidence_role: None,
+                pending: &[],
+            };
+            let objects = match beale_findings::verification_objects(&self.0.db, &context, &request)
+            {
+                Ok(objects) => objects,
+                Err(_) => {
+                    return Ok(ReportPreparation {
+                        error: Some("Finding changed before the guest verification result could be recorded.".into()),
+                        ..Default::default()
+                    });
+                }
+            };
+            use beale_feature_api::ReferenceResolver;
+            let references = objects
+                .into_iter()
+                .map(|object| {
+                    let resolution = resolver
+                        .resolve(&assignment.workspace_id, &object)
+                        .map_err(anyhow::Error::msg)?;
+                    Ok((object, resolution))
+                })
+                .collect::<anyhow::Result<Vec<_>>>();
+            return Ok(match references {
+                Ok(references) => ReportPreparation { references, error: None, ..Default::default() },
+                Err(_) => ReportPreparation {
+                    error: Some("Finding references changed before the guest verification result could be recorded.".into()),
+                    ..Default::default()
+                },
+            });
+        }
+        let _ = (assignment, task, call, report);
+        Ok(ReportPreparation::default())
+    }
+
+    #[allow(unused_variables)]
+    fn settle(
+        &self,
+        assignment: &Assignment,
+        task: &GuestTask,
+        call: &beale_contracts::agent_state::PendingCall,
+        report: &ExecutionReport,
+        tx: &beale_storage::rusqlite::Transaction<'_>,
+        prepared: &ReportPreparation,
+    ) -> anyhow::Result<Response> {
+        let runner_credential = &prepared.runner_credential;
+        #[cfg(feature = "findings")]
+        if let (
+            GuestTask::VerificationBatch {
+                command,
+                timeout_seconds,
+            },
+            ExecutionOutcome::VerificationBatch { runs },
+        ) = (task, &report.outcome)
+        {
+            let arguments: serde_json::Value = serde_json::from_str(&call.call.arguments)?;
+            let request = beale_findings::VerifyRequest::parse(&arguments)?;
+            ensure_code(
+                call.call.name == beale_findings::VERIFY
+                    && request.command == *command
+                    && request.timeout_seconds == *timeout_seconds
+                    && runs.len() == usize::from(beale_contracts::findings::VERIFY_RUNS),
+                ErrorCode::OperationConflict,
+            )?;
+            if let Some(error) = &prepared.error {
+                return Ok(result(error.clone(), true, false));
+            }
+            let resolver = SnapshotReferences(prepared);
+            let context = beale_findings::ToolContext {
+                references: Some(&resolver),
+                workspace_id: &assignment.workspace_id,
+                session_id: &assignment.session_id,
+                evidence_role: None,
+                pending: &[],
+            };
+            let redactor = host_redactor(&self.0);
+            let observed = runs
+                .iter()
+                .map(|run| {
+                    if run.termination == Termination::Exited {
+                        beale_findings::VerifyRun::observe(
+                            &request.oracle,
+                            run.exit_code,
+                            &redact_execution_output(&redactor, runner_credential, &run.stdout),
+                            &redact_execution_output(&redactor, runner_credential, &run.stderr),
+                            run.duration_ms.min(i64::MAX as u64) as i64,
+                        )
+                    } else {
+                        beale_findings::VerifyRun::failed(
+                            &format!("Guest process terminated: {:?}", run.termination),
+                            run.duration_ms.min(i64::MAX as u64) as i64,
+                        )
+                    }
+                })
+                .collect();
+            let store = beale_findings::transaction_store(tx);
+            if beale_findings::check_verifiable(&store, &context, &request).is_err() {
+                return Ok(result(
+                    "Finding changed before the guest verification result could be recorded."
+                        .into(),
+                    true,
+                    false,
+                ));
+            }
+            let hello: String = tx.query_row(
+                "SELECT hello FROM runner_hosts WHERE id=?1",
+                [&assignment.runner_id],
+                |row| row.get(0),
+            )?;
+            let os = serde_json::from_str::<Hello>(&hello)?.os;
+            let (output, verified) = beale_findings::record_verification_on(
+                &store,
+                &context,
+                &request,
+                &call.publish_id,
+                &assignment.role,
+                observed,
+                beale_findings::VerificationPlatform {
+                    platform: match os {
+                        GuestOs::Windows => "windows",
+                        GuestOs::Macos => "macos",
+                        GuestOs::Linux => "linux",
+                    },
+                    tool: if os == GuestOs::Windows {
+                        "powershell"
+                    } else {
+                        assignment
+                            .tools
+                            .iter()
+                            .find(|tool| matches!(tool.name.as_str(), "bash" | "sh" | "zsh"))
+                            .map(|tool| tool.name.as_str())
+                            .unwrap_or("bash")
+                    },
+                },
+            )?;
+            return Ok(result(output, !verified, false));
+        }
+        #[cfg(feature = "runbooks")]
+        if let (
+            GuestTask::RunbookDocument { document },
+            ExecutionOutcome::RunbookDocument {
+                cells,
+                output,
+                success,
+            },
+        ) = (task, &report.outcome)
+        {
+            use beale_runbooks::RunbookStore;
+            ensure_code(
+                call.call.name == beale_runbooks::RUN
+                    && serde_json::from_str::<serde_json::Value>(&call.call.arguments)?["id"]
+                        == document.id
+                    && document.workspace_id == assignment.workspace_id,
+                ErrorCode::OperationConflict,
+            )?;
+            let expected = document
+                .cells
+                .iter()
+                .enumerate()
+                .filter_map(|(index, cell)| {
+                    matches!(cell, beale_contracts::runbooks::Cell::Code { .. })
+                        .then_some((u32::try_from(index + 1).ok()?, cell))
+                })
+                .collect::<Vec<_>>();
+            ensure_code(
+                cells.len() <= expected.len()
+                    && (!success || cells.len() == expected.len())
+                    && (!success || cells.iter().all(|cell| cell.success))
+                    && cells.iter().enumerate().all(|(index, cell)| {
+                        expected.get(index).is_some_and(|(number, source)| {
+                            cell.cell_number == *number
+                                && cell.cell_id == source.id()
+                                && (cell.success || index + 1 == cells.len())
+                        })
+                    }),
+                ErrorCode::OperationConflict,
+            )?;
+            let store = beale_runbooks::transaction_store(tx);
+            if !store
+                .runbook_get(&assignment.workspace_id, &document.id)?
+                .is_some_and(|current| current.revision == document.revision)
+            {
+                return Ok(result(
+                    "Runbook changed before the guest result could be recorded.".into(),
+                    true,
+                    false,
+                ));
+            }
+            let run = store.runbook_run_start(
+                &assignment.workspace_id,
+                &assignment.session_id,
+                &document.id,
+                document.revision,
+            )?;
+            let redactor = host_redactor(&self.0);
+            for cell in cells {
+                let name = document.cells[(cell.cell_number - 1) as usize].name();
+                store.runbook_run_cell(&run.id, cell.cell_number, name)?;
+                store.runbook_run_cell_result(
+                    &run.id,
+                    &cell.cell_id,
+                    cell.success,
+                    cell.exit_code,
+                    &redact_execution_output(&redactor, runner_credential, &cell.stdout),
+                    &redact_execution_output(&redactor, runner_credential, &cell.stderr),
+                )?;
+            }
+            let output = redact_execution_output(&redactor, runner_credential, output);
+            store.runbook_run_finish(&run.id, *success, &output)?;
+            return Ok(result(
+                serde_json::json!({"run_id":run.id,"runbook_id":document.id,
+                "status":if *success {"completed"} else {"failed"}})
+                .to_string(),
+                !success,
+                false,
+            ));
+        }
+        #[cfg(feature = "runbooks")]
+        if let (GuestTask::RunbookDocument { document }, ExecutionOutcome::Interrupted { .. }) =
+            (task, &report.outcome)
+        {
+            use beale_runbooks::RunbookStore;
+            ensure_code(
+                call.call.name == beale_runbooks::RUN,
+                ErrorCode::OperationConflict,
+            )?;
+            let store = beale_runbooks::transaction_store(tx);
+            if !store
+                .runbook_get(&assignment.workspace_id, &document.id)?
+                .is_some_and(|current| current.revision == document.revision)
+            {
+                return Ok(result(
+                    "Runbook changed before the guest result could be recorded.".into(),
+                    true,
+                    false,
+                ));
+            }
+            let run = store.runbook_run_start(
+                &assignment.workspace_id,
+                &assignment.session_id,
+                &document.id,
+                document.revision,
+            )?;
+            store.runbook_run_interrupt(&run.id)?;
+            return Ok(result(
+                serde_json::json!({"run_id":run.id,"runbook_id":document.id,"status":"interrupted"})
+                    .to_string(),
+                true,
+                false,
+            ));
+        }
+        if matches!(
+            report.outcome,
+            ExecutionOutcome::VerificationBatch { .. } | ExecutionOutcome::RunbookDocument { .. }
+        ) {
+            return Err(fault(ErrorCode::OperationConflict));
+        }
+        Ok(self.output(report))
+    }
     #[cfg(feature = "swarm")]
     fn host_paths(
         &self,
@@ -252,11 +564,10 @@ impl Backend for HostBackend {
                         false,
                     )));
                 };
-                // Verification launches target commands in the existing host runtime.
-                // Until its guest orchestration adapter is installed, never dispatch
-                // it to that host implementation for a guest assignment.
-                #[cfg(feature = "findings")]
-                if assignment.runner_id != HOST_RUNNER && call.name == beale_findings::VERIFY {
+                if assignment.runner_id != HOST_RUNNER
+                    && matches!(call.name.as_str(), "findings_verify" | "runbook_run")
+                    && binding.location != ToolLocation::AppServerWithGuestExecution
+                {
                     return Err(fault(ErrorCode::UnsupportedCapability));
                 }
                 let workspace = self
@@ -295,10 +606,6 @@ impl Backend for HostBackend {
                             .iter()
                             .any(|tool| tool["name"] == call.name),
                         ErrorCode::ConfigChanged,
-                    )?;
-                    ensure_code(
-                        assignment.parent_agent_id.is_none() || feature.subagents,
-                        ErrorCode::UnsupportedCapability,
                     )?;
                 }
                 #[cfg(feature = "swarm")]
@@ -406,11 +713,6 @@ impl Backend for HostBackend {
                         return Ok(Action::Execute(GuestTask::Tool { call: call.clone() }));
                     }
                 }
-                if binding.location == ToolLocation::AppServerWithGuestExecution {
-                    return Ok(Action::Reply(error_response(
-                        ErrorCode::UnsupportedCapability,
-                    )));
-                }
                 if call.name == beale_goals::TOOL_NAME {
                     return Ok(Action::Reply(match beale_goals::parse_signal(&arguments) {
                         Ok(_) => result(
@@ -460,6 +762,98 @@ impl Backend for HostBackend {
                 let mut stop = monitor.as_ref().map(|monitor| monitor.receiver.clone());
                 #[cfg(not(feature = "swarm"))]
                 let mut stop = None;
+                if binding.location == ToolLocation::AppServerWithGuestExecution {
+                    if let Some(blocked) = runtime
+                        .gate(&call.name, Some(&arguments), &mut stop)
+                        .await
+                        .blocked()
+                    {
+                        return Ok(Action::Reply(result(
+                            blocked.output,
+                            blocked.is_error,
+                            blocked.review_unavailable,
+                        )));
+                    }
+                    #[cfg(feature = "findings")]
+                    if call.name == beale_findings::VERIFY {
+                        let request = match beale_findings::VerifyRequest::parse(&arguments) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                return Ok(Action::Reply(result(
+                                    format!("Findings tool error: {error}"),
+                                    true,
+                                    false,
+                                )));
+                            }
+                        };
+                        let references = crate::references::ResearchReferences {
+                            db: self.0.db.clone(),
+                            workspaces: self.0.workspaces.clone(),
+                        };
+                        let context = beale_findings::ToolContext {
+                            references: Some(&references),
+                            workspace_id: &assignment.workspace_id,
+                            session_id: &assignment.session_id,
+                            evidence_role: None,
+                            pending: &[],
+                        };
+                        if let Err(error) =
+                            beale_findings::check_verifiable(&self.0.db, &context, &request)
+                        {
+                            return Ok(Action::Reply(result(
+                                format!("Findings tool error: {error}"),
+                                true,
+                                false,
+                            )));
+                        }
+                        return Ok(Action::Execute(GuestTask::VerificationBatch {
+                            command: request.command,
+                            timeout_seconds: request.timeout_seconds,
+                        }));
+                    }
+                    #[cfg(feature = "runbooks")]
+                    if call.name == beale_runbooks::RUN {
+                        use beale_runbooks::RunbookStore;
+                        let Some(id) = arguments.get("id").and_then(serde_json::Value::as_str)
+                        else {
+                            return Ok(Action::Reply(result(
+                                "Runbook tool error: id is required".into(),
+                                true,
+                                false,
+                            )));
+                        };
+                        let Some(document) = self.0.db.runbook_get(&assignment.workspace_id, id)?
+                        else {
+                            return Ok(Action::Reply(result(
+                                "Runbook tool error: runbook not found".into(),
+                                true,
+                                false,
+                            )));
+                        };
+                        for cell in &document.cells {
+                            if let beale_contracts::runbooks::Cell::Code {
+                                language, source, ..
+                            } = cell
+                            {
+                                let review_args = serde_json::json!({"command":format!("# {language} runbook cell\n{source}")});
+                                let decision = runtime
+                                    .review_call(beale_tools::COMMAND_TOOL_NAME, &review_args)
+                                    .await;
+                                if !decision.approved {
+                                    return Ok(Action::Reply(result(
+                                        redactor.redact(&decision.reason).into_owned(),
+                                        true,
+                                        crate::review_failed(&decision),
+                                    )));
+                                }
+                            }
+                        }
+                        return Ok(Action::Execute(GuestTask::RunbookDocument { document }));
+                    }
+                    return Ok(Action::Reply(error_response(
+                        ErrorCode::UnsupportedCapability,
+                    )));
+                }
                 let output = runtime
                     .dispatch(
                         &pending.publish_id,
@@ -510,7 +904,10 @@ impl Backend for HostBackend {
                 output, is_error, ..
             } => (output.as_str(), *is_error),
             ExecutionOutcome::Interrupted { output } => (output.as_str(), true),
-            ExecutionOutcome::Indeterminate | ExecutionOutcome::Process { .. } => {
+            ExecutionOutcome::Indeterminate
+            | ExecutionOutcome::Process { .. }
+            | ExecutionOutcome::VerificationBatch { .. }
+            | ExecutionOutcome::RunbookDocument { .. } => {
                 return error_response(ErrorCode::Indeterminate);
             }
         };
@@ -546,6 +943,267 @@ fn guest_instructions(assignment: &Assignment) -> String {
 mod tests {
     use super::*;
     use beale_storage::rusqlite::params;
+
+    #[cfg(feature = "findings")]
+    #[test]
+    fn guest_verifier_report_records_host_evaluated_oracle() {
+        use beale_findings::FindingStore;
+        let path = std::env::temp_dir().join(format!(
+            "beale-guest-verifier-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = crate::build_state(
+            "example-token".into(),
+            beale_workspaces::WorkspaceStore::at(path.clone()).unwrap(),
+        )
+        .unwrap();
+        state
+            .db
+            .replace_workspaces(&[beale_storage::WorkspaceRow {
+                id: "workspace-example".into(),
+                name: "Example".into(),
+                directory: "example-directory".into(),
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
+            }])
+            .unwrap();
+        let _journal = super::super::journal::Journal::open(state.db.clone()).unwrap();
+        let resolver = crate::references::ResearchReferences {
+            db: state.db.clone(),
+            workspaces: state.workspaces.clone(),
+        };
+        let context = beale_findings::ToolContext {
+            references: Some(&resolver),
+            workspace_id: "workspace-example",
+            session_id: "session-example",
+            evidence_role: None,
+            pending: &[],
+        };
+        let created: serde_json::Value = serde_json::from_str(
+            &beale_findings::execute(
+                &state.db,
+                &context,
+                "findings_create",
+                &serde_json::json!({
+                    "title":"Example finding", "summary":"Synthetic observation",
+                    "hypothesis":"Example boundary", "impact_score":50,
+                    "reachability_score":50,
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let id = created["record"]["id"].as_str().unwrap();
+        let args = serde_json::json!({"id":id,"expected_revision":1,
+            "command":"echo example","oracle":{"kind":"exit_code","value":0},
+            "timeout_seconds":10});
+        let assignment = super::super::tests::assignment("runner-example".into());
+        let call = beale_contracts::agent_state::PendingCall {
+            call: beale_contracts::inference::InferenceCall {
+                id: "call-example".into(),
+                name: beale_findings::VERIFY.into(),
+                arguments: args.to_string(),
+            },
+            review_id: "review-example".into(),
+            publish_id: "tool-example".into(),
+        };
+        let task = GuestTask::VerificationBatch {
+            command: "echo example".into(),
+            timeout_seconds: 10,
+        };
+        let process = ProcessResult {
+            stdout: "example".into(),
+            stderr: String::new(),
+            exit_code: Some(0),
+            duration_ms: 5,
+            termination: Termination::Exited,
+        };
+        let report = ExecutionReport {
+            execution_id: "execution-example".into(),
+            outcome: ExecutionOutcome::VerificationBatch {
+                runs: vec![process.clone(), process],
+            },
+        };
+        let backend = HostBackend(state.clone());
+        let mut prepared = backend
+            .prepare_report(&assignment, &task, &call, &report)
+            .unwrap();
+        prepared.runner_credential = "example-runner-secret".into();
+        state.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            tx.execute("INSERT INTO runner_hosts(id,resource_id,hello) VALUES(?1,'resource-example',?2)",
+                params![assignment.runner_id, serde_json::to_string(&Hello {
+                    instance_id: "instance-example".into(), os: GuestOs::Linux,
+                    architecture: Architecture::X86_64, environment: Environment::Container,
+                    capabilities: vec![VERIFIER_CAPABILITY.into()],
+                })?])?;
+            let response = backend.settle(&assignment, &task, &call, &report, &tx, &prepared)?;
+            let Response::ToolResult(result) = response else { anyhow::bail!("expected verifier result") };
+            anyhow::ensure!(!result.is_error, "oracle was not verified");
+            tx.commit()?;
+            Ok(())
+        }).unwrap();
+        let finding = state
+            .db
+            .finding_get("workspace-example", id)
+            .unwrap()
+            .unwrap();
+        let verification = finding.state.validated.unwrap().verification.unwrap();
+        assert!(verification.verified);
+        assert_eq!(verification.execution_platform, "linux");
+        assert_eq!(verification.tool_call_id, "tool-example");
+        let mut stale = backend
+            .prepare_report(&assignment, &task, &call, &report)
+            .unwrap();
+        stale.runner_credential = "example-runner-secret".into();
+        assert!(stale.error.is_some());
+        let response = state
+            .db
+            .with_connection(|db| {
+                let tx = db.transaction()?;
+                let response = backend.settle(&assignment, &task, &call, &report, &tx, &stale)?;
+                tx.commit()?;
+                Ok(response)
+            })
+            .unwrap();
+        assert!(matches!(response, Response::ToolResult(result) if result.is_error));
+        drop(backend);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[cfg(feature = "runbooks")]
+    #[test]
+    fn guest_runbook_report_commits_canonical_run_and_cell() {
+        use beale_runbooks::RunbookStore;
+        let path = std::env::temp_dir().join(format!(
+            "beale-guest-runbook-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let state = crate::build_state(
+            "example-token".into(),
+            beale_workspaces::WorkspaceStore::at(path.clone()).unwrap(),
+        )
+        .unwrap();
+        state
+            .db
+            .replace_workspaces(&[beale_storage::WorkspaceRow {
+                id: "workspace-example".into(),
+                name: "Example".into(),
+                directory: "example-directory".into(),
+                mode: None,
+            }])
+            .unwrap();
+        beale_runbooks::execute_saved(
+            &state.db,
+            "workspace-example",
+            "session-example",
+            "runbook_create",
+            &serde_json::json!({"title":"Example procedure",
+                "purpose":"Synthetic test", "cells":[{"kind":"code","id":"",
+                "name":"Check", "language":"python","source":"print('example')"}]}),
+        )
+        .unwrap();
+        let document = state
+            .db
+            .runbook_get("workspace-example", "R1")
+            .unwrap()
+            .unwrap();
+        let cell_id = document.cells[0].id().to_owned();
+        let assignment = super::super::tests::assignment("runner-example".into());
+        let call = beale_contracts::agent_state::PendingCall {
+            call: beale_contracts::inference::InferenceCall {
+                id: "call-example".into(),
+                name: beale_runbooks::RUN.into(),
+                arguments: serde_json::json!({"id":"R1"}).to_string(),
+            },
+            review_id: "review-example".into(),
+            publish_id: "tool-example".into(),
+        };
+        let task = GuestTask::RunbookDocument { document };
+        let report = ExecutionReport {
+            execution_id: "execution-example".into(),
+            outcome: ExecutionOutcome::RunbookDocument {
+                cells: vec![RunbookCellOutcome {
+                    cell_id,
+                    cell_number: 1,
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "example-runner-secret".into(),
+                    stderr: String::new(),
+                }],
+                output: "example-runner-secret".into(),
+                success: true,
+            },
+        };
+        let backend = HostBackend(state.clone());
+        let response = state
+            .db
+            .with_connection(|db| {
+                let tx = db.transaction()?;
+                let response = backend.settle(
+                    &assignment,
+                    &task,
+                    &call,
+                    &report,
+                    &tx,
+                    &ReportPreparation {
+                        runner_credential: "example-runner-secret".into(),
+                        ..Default::default()
+                    },
+                )?;
+                tx.commit()?;
+                Ok(response)
+            })
+            .unwrap();
+        let Response::ToolResult(result) = response else {
+            panic!("expected Runbook result")
+        };
+        let value: serde_json::Value = serde_json::from_str(&result.model_output).unwrap();
+        let run = state
+            .db
+            .runbook_run_status("session-example", value["run_id"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "completed");
+        assert!(!run.output.contains("example-runner-secret"));
+        assert!(run.output.contains("[REDACTED]"));
+        let stored_cell_output: String = state.db.with_connection(|db| {
+            Ok(db.query_row("SELECT stdout FROM runbook_cell_results WHERE workspace_id='workspace-example' AND runbook_id='R1' AND session_id='session-example'", [], |row| row.get(0))?)
+        }).unwrap();
+        assert!(!stored_cell_output.contains("example-runner-secret"));
+        beale_runbooks::execute_saved(
+            &state.db,
+            "workspace-example",
+            "session-example",
+            "runbook_edit",
+            &serde_json::json!({"id":"R1","expected_revision":1,
+                "reason":"Revise synthetic procedure","title":"Updated example procedure"}),
+        )
+        .unwrap();
+        let stale = state
+            .db
+            .with_connection(|db| {
+                let tx = db.transaction()?;
+                let response = backend.settle(
+                    &assignment,
+                    &task,
+                    &call,
+                    &report,
+                    &tx,
+                    &ReportPreparation {
+                        runner_credential: "example-runner-secret".into(),
+                        ..Default::default()
+                    },
+                )?;
+                tx.commit()?;
+                Ok(response)
+            })
+            .unwrap();
+        assert!(matches!(stale, Response::ToolResult(result) if result.is_error));
+        drop(backend);
+        drop(state);
+        let _ = std::fs::remove_dir_all(path);
+    }
 
     #[test]
     fn guest_review_uses_only_the_active_operator_turn_prompt() {

@@ -32,7 +32,7 @@ pub(crate) fn unix_ms() -> i64 {
 /// reviewed per selected server tool inside execution instead.
 pub(crate) fn requires_call_review(name: &str) -> bool {
     matches!(name, "read" | "write" | "edit")
-        || name == beale_tools::COMMAND_TOOL_NAME
+        || beale_tools::is_command_tool(name)
         || super::features::reviews(name)
 }
 
@@ -237,7 +237,7 @@ impl ToolRuntime<'_> {
         self.definitions.iter().any(|tool| tool["name"] == name)
     }
 
-    async fn review_call(&self, name: &str, arguments: &Value) -> ReviewDecision {
+    pub(crate) async fn review_call(&self, name: &str, arguments: &Value) -> ReviewDecision {
         review_current_scope(
             self.state,
             self.workspace_id,
@@ -488,7 +488,7 @@ impl ToolRuntime<'_> {
                 Err(error) => ToolResult::error(format!("Surface tool error: {error}")),
             };
         }
-        if matches!(name, "read" | "write" | "edit") || name == beale_tools::COMMAND_TOOL_NAME {
+        if matches!(name, "read" | "write" | "edit") || beale_tools::is_command_tool(name) {
             if name == beale_tools::COMMAND_TOOL_NAME
                 && let Some(machine) = arguments.get("machine")
             {
@@ -852,7 +852,13 @@ mod tests {
 
     #[test]
     fn review_policy_covers_base_and_feature_tools_but_not_orchestration() {
-        for name in ["read", "write", "edit", beale_tools::COMMAND_TOOL_NAME] {
+        for name in [
+            "read",
+            "write",
+            "edit",
+            beale_tools::COMMAND_TOOL_NAME,
+            beale_tools::SHELL_TOOL_NAME,
+        ] {
             assert!(requires_call_review(name), "{name}");
         }
         assert!(!requires_call_review("plugin_call"));

@@ -373,6 +373,8 @@ fn validate_request_limit(
         || request.goal_max_duration_minutes > i64::MAX as u64 / 60_000
         || request.time_limit_minutes > time_limit::MAX_MINUTES
         || (!request.session_id.is_empty() && request.time_limit_minutes != 0)
+        || (request.swarm_max_agents > 0
+            && (request.swarm_max_agents > swarm_limit::MAX || !request.session_id.is_empty()))
     {
         return Err(TurnError::Invalid);
     }
@@ -572,6 +574,18 @@ pub(crate) async fn run_one_turn(
     };
     session = recovery.seed(&session).map_err(|_| TurnError::Internal)?;
     register_session_lock(state, &session.id, lock).await;
+    if request.session_id.is_empty() {
+        swarm_limit::set_initial(
+            &state.db,
+            &session.id,
+            if request.swarm_max_agents == 0 {
+                swarm_limit::DEFAULT
+            } else {
+                request.swarm_max_agents
+            },
+        )
+        .map_err(|_| TurnError::Internal)?;
+    }
     let limit = if request.session_id.is_empty() {
         time_limit::set(
             &state.db,
@@ -1324,6 +1338,18 @@ mod tests {
         assert_eq!(validate_request(&request), Err(TurnError::Invalid));
         request.session_id.clear();
         request.time_limit_minutes = time_limit::MAX_MINUTES + 1;
+        assert_eq!(validate_request(&request), Err(TurnError::Invalid));
+    }
+
+    #[test]
+    fn session_swarm_max_is_bounded_and_first_turn_only() {
+        let mut request = example_request();
+        request.swarm_max_agents = 20;
+        assert!(validate_request(&request).is_ok());
+        request.swarm_max_agents = swarm_limit::MAX + 1;
+        assert_eq!(validate_request(&request), Err(TurnError::Invalid));
+        request.swarm_max_agents = 20;
+        request.session_id = Uuid::new_v4().to_string();
         assert_eq!(validate_request(&request), Err(TurnError::Invalid));
     }
 

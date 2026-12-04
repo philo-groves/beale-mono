@@ -4,7 +4,25 @@
 
 ### Beale
 
+#### Added
+
+- V2 command execution offers an installed-shell selector for POSIX `sh`, Bash, zsh, fish, PowerShell 7, Windows PowerShell, and Command Prompt. Linux guest images can use `sh` or zsh without Bash. macOS hosts and guests, and Linux guests with zsh as their login shell, use zsh for native commands. Protocol 3.36 and guest protocol 1.9 require updating Desktop, app servers, and guest runners together.
+
+- V2 Swarm topology shows workspace totals for enabled Findings, Memories, Surfaces, Runbooks, and Artifacts.
+
+- V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Its live topology groups agent placement and resource capacity by app server, with surrounding Inference and enabled feature storage cards.
+
 #### Changed
+
+- V2 Swarm app-server cards are shorter and omit resource labels. Hovering a capacity pie opens the same agent detail menu used by the session sidenav.
+
+- V2 Desktop Session Tracking now opens with an activity overview of committed turns, time, model calls, tool outcomes, and recorded turn cadence. Swarm sessions add current agent states and lineage samples; the existing token analysis remains on a separate tab. Compare shows the same measures beside another session in the workspace, including per-turn and tool-error denominators, without a composite score. Incomplete legacy history and bounded previews are labeled.
+
+- V2 research sessions default to a Swarm maximum of 20 concurrent agents, including the lead. New Research sets it; the composer can change it during a session. Swarm dispatch admits at most two new agents per scheduler pass and drains naturally after a decrease without cancelling active work. Host migration `session-swarm-limit` persists the ceiling. Protocol 3.33 adds the request, detail, and live update endpoint; update Desktop and app servers together.
+
+- V2 Swarm subagents inherit the enabled feature tools and guidance in their parent assignment. Task-specific Swarm tool restrictions and existing feature scope and review checks still apply.
+
+- V2 VM and container guests can execute `findings_verify` and `runbook_run`. Guest runner protocol 1.7 carries bounded verifier process facts and ordered Runbook cell results; the app server evaluates oracles, records feature state, and commits the tool receipt. Guest images and app servers must be updated together.
 
 - V2 Desktop keeps its own authenticator pairing with each remote app server instead of replacing it with the Hive host token. Remote servers saved earlier, or known only from the local roster, stay connected for compute but show as Hive members; add each again with an authenticator code to manage its virtual machines, browsers and containers.
 
@@ -43,6 +61,8 @@
 - Removed the v2 Swarms feature, templates, compute selection, and swarm session controls.
 
 #### Added
+
+- V2 sessions collect committed turn, tool, model latency, token, and subagent report metrics, with paged event history. Swarm records agent status counts at each lineage revision and exposes current counts and paged samples. Protocol 3.34 adds an authenticated session metrics query. Host schema 7 and Swarm schema 16 begin history collection on upgrade; aggregate totals remain available for older sessions. Update clients and app servers together.
 
 - New Research offers None or Subagents when Swarm is enabled for the workspace and shows a muted Feature Disabled value otherwise. Standalone sessions show Agent Compute; Subagents sessions show Lead, Discovery, and Validation Compute. Protocol 3.30 carries the mode and selections. Selected guest compute now runs the full top-level agent loop through the app-server proxy, with durable session turns, progress, tool receipts, Goal Mode continuation, session titles, recurring jobs, and Swarm lead placement. Session recovery migration 3 tracks guest progress replay. Update Desktop and app servers together.
 
@@ -628,6 +648,8 @@
 - Memories schema 2 separates entities with different canonical identities despite matching names; extraction keys and entity IDs disambiguate assertion subjects. Migration preserves existing entities, assertions and history.
 
 #### Added
+
+- Protocol 3.35 adds an authenticated workspace object-count query for the Swarm view. It counts enabled feature records in workspace storage; update Desktop and app servers together.
 
 - V2 Swarm task details add Abandon Execution for a dispatched execution whose lease expired, whose host operation outcome is unknown, or whose stop was never acknowledged. The host fences the lease and records the execution as interrupted, so the attempt fails, its capacity is released, and the task can be requeued; no replacement work starts. Protocol 3.32 adds `POST /v1/swarm/tasks/abandon`; update Desktop and app servers together.
 

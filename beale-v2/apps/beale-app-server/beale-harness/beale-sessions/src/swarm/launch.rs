@@ -151,11 +151,16 @@ impl NativeLauncher {
         ]);
         let probe: RuntimeProbe = serde_json::from_slice(&output(runtime_probe, None).await?)
             .map_err(|_| SetupError::Image)?;
-        if (image.platform.os == GuestOs::Linux && !probe.bash)
+        if (image.platform.os == GuestOs::Linux && !probe.bash && !probe.sh && !probe.zsh)
             || (image.platform.os == GuestOs::Windows && !probe.powershell)
         {
             return Err(SetupError::Shell.into());
         }
+        let container_shell = probe.default_shell.as_deref().unwrap_or(if probe.bash {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        });
         package
             .check_image(&image.platform, &probe)
             .map_err(|_| SetupError::Image)?;
@@ -197,7 +202,7 @@ impl NativeLauncher {
                 if windows {
                     "powershell.exe"
                 } else {
-                    "/bin/bash"
+                    container_shell
                 },
                 &image.image_id,
             ]);
@@ -651,8 +656,25 @@ impl NativeLauncher {
         Ok(name)
     }
     async fn tart(&self, name: &str, script: &str, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+        let mut shell = None;
+        for candidate in [
+            "/bin/zsh",
+            "/usr/bin/zsh",
+            "/bin/bash",
+            "/usr/bin/bash",
+            "/bin/sh",
+            "/usr/bin/sh",
+        ] {
+            let mut check = command("tart");
+            check.args(["exec", name, candidate, "-c", "printf beale-shell-ready"]);
+            if output(check, None).await.ok().as_deref() == Some(b"beale-shell-ready") {
+                shell = Some(candidate);
+                break;
+            }
+        }
+        let shell = shell.context("VM guest has no supported command shell")?;
         let mut cmd = command("tart");
-        cmd.args(["exec", name, "/bin/bash", "-c", script]);
+        cmd.args(["exec", name, shell, "-c", script]);
         output(cmd, input).await
     }
     async fn vm_prepare(&self, id: &str, vm: &str) -> Result<()> {
@@ -708,7 +730,7 @@ impl NativeLauncher {
                 && probe.launch_protocol == package.launch_protocol
                 && probe.protocol == package.protocol
                 && probe.runner_version == package.runner_version
-                && probe.bash,
+                && (probe.bash || probe.sh || probe.zsh),
             "VM runner incompatible"
         );
         Ok(())

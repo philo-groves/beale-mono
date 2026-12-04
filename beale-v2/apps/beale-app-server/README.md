@@ -17,7 +17,11 @@ authenticated, workspace-scoped task inspection through
 workspace. The read-only version 1 JSON envelope publishes bounded task plans,
 cross-run attempt history and recorded assessments. See the
 [Swarm documentation](../../extensions/features/beale-swarm/README.md#desktop-inspection).
-Update Desktop and app servers together; the current protocol is 3.31 and Swarm database schema is 14.
+Update Desktop and app servers together; the current protocol is 3.36 and Swarm database schema is 16.
+
+Authenticated `GET /v1/sessions/{id}/metrics` returns named session metrics with explicit units and scopes, committed event history, and Swarm status samples when compiled. `after_event`, `after_swarm`, and `limit` (1–256) page the two histories independently; optional `run_id` selects one Swarm run. Totals derive from canonical committed records, including older sessions. Host schema 7 starts turn event collection and Swarm schema 16 starts lineage status sampling; history-complete flags indicate when a session predates either collection point. Swarm samples describe state after each lineage revision and do not imply continuous occupancy between revisions. No composite score is assigned.
+
+Research sessions persist a Swarm maximum of 20 concurrent agents by default, including the lead. New Research can set 1–1024 agents. An authenticated client can change it during a session with `POST /v1/sessions/{id}/swarm-limit`; the protobuf request and response carry `max_agents`. The scheduler admits at most two new agents per session each second while capacity is available. Lowering the maximum stops new admission until active assignments finish; it does not cancel them. Queued work stays queued. Host migration `session-swarm-limit` stores the value; existing sessions read as 20.
 
 Authenticated `POST /v1/swarm/execution` returns session scoped resource occupancy and recent agent commentary for a registered Swarm-enabled workspace. The origin queries each participating app server through peer compute protocol 4 and includes host workers plus prepared or starting guest instances retained for that session. Desktop refreshes this snapshot while its session sidenav is visible.
 
@@ -71,7 +75,7 @@ Hive migrations 7 and 8 remove Can Run and VM Auto-Scaling without changing regi
 
 ## Components
 
-Worker assignment catalogs retain feature metadata and supported tools, but omit `findings_verify` and `runbook_run`: shipped guests do not implement their execution adapters. Queued, undispatched templates receive the same restriction. Existing dispatched assignments keep their original contract for receipt replay.
+Worker assignment catalogs retain enabled feature tools, including `findings_verify` and `runbook_run`. The selected VM or container runs their processes; the app server reviews calls, evaluates verifier oracles, and records feature results with the execution receipt. Guest runner protocol 1.7 requires matching app-server and guest builds.
 
 | Crate | Responsibility |
 | --- | --- |
@@ -103,7 +107,7 @@ Research Tools has been removed, including its catalog, preference endpoints, de
 
 Workspace registration uses authenticated protobuf `POST /v1/workspaces/register` with an existing directory. It validates `workspace.json` and registers its saved identity without rewriting workspace files. `DELETE /v1/workspaces/{id}` requires the current workspace name and removes only its registry entry; saved sessions and extension settings remain. Protocol 3.5 adds these operations; rebuild Desktop and app-server together.
 
-Guest runner contracts are defined in `beale-contracts::runner`, with shared checkpoint state in `agent_state` and session descriptor projection in `runner_contract`. `SessionRuntime` serves `/v1/runners/connect` using runner-scoped credentials. Its host-only proxy API enrolls runners, assigns work and fences leases; the canonical database stores request fingerprints, cached responses, execution outcomes and checkpoints. Reconnects reuse receipts; interrupted effects remain indeterminate until reconciled. See [Guest runner contract v1](docs/guest-runner.md) for implemented adapters and remaining boundaries. Host-owned workspace/plugin staging, resumable blob transfer and atomic artifact publication are implemented. The [guest executable](../beale-guest-runner/README.md) provides AgentPorts, local base execution and a recovery journal, with reconnect/renewal, heartbeat and lease-scoped controls. The optional [Swarm feature](../../extensions/features/beale-swarm/README.md) coordinates versioned parent/child lineages with durable dispatch, nested delegation, result joins and subtree cancellation. Its harness allocates Discovery/Validation workers from session clusters, enforces Max Concurrent Agents, and starts registered VM guests or selected containers using compatible runner packages. See the Swarm README for host package/proxy setup. Session UI integration and guest Runbook/verifier orchestration remain separate; Hive clusters provide infrastructure.
+Guest runner contracts are defined in `beale-contracts::runner`, with shared checkpoint state in `agent_state` and session descriptor projection in `runner_contract`. `SessionRuntime` serves `/v1/runners/connect` using runner-scoped credentials. Its host-only proxy API enrolls runners, assigns work and fences leases; the canonical database stores request fingerprints, cached responses, execution outcomes and checkpoints. Reconnects reuse receipts; interrupted effects remain indeterminate until reconciled. See [Guest runner contract v1](docs/guest-runner.md) for implemented adapters and remaining boundaries. Host-owned workspace/plugin staging, resumable blob transfer and atomic artifact publication are implemented. The [guest executable](../beale-guest-runner/README.md) provides AgentPorts, local base execution and a recovery journal, with reconnect/renewal, heartbeat and lease-scoped controls. The optional [Swarm feature](../../extensions/features/beale-swarm/README.md) coordinates versioned parent/child lineages with durable dispatch, nested delegation, result joins and subtree cancellation. Its harness allocates Discovery/Validation workers from session clusters, enforces Max Concurrent Agents, and starts registered VM guests or selected containers using compatible runner packages. See the Swarm README for host package/proxy setup. Guest Runbook/verifier execution is journaled through the app server; Hive clusters provide infrastructure.
 
 Hive inventory is stored by app-server compute schema 1. Startup imports `desktop-hive-inventory.json` once, retaining the source file but never using it as a fallback. Authenticated JSON `GET /v1/hive/inventory` and `POST /v1/hive/inventory/edit` expose shared contracts and revision-checked edits. Protocol 3.30 carries compute selections in session submission/detail; sessions retain their selection and recurring jobs inherit it. Local Only remains available in both purposes. Standalone Agent Compute and Subagents Lead Compute select the main agent route; Discovery and Validation Compute independently select child routes. Local Only uses host execution; explicit VM/container members use guest loops.
 
@@ -252,7 +256,7 @@ recovery data; this cleanup is owned by the app server.
 New task assignments stage only requested startup metadata/plugins. Previously
 published content is fetched explicitly. Existing canonical startup snapshots
 remain intact. Swarm schema 11 adds artifact metadata/receipts. Protocol 3.17 and
-guest protocol 1.6 require updating clients, app servers and packaged runners
+guest protocol 1.7 require updating clients, app servers and packaged runners
 together; transfer bindings require `swarm-artifacts.v1`.
 
 
@@ -264,7 +268,7 @@ page 20 records at a time, and derive delegated-agent ownership from the nearest
 ancestor with a task attempt. Manifests page 100 entries; byte ranges are bounded
 to 1 MiB with 64-bit offsets. Published content remains available after guest
 completion, without a live runner or lease. Protocol 3.18 requires rebuilding
-Desktop and app servers together; guest protocol 1.6 and Swarm schema 12 remain
+Desktop and app servers together; guest protocol 1.7 requires matching packaged runners, while Swarm schema 12 remains
 unchanged.
 
 

@@ -71,7 +71,7 @@ pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Resul
     let note = if cfg!(windows) {
         "Approved Hyper-V guests for this workspace. Use the optional `machine` argument of `powershell` with an ID above. Guests use saved PowerShell Direct credentials or operator-configured OpenSSH. VMs are started and managed by the operator."
     } else {
-        "Approved Tart guests for this workspace. Use the optional `machine` argument of `bash` with an ID above. Tart Guest Agent executes guest commands. VMs are started and managed by the operator."
+        "Approved Tart guests for this workspace. Use the optional `machine` argument of `zsh` with an ID above. Tart Guest Agent executes guest commands. VMs are started and managed by the operator."
     };
     Ok(Some(format!(
         "{note}\n{}\nOmit `machine` for host execution. Host workspace files are not automatically present in guests.",
@@ -173,6 +173,28 @@ pub async fn run_machine_command(
 }
 
 #[cfg(target_os = "macos")]
+async fn tart_shell(name: &str, workspace: &std::path::Path) -> Result<&'static str> {
+    for candidate in [
+        "/bin/zsh",
+        "/usr/bin/zsh",
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/bin/sh",
+        "/usr/bin/sh",
+    ] {
+        let mut process = beale_tools::process::contained_command("tart");
+        process.args(["exec", name, candidate, "-c", "printf beale-shell-ready"]);
+        if let Ok(output) = beale_tools::run_contained_process(process, workspace, 5).await
+            && output.success
+            && output.stdout == "beale-shell-ready"
+        {
+            return Ok(candidate);
+        }
+    }
+    bail!("Tart guest has no supported command shell")
+}
+
+#[cfg(target_os = "macos")]
 pub async fn run_machine_command(
     db: &HostDatabase,
     workspace_id: &str,
@@ -210,8 +232,9 @@ pub async fn run_machine_command(
         virtual_machines::valid_tart_name(name),
         "invalid Tart machine"
     );
+    let shell = tart_shell(name, workspace).await?;
     let mut process = beale_tools::process::contained_command("tart");
-    process.args(["exec", name, "/bin/bash", "-lc", command]);
+    process.args(["exec", name, shell, "-lc", command]);
     beale_tools::run_contained_process(process, workspace, timeout_seconds)
         .await
         .map_err(|_| {

@@ -39,7 +39,6 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     ],
     definitions: Some(definitions),
     review: beale_feature_api::ToolReview::Required,
-    subagents: true,
     migrations: &[],
     startup: &[],
 };
@@ -764,9 +763,6 @@ mod tests {
 
     #[test]
     fn activity_uses_explicit_successful_record_results() {
-        const {
-            assert!(FEATURE.subagents);
-        }
         for mode in beale_contracts::workspace_mode::WorkspaceMode::ALL {
             let names: Vec<_> = for_mode(mode)
                 .definitions

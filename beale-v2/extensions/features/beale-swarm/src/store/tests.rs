@@ -84,6 +84,59 @@ impl Fixture {
 }
 
 #[test]
+fn metric_samples_follow_committed_lineage_revisions_and_page_by_cursor() {
+    let f = Fixture::new();
+    let initial = metrics::session_metrics(&f.store.db, "session-example", None, 0, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.run_count, 1);
+    assert_eq!(initial.current.queued, 1);
+    assert_eq!(initial.samples[0].revision, 0);
+    assert!(initial.history_complete);
+    assert!(!initial.has_more);
+
+    f.running("root-example");
+    let first = metrics::session_metrics(&f.store.db, "session-example", Some("run-example"), 0, 1)
+        .unwrap()
+        .unwrap();
+    assert!(first.has_more);
+    assert_eq!(first.samples[0].revision, 0);
+    let second = metrics::session_metrics(
+        &f.store.db,
+        "session-example",
+        Some("run-example"),
+        first.next_id,
+        1,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(second.samples[0].revision, 1);
+    assert_eq!(second.current.running, 1);
+    assert_eq!(second.sampled_peak_running, 1);
+    assert!(
+        metrics::session_metrics(&f.store.db, "session-example", Some("run-other"), 0, 1)
+            .unwrap()
+            .is_none()
+    );
+
+    f.store
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "DELETE FROM swarm_metric_samples WHERE run_id='run-example' AND revision=0",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let legacy = metrics::session_metrics(&f.store.db, "session-example", None, 0, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(legacy.current.running, 1);
+    assert!(!legacy.history_complete);
+}
+
+#[test]
 fn guest_review_uses_only_operator_task_instructions() {
     use beale_contracts::swarm::tasks::{Origin, Priority, TaskSpec};
     let f = Fixture::new();
@@ -373,7 +426,7 @@ fn removed_swarms_receipts_do_not_collide_with_new_lineage_or_change() {
     for _ in 0..2 {
         Store::open(db.clone(), Registry::default()).unwrap();
     }
-    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 15);
+    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 16);
     assert_eq!(db.schema_version("swarms").unwrap(), 1);
     db.with_connection(|connection| {
         let row: (String, String) = connection.query_row(
@@ -417,7 +470,7 @@ fn schema_one_upgrade_preserves_lineage_and_delegation_replay() {
             )
             .unwrap();
         assert_eq!(replay, child);
-        assert_eq!(store.db.schema_version(crate::FEATURE_ID).unwrap(), 15);
+        assert_eq!(store.db.schema_version(crate::FEATURE_ID).unwrap(), 16);
     }
 }
 

@@ -38,6 +38,9 @@ type PendingEffect = (
     String,
     Option<Directive>,
 );
+/// Admit a small number per pass so a newly raised ceiling does not create a
+/// simultaneous provider or guest startup burst.
+const NEW_ADMISSIONS_PER_SESSION_TICK: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {
@@ -223,6 +226,7 @@ impl Service {
         hosts: Arc<dyn allocation::Hosts>,
     ) -> Result<Self> {
         crate::time_limit::migrate(&db)?;
+        crate::swarm_limit::migrate(&db)?;
         Ok(Self {
             store: Store::open(db.clone(), flows)?,
             allocator: allocation::Allocator::new(db.clone(), journal.clone(), hosts)?,
@@ -335,14 +339,22 @@ impl Service {
                 .push(swarm::artifacts::CAPABILITY.into());
         }
         root.features.retain(|f| f.id != beale_swarm::FEATURE_ID);
+        let guidance = if root.role == "task-worker" {
+            beale_swarm::TASK_WORKER_GUIDANCE
+        } else {
+            beale_swarm::GUIDANCE
+        };
+        let guidance = if root.role == "task-worker" {
+            guidance.to_owned()
+        } else {
+            format!(
+                "{guidance} This session permits up to {} concurrent Swarm agents, including the lead. When independent, authorized work is ready, create and queue durable tasks toward that capacity in small batches, inspect status, and avoid duplicate or speculative work. The harness admits queued agents gradually. This maximum can change during the session.",
+                crate::swarm_limit::get(&self.db, &root.session_id)?,
+            )
+        };
         root.features.push(FeatureBinding {
             id: beale_swarm::FEATURE_ID.into(),
-            guidance: if root.role == "task-worker" {
-                beale_swarm::TASK_WORKER_GUIDANCE
-            } else {
-                beale_swarm::GUIDANCE
-            }
-            .into(),
+            guidance,
             subagents: true,
         });
         let run = Run {
@@ -569,9 +581,12 @@ impl Service {
                     bytes += encoded.len();
                     page.push(item);
                 }
-                Ok(
-                    json!({"agents":page,"truncated":truncated,"guidance":"Query a descendant directly to inspect its subtree."}),
-                )
+                Ok(json!({
+                    "agents":page,
+                    "truncated":truncated,
+                    "max_concurrent_agents":crate::swarm_limit::get(&self.db, &run.session_id)?,
+                    "guidance":"Query a descendant directly to inspect its subtree. Queue independent planned work when useful; the harness admits agents gradually up to the session maximum."
+                }))
             }
             beale_swarm::CANCEL => {
                 let selection: swarm::AgentSelection = serde_json::from_value(arguments)?;
@@ -640,7 +655,54 @@ impl Service {
             Err(error) => note(Err(error)),
         }
         pending.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut occupied = BTreeMap::<String, u32>::new();
+        let mut admitted = BTreeMap::<String, u32>::new();
+        let placing = self
+            .placing
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Swarm placement lock failed"))?
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>();
+        for run_id in self.store.active()? {
+            let run = self.store.get(&run_id)?;
+            for agent in run.agents.iter().filter(|agent| !agent.status.terminal()) {
+                let executing =
+                    matches!(agent.status, AgentStatus::Running | AgentStatus::Uncertain)
+                        || placing.contains(&agent.assignment_id)
+                        || self.allocator.reserved(&agent.assignment_id)?
+                        || self
+                            .journal
+                            .observation(&agent.assignment_id, crate::runner::now())?
+                            .is_some();
+                if executing {
+                    *occupied.entry(run.session_id.clone()).or_default() += 1;
+                }
+            }
+        }
         for (_, id, effect) in pending {
+            if let Some(Directive::Dispatch(agent_id)) = &effect {
+                let run = self.store.get(&id)?;
+                let agent = run.agent(agent_id).context("missing dispatch agent")?;
+                let already_occupied =
+                    matches!(agent.status, AgentStatus::Running | AgentStatus::Uncertain)
+                        || placing.contains(&agent.assignment_id)
+                        || self.allocator.reserved(&agent.assignment_id)?
+                        || self
+                            .journal
+                            .observation(&agent.assignment_id, crate::runner::now())?
+                            .is_some();
+                if !already_occupied {
+                    let limit = crate::swarm_limit::get(&self.db, &run.session_id)?;
+                    let used = occupied.entry(run.session_id.clone()).or_default();
+                    let newly_admitted = admitted.entry(run.session_id.clone()).or_default();
+                    if *used >= limit || *newly_admitted >= NEW_ADMISSIONS_PER_SESSION_TICK {
+                        continue;
+                    }
+                    *used += 1;
+                    *newly_admitted += 1;
+                }
+            }
             let result = if let Some(effect) = effect {
                 self.apply(&id, effect).await
             } else if let Some(job) = manual.get(&id) {
@@ -881,13 +943,16 @@ impl Service {
                         crate::runner::local::prepare(&mut assignment)?;
                     }
                 } else if prior.is_none() {
-                    crate::runner_contract::restrict_worker_execution(&mut assignment);
                     let guest = self
                         .journal
                         .descriptor(&assignment.runner_id)?
                         .context("allocated guest has not enrolled")?;
-                    crate::runner_contract::retarget_shell(&mut assignment.tools, guest.os)
-                        .map_err(anyhow::Error::msg)?;
+                    crate::runner_contract::retarget_shell(
+                        &mut assignment.tools,
+                        guest.os,
+                        &guest.capabilities,
+                    )
+                    .map_err(anyhow::Error::msg)?;
                 }
                 {
                     let _guard = self
@@ -963,11 +1028,6 @@ fn assignment(
     value.role = agent.role.clone();
     value.purpose = agent.purpose;
     if agent.parent_id.is_some() {
-        value.features.retain(|f| f.subagents);
-        value.tools.retain(|tool| match &tool.owner {
-            ToolOwner::Feature(id) => value.features.iter().any(|f| &f.id == id),
-            _ => true,
-        });
         value.checkpoint.revision = 0;
         value.checkpoint.state = LoopState::new(
             template.checkpoint.state.format,

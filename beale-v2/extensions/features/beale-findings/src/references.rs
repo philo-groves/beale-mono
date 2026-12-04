@@ -15,7 +15,7 @@ pub(super) fn resolve(context: &ToolContext<'_>, object: &ObjectRef) -> Result<R
     }
 }
 
-fn objects(finding: &Finding) -> Vec<ObjectRef> {
+pub(crate) fn objects(finding: &Finding) -> Vec<ObjectRef> {
     let status = finding.status();
     let mut objects = finding.related_objects.clone();
     objects.extend(finding.surface_ids.iter().map(|id| ObjectRef {

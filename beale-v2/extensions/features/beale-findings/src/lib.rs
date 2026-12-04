@@ -63,11 +63,10 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     ],
     definitions: Some(definitions),
     review: beale_feature_api::ToolReview::Required,
-    subagents: false,
     migrations: MIGRATIONS,
     startup: &[],
 };
-pub const PROMPT_EXTENSION: &str = "## Findings\n\nUse Candidate for a specific hypothesis. At creation, assign initial integer impact_score and reachability_score values from 0 to 100. These provisional assessments may be revised during screening. Their sum rates the finding: Critical above 175, High above 140, Medium above 100, otherwise Low. A finding may cover multiple surfaces; keep its summary concise. Record root_cause and attack_path as they become supported, and remediation when known. Complete Validated only after evidence establishes the behavior; name and describe the validation method, record its result and limitations, cite the exact Finding evidence reference returned by a successful workspace read, command tool, or verified findings_verify result produced after the Candidate was recorded, and record counter_evidence when present. Evidence gathered before the Candidate existed cannot validate it. When a reproducible proof exists, use findings_verify: the host reruns the command twice in fresh processes and records whether a deterministic oracle (exit code or output text) held each time; the oracle text must come from the target's behavior, not the command itself. Verification is recorded on the finding but is not required for every validation. Complete Screened only after recording root_cause and all attack_path.reachability details, assigning integer impact_score and reachability_score values from 0 to 100 in the screened state, and checking validation quality, accepted risks or known issues, and scope/reportability. Set known_issue_review, scope_review, and validation_review on the screened state, not validated. Higher scores mean greater impact or easier reachability; they are assessments, not probabilities. Prepare a triage-facing, machine-agnostic PoC and report only after Screened. Draft metadata with findings_update_details, hypotheses with findings_update_candidate, validation with findings_update_validation, screening with findings_update_screening, and reporting with findings_update_report; then use findings_complete_state; it reports missing fields. Rejected records a reason without discarding earlier state; use findings_reopen with a reason when new evidence warrants reconsideration. Record target_snapshots to identify tested commits, binaries or deployments independently of Surfaces. related_objects can pin surface, finding, threat_scenario (S1/T1), artifact or runbook: document revisions. Disabled owners leave links unavailable, never verified; missing records from enabled owners are rejected. Read applicability before reusing an assessment. Changes to target context withdraw validation. Verification is current only for its recorded inputs; historical runs are retained. Reporting binds accepted artifacts when their owner is available and records the submitted revision. A state object is not a completed status until its completion passes the predecessor check.";
+pub const PROMPT_EXTENSION: &str = "## Findings\n\nUse Candidate for a specific hypothesis. At creation, assign initial integer impact_score and reachability_score values from 0 to 100. These provisional assessments may be revised during screening. Their sum rates the finding: Critical above 175, High above 140, Medium above 100, otherwise Low. A finding may cover multiple surfaces; keep its summary concise. Record root_cause and attack_path as they become supported, and remediation when known. Complete Validated only after evidence establishes the behavior; name and describe the validation method, record its result and limitations, cite the exact Finding evidence reference returned by a successful workspace read, command tool, or verified findings_verify result produced after the Candidate was recorded, and record counter_evidence when present. Evidence gathered before the Candidate existed cannot validate it. When a reproducible proof exists, use findings_verify: the assigned execution environment reruns the command twice in fresh processes and the app server records whether a deterministic oracle (exit code or output text) held each time; the oracle text must come from the target's behavior, not the command itself. Verification is recorded on the finding but is not required for every validation. Complete Screened only after recording root_cause and all attack_path.reachability details, assigning integer impact_score and reachability_score values from 0 to 100 in the screened state, and checking validation quality, accepted risks or known issues, and scope/reportability. Set known_issue_review, scope_review, and validation_review on the screened state, not validated. Higher scores mean greater impact or easier reachability; they are assessments, not probabilities. Prepare a triage-facing, machine-agnostic PoC and report only after Screened. Draft metadata with findings_update_details, hypotheses with findings_update_candidate, validation with findings_update_validation, screening with findings_update_screening, and reporting with findings_update_report; then use findings_complete_state; it reports missing fields. Rejected records a reason without discarding earlier state; use findings_reopen with a reason when new evidence warrants reconsideration. Record target_snapshots to identify tested commits, binaries or deployments independently of Surfaces. related_objects can pin surface, finding, threat_scenario (S1/T1), artifact or runbook: document revisions. Disabled owners leave links unavailable, never verified; missing records from enabled owners are rejected. Read applicability before reusing an assessment. Changes to target context withdraw validation. Verification is current only for its recorded inputs; historical runs are retained. Reporting binds accepted artifacts when their owner is available and records the submitted revision. A state object is not a completed status until its completion passes the predecessor check.";
 
 const QUERY: &str = "findings_query";
 const READ: &str = "findings_read";
@@ -312,6 +311,16 @@ pub fn check_verifiable(
     verifiable_finding(db, context, request).map(|_| ())
 }
 
+/// Objects consulted again when a guest verification result is committed.
+pub fn verification_objects(
+    db: &impl FindingStore,
+    context: &ToolContext<'_>,
+    request: &VerifyRequest,
+) -> Result<Vec<beale_contracts::evidence::ObjectRef>> {
+    let finding = verifiable_finding(db, context, request)?;
+    Ok(references::objects(&finding))
+}
+
 /// Whether one completed run satisfied the oracle.
 pub fn oracle_satisfied(
     oracle: &Oracle,
@@ -377,6 +386,35 @@ pub fn record_verification(
     agent_role: &str,
     runs: Vec<VerifyRun>,
 ) -> Result<(String, bool)> {
+    record_verification_on(
+        db,
+        context,
+        request,
+        tool_call_id,
+        agent_role,
+        runs,
+        VerificationPlatform {
+            platform: std::env::consts::OS,
+            tool: if cfg!(windows) { "powershell" } else { "bash" },
+        },
+    )
+}
+
+/// Records guest process observations with the selected execution platform.
+pub struct VerificationPlatform<'a> {
+    pub platform: &'a str,
+    pub tool: &'a str,
+}
+
+pub fn record_verification_on(
+    db: &impl FindingStore,
+    context: &ToolContext<'_>,
+    request: &VerifyRequest,
+    tool_call_id: &str,
+    agent_role: &str,
+    runs: Vec<VerifyRun>,
+    platform: VerificationPlatform<'_>,
+) -> Result<(String, bool)> {
     ensure!(runs.len() == VERIFY_RUNS, "incomplete verification runs");
     let mut finding = verifiable_finding(db, context, request)?;
     references::capture(context, &mut finding)?;
@@ -384,8 +422,8 @@ pub fn record_verification(
     let verified = runs.iter().all(|run| run.satisfied);
     let verification = Verification {
         reference_bindings: finding.reference_bindings.clone(),
-        execution_platform: std::env::consts::OS.into(),
-        execution_tool: if cfg!(windows) { "powershell" } else { "bash" }.into(),
+        execution_platform: platform.platform.into(),
+        execution_tool: platform.tool.into(),
         input_sha256: finding.verification_input_digest(),
         target_snapshots: finding.target_snapshots.clone(),
         command: request.command.clone(),
@@ -590,7 +628,7 @@ fn screening_missing(finding: &Finding, state: &Screened) -> Vec<String> {
 }
 
 /// Runs a Findings tool other than `findings_verify`, which needs host
-/// execution and goes through [`VerifyRequest`] and [`record_verification`].
+/// orchestration and goes through [`VerifyRequest`] and [`record_verification`].
 pub fn execute(
     db: &impl FindingStore,
     context: &ToolContext<'_>,
@@ -620,7 +658,7 @@ fn execute_impl(
         args.is_object(),
         ToolError::invalid("arguments must be an object")
     );
-    ensure!(name != VERIFY, "verification requires host execution");
+    ensure!(name != VERIFY, "verification requires host orchestration");
     let workspace_id = context.workspace_id;
     let session_id = context.session_id;
     let result = match name {

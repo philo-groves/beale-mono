@@ -11,6 +11,7 @@ use std::{
 pub mod compute;
 pub mod fleet_coordination;
 pub mod fleet_pairing;
+pub mod metrics;
 mod schema;
 pub mod tool_evidence;
 /// The SQLite binding features use for their own tables and turn hooks.
@@ -1858,6 +1859,15 @@ impl HostDatabase {
                     params![session.id, turn.number, item.ordinal, item.after_tool_count, item.text, item.agent_role],
                 )?;
             }
+            metrics::record_turn(
+                &transaction,
+                session,
+                turn,
+                agent_role,
+                activity.tools,
+                model_usage,
+                child_turns,
+            )?;
             let committed = CommittedTurn {
                 session,
                 turn_number: turn.number,

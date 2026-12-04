@@ -54,7 +54,6 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     tool_names: &[SESSION_QUERY, QUERY, READ, GRAPH],
     definitions: Some(definitions),
     review: beale_feature_api::ToolReview::Required,
-    subagents: false,
     migrations: MIGRATIONS,
     startup: &[],
 };

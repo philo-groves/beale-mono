@@ -112,7 +112,14 @@ pub fn session_score(db: &HostDatabase, workspace: &str, session: &str) -> Resul
 }
 
 /// Tool names whose successful results can support a validation.
-pub const EVIDENCE_TOOLS: [&str; 4] = ["read", "bash", "powershell", "findings_verify"];
+pub const EVIDENCE_TOOLS: [&str; 6] = [
+    "read",
+    "bash",
+    "sh",
+    "powershell",
+    "shell",
+    "findings_verify",
+];
 
 /// A tool result from the current, not yet committed turn.
 pub struct EvidenceSource<'a> {
@@ -723,7 +730,7 @@ impl<T: FindingConnection> FindingStore for T {
                     (None, None) => {
                         let saved = connection
                             .query_row(
-                                "SELECT call.output, call.agent_role, call.created_at_ms FROM session_tool_calls call JOIN sessions session ON session.id=call.session_id WHERE call.id=?1 AND session.workspace_id=?2 AND call.name IN ('read','bash','powershell','findings_verify') AND call.is_error=0 AND call.output<>''",
+                                "SELECT call.output, call.agent_role, call.created_at_ms FROM session_tool_calls call JOIN sessions session ON session.id=call.session_id WHERE call.id=?1 AND session.workspace_id=?2 AND call.name IN ('read','bash','sh','zsh','powershell','shell','findings_verify') AND call.is_error=0 AND call.output<>''",
                                 params![id, workspace_id],
                                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
                             )

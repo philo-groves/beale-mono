@@ -10,8 +10,8 @@ beale-feature-api = { path = "../../../apps/beale-app-server/beale-harness/beale
 anyhow.workspace = true
 axum.workspace = true
 beale-contracts = { path = "../../../apps/beale-app-server/beale-harness/beale-contracts" }
+beale-runbook-execution = { path = "../../../apps/beale-app-server/beale-harness/beale-runbook-execution" }
 beale-storage = { path = "../../../apps/beale-app-server/beale-harness/beale-storage" }
-beale-tools = { path = "../../../apps/beale-app-server/beale-harness/beale-tools" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

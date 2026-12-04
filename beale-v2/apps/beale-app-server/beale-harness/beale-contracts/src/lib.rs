@@ -998,6 +998,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionDetail {
+        #[prost(uint32, tag = "32")]
+        pub swarm_max_agents: u32,
         #[prost(uint32, optional, tag = "31")]
         pub finding_score: Option<u32>,
         #[prost(message, optional, tag = "30")]
@@ -1042,6 +1044,96 @@ pub mod v1 {
         pub agent_metrics: Vec<SessionAgentMetrics>,
         #[prost(message, repeated, tag = "22")]
         pub subagents: Vec<SessionSubagentSummary>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct UpdateSessionSwarmLimitRequest {
+        #[prost(uint32, tag = "1")]
+        pub max_agents: u32,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SessionMetricValue {
+        #[prost(string, tag = "1")]
+        pub name: String,
+        #[prost(string, tag = "2")]
+        pub unit: String,
+        #[prost(uint64, tag = "3")]
+        pub value: u64,
+        #[prost(string, tag = "4")]
+        pub scope: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SessionMetricEvent {
+        #[prost(uint64, tag = "1")]
+        pub id: u64,
+        #[prost(uint64, tag = "2")]
+        pub at_ms: u64,
+        #[prost(string, tag = "3")]
+        pub name: String,
+        #[prost(string, tag = "4")]
+        pub unit: String,
+        #[prost(uint64, tag = "5")]
+        pub value: u64,
+        #[prost(string, tag = "6")]
+        pub role: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SwarmMetricSample {
+        #[prost(uint64, tag = "1")]
+        pub id: u64,
+        #[prost(string, tag = "2")]
+        pub run_id: String,
+        #[prost(uint64, tag = "3")]
+        pub revision: u64,
+        #[prost(uint64, tag = "4")]
+        pub at_ms: u64,
+        #[prost(uint64, tag = "5")]
+        pub queued: u64,
+        #[prost(uint64, tag = "6")]
+        pub dispatching: u64,
+        #[prost(uint64, tag = "7")]
+        pub running: u64,
+        #[prost(uint64, tag = "8")]
+        pub joining: u64,
+        #[prost(uint64, tag = "9")]
+        pub uncertain: u64,
+        #[prost(uint64, tag = "10")]
+        pub completed: u64,
+        #[prost(uint64, tag = "11")]
+        pub failed: u64,
+        #[prost(uint64, tag = "12")]
+        pub cancelled: u64,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SessionMetricsResponse {
+        #[prost(string, tag = "1")]
+        pub session_id: String,
+        #[prost(string, tag = "2")]
+        pub run_id: String,
+        #[prost(uint64, tag = "3")]
+        pub observed_at_ms: u64,
+        #[prost(message, repeated, tag = "4")]
+        pub values: Vec<SessionMetricValue>,
+        #[prost(message, repeated, tag = "5")]
+        pub events: Vec<SessionMetricEvent>,
+        #[prost(uint64, tag = "6")]
+        pub next_event_id: u64,
+        #[prost(bool, tag = "7")]
+        pub more_events: bool,
+        #[prost(bool, tag = "8")]
+        pub event_history_complete: bool,
+        #[prost(message, repeated, tag = "9")]
+        pub swarm_samples: Vec<SwarmMetricSample>,
+        #[prost(uint64, tag = "10")]
+        pub next_swarm_sample_id: u64,
+        #[prost(bool, tag = "11")]
+        pub more_swarm_samples: bool,
+        #[prost(bool, tag = "12")]
+        pub swarm_history_complete: bool,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1219,6 +1311,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SubmitSessionTurnRequest {
+        #[prost(uint32, tag = "23")]
+        pub swarm_max_agents: u32,
         #[prost(message, optional, tag = "21")]
         pub compute: Option<ComputeSelection>,
         #[prost(uint64, tag = "22")]
@@ -1819,8 +1913,10 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 32;
+pub const PROTOCOL_MINOR: u32 = 36;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
+pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
+pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1853,6 +1949,8 @@ pub const WORKSPACE_SURFACE_THREAT_MODEL_PATH: &str =
 pub const WORKSPACE_RULES_PATH: &str = "/v1/workspaces/{id}/rules";
 pub const SESSIONS_PATH: &str = "/v1/sessions";
 pub const SESSION_DETAIL_PATH: &str = "/v1/sessions/{id}";
+pub const SESSION_SWARM_LIMIT_PATH: &str = "/v1/sessions/{id}/swarm-limit";
+pub const SESSION_METRICS_PATH: &str = "/v1/sessions/{id}/metrics";
 pub const SESSION_ARCHIVE_PATH: &str = "/v1/sessions/{id}/archive";
 pub const SESSION_RESTORE_PATH: &str = "/v1/sessions/{id}/restore";
 pub const ARCHIVE_PATH: &str = "/v1/archive";

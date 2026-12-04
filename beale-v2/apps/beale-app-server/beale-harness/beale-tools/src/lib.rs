@@ -20,11 +20,157 @@ const MAX_INPUT_BYTES: usize = 8_000_000;
 pub const DEFAULT_COMMAND_TIMEOUT_SECONDS: u64 = 120;
 pub const MAX_COMMAND_TIMEOUT_SECONDS: u64 = 600;
 pub const MAX_COMMAND_BYTES: usize = 16_384;
-pub const COMMAND_TOOL_NAME: &str = if cfg!(windows) { "powershell" } else { "bash" };
+pub const COMMAND_TOOL_NAME: &str = if cfg!(windows) {
+    "powershell"
+} else if cfg!(target_os = "macos") {
+    "zsh"
+} else {
+    "bash"
+};
+pub const SHELL_TOOL_NAME: &str = "shell";
+pub const UNIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "pwsh"];
+pub const WINDOWS_SHELLS: &[&str] = &["powershell", "pwsh", "cmd"];
+
+pub fn is_command_tool(name: &str) -> bool {
+    name == COMMAND_TOOL_NAME || name == SHELL_TOOL_NAME || matches!(name, "sh" | "zsh")
+}
+
+pub fn shell_executable(name: &str) -> Option<PathBuf> {
+    match name {
+        "bash" => bash_executable().is_file().then(bash_executable),
+        "sh" | "zsh" | "fish" | "pwsh" if !cfg!(windows) => ["/bin", "/usr/bin"]
+            .into_iter()
+            .map(|dir| PathBuf::from(dir).join(name))
+            .find(|path| path.is_file())
+            .or_else(|| resolve_executable(name, std::env::var_os("PATH").as_deref())),
+        "pwsh" if cfg!(windows) => {
+            resolve_executable("pwsh.exe", std::env::var_os("PATH").as_deref()).or_else(|| {
+                std::env::var_os("ProgramFiles")
+                    .map(|root| {
+                        PathBuf::from(root)
+                            .join("PowerShell")
+                            .join("7")
+                            .join("pwsh.exe")
+                    })
+                    .filter(|path| path.is_file())
+            })
+        }
+        "powershell" if cfg!(windows) => std::env::var_os("SystemRoot")
+            .map(|root| {
+                PathBuf::from(root)
+                    .join("System32")
+                    .join("WindowsPowerShell")
+                    .join("v1.0")
+                    .join("powershell.exe")
+            })
+            .filter(|path| path.is_file()),
+        "cmd" if cfg!(windows) => std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("cmd.exe"))
+            .filter(|path| path.is_file()),
+        _ => None,
+    }
+}
+
+pub fn available_shells() -> Vec<&'static str> {
+    let names = if cfg!(windows) {
+        WINDOWS_SHELLS
+    } else {
+        UNIX_SHELLS
+    };
+    names
+        .iter()
+        .copied()
+        .filter(|name| shell_executable(name).is_some())
+        .collect()
+}
+
+/// Select the installed Unix command shell. Respect the guest's login shell
+/// when it is Bash, sh, or zsh; macOS defaults to zsh when no preference is set.
+pub fn preferred_unix_shell() -> Option<&'static str> {
+    if cfg!(windows) {
+        return None;
+    }
+    let login = std::env::var_os("SHELL")
+        .and_then(|value| PathBuf::from(value).file_name().map(|name| name.to_owned()))
+        .and_then(|name| name.into_string().ok());
+    select_unix_shell(
+        &available_shells(),
+        login.as_deref(),
+        cfg!(target_os = "macos"),
+    )
+}
+
+pub fn select_unix_shell(
+    available: &[&str],
+    login: Option<&str>,
+    macos: bool,
+) -> Option<&'static str> {
+    for name in ["zsh", "bash", "sh"] {
+        if login == Some(name) && available.contains(&name) {
+            return Some(name);
+        }
+    }
+    let order = if macos {
+        ["zsh", "bash", "sh"]
+    } else {
+        ["bash", "sh", "zsh"]
+    };
+    order.into_iter().find(|name| available.contains(name))
+}
+
+pub fn shell_tool_definition(shells: &[&str]) -> Value {
+    json!({"type":"function","name":SHELL_TOOL_NAME,
+        "description":"Run a command with the selected installed shell in this workspace. Choose syntax for that shell. Set timeout_seconds for long operations; default 120 seconds.",
+        "parameters":{"type":"object","properties":{
+            "shell":{"type":"string","enum":shells},
+            "command":{"type":"string"},
+            "timeout_seconds":{"type":"integer","minimum":1,"maximum":600}
+        },"required":["shell","command"],"additionalProperties":false}})
+}
+
+pub fn shell_process(shell: &str, command: &str) -> Result<Command> {
+    ensure!(
+        !command.trim().is_empty() && command.len() <= MAX_COMMAND_BYTES,
+        "invalid command"
+    );
+    let executable =
+        shell_executable(shell).with_context(|| format!("{shell} shell is unavailable"))?;
+    let mut process = process::contained_command(executable);
+    match shell {
+        "powershell" | "pwsh" => {
+            process
+                .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"])
+                .arg(powershell_script(command));
+        }
+        "cmd" => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                process.args(["/D", "/C"]);
+                process.as_std_mut().raw_arg(command);
+            }
+        }
+        "sh" | "bash" | "zsh" | "fish" => {
+            process.args(["-c", command]);
+        }
+        _ => bail!("unsupported shell"),
+    }
+    Ok(process)
+}
+
+pub async fn run_shell_command(
+    shell: &str,
+    command: &str,
+    workspace: &Path,
+    timeout_seconds: u64,
+) -> Result<CommandOutput> {
+    let process = shell_process(shell, command)?;
+    run_process(process, workspace, timeout_seconds).await
+}
 const COMMAND_DESCRIPTION: &str = if cfg!(windows) {
     "Run a PowerShell command on this host, or on an approved Hyper-V guest when machine is set to its Hive VM ID. Guest commands start in the SSH user's directory. Set timeout_seconds for long operations; default 120 seconds."
 } else if cfg!(target_os = "macos") {
-    "Run a Bash command on this host, or on an approved Tart guest when machine is set to its Hive VM ID. Set timeout_seconds for long operations; default 120 seconds."
+    "Run a zsh command on this host, or on an approved Tart guest when machine is set to its Hive VM ID. Set timeout_seconds for long operations; default 120 seconds."
 } else {
     "Run a Bash command in the workspace with the current user's host privileges. Set timeout_seconds for long operations; default 120 seconds."
 };
@@ -87,14 +233,16 @@ async fn run_command_policy(
         process
     };
     #[cfg(not(windows))]
-    let process = bash_command(command, workspace);
+    let process = unix_command(command, workspace)?;
 
     run_process(process, workspace, timeout_seconds).await
 }
 
 #[cfg(not(windows))]
-fn bash_command(command: &str, workspace: &Path) -> Command {
-    let mut process = process::contained_command(bash_executable());
+fn unix_command(command: &str, workspace: &Path) -> Result<Command> {
+    let executable =
+        shell_executable(COMMAND_TOOL_NAME).context("native command shell unavailable")?;
+    let mut process = process::contained_command(executable);
     {
         process.arg("-lc");
     }
@@ -102,7 +250,7 @@ fn bash_command(command: &str, workspace: &Path) -> Command {
     process.arg(format!(
         "export PATH=\"$RESEARCH_TOOL_BIN:$PATH\"\n{command}"
     ));
-    process
+    Ok(process)
 }
 
 /// Script wrapper shared with the Windows guest command path.
@@ -220,18 +368,23 @@ fn success(output: String) -> ToolOutcome {
 }
 
 pub fn definitions() -> Vec<Value> {
-    vec![
+    let mut definitions = vec![
         json!({"type":"function","name":"read","description":"Read a UTF-8 file. Use offset and limit to read a large file by line.","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":2000}},"required":["path"],"additionalProperties":false}}),
         json!({"type":"function","name":"write","description":"Write a UTF-8 file, creating parent directories if needed.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}}),
         json!({"type":"function","name":"edit","description":"Replace exactly one occurrence of old_text in a UTF-8 file.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_text":{"type":"string"},"new_text":{"type":"string"}},"required":["path","old_text","new_text"],"additionalProperties":false}}),
         json!({"type":"function","name":COMMAND_TOOL_NAME,"description":COMMAND_DESCRIPTION,"parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600},"machine":{"type":"string","description":"Optional approved Hive VM ID on Windows or macOS. Omit to run on this host."}},"required":["command"],"additionalProperties":false}}),
-    ]
+    ];
+    let shells = available_shells();
+    if !shells.is_empty() {
+        definitions.push(shell_tool_definition(&shells));
+    }
+    definitions
 }
 
 pub fn summary(name: &str, args: &Value) -> String {
     let value = match name {
         "read" | "write" | "edit" => args.get("path").and_then(Value::as_str),
-        name if name == COMMAND_TOOL_NAME => args.get("command").and_then(Value::as_str),
+        name if is_command_tool(name) => args.get("command").and_then(Value::as_str),
         _ => None,
     }
     .unwrap_or("");
@@ -240,12 +393,10 @@ pub fn summary(name: &str, args: &Value) -> String {
         "read" => format!("Read {short}"),
         "write" => format!("Write {short}"),
         "edit" => format!("Edit {short}"),
-        name if name == COMMAND_TOOL_NAME => {
-            args.get("machine").and_then(Value::as_str).map_or_else(
-                || format!("Run {short}"),
-                |machine| format!("Run on {machine}: {short}"),
-            )
-        }
+        name if is_command_tool(name) => args.get("machine").and_then(Value::as_str).map_or_else(
+            || format!("Run {short}"),
+            |machine| format!("Run on {machine}: {short}"),
+        ),
         "plugin_call" => format!(
             "Plugin {}: {}",
             args.get("plugin").and_then(Value::as_str).unwrap_or(""),
@@ -449,6 +600,45 @@ async fn execute_inner(
                 .context("edit file")?;
             Ok(success(format!("Edited {}", required(args, "path")?)))
         }
+        "sh" | "zsh" => {
+            ensure!(
+                args.get("machine").is_none(),
+                "machine requires Hive dispatch"
+            );
+            let command = required(args, "command")?;
+            let timeout_seconds = args
+                .get("timeout_seconds")
+                .map_or(Ok(DEFAULT_COMMAND_TIMEOUT_SECONDS), |value| {
+                    value.as_u64().context("invalid command timeout_seconds")
+                })?;
+            let output = if name == COMMAND_TOOL_NAME {
+                run_command(command, workspace, timeout_seconds).await?
+            } else {
+                run_shell_command(name, command, workspace, timeout_seconds).await?
+            };
+            Ok(ToolOutcome {
+                output: output.transcript(),
+                is_error: !output.success,
+            })
+        }
+        name if name == SHELL_TOOL_NAME => {
+            ensure!(
+                args.get("machine").is_none(),
+                "machine requires Hive dispatch"
+            );
+            let shell = required(args, "shell")?;
+            let command = required(args, "command")?;
+            let timeout_seconds = args
+                .get("timeout_seconds")
+                .map_or(Ok(DEFAULT_COMMAND_TIMEOUT_SECONDS), |value| {
+                    value.as_u64().context("invalid command timeout_seconds")
+                })?;
+            let output = run_shell_command(shell, command, workspace, timeout_seconds).await?;
+            Ok(ToolOutcome {
+                output: output.transcript(),
+                is_error: !output.success,
+            })
+        }
         name if name == COMMAND_TOOL_NAME => {
             ensure!(
                 args.get("machine").is_none(),
@@ -575,16 +765,31 @@ mod tests {
             .iter()
             .filter_map(|item| item["name"].as_str().map(str::to_owned))
             .collect::<Vec<_>>();
-        assert_eq!(names, ["read", "write", "edit", COMMAND_TOOL_NAME]);
+        assert_eq!(&names[..4], ["read", "write", "edit", COMMAND_TOOL_NAME]);
+        if !available_shells().is_empty() {
+            assert_eq!(names[4], SHELL_TOOL_NAME);
+        }
         assert_eq!(
             COMMAND_TOOL_NAME,
-            if cfg!(windows) { "powershell" } else { "bash" }
+            if cfg!(windows) {
+                "powershell"
+            } else if cfg!(target_os = "macos") {
+                "zsh"
+            } else {
+                "bash"
+            }
         );
         assert!(
             tools[3]["description"]
                 .as_str()
                 .unwrap()
-                .contains(if cfg!(windows) { "PowerShell" } else { "Bash" })
+                .contains(if cfg!(windows) {
+                    "PowerShell"
+                } else if cfg!(target_os = "macos") {
+                    "zsh"
+                } else {
+                    "Bash"
+                })
         );
         assert_eq!(
             tools[3]["parameters"]["properties"]["machine"]["type"],
@@ -598,6 +803,43 @@ mod tests {
         );
         assert!(serde_json::from_value::<PluginCallArgs>(json!({"plugin":"example","server":"main","tool":"read","arguments":{},"extra":true})).is_err());
         assert_eq!(plugin_call_definition()["name"], "plugin_call");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn posix_sh_executes_without_bash_syntax() {
+        let root =
+            std::env::temp_dir().join(format!("beale-shell-example-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let output = run_shell_command("sh", "printf '%s' shell-ok", &root, 5)
+            .await
+            .unwrap();
+        assert!(output.success);
+        assert_eq!(output.stdout, "shell-ok");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zsh_is_selected_for_macos_and_zsh_login_shells() {
+        let shells = ["sh", "bash", "zsh"];
+        assert_eq!(select_unix_shell(&shells, None, true), Some("zsh"));
+        assert_eq!(select_unix_shell(&shells, Some("zsh"), false), Some("zsh"));
+        assert_eq!(select_unix_shell(&shells, None, false), Some("bash"));
+        assert_eq!(select_unix_shell(&["zsh"], None, false), Some("zsh"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cmd_executes_when_installed() {
+        let root =
+            std::env::temp_dir().join(format!("beale-shell-example-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let output = run_shell_command("cmd", "echo shell-ok", &root, 5)
+            .await
+            .unwrap();
+        assert!(output.success, "{}", output.transcript());
+        assert!(output.stdout.contains("shell-ok"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -844,7 +1086,7 @@ mod tests {
         )
         .unwrap();
         // Guest runners construct non-login shells with the shared process API;
-        // the host-only bash_command helper deliberately uses a login shell.
+        // The host command helper deliberately uses a login shell.
         let mut command = process::contained_command(bash_executable());
         command.args(["-c", "example-path-tool"]);
         command.env("HOME", &root).env(

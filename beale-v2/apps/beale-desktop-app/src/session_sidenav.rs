@@ -36,7 +36,9 @@ fn execution_enabled(state: &State) -> bool {
 }
 
 pub(crate) fn start_execution_load(state: &mut State) {
-    if !execution_enabled(state) || !state.session_sidenav_visible {
+    if !execution_enabled(state)
+        || (!state.session_sidenav_visible && !state.session_swarm_graph_open)
+    {
         state.session_execution = None;
         state.session_execution_error = false;
         state.session_execution_popup = None;
@@ -85,11 +87,12 @@ pub(crate) fn start_execution_load(state: &mut State) {
                         || state.session_execution_error;
                     state.session_execution_error = false;
                     if state.session_execution_popup.as_ref().is_some_and(|id| {
-                        !snapshot
-                            .servers
-                            .iter()
-                            .flat_map(|server| &server.resources)
-                            .any(|resource| &resource.id == id)
+                        !id.starts_with("swarm-graph-local-")
+                            && !snapshot
+                                .servers
+                                .iter()
+                                .flat_map(|server| &server.resources)
+                                .any(|resource| &resource.id == id)
                     }) {
                         state.session_execution_popup = None;
                     }
@@ -465,8 +468,8 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                 .child(
                     el().key("session-sidenav-chart-button")
                         .role("button")
-                        .label("Open session insights")
-                        .help("Open session insights")
+                        .label("Open session tracking")
+                        .help("Open session tracking")
                         .size(24.0, 24.0)
                         .center()
                         .radius(6.0)
@@ -636,7 +639,16 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
 const RESOURCE_DIAMETER: f32 = 18.0;
 
 fn resource_pie(active: usize, capacity: u32, theme: ThemeStyle<'_>) -> El {
-    let center = RESOURCE_DIAMETER / 2.0;
+    resource_pie_sized(active, capacity, RESOURCE_DIAMETER, theme)
+}
+
+pub(crate) fn resource_pie_sized(
+    active: usize,
+    capacity: u32,
+    diameter: f32,
+    theme: ThemeStyle<'_>,
+) -> El {
+    let center = diameter / 2.0;
     let radius = center - 1.5;
     let capacity = capacity.max(1) as usize;
     let mut shape = Shape::new();
@@ -670,8 +682,7 @@ fn resource_pie(active: usize, capacity: u32, theme: ThemeStyle<'_>) -> El {
         })
         .collect();
     shape = shape.stroke_with(outline, true, 1.3, LineCap::Round, theme.color("#aaaaaa"));
-    canvas(shape.view_box(RESOURCE_DIAMETER, RESOURCE_DIAMETER))
-        .size(RESOURCE_DIAMETER, RESOURCE_DIAMETER)
+    canvas(shape.view_box(diameter, diameter)).size(diameter, diameter)
 }
 
 fn execution_rows(state: &State, theme: ThemeStyle<'_>) -> El {
@@ -1578,6 +1589,7 @@ mod tests {
     #[test]
     fn sidenav_and_insights_include_saved_and_live_subagent_tokens() {
         let mut state = crate::visual_preview::fixture("session-insights");
+        state.session_insights_tab = crate::session_insights::Tab::Tokens;
         state.session_agent_role = "reviewer".into();
         state.session_sidenav_visible = true;
         let mut runtime = Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));

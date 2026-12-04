@@ -51,7 +51,14 @@ pub(crate) fn prepare(assignment: &mut Assignment) -> Result<()> {
     } else {
         GuestOs::Linux
     };
-    crate::runner_contract::retarget_shell(&mut assignment.tools, os)
+    let mut shells = beale_tools::available_shells()
+        .into_iter()
+        .map(|name| format!("shell.{name}"))
+        .collect::<Vec<_>>();
+    if let Some(default) = beale_tools::preferred_unix_shell() {
+        shells.push(format!("shell.default.{default}"));
+    }
+    crate::runner_contract::retarget_shell(&mut assignment.tools, os, &shells)
         .map_err(anyhow::Error::msg)?;
     for tool in &mut assignment.tools {
         if tool.owner == ToolOwner::Base {
@@ -60,6 +67,16 @@ pub(crate) fn prepare(assignment: &mut Assignment) -> Result<()> {
                 .find(|definition| definition["name"] == tool.name)
             {
                 tool.definition = definition;
+            } else if matches!(tool.name.as_str(), "sh" | "zsh") {
+                tool.definition["description"] = serde_json::Value::String(format!(
+                    "Run a {} command in this workspace.",
+                    tool.name
+                ));
+                if let Some(properties) =
+                    tool.definition["parameters"]["properties"].as_object_mut()
+                {
+                    properties.remove("machine");
+                }
             }
             tool.location = ToolLocation::AppServer;
         } else if matches!(tool.name.as_str(), "findings_verify" | "runbook_run") {

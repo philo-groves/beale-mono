@@ -1,8 +1,8 @@
 //! Contract assembly only. No guest assignment or transport is installed here.
 //! Input definitions must be the host's final workspace- and role-scoped list.
 use beale_contracts::runner::{
-    FeatureBinding, GuestOs, LOOP_CAPABILITY, RUNBOOK_CAPABILITY, Review, TOOLS_CAPABILITY,
-    ToolBinding, ToolLocation, ToolOwner,
+    FeatureBinding, GuestOs, LOOP_CAPABILITY, RUNBOOK_CAPABILITY, Review, SHELL_CAPABILITY,
+    TOOLS_CAPABILITY, ToolBinding, ToolLocation, ToolOwner,
 };
 use beale_feature_api::ToolReview;
 use serde_json::Value;
@@ -14,67 +14,80 @@ pub struct Catalog {
     pub required_capabilities: Vec<String>,
 }
 
-/// Also applies to queued templates saved by older hosts, before dispatch.
-#[cfg(feature = "swarm")]
-pub(crate) fn restrict_worker_execution(assignment: &mut beale_contracts::runner::Assignment) {
-    assignment
-        .tools
-        .retain(|tool| !matches!(tool.name.as_str(), "findings_verify" | "runbook_run"));
-    assignment.required_capabilities.retain(|cap| {
-        cap != beale_contracts::runner::VERIFIER_CAPABILITY && cap != RUNBOOK_CAPABILITY
-    });
-    let note = "Worker limitation: findings_verify and runbook_run are unavailable. Use assigned base tools for guest execution; no host verifier verdict is produced.";
-    if !assignment.instructions.contains(note) {
-        assignment.instructions.push_str(&format!("\n{note}"));
-    }
-}
-
-/// Tools whose execution adapters are implemented by the shipped worker.
-/// Keep unsupported execution out of its catalog, while retaining each
-/// feature's metadata and read/write operations on the app server.
+/// Catalog for shipped guest workers, including feature execution adapters.
 pub fn worker_catalog_for_mode(
     mode: beale_contracts::workspace_mode::WorkspaceMode,
     definitions: &[Value],
     enabled_features: &[String],
     guest_os: GuestOs,
 ) -> Result<Catalog, &'static str> {
-    let supported = definitions
-        .iter()
-        .filter(|tool| {
-            !matches!(
-                tool["name"].as_str(),
-                Some("findings_verify" | "runbook_run")
-            )
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    let mut catalog = catalog_for_mode(mode, &supported, enabled_features, guest_os)?;
-    for feature in &mut catalog.features {
-        if matches!(feature.id.as_str(), "beale-findings" | "beale-runbooks") {
-            feature.guidance.push_str("\nWorker limitation: findings_verify and runbook_run are unavailable here. Use assigned base tools for guest execution; do not claim a host verifier verdict.");
-        }
-    }
-    Ok(catalog)
+    catalog_for_mode(mode, definitions, enabled_features, guest_os)
 }
 
 /// Allocation can move a fresh agent to a different OS than its parent. Keep
 /// feature/plugin bindings intact while selecting the guest's native shell.
-pub fn retarget_shell(tools: &mut [ToolBinding], guest_os: GuestOs) -> Result<(), &'static str> {
+pub fn retarget_shell(
+    tools: &mut [ToolBinding],
+    guest_os: GuestOs,
+    capabilities: &[String],
+) -> Result<(), &'static str> {
+    let candidates = if guest_os == GuestOs::Windows {
+        beale_tools::WINDOWS_SHELLS
+    } else {
+        beale_tools::UNIX_SHELLS
+    };
+    let advertised = candidates
+        .iter()
+        .copied()
+        .filter(|name| {
+            capabilities
+                .iter()
+                .any(|cap| cap == &format!("shell.{name}"))
+        })
+        .collect::<Vec<_>>();
+    let available = if advertised.is_empty() {
+        vec![if guest_os == GuestOs::Windows {
+            "powershell"
+        } else {
+            "bash"
+        }]
+    } else {
+        advertised
+    };
+    let preferred = available.iter().copied().find(|name| {
+        capabilities
+            .iter()
+            .any(|capability| capability == &format!("shell.default.{name}"))
+    });
     let shell = if guest_os == GuestOs::Windows {
         "powershell"
-    } else {
+    } else if let Some(preferred) = preferred {
+        preferred
+    } else if guest_os == GuestOs::Macos && available.contains(&"zsh") {
+        "zsh"
+    } else if available.contains(&"bash") {
         "bash"
+    } else if available.contains(&"sh") {
+        "sh"
+    } else {
+        "zsh"
     };
     for tool in tools.iter_mut().filter(|t| {
         t.owner == ToolOwner::Base
             && t.location == ToolLocation::Guest
-            && matches!(t.name.as_str(), "bash" | "powershell")
+            && matches!(t.name.as_str(), "bash" | "sh" | "zsh" | "powershell")
     }) {
         tool.name = shell.into();
         tool.definition["name"] = Value::String(shell.into());
         tool.definition["description"] = Value::String(format!(
             "Run a {shell} command in this agent's guest workspace. An explicit machine ID is routed by the app server to that Hive VM; it never means the app-server host."
         ));
+    }
+    for tool in tools
+        .iter_mut()
+        .filter(|t| t.owner == ToolOwner::Base && t.name == beale_tools::SHELL_TOOL_NAME)
+    {
+        tool.definition["parameters"]["properties"]["shell"]["enum"] = serde_json::json!(available);
     }
     let mut names = HashSet::new();
     if tools.iter().any(|t| !names.insert(&t.name)) {
@@ -109,7 +122,7 @@ pub fn catalog_for_mode(
         catalog.features.push(FeatureBinding {
             id: id.clone(),
             guidance: feature.for_mode(mode).guidance.to_owned(),
-            subagents: feature.subagents,
+            subagents: true,
         });
     }
     let mut seen_tools = HashSet::new();
@@ -125,7 +138,7 @@ pub fn catalog_for_mode(
             return Err("tool does not belong to workspace mode");
         }
         let (owner, location, review) = match name {
-            "read" | "write" | "edit" | "bash" | "powershell" => {
+            "read" | "write" | "edit" | "bash" | "sh" | "zsh" | "powershell" | "shell" => {
                 (ToolOwner::Base, ToolLocation::Guest, Review::Required)
             }
             "plugin_call" => (
@@ -153,7 +166,7 @@ pub fn catalog_for_mode(
             }
         };
         let mut definition = definition.clone();
-        let name = if matches!(name, "bash" | "powershell") {
+        let name = if matches!(name, "bash" | "sh" | "zsh" | "powershell") {
             let shell = if guest_os == GuestOs::Windows {
                 "powershell"
             } else {
@@ -167,6 +180,14 @@ pub fn catalog_for_mode(
         } else {
             name
         };
+        if name == beale_tools::SHELL_TOOL_NAME {
+            let candidates = if guest_os == GuestOs::Windows {
+                beale_tools::WINDOWS_SHELLS
+            } else {
+                beale_tools::UNIX_SHELLS
+            };
+            definition = beale_tools::shell_tool_definition(candidates);
+        }
         if !seen_tools.insert(name.to_owned()) {
             return Err("duplicate guest tool name");
         }
@@ -188,6 +209,16 @@ pub fn catalog_for_mode(
                 .any(|value| value == capability)
         {
             catalog.required_capabilities.push(capability.to_owned());
+        }
+        if name == beale_tools::SHELL_TOOL_NAME
+            && !catalog
+                .required_capabilities
+                .iter()
+                .any(|cap| cap == SHELL_CAPABILITY)
+        {
+            catalog
+                .required_capabilities
+                .push(SHELL_CAPABILITY.to_owned());
         }
         catalog.tools.push(ToolBinding {
             name: name.to_owned(),
@@ -220,7 +251,57 @@ fn feature_location(_name: &str) -> ToolLocation {
 mod tests {
     use super::*;
     #[test]
-    fn shipped_worker_catalog_only_requires_implemented_execution() {
+    fn retargets_unix_command_to_sh_when_bash_is_absent() {
+        let mut tools = vec![
+            ToolBinding {
+                name: "bash".into(),
+                owner: ToolOwner::Base,
+                location: ToolLocation::Guest,
+                review: Review::Required,
+                definition: serde_json::json!({"type":"function","name":"bash","parameters":{"type":"object"}}),
+            },
+            ToolBinding {
+                name: "shell".into(),
+                owner: ToolOwner::Base,
+                location: ToolLocation::Guest,
+                review: Review::Required,
+                definition: beale_tools::shell_tool_definition(beale_tools::UNIX_SHELLS),
+            },
+        ];
+        retarget_shell(
+            &mut tools,
+            GuestOs::Linux,
+            &["shell.sh".into(), "shell.pwsh".into()],
+        )
+        .unwrap();
+        assert_eq!(tools[0].name, "sh");
+        assert_eq!(tools[0].definition["name"], "sh");
+        assert_eq!(
+            tools[1].definition["parameters"]["properties"]["shell"]["enum"],
+            serde_json::json!(["sh", "pwsh"])
+        );
+        retarget_shell(
+            &mut tools,
+            GuestOs::Linux,
+            &[
+                "shell.bash".into(),
+                "shell.zsh".into(),
+                "shell.default.zsh".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(tools[0].name, "zsh");
+        assert_eq!(tools[0].definition["name"], "zsh");
+        retarget_shell(
+            &mut tools,
+            GuestOs::Macos,
+            &["shell.bash".into(), "shell.zsh".into()],
+        )
+        .unwrap();
+        assert_eq!(tools[0].name, "zsh");
+    }
+    #[test]
+    fn shipped_worker_catalog_includes_feature_execution() {
         for mode in beale_contracts::workspace_mode::WorkspaceMode::ALL {
             let features = crate::features::native_features();
             let ids = features.iter().map(|f| f.id.to_owned()).collect::<Vec<_>>();
@@ -235,15 +316,15 @@ mod tests {
                         LOOP_CAPABILITY,
                         TOOLS_CAPABILITY,
                         beale_contracts::swarm::artifacts::CAPABILITY,
+                        beale_contracts::runner::VERIFIER_CAPABILITY,
+                        RUNBOOK_CAPABILITY,
+                        SHELL_CAPABILITY,
                     ]
                     .contains(&c.as_str())
                 }));
                 for definition in &definitions {
                     let name = definition["name"].as_str().unwrap();
-                    assert_eq!(
-                        catalog.tools.iter().any(|t| t.name == name),
-                        !matches!(name, "findings_verify" | "runbook_run")
-                    );
+                    assert!(catalog.tools.iter().any(|t| t.name == name));
                 }
             }
         }
@@ -327,6 +408,7 @@ mod tests {
             let catalog = catalog(&definitions, &ids, os).unwrap();
             assert_eq!(catalog.tools.len(), definitions.len());
             assert_eq!(catalog.features.len(), features.len());
+            assert!(catalog.features.iter().all(|binding| binding.subagents));
             for feature in &features {
                 for name in feature.tool_names {
                     let binding = catalog
@@ -401,6 +483,6 @@ mod tests {
         assert!(catalog(&tools, &[], GuestOs::Linux).is_err());
         let minimal = catalog(&beale_tools::definitions(), &[], GuestOs::Linux).unwrap();
         assert!(minimal.features.is_empty());
-        assert_eq!(minimal.tools.len(), 4);
+        assert_eq!(minimal.tools.len(), beale_tools::definitions().len());
     }
 }

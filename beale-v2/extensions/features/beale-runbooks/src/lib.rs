@@ -15,13 +15,12 @@ use beale_contracts::runbooks::{
 use beale_contracts::tool_error::{ToolError, arguments as input};
 use beale_storage::HostDatabase;
 mod store;
+pub use beale_runbook_execution::{RunOutput, run_document, run_selected_cell};
 use serde::Deserialize;
 use serde_json::{Value, json};
 pub use store::{
     MIGRATIONS, RunbookRunRow, RunbookStore, STARTUP, SessionRunbookRow, migrate, transaction_store,
 };
-mod execution;
-pub use execution::{RunOutput, run_document, run_selected_cell};
 
 pub const FEATURE_ID: &str = "beale-runbooks";
 pub const FEATURE_NAME: &str = "Runbooks";
@@ -41,11 +40,10 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     tool_names: &[QUERY, GET, CREATE, EDIT, RUN, STATUS],
     definitions: Some(definitions),
     review: beale_feature_api::ToolReview::Required,
-    subagents: false,
     migrations: MIGRATIONS,
     startup: STARTUP,
 };
-pub const PROMPT_EXTENSION: &str = "## Runbooks\n\nUse runbook_query before creating a reusable procedure. A runbook is an ordered document of Markdown and code cells. Keep titles to 64 characters or fewer. Each cell may have a short name; code cells also declare a language, so one runbook can contain multiple languages. Use runbook_get before editing; supply expected_revision and a reason. When editing cells, send the complete ordered cell list: keep existing cell IDs, omit removed cells, and use an empty ID for a new cell. Use runbook_run to execute supported code cells in order, then runbook_status to inspect the recorded result. Code runs with the current host user's privileges in the workspace; use an external VM or container when isolation is needed. Execution output is a candidate artifact, not an established domain conclusion.";
+pub const PROMPT_EXTENSION: &str = "## Runbooks\n\nUse runbook_query before creating a reusable procedure. A runbook is an ordered document of Markdown and code cells. Keep titles to 64 characters or fewer. Each cell may have a short name; code cells also declare a language, so one runbook can contain multiple languages. Use runbook_get before editing; supply expected_revision and a reason. When editing cells, send the complete ordered cell list: keep existing cell IDs, omit removed cells, and use an empty ID for a new cell. Use runbook_run to execute supported code cells in order, then runbook_status to inspect the recorded result. Code runs with the current user's privileges in the assigned execution environment; use an external VM or container when isolation is needed. Execution output is a candidate artifact, not an established domain conclusion.";
 
 const QUERY: &str = "runbook_query";
 const GET: &str = "runbook_get";
@@ -61,7 +59,7 @@ pub fn definitions() -> Vec<Value> {
         json!({"type":"function","name":GET,"description":"Read an entire runbook and its current revision before editing.","parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
         json!({"type":"function","name":CREATE,"description":"Create an ordered Markdown/code runbook. A code cell language is descriptive and does not execute code.","parameters":{"type":"object","properties":{"title":{"type":"string","maxLength":MAX_TITLE_CHARS},"purpose":{"type":"string"},"cells":{"type":"array","maxItems":64,"items":cell}},"required":["title","purpose"],"additionalProperties":false}}),
         json!({"type":"function","name":EDIT,"description":"Revise title, purpose, or the complete ordered cells with optimistic revision checking. Supply a reason. Omit cells to leave them unchanged.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"reason":{"type":"string"},"title":{"type":"string","maxLength":MAX_TITLE_CHARS},"purpose":{"type":"string"},"cells":{"type":"array","maxItems":64,"items":cell}},"required":["id","expected_revision","reason"],"additionalProperties":false}}),
-        json!({"type":"function","name":RUN,"description":"Run a saved runbook's code cells in order using their declared interpreters. Markdown cells are skipped. Supports bash/sh, Python, JavaScript/Node, and PowerShell. Runs with the current host user's privileges; a result is not verified evidence.","parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
+        json!({"type":"function","name":RUN,"description":"Run a saved runbook's code cells in order using their declared interpreters. Markdown cells are skipped. Supports bash/sh, Python, JavaScript/Node, and PowerShell. Runs with the current user's privileges in the assigned execution environment; a result is not verified evidence.","parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
         json!({"type":"function","name":STATUS,"description":"Read a runbook execution's recorded status and bounded output in this session.","parameters":{"type":"object","properties":{"run_id":{"type":"string"}},"required":["run_id"],"additionalProperties":false}}),
     ]
 }

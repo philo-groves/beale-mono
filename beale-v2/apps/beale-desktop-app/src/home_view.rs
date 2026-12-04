@@ -423,7 +423,8 @@ mod tests {
         session.session_insights_open = true;
         let mut runtime = Runtime::new(session, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        assert!(runtime.find("tracking-metrics").is_some());
+        assert!(runtime.find("session-insights-turns").is_some());
+        assert!(runtime.find("session-insights-tab-Tokens").is_some());
     }
 
     #[test]

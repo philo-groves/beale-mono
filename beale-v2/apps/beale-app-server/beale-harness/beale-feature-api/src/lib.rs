@@ -62,8 +62,6 @@ pub struct Feature {
     /// runtime state (such as the selected graph).
     pub definitions: Option<fn() -> Vec<Value>>,
     pub review: ToolReview,
-    /// Whether graph subagents receive the feature's tools and guidance.
-    pub subagents: bool,
     /// Ordered schema versions for tables the feature owns in the host
     /// database, applied under the feature ID at host start.
     pub migrations: &'static [&'static str],
@@ -142,7 +140,6 @@ mod tests {
         tool_names: &["example_query"],
         definitions: Some(example_tools),
         review: ToolReview::Required,
-        subagents: false,
         migrations: &[],
         startup: &[],
     };

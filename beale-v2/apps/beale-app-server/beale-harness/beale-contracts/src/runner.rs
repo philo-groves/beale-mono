@@ -22,6 +22,7 @@ pub const MAX_TOOLS: usize = 512;
 pub const GUEST_PLUGIN_DIRECTORY: &str = ".beale/plugins";
 pub const LOOP_CAPABILITY: &str = "agent-loop.v1";
 pub const TOOLS_CAPABILITY: &str = "guest-tools.v1";
+pub const SHELL_CAPABILITY: &str = "shell-selection.v1";
 pub const VERIFIER_CAPABILITY: &str = "verifier-process.v1";
 pub const RUNBOOK_CAPABILITY: &str = "runbook-cells.v1";
 
@@ -31,7 +32,7 @@ pub struct Version {
     pub major: u32,
     pub minor: u32,
 }
-pub const VERSION: Version = Version { major: 1, minor: 6 };
+pub const VERSION: Version = Version { major: 1, minor: 9 };
 
 /// Injected once by the owning app server, never by per-agent setup. The
 /// credential is used in the upgrade Authorization header, never frame bodies.
@@ -159,6 +160,8 @@ pub struct ToolBinding {
 pub struct FeatureBinding {
     pub id: String,
     pub guidance: String,
+    /// Legacy wire field retained for saved assignments; feature access is
+    /// determined by the assignment's tools and current workspace scope.
     pub subagents: bool,
 }
 
@@ -345,6 +348,13 @@ pub struct ToolResult {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GuestTask {
+    VerificationBatch {
+        command: String,
+        timeout_seconds: u64,
+    },
+    RunbookDocument {
+        document: runbooks::Document,
+    },
     VerificationRun {
         verification_id: String,
         run_number: u32,
@@ -365,6 +375,35 @@ pub enum GuestTask {
 impl GuestTask {
     pub fn validate(&self) -> Result<(), &'static str> {
         match self {
+            Self::VerificationBatch {
+                command,
+                timeout_seconds,
+            } => require(
+                !command.trim().is_empty()
+                    && command.len() <= 16_384
+                    && (1..=600).contains(timeout_seconds),
+                "invalid verifier batch",
+            ),
+            Self::RunbookDocument { document } => require(
+                valid_id(&document.id)
+                    && valid_id(&document.workspace_id)
+                    && document.revision > 0
+                    && document.cells.len() <= 64
+                    && document.cells.iter().all(|cell| {
+                        valid_id(cell.id())
+                            && match cell {
+                                runbooks::Cell::Markdown { source, .. } => source.len() <= 16_000,
+                                runbooks::Cell::Code {
+                                    source, language, ..
+                                } => {
+                                    source.len() <= 16_000
+                                        && !language.is_empty()
+                                        && language.len() <= 40
+                                }
+                            }
+                    }),
+                "invalid Runbook document",
+            ),
             Self::Tool { call } => require(
                 !call.id.is_empty()
                     && call.id.len() <= 256
@@ -416,6 +455,14 @@ pub struct ExecutionAuthorization {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExecutionOutcome {
+    VerificationBatch {
+        runs: Vec<ProcessResult>,
+    },
+    RunbookDocument {
+        cells: Vec<RunbookCellOutcome>,
+        output: String,
+        success: bool,
+    },
     Process {
         result: ProcessResult,
     },
@@ -429,6 +476,16 @@ pub enum ExecutionOutcome {
     },
     /// An effect may have occurred. Never automatically dispatch it again.
     Indeterminate,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunbookCellOutcome {
+    pub cell_id: String,
+    pub cell_number: u32,
+    pub success: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
 }
 /// Process facts; oracle evaluation and evidence acceptance belong to the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,18 +834,47 @@ impl Assignment {
                     matches!(tool.owner, ToolOwner::Base)
                         && matches!(
                             tool.name.as_str(),
-                            "read" | "write" | "edit" | "bash" | "powershell"
+                            "read"
+                                | "write"
+                                | "edit"
+                                | "bash"
+                                | "sh"
+                                | "zsh"
+                                | "powershell"
+                                | "shell"
                         ),
                     "unsupported guest tool",
                 )?;
                 require(
                     !matches!(
                         (os, tool.name.as_str()),
-                        (GuestOs::Windows, "bash")
+                        (GuestOs::Windows, "bash" | "sh" | "zsh")
                             | (GuestOs::Linux | GuestOs::Macos, "powershell")
                     ),
                     "guest shell mismatch",
                 )?;
+                if tool.name == "shell" {
+                    let choices = tool.definition["parameters"]["properties"]["shell"]["enum"]
+                        .as_array()
+                        .ok_or("invalid shell selection")?;
+                    let supported = if os == GuestOs::Windows {
+                        ["powershell", "pwsh", "cmd"].as_slice()
+                    } else {
+                        ["sh", "bash", "zsh", "fish", "pwsh"].as_slice()
+                    };
+                    require(
+                        self.required_capabilities
+                            .iter()
+                            .any(|cap| cap == SHELL_CAPABILITY)
+                            && !choices.is_empty()
+                            && choices.iter().all(|choice| {
+                                choice
+                                    .as_str()
+                                    .is_some_and(|name| supported.contains(&name))
+                            }),
+                        "invalid shell selection",
+                    )?;
+                }
             }
             if tool.location == ToolLocation::AppServerWithGuestExecution {
                 require(
@@ -884,8 +970,37 @@ impl Request {
             }
             Self::ExecutionReport(op) => {
                 require(valid_id(&op.payload.execution_id), "invalid execution id")?;
-                if let ExecutionOutcome::Process { result } = &op.payload.outcome {
-                    result.validate()?;
+                match &op.payload.outcome {
+                    ExecutionOutcome::Process { result } => result.validate()?,
+                    ExecutionOutcome::VerificationBatch { runs } => {
+                        require(
+                            runs.len() == usize::from(crate::findings::VERIFY_RUNS),
+                            "invalid verifier run count",
+                        )?;
+                        for run in runs {
+                            run.validate()?;
+                        }
+                    }
+                    ExecutionOutcome::RunbookDocument { cells, output, .. } => {
+                        require(
+                            cells.len() <= 64 && output.len() <= 64_000,
+                            "invalid Runbook outcome",
+                        )?;
+                        for cell in cells {
+                            require(
+                                valid_id(&cell.cell_id)
+                                    && (1..=64).contains(&cell.cell_number)
+                                    && cell.stdout.len().saturating_add(cell.stderr.len())
+                                        <= 20_000,
+                                "invalid Runbook cell outcome",
+                            )?;
+                        }
+                    }
+                    ExecutionOutcome::Completed { output, .. }
+                    | ExecutionOutcome::Interrupted { output } => {
+                        require(output.len() <= 8 * 1024 * 1024, "invalid execution output")?;
+                    }
+                    ExecutionOutcome::Indeterminate => {}
                 }
                 &op.context
             }

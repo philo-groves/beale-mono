@@ -43,11 +43,15 @@ pub(crate) fn fixture(variant: &str) -> State {
         "home-usage" => "home",
         "session-insights"
         | "session-swarm"
+        | "session-swarm-graph"
+        | "session-swarm-graph-popup"
         | "session-swarm-popup"
         | "session-insights-empty"
         | "session-insights-missing"
         | "session-insights-compact"
         | "session-insights-running"
+        | "session-insights-swarm"
+        | "session-insights-compare"
         | "session-insights-main"
         | "session-insights-subagents"
         | "session-insights-no-subagents" => "session",
@@ -642,7 +646,13 @@ pub(crate) fn fixture(variant: &str) -> State {
                     ], token_usage: Some(SessionTokenUsage { input_tokens: 18200, output_tokens: 2400, cache_read_tokens: 12000, cache_input_tokens: 18200, measured_calls: 4, total_calls: 4, cache_measured_calls: 4 }), ..Default::default()
                 });
                 s.session_sidenav_visible = name == "session";
-                if matches!(variant, "session-swarm" | "session-swarm-popup") {
+                if matches!(
+                    variant,
+                    "session-swarm"
+                        | "session-swarm-popup"
+                        | "session-swarm-graph"
+                        | "session-swarm-graph-popup"
+                ) {
                     use beale_contracts::swarm::execution;
                     s.features.push(extensions_view::FeatureEntry {
                         id: beale_contracts::swarm::FEATURE_ID.into(),
@@ -683,6 +693,53 @@ pub(crate) fn fixture(variant: &str) -> State {
                             ],
                         }],
                     });
+                    if matches!(variant, "session-swarm-graph" | "session-swarm-graph-popup") {
+                        s.swarm_object_counts = Some(beale_contracts::swarm::objects::Response {
+                            version: beale_contracts::swarm::objects::VERSION,
+                            workspace_id: workspace.id.clone(),
+                            findings: Some(8),
+                            memories: Some(24),
+                            surfaces: Some(6),
+                            runbooks: Some(3),
+                            artifacts: Some(12),
+                        });
+                        let detail = s.active_session.as_mut().unwrap();
+                        detail.compute = Some(ComputeSelection {
+                            swarm_configuration: "subagents".into(),
+                            ..Default::default()
+                        });
+                        detail.subagents = vec![
+                            SessionSubagentSummary {
+                                id: "agent-example-1".into(),
+                                parent_role: "main".into(),
+                                role: "worker".into(),
+                                task: "Inspect example input".into(),
+                                status: "active".into(),
+                                ..Default::default()
+                            },
+                            SessionSubagentSummary {
+                                id: "agent-example-2".into(),
+                                parent_role: "main".into(),
+                                role: "reviewer".into(),
+                                task: "Review example evidence".into(),
+                                status: "completed".into(),
+                                ..Default::default()
+                            },
+                            SessionSubagentSummary {
+                                id: "agent-example-3".into(),
+                                parent_role: "worker".into(),
+                                role: "helper".into(),
+                                task: "Trace example call".into(),
+                                status: "active".into(),
+                                ..Default::default()
+                            },
+                        ];
+                        s.session_swarm_graph_open = true;
+                        s.session_sidenav_visible = false;
+                        if variant == "session-swarm-graph-popup" {
+                            s.session_execution_popup = Some("resource-example-1".into());
+                        }
+                    }
                     if variant == "session-swarm-popup" {
                         s.session_execution_popup = Some("resource-example-1".into());
                     }
@@ -867,6 +924,7 @@ pub(crate) fn fixture(variant: &str) -> State {
     if variant.starts_with("session-insights") {
         s.session_insights_open = true;
         let detail = s.active_session.as_mut().unwrap();
+        detail.swarm_max_agents = 20;
         detail.total_duration_ms = 1_800_000;
         detail.model_usage = [
             (
@@ -1014,6 +1072,148 @@ pub(crate) fn fixture(variant: &str) -> State {
             }
         }
         s.session_busy = variant == "session-insights-running";
+        let session_id = detail.summary.as_ref().unwrap().id.clone();
+        let value = |name: &str, amount: u64| SessionMetricValue {
+            name: name.into(),
+            unit: if name.ends_with("_ms") {
+                "milliseconds"
+            } else if name.ends_with("_tokens") {
+                "tokens"
+            } else {
+                "count"
+            }
+            .into(),
+            value: amount,
+            scope: "session".into(),
+        };
+        let swarm_enabled = variant == "session-insights-swarm";
+        s.session_insights_metrics = Some(SessionMetricsResponse {
+            session_id,
+            observed_at_ms: preview_now_ms(),
+            values: vec![
+                value("turn.committed", 12),
+                value("turn.duration_ms", 1_800_000),
+                value("turn.max_duration_ms", 300_000),
+                value("tool.success", 27),
+                value("tool.error", 3),
+                value("tool.distinct_names", 8),
+                value("model.call", 18),
+                value("model.duration_ms", 720_000),
+                value("model.max_duration_ms", 88_000),
+                value("model.distinct_sources", 3),
+                value("model.input_tokens", 30_000),
+                value("model.output_tokens", 5_000),
+                value("model.measured_calls", 18),
+                value("subagent.report", 5),
+                value("subagent.error_report", 1),
+                value("swarm.run_count", u64::from(swarm_enabled)),
+                value("swarm.agent_count", if swarm_enabled { 6 } else { 0 }),
+                value("swarm.running", if swarm_enabled { 2 } else { 0 }),
+                value("swarm.queued", if swarm_enabled { 1 } else { 0 }),
+                value("swarm.completed", if swarm_enabled { 2 } else { 0 }),
+                value("swarm.failed", if swarm_enabled { 1 } else { 0 }),
+            ],
+            events: (0..12)
+                .flat_map(|i| {
+                    [
+                        SessionMetricEvent {
+                            id: i * 5 + 1,
+                            at_ms: 1_000 + i * 1_000,
+                            name: "turn.committed".into(),
+                            unit: "count".into(),
+                            value: 1,
+                            role: "main".into(),
+                        },
+                        SessionMetricEvent {
+                            id: i * 5 + 2,
+                            at_ms: 1_000 + i * 1_000,
+                            name: "turn.duration_ms".into(),
+                            unit: "milliseconds".into(),
+                            value: 150_000,
+                            role: "main".into(),
+                        },
+                        SessionMetricEvent {
+                            id: i * 5 + 3,
+                            at_ms: 1_000 + i * 1_000,
+                            name: "tool.success".into(),
+                            unit: "count".into(),
+                            value: (i % 4) + 1,
+                            role: "main".into(),
+                        },
+                        SessionMetricEvent {
+                            id: i * 5 + 4,
+                            at_ms: 1_000 + i * 1_000,
+                            name: "tool.error".into(),
+                            unit: "count".into(),
+                            value: u64::from(i % 4 == 0),
+                            role: "main".into(),
+                        },
+                        SessionMetricEvent {
+                            id: i * 5 + 5,
+                            at_ms: 1_000 + i * 1_000,
+                            name: "model.call".into(),
+                            unit: "count".into(),
+                            value: 1,
+                            role: "main".into(),
+                        },
+                    ]
+                })
+                .filter(|event| event.name != "tool.error" || event.value > 0)
+                .collect(),
+            swarm_samples: if swarm_enabled {
+                vec![SwarmMetricSample {
+                    id: 1,
+                    run_id: "run-example".into(),
+                    revision: 5,
+                    at_ms: 10_000,
+                    queued: 1,
+                    dispatching: 0,
+                    running: 2,
+                    joining: 0,
+                    uncertain: 0,
+                    completed: 2,
+                    failed: 1,
+                    cancelled: 0,
+                }]
+            } else {
+                Vec::new()
+            },
+            event_history_complete: true,
+            swarm_history_complete: true,
+            ..Default::default()
+        });
+        let comparison_id = s
+            .session_summaries
+            .iter()
+            .find(|item| item.id != detail.summary.as_ref().unwrap().id)
+            .unwrap()
+            .id
+            .clone();
+        let mut comparison = s.session_insights_metrics.clone().unwrap();
+        comparison.session_id = comparison_id.clone();
+        for item in &mut comparison.values {
+            item.value = match item.name.as_str() {
+                "turn.committed" => 9,
+                "turn.duration_ms" => 1_200_000,
+                "tool.success" => 18,
+                "tool.error" => 1,
+                "model.call" => 14,
+                "model.duration_ms" => 560_000,
+                "subagent.report" => 3,
+                "model.input_tokens" => 22_000,
+                "model.output_tokens" => 3_000,
+                "model.measured_calls" => 14,
+                _ => item.value,
+            };
+        }
+        s.session_insights_compare_id = Some(comparison_id);
+        s.session_insights_compare_metrics = Some(comparison);
+        if swarm_enabled {
+            s.session_insights_tab = session_insights::Tab::Swarm;
+        }
+        if variant == "session-insights-compare" {
+            s.session_insights_tab = session_insights::Tab::Compare;
+        }
         if variant == "session-insights-compact" {
             s.appearance.text_size = TextSize::ExtraLarge;
         }

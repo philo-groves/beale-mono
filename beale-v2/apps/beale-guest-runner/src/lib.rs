@@ -41,6 +41,9 @@ pub fn probe() -> RuntimeProbe {
             .join("System32/WindowsPowerShell/v1.0/powershell.exe")
             .is_file()
     });
+    let default_shell = beale_tools::preferred_unix_shell()
+        .and_then(beale_tools::shell_executable)
+        .map(|path| path.to_string_lossy().into_owned());
     RuntimeProbe {
         launch_protocol: beale_contracts::runner_package::LAUNCH_PROTOCOL,
         protocol: VERSION,
@@ -48,6 +51,9 @@ pub fn probe() -> RuntimeProbe {
         os,
         architecture,
         bash: beale_tools::bash_executable().is_file(),
+        sh: beale_tools::shell_executable("sh").is_some(),
+        zsh: beale_tools::shell_executable("zsh").is_some(),
+        default_shell,
         powershell,
     }
 }
@@ -57,20 +63,37 @@ pub fn hello(instance: String, environment: Environment) -> anyhow::Result<Hello
         if probe.os == GuestOs::Windows {
             probe.powershell
         } else {
-            probe.bash
+            probe.bash || probe.sh || probe.zsh
         },
         "guest image is missing its required command shell; run --probe before launch"
     );
+    let mut capabilities = vec![
+        LOOP_CAPABILITY.into(),
+        TOOLS_CAPABILITY.into(),
+        beale_contracts::swarm::artifacts::CAPABILITY.into(),
+        VERIFIER_CAPABILITY.into(),
+        RUNBOOK_CAPABILITY.into(),
+        SHELL_CAPABILITY.into(),
+    ];
+    capabilities.extend(
+        beale_tools::available_shells()
+            .into_iter()
+            .map(|name| format!("shell.{name}")),
+    );
+    if let Some(shell) = probe
+        .default_shell
+        .as_deref()
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+    {
+        capabilities.push(format!("shell.default.{shell}"));
+    }
     Ok(Hello {
         instance_id: instance,
         os: probe.os,
         architecture: probe.architecture,
         environment,
-        capabilities: vec![
-            LOOP_CAPABILITY.into(),
-            TOOLS_CAPABILITY.into(),
-            beale_contracts::swarm::artifacts::CAPABILITY.into(),
-        ],
+        capabilities,
     })
 }
 
@@ -79,8 +102,7 @@ mod tests;
 
 #[cfg(all(test, unix))]
 #[test]
-fn installed_bash_passes_native_worker_probe_and_enrollment() {
-    assert!(beale_tools::bash_executable().is_absolute());
-    assert!(probe().bash);
+fn installed_unix_shell_passes_native_worker_probe_and_enrollment() {
+    assert!(probe().bash || probe().sh || probe().zsh);
     assert!(hello("instance-example".into(), Environment::Container).is_ok());
 }

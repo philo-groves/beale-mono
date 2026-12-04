@@ -90,6 +90,12 @@ pub struct RuntimeProbe {
     pub os: GuestOs,
     pub architecture: Architecture,
     pub bash: bool,
+    #[serde(default)]
+    pub sh: bool,
+    #[serde(default)]
+    pub zsh: bool,
+    #[serde(default)]
+    pub default_shell: Option<String>,
     pub powershell: bool,
 }
 pub fn platform(target: &str) -> Result<ImagePlatform, &'static str> {
@@ -151,10 +157,28 @@ impl Package {
         {
             return Err("container probe version mismatch");
         }
-        if (image.os == GuestOs::Linux && !probe.bash)
+        if (image.os == GuestOs::Linux && !probe.bash && !probe.sh && !probe.zsh)
             || (image.os == GuestOs::Windows && !probe.powershell)
         {
             return Err("selected container image is missing the required shell");
+        }
+        if image.os == GuestOs::Linux && !probe.bash && !probe.sh && probe.default_shell.is_none() {
+            return Err("selected container image did not report its zsh path");
+        }
+        if image.os == GuestOs::Linux
+            && let Some(default) = &probe.default_shell
+        {
+            let valid = default.starts_with('/')
+                && !default.split('/').any(|part| part == "..")
+                && match default.rsplit('/').next() {
+                    Some("bash") => probe.bash,
+                    Some("sh") => probe.sh,
+                    Some("zsh") => probe.zsh,
+                    _ => false,
+                };
+            if !valid {
+                return Err("selected container image reported an invalid default shell");
+            }
         }
         Ok(())
     }
@@ -198,11 +222,25 @@ mod tests {
             os: image.os,
             architecture: image.architecture,
             bash: false,
+            sh: false,
+            zsh: false,
+            default_shell: None,
             powershell: false,
         };
         assert!(package.check_image(&image, &probe).is_err());
         probe.bash = true;
         package.check_image(&image, &probe).unwrap();
+        probe.bash = false;
+        probe.sh = true;
+        package.check_image(&image, &probe).unwrap();
+        probe.sh = false;
+        probe.zsh = true;
+        probe.default_shell = Some("/usr/bin/zsh".into());
+        package.check_image(&image, &probe).unwrap();
+        probe.default_shell = Some("/usr/bin/fish".into());
+        assert!(package.check_image(&image, &probe).is_err());
+        probe.default_shell = Some("/usr/bin/zsh".into());
+        probe.bash = true;
         probe.launch_protocol += 1;
         assert!(package.check_image(&image, &probe).is_err());
         probe.launch_protocol = LAUNCH_PROTOCOL;

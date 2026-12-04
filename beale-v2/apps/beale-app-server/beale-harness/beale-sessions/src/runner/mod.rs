@@ -83,6 +83,38 @@ pub trait Backend: Send + Sync {
         call: &'a beale_contracts::agent_state::PendingCall,
     ) -> BoxFuture<'a, anyhow::Result<Action>>;
     fn output(&self, report: &ExecutionReport) -> Response;
+    fn prepare_report(
+        &self,
+        _assignment: &Assignment,
+        _task: &GuestTask,
+        _call: &beale_contracts::agent_state::PendingCall,
+        _report: &ExecutionReport,
+    ) -> anyhow::Result<ReportPreparation> {
+        Ok(ReportPreparation::default())
+    }
+    fn settle(
+        &self,
+        _assignment: &Assignment,
+        _task: &GuestTask,
+        _call: &beale_contracts::agent_state::PendingCall,
+        report: &ExecutionReport,
+        _tx: &beale_storage::rusqlite::Transaction<'_>,
+        _prepared: &ReportPreparation,
+    ) -> anyhow::Result<Response> {
+        Ok(self.output(report))
+    }
+}
+
+#[derive(Default)]
+pub struct ReportPreparation {
+    pub(crate) runner_credential: String,
+    #[cfg(feature = "findings")]
+    pub(crate) references: Vec<(
+        beale_contracts::evidence::ObjectRef,
+        beale_contracts::evidence::Resolution,
+    )>,
+    #[cfg(feature = "findings")]
+    pub(crate) error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -295,7 +327,11 @@ impl Proxy {
                 Request::Infer(op) => self.backend.infer(&assignment, &profile, &op.payload).await,
                 Request::CallTool(op) => {
                     let scope = if assignment.tools.iter().any(|t| {
-                        t.name == op.payload.call.name && t.location == ToolLocation::Guest
+                        t.name == op.payload.call.name
+                            && matches!(
+                                t.location,
+                                ToolLocation::Guest | ToolLocation::AppServerWithGuestExecution
+                            )
                     }) {
                         Some(
                             self.backend
@@ -327,15 +363,8 @@ impl Proxy {
                     }
                 }
                 Request::ExecutionReport(op) => {
-                    let mut response = self.backend.output(&op.payload);
-                    redact_runner_credential(&mut response, principal);
-                    self.journal.report(
-                        &principal.runner_id,
-                        context,
-                        &op.payload,
-                        &response,
-                        now(),
-                    )
+                    self.journal
+                        .report(principal, context, &op.payload, &*self.backend, now())
                 }
                 Request::Checkpoint(op) => {
                     self.journal

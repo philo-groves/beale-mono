@@ -29,8 +29,8 @@ use tokio_tungstenite::{
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
-        let path =
-            std::env::temp_dir().join(format!("beale-guest-example-{}", uuid::Uuid::new_v4()));
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("beale-guest-example-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
@@ -99,6 +99,102 @@ fn command(short: bool) -> String {
     } else {
         "printf 'effect\\n' >> count.txt; sleep 20".into()
     }
+}
+
+#[tokio::test]
+async fn guest_verification_runs_twice_and_returns_process_facts() {
+    let root = Temp::new();
+    let assignment = assignment("runner-example".into());
+    let (_state, receiver) = live(&assignment);
+    let outcome = executor::execute(
+        &GuestTask::VerificationBatch {
+            command: command(true),
+            timeout_seconds: 10,
+        },
+        &root.0,
+        &root.0,
+        &assignment,
+        receiver,
+    )
+    .await;
+    let ExecutionOutcome::VerificationBatch { runs } = outcome else {
+        panic!("expected verifier process facts");
+    };
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter()
+            .all(|run| run.termination == Termination::Exited && run.exit_code == Some(0))
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.0.join("count.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn guest_runbook_returns_ordered_cell_results() {
+    use beale_contracts::runbooks::{Cell, Document};
+    let root = Temp::new();
+    let assignment = assignment("runner-example".into());
+    let (_state, receiver) = live(&assignment);
+    let language = if cfg!(windows) { "powershell" } else { "bash" };
+    let source = if cfg!(windows) {
+        "Write-Output example"
+    } else {
+        "printf example"
+    };
+    let document = Document {
+        id: "R1".into(),
+        workspace_id: assignment.workspace_id.clone(),
+        title: "Example".into(),
+        purpose: "Synthetic test".into(),
+        cells: vec![
+            Cell::Markdown {
+                id: "L1".into(),
+                name: String::new(),
+                source: "Example".into(),
+            },
+            Cell::Code {
+                id: "L2".into(),
+                name: "First".into(),
+                language: language.into(),
+                source: source.into(),
+            },
+            Cell::Code {
+                id: "L3".into(),
+                name: "Second".into(),
+                language: language.into(),
+                source: source.into(),
+            },
+        ],
+        next_cell_number: 4,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+        revision: 1,
+    };
+    let outcome = executor::execute(
+        &GuestTask::RunbookDocument { document },
+        &root.0,
+        &root.0,
+        &assignment,
+        receiver,
+    )
+    .await;
+    let ExecutionOutcome::RunbookDocument { cells, success, .. } = outcome else {
+        panic!("expected Runbook cell facts");
+    };
+    assert!(success);
+    assert_eq!(
+        cells
+            .iter()
+            .map(|cell| cell.cell_number)
+            .collect::<Vec<_>>(),
+        vec![2, 3]
+    );
+    assert!(cells.iter().all(|cell| cell.stdout.contains("example")));
 }
 struct Fake {
     infer: AtomicUsize,
@@ -390,6 +486,57 @@ fn live(
         assignments: std::collections::BTreeMap::from([(a.lease.assignment_id.clone(), a.clone())]),
         controls: Default::default(),
     })
+}
+
+#[tokio::test]
+async fn shell_tool_uses_only_advertised_interpreters() {
+    let root = Temp::new();
+    let journal = journal::Journal::open(&root.0.join("private")).unwrap();
+    let mut assignment = assignment("runner-example".into());
+    let shell = if cfg!(windows) { "cmd" } else { "sh" };
+    assignment.tools = vec![ToolBinding {
+        name: "shell".into(),
+        owner: ToolOwner::Base,
+        location: ToolLocation::Guest,
+        review: Review::Required,
+        definition: beale_tools::shell_tool_definition(&[shell]),
+    }];
+    assignment
+        .required_capabilities
+        .push(SHELL_CAPABILITY.into());
+    let workspace = files::workspace(&journal, &assignment).unwrap();
+    let (_sender, receiver) = live(&assignment);
+    let call = |selected: &str| {
+        GuestTask::Tool { call: InferenceCall {
+        id: "call-example".into(), name: "shell".into(),
+        arguments: json!({"shell":selected,"command":if cfg!(windows) {"echo shell-ok"} else {"printf shell-ok"}}).to_string(),
+    }}
+    };
+    let result = executor::execute(
+        &call(shell),
+        &workspace,
+        journal.root(),
+        &assignment,
+        receiver.clone(),
+    )
+    .await;
+    assert!(
+        matches!(&result, ExecutionOutcome::Process { result } if result.exit_code == Some(0) && result.stdout.contains("shell-ok")),
+        "{result:?}"
+    );
+    let wrong = if cfg!(windows) { "powershell" } else { "bash" };
+    let result = executor::execute(
+        &call(wrong),
+        &workspace,
+        journal.root(),
+        &assignment,
+        receiver,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        ExecutionOutcome::Completed { is_error: true, .. }
+    ));
 }
 
 #[tokio::test]

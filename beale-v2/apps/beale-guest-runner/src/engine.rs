@@ -383,18 +383,50 @@ impl AgentPorts for Ports {
                     .task
                     .validate()
                     .map_err(anyhow::Error::msg)?;
-                ensure!(
-                    matches!(&execution.payload.task,GuestTask::Tool {call:task} if task==&call.call),
-                    "guest execution does not match reviewed call"
-                );
+                let location = match &execution.payload.task {
+                    GuestTask::Tool { call: task } if task == &call.call => ToolLocation::Guest,
+                    GuestTask::VerificationBatch {
+                        command,
+                        timeout_seconds,
+                    } if call.call.name == "findings_verify" => {
+                        let arguments: beale_contracts::findings::Command =
+                            serde_json::from_str(&call.call.arguments)?;
+                        arguments.validate().map_err(anyhow::Error::msg)?;
+                        ensure!(
+                            arguments.command == *command
+                                && arguments.timeout_seconds == *timeout_seconds,
+                            "verifier task differs from assigned call"
+                        );
+                        ToolLocation::AppServerWithGuestExecution
+                    }
+                    GuestTask::RunbookDocument { document }
+                        if call.call.name == "runbook_run"
+                            && document.workspace_id == self.assignment.workspace_id =>
+                    {
+                        let arguments: Value = serde_json::from_str(&call.call.arguments)?;
+                        ensure!(
+                            arguments.get("id").and_then(Value::as_str) == Some(&document.id),
+                            "Runbook task differs from assigned call"
+                        );
+                        ToolLocation::AppServerWithGuestExecution
+                    }
+                    _ => anyhow::bail!("guest execution does not match assigned call"),
+                };
                 ensure!(
                     self.assignment
                         .tools
                         .iter()
                         .any(|binding| binding.name == call.call.name
-                            && binding.location == ToolLocation::Guest
-                            && binding.owner == ToolOwner::Base),
-                    "base tool was not assigned to this guest"
+                            && binding.location == location
+                            && matches!(
+                                (&binding.owner, location),
+                                (ToolOwner::Base, ToolLocation::Guest)
+                                    | (
+                                        ToolOwner::Feature(_),
+                                        ToolLocation::AppServerWithGuestExecution
+                                    )
+                            )),
+                    "execution tool was not assigned to this guest"
                 );
                 self.journal.receive_execution(
                     &self.assignment.lease.assignment_id,

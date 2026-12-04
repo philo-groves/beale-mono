@@ -15,7 +15,7 @@ use crate::{
         TERMINAL, WRENCH,
     },
     in_place_menu, input_history, load_tool_detail_page, start_session_turn, toggle_selection_menu,
-    toggle_tool_detail, ui_font,
+    toggle_tool_detail, ui_font, update_session_swarm_limit,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -707,6 +707,7 @@ pub(crate) fn toggle_menu(state: &mut State) {
     }
     state.selection_menu = None;
     state.composer_menu_open = true;
+    state.session_swarm_limit_open = false;
     let section = if selected_model(state).is_none() {
         MenuSection::Provider
     } else {
@@ -1117,9 +1118,32 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
             }),
         theme,
     );
+    let swarm_max = crate::workspace_creation::row_with_control(
+        "Swarm Max Agents",
+        "Maximum concurrent agents in this session, including the lead. Queued work waits for capacity.",
+        text_input(&state.new_research_swarm_max_agents, ui_font(13.0, 400.0))
+            .key("new-research-swarm-max")
+            .single_line()
+            .w(106.0)
+            .h(32.0)
+            .padding(7.0)
+            .radius(8.0)
+            .continuous_corners()
+            .fill(theme.color("#303030"))
+            .color(theme.color("#eeeeee"))
+            .on_edit(|state: &mut State| &mut state.new_research_swarm_max_agents)
+            .on_input_change(|state: &mut State, _| {
+                normalize_goal_limit(
+                    &mut state.new_research_swarm_max_agents,
+                    u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
+                );
+            }),
+        theme,
+    );
     let compute = crate::settings_form_card(
         std::iter::once(swarm_row)
             .chain(compute_rows)
+            .chain(std::iter::once(swarm_max))
             .chain(std::iter::once(time_limit)),
         theme,
     )
@@ -1251,7 +1275,7 @@ fn tool_series_kind(tool: &SessionToolSummary) -> Option<&'static str> {
         "read" => Some("read"),
         "write" => Some("write"),
         "edit" => Some("edit"),
-        "bash" | "powershell" => Some("command"),
+        "bash" | "sh" | "zsh" | "powershell" | "shell" => Some("command"),
         "webfetch" | "web_search" | "web_fetch" => webfetch_input(tool).map(|(kind, _)| kind),
         "surface_query" => Some("surface_query"),
         "surface_read" | "surface_get" | "surface_threat_model_get" => Some("surface_read"),
@@ -1448,7 +1472,7 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
         "read" => ("Reading", "Read", "Read "),
         "write" => ("Writing", "Wrote", "Write "),
         "edit" => ("Editing", "Edited", "Edit "),
-        "bash" | "powershell" => ("Running", "Ran", "Run "),
+        "bash" | "sh" | "zsh" | "powershell" | "shell" => ("Running", "Ran", "Run "),
         _ => {
             return if active {
                 format!("{}…", tool.summary)
@@ -1628,7 +1652,10 @@ pub(crate) fn transcript_tool_series(
                 })
                 .child(
                     icon(
-                        if matches!(first.name.as_str(), "bash" | "powershell") {
+                        if matches!(
+                            first.name.as_str(),
+                            "bash" | "sh" | "zsh" | "powershell" | "shell"
+                        ) {
                             &TERMINAL
                         } else {
                             &WRENCH
@@ -1695,7 +1722,10 @@ fn transcript_tool_view(
                 .on_press(move |state: &mut State| toggle_tool_detail(state, id.clone()))
                 .child(
                     icon(
-                        if matches!(tool.name.as_str(), "bash" | "powershell") {
+                        if matches!(
+                            tool.name.as_str(),
+                            "bash" | "sh" | "zsh" | "powershell" | "shell"
+                        ) {
                             &TERMINAL
                         } else {
                             &WRENCH
@@ -2139,6 +2169,129 @@ pub(crate) fn show_composer_model_selector(_state: &State) -> bool {
     true
 }
 
+fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    let detail = state.active_session.as_ref()?;
+    if detail.compute.as_ref()?.swarm_configuration != "subagents" {
+        return None;
+    }
+    let value = if detail.swarm_max_agents == 0 {
+        beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS
+    } else {
+        detail.swarm_max_agents
+    };
+    Some(
+        row()
+            .key("session-swarm-limit-control")
+            .role("button")
+            .label(format!("Swarm maximum: {value} agents"))
+            .h(28.0)
+            .px(8.0)
+            .center_y()
+            .gap(5.0)
+            .radius(14.0)
+            .continuous_corners()
+            .fill(if state.session_swarm_limit_open {
+                theme.color("#303030")
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(theme.color("#303030"))
+            .on_press(|state: &mut State| {
+                state.session_swarm_limit_open = !state.session_swarm_limit_open;
+                state.composer_menu_open = false;
+                if state.session_swarm_limit_open {
+                    let value = state.active_session.as_ref().map_or(
+                        beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS,
+                        |detail| {
+                            if detail.swarm_max_agents == 0 {
+                                beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS
+                            } else {
+                                detail.swarm_max_agents
+                            }
+                        },
+                    );
+                    state.session_swarm_limit_edit = TextEdit::new(value.to_string());
+                }
+            })
+            .child(
+                text(format!("Swarm {value}"))
+                    .font(ui_font(13.0, 450.0))
+                    .color(theme.color("#b8b8b8")),
+            )
+            .child(
+                icon(
+                    if state.session_swarm_limit_open {
+                        &CHEVRON_UP
+                    } else {
+                        &CHEVRON_DOWN
+                    },
+                    13.0,
+                )
+                .color(theme.color("#969696")),
+            ),
+    )
+}
+
+pub(crate) fn swarm_limit_menu(state: &State, theme: ThemeStyle<'_>) -> El {
+    in_place_menu::popup_surface(
+        col()
+            .key("session-swarm-limit-menu")
+            .role("menu")
+            .label("Swarm maximum")
+            .w(220.0)
+            .padding(10.0)
+            .gap(8.0)
+            .child(
+                text("Maximum concurrent agents")
+                    .font(ui_font(13.0, 500.0))
+                    .color(theme.color("#eeeeee")),
+            )
+            .child(
+                text_input(&state.session_swarm_limit_edit, ui_font(13.0, 400.0))
+                    .key("session-swarm-limit-input")
+                    .single_line()
+                    .w_full()
+                    .h(34.0)
+                    .padding(8.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(theme.color("#303030"))
+                    .color(theme.color("#eeeeee"))
+                    .on_edit(|state: &mut State| &mut state.session_swarm_limit_edit)
+                    .on_input_change(|state: &mut State, _| {
+                        normalize_goal_limit(
+                            &mut state.session_swarm_limit_edit,
+                            u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
+                        );
+                    }),
+            )
+            .child(
+                row()
+                    .key("session-swarm-limit-apply")
+                    .role("button")
+                    .label("Apply Swarm maximum")
+                    .w_full()
+                    .h(32.0)
+                    .center()
+                    .radius(7.0)
+                    .fill(theme.color("#383838"))
+                    .hover(theme.color("#4a4a4a"))
+                    .on_press(update_session_swarm_limit)
+                    .child(
+                        text(if state.session_swarm_limit_busy {
+                            "Applying…"
+                        } else {
+                            "Apply"
+                        })
+                        .font(ui_font(13.0, 500.0))
+                        .color(theme.color("#eeeeee")),
+                    ),
+            ),
+        theme.color("#242424"),
+    )
+    .anchored_fit("session-swarm-limit-control", Side::Top, Align::Start, 4.0)
+}
+
 fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     if state.auth_loaded && !has_configured_provider(state) {
         return Some(
@@ -2440,6 +2593,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .border_sides([1.0, 1.0, 0.0, 1.0], theme.color("#2a2a2a"))
         .children(show_draft_controls.then_some(workspace_control))
         .children(model_control)
+        .children(session_swarm_limit_control(state, theme))
         .child(el().grow(1.0));
     if show_draft_controls && crate::extensions_view::goal_mode_enabled(state) {
         ribbon = ribbon.child(
@@ -2930,6 +3084,12 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
+        assert!(runtime.find("new-research-swarm-max").is_some());
+        assert!(runtime.find("new-research-time-limit").is_some());
+        assert!(
+            runtime.find("new-research-swarm-max").unwrap().1
+                < runtime.find("new-research-time-limit").unwrap().1
+        );
         assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
         assert!(runtime.find(ComputePurpose::Discovery.key()).is_none());
         assert!(runtime.find(ComputePurpose::Validation.key()).is_none());
@@ -2952,6 +3112,25 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
         assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
+    }
+
+    #[test]
+    fn active_swarm_session_opens_numeric_limit_popup() {
+        let mut state = visual_preview::fixture("session-activity");
+        state.active_session.as_mut().unwrap().compute =
+            Some(beale_contracts::v1::ComputeSelection {
+                swarm_configuration: "subagents".into(),
+                ..Default::default()
+            });
+        state.active_session.as_mut().unwrap().swarm_max_agents = 20;
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("session-swarm-limit-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.find("session-swarm-limit-input").is_some());
+        assert_eq!(runtime.state.session_swarm_limit_edit.text, "20");
     }
 
     #[test]

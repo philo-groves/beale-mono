@@ -530,13 +530,16 @@ pub(super) async fn run(
                             .start_host_assignment(&mut assignment, &profile)
                             .map_err(internal)?;
                     } else {
-                        crate::runner_contract::restrict_worker_execution(&mut assignment);
                         let guest = journal
                             .descriptor(&assignment.runner_id)
                             .map_err(internal)?
                             .ok_or(TurnError::Internal)?;
-                        crate::runner_contract::retarget_shell(&mut assignment.tools, guest.os)
-                            .map_err(internal)?;
+                        crate::runner_contract::retarget_shell(
+                            &mut assignment.tools,
+                            guest.os,
+                            &guest.capabilities,
+                        )
+                        .map_err(internal)?;
                         journal
                             .assign_once(&assignment, &profile)
                             .map_err(internal)?;

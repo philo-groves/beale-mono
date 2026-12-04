@@ -400,8 +400,16 @@ fn evidence(
         }
         if let Some(source) = beale_storage::tool_evidence::lookup(db, workspace, &r.reference)? {
             ensure!(
-                ["read", "bash", "powershell", "web_fetch", "runbook_status"]
-                    .contains(&source.name.as_str()),
+                [
+                    "read",
+                    "bash",
+                    "sh",
+                    "powershell",
+                    "shell",
+                    "web_fetch",
+                    "runbook_status"
+                ]
+                .contains(&source.name.as_str()),
                 ToolError::rejected("tool is not assessment evidence")
             );
             digests.push(beale_contracts::findings::EvidenceDigest {
@@ -413,11 +421,20 @@ fn evidence(
         let output = if let Some(p) = pending.iter().find(|p| {
             p.id == r.reference
                 && !p.is_error
-                && ["read", "bash", "powershell", "web_fetch", "runbook_status"].contains(&p.name)
+                && [
+                    "read",
+                    "bash",
+                    "sh",
+                    "powershell",
+                    "shell",
+                    "web_fetch",
+                    "runbook_status",
+                ]
+                .contains(&p.name)
         }) {
             p.output.to_owned()
         } else {
-            db.query_row("SELECT c.output FROM session_tool_calls c JOIN sessions s ON s.id=c.session_id WHERE s.workspace_id=?1 AND c.id=?2 AND c.is_error=0 AND c.name IN ('read','bash','powershell','web_fetch','runbook_status')",params![workspace,r.reference],|r|r.get::<_,String>(0)).optional()?.context(ToolError::rejected("evidence must reference a successful source or execution tool in this workspace"))?
+            db.query_row("SELECT c.output FROM session_tool_calls c JOIN sessions s ON s.id=c.session_id WHERE s.workspace_id=?1 AND c.id=?2 AND c.is_error=0 AND c.name IN ('read','bash','sh','zsh','powershell','shell','web_fetch','runbook_status')",params![workspace,r.reference],|r|r.get::<_,String>(0)).optional()?.context(ToolError::rejected("evidence must reference a successful source or execution tool in this workspace"))?
         };
         ensure!(
             !output.is_empty(),

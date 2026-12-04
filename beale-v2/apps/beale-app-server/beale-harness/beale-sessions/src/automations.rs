@@ -64,6 +64,7 @@ pub(super) async fn run_worker(state: SessionState) {
 
 async fn execute_claim(state: SessionState, claim: AutomationClaim) {
     let request = SubmitSessionTurnRequest {
+        swarm_max_agents: 0,
         compute: Some(claim.compute.into()),
         workspace_id: claim.workspace_id,
         session_id: String::new(),

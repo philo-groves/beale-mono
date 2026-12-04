@@ -86,7 +86,10 @@ fn record_evidence(
         || ![
             "read",
             "bash",
+            "sh",
+            "zsh",
             "powershell",
+            "shell",
             "web_fetch",
             "runbook_status",
             "findings_verify",
@@ -1019,15 +1022,42 @@ impl Journal {
 
     pub(super) fn report(
         &self,
-        runner: &str,
+        principal: &Principal,
         context: &OperationContext,
         report: &ExecutionReport,
-        result: &Response,
+        backend: &dyn Backend,
         now: u64,
     ) -> anyhow::Result<Response> {
+        let (assignment, task, call, prior_outcome) = self.db.with_connection(|db| {
+            check_assignment(db, &principal.runner_id, context, now)?;
+            let (task, parent, prior): (String, String, Option<String>) = db.query_row(
+                "SELECT task,operation_id,outcome FROM runner_executions WHERE id=?1 AND assignment_id=?2",
+                params![report.execution_id, context.lease.assignment_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            let request: String = db.query_row(
+                "SELECT request FROM runner_operations WHERE assignment_id=?1 AND id=?2 AND attempt=0",
+                params![context.lease.assignment_id, parent], |r| r.get(0),
+            )?;
+            let Request::CallTool(call) = serde_json::from_str(&request)? else {
+                return Err(fault(ErrorCode::OperationConflict));
+            };
+            let (assignment, _, _) = saved_assignment(db, &context.lease.assignment_id)?;
+            Ok((assignment, serde_json::from_str::<GuestTask>(&task)?, call.payload, prior))
+        })?;
+        let mut prepared = if prior_outcome.as_deref().is_some_and(|prior| {
+            serde_json::from_str::<ExecutionOutcome>(prior)
+                .is_ok_and(|outcome| !matches!(outcome, ExecutionOutcome::Indeterminate))
+        }) {
+            ReportPreparation::default()
+        } else {
+            backend.prepare_report(&assignment, &task, &call, report)?
+        };
+        prepared.runner_credential = principal.credential.clone();
         self.db.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            check_assignment(&tx, runner, context, now)?;
+            let (current_assignment, _) =
+                check_assignment(&tx, &principal.runner_id, context, now)?;
             let row: Option<(String, String, Option<String>)> = tx
                 .query_row(
                     "SELECT assignment_id,operation_id,outcome FROM runner_executions WHERE id=?1",
@@ -1066,8 +1096,9 @@ impl Journal {
             let mut response = if matches!(report.outcome, ExecutionOutcome::Indeterminate) {
                 error_response(ErrorCode::Indeterminate)
             } else {
-                result.clone()
+                backend.settle(&current_assignment, &task, &call, report, &tx, &prepared)?
             };
+            redact_runner_credential(&mut response, principal);
             if let Response::ToolResult(result) = &mut response {
                 result.committed_operations = vec![parent_context.operation_id.clone()];
             }

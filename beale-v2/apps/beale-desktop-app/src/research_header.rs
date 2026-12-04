@@ -1,4 +1,4 @@
-//! Workspace and session destinations share a persistent pair of header tabs.
+//! Workspace, session, and enabled Swarm destinations share persistent header tabs.
 use crate::design::FadeText;
 use crate::{
     PrimaryView, State, ThemeStyle, ViewLocation, icons, ui_font, workspace_view::WorkspaceTab,
@@ -175,6 +175,23 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
             || state.session_loading_id.is_some()
             || state.session_pending_prompt.is_some());
     let started = active_here || (state.active_session.is_none() && pending_here);
+    let swarm_enabled = state.features.iter().any(|feature| {
+        feature.id == beale_contracts::swarm::FEATURE_ID
+            && feature.enabled
+            && (feature.all_workspaces || feature.workspace_ids.contains(&workspace_id))
+    });
+    let swarm_selected = if active_here {
+        state.active_session.as_ref().is_some_and(|detail| {
+            detail
+                .compute
+                .as_ref()
+                .is_some_and(|compute| compute.swarm_configuration == "subagents")
+        })
+    } else {
+        state.new_research_workspace_id.as_deref() == Some(workspace_id.as_str())
+            && state.new_research_swarm == crate::new_research::SwarmConfiguration::Subagents
+    };
+    let show_swarm = swarm_enabled && swarm_selected;
 
     let session_label = if started {
         "Main Agent"
@@ -182,7 +199,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
         "New Research"
     };
 
-    let next_tab_active = !in_workspace;
+    let next_tab_active = !in_workspace && !state.session_swarm_graph_open;
     let next_tab_key = Some("header-session-tab".to_owned());
     let workspace_tab_max_width = {
         let name_width = rune::text::measure(name, &[], ui_font(13.0, 500.0), None).0;
@@ -263,13 +280,13 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
                 } else {
                     &icons::NEW_RESEARCH
                 }),
-                !in_workspace,
+                !in_workspace && !state.session_swarm_graph_open,
                 false,
                 TabSeparators {
                     left: false,
-                    right: true,
+                    right: show_swarm && !state.session_swarm_graph_open,
                     hovered_key: state.hovered_header_tab.as_deref(),
-                    next_key: None,
+                    next_key: show_swarm.then_some("header-swarm-tab"),
                 },
                 theme,
             )
@@ -297,6 +314,38 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
             }),
         );
     }
+    if show_swarm {
+        tabs = tabs.child(
+            tab(
+                "header-swarm-tab",
+                "Swarm, Subagents",
+                Some(&icons::AGENT),
+                state.session_swarm_graph_open,
+                false,
+                TabSeparators {
+                    left: false,
+                    right: false,
+                    hovered_key: state.hovered_header_tab.as_deref(),
+                    next_key: None,
+                },
+                theme,
+            )
+            .child(
+                text("Swarm")
+                    .font(ui_font(13.0, 500.0))
+                    .color(theme.color("#e2e2e2")),
+            )
+            .child(
+                text("Subagents")
+                    .font(ui_font(13.0, 400.0))
+                    .color(theme.color("#aaaaaa")),
+            )
+            .on_press(|state: &mut State| {
+                state.navigate_to(ViewLocation::Swarm);
+                crate::session_sidenav::start_execution_load(state);
+            }),
+        );
+    }
     Some(tabs)
 }
 
@@ -311,6 +360,69 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
+    }
+
+    #[test]
+    fn swarm_tab_requires_enabled_selected_configuration_and_preserves_session() {
+        let mut state = visual_preview::fixture("session-swarm");
+        let session_id = state
+            .active_session
+            .as_ref()
+            .unwrap()
+            .summary
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        state.active_session.as_mut().unwrap().compute =
+            Some(beale_contracts::v1::ComputeSelection {
+                swarm_configuration: "subagents".into(),
+                ..Default::default()
+            });
+        let mut runtime = Runtime::new(state, view, (1120.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("header-swarm-tab").is_some());
+        click(&mut runtime, "header-swarm-tab");
+        assert_eq!(runtime.state.view_location(), ViewLocation::Swarm);
+        assert!(runtime.find("session-swarm-graph").is_some());
+        runtime.state.session_sidenav_triggered = false;
+        runtime.state.activate_session_sidenav();
+        assert!(!runtime.state.session_sidenav_visible);
+        click(&mut runtime, "header-session-tab");
+        assert_eq!(runtime.state.view_location(), ViewLocation::NewResearch);
+        assert_eq!(
+            runtime
+                .state
+                .active_session
+                .as_ref()
+                .unwrap()
+                .summary
+                .as_ref()
+                .unwrap()
+                .id,
+            session_id
+        );
+        let mut none = visual_preview::fixture("session-swarm");
+        none.active_session.as_mut().unwrap().compute =
+            Some(beale_contracts::v1::ComputeSelection {
+                swarm_configuration: "none".into(),
+                ..Default::default()
+            });
+        none.new_research_swarm = crate::new_research::SwarmConfiguration::None;
+        let mut none_runtime = Runtime::new(none, view, (1120.0, 720.0), Env::new(true, 1.0));
+        none_runtime.frame(0.0);
+        assert!(none_runtime.find("header-swarm-tab").is_none());
+        let mut disabled = visual_preview::fixture("session-swarm");
+        disabled.active_session.as_mut().unwrap().compute =
+            Some(beale_contracts::v1::ComputeSelection {
+                swarm_configuration: "subagents".into(),
+                ..Default::default()
+            });
+        disabled.features.clear();
+        let mut disabled_runtime =
+            Runtime::new(disabled, view, (1120.0, 720.0), Env::new(true, 1.0));
+        disabled_runtime.frame(0.0);
+        assert!(disabled_runtime.find("header-swarm-tab").is_none());
     }
 
     #[test]

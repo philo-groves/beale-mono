@@ -424,6 +424,7 @@ dependencies = [
  "beale-contracts",
  "beale-extender",
  "beale-providers",
+ "beale-runbook-execution",
  "beale-safety",
  "beale-sessions",
  "beale-storage",
@@ -491,6 +492,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "beale-runbook-execution"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beale-contracts",
+ "beale-tools",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "beale-runbooks"
 version = "0.1.0"
 dependencies = [
@@ -498,8 +510,8 @@ dependencies = [
  "axum",
  "beale-contracts",
  "beale-feature-api",
+ "beale-runbook-execution",
  "beale-storage",
- "beale-tools",
  "serde",
  "serde_json",
  "tokio",
