@@ -19,4 +19,4 @@ out/
 .app-server-runs/
 
 tmp/
-artifacts/
+/artifacts/
