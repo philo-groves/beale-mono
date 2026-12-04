@@ -66,11 +66,19 @@ impl Default for ComputeUsage {
 
 pub const HOST_IDENTITY_PATH: &str = "/v1/fleet/hive/identity";
 
-pub const HOST_IDENTITY_VERSION: u32 = 1;
+pub const HOST_IDENTITY_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostIdentityDescriptor {
     pub version: u32,
     pub host_id: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostNameUpdate {
+    pub display_name: String,
 }

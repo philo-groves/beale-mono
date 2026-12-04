@@ -1,15 +1,22 @@
 //! Canonical compute inventory and immutable session selections.
 use crate::{CommittedTurn, HostDatabase, TurnExtension};
 use anyhow::{Context, Result, ensure};
-use beale_contracts::compute::{Inventory, MAX_INVENTORY_BYTES, Mutation, Selection, Snapshot};
-use rusqlite::{Connection, OptionalExtension, params};
+use beale_contracts::compute::{
+    Edit, Inventory, MAX_INVENTORY_BYTES, Mutation, Selection, Snapshot,
+};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::path::Path;
 
-const MIGRATIONS: &[&str] = &[r#"
+const MIGRATIONS: &[&str] = &[
+    r#"
 CREATE TABLE compute_inventory(singleton INTEGER PRIMARY KEY CHECK(singleton=1), revision INTEGER NOT NULL, document TEXT NOT NULL, imported INTEGER NOT NULL);
 INSERT INTO compute_inventory VALUES(1,0,'{"clusters":[],"containers":[]}',0);
 CREATE TABLE session_compute(session_id TEXT PRIMARY KEY REFERENCES sessions(id), document TEXT NOT NULL);
-"#];
+"#,
+    r#"
+CREATE TABLE compute_peer_containers(container_id TEXT PRIMARY KEY, peer_id TEXT NOT NULL);
+"#,
+];
 #[derive(Debug)]
 pub struct RevisionConflict;
 impl std::fmt::Display for RevisionConflict {
@@ -105,18 +112,46 @@ impl HostDatabase {
             if saved.revision != mutation.expected_revision {
                 return Err(RevisionConflict.into());
             }
-            saved.inventory.apply(mutation.edit)?;
-            saved.inventory.validate()?;
-            let document = serde_json::to_string(&saved.inventory)?;
-            ensure!(document.len() <= MAX_INVENTORY_BYTES, "inventory too large");
-            saved.revision = saved
-                .revision
-                .checked_add(1)
-                .context("inventory revision overflow")?;
-            tx.execute(
-                "UPDATE compute_inventory SET revision=?1,document=?2 WHERE singleton=1",
-                params![i64::try_from(saved.revision)?, document],
-            )?;
+            if let Some(id) = container_edit_id(&mutation.edit) {
+                tx.execute(
+                    "DELETE FROM compute_peer_containers WHERE container_id=?1",
+                    [id],
+                )?;
+            }
+            persist_inventory(&tx, &mut saved, mutation.edit)?;
+            tx.commit()?;
+            Ok(saved)
+        })
+    }
+    /// A Hive peer may update only the containers it provisioned here.
+    pub fn sync_peer_container(&self, peer_id: &str, edit: Edit) -> Result<Snapshot> {
+        self.with_connection(|db| {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let mut saved = snapshot(&tx)?;
+            let id = container_edit_id(&edit).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "container edit required")
+            })?;
+            let owner: Option<String> = tx.query_row(
+                "SELECT peer_id FROM compute_peer_containers WHERE container_id=?1",
+                [&id], |row| row.get(0),
+            ).optional()?;
+            let exists = saved.inventory.containers.iter().any(|container| container.id.to_string() == id);
+            if owner.as_deref().is_some_and(|owner| owner != peer_id)
+                || owner.is_none() && exists
+                || matches!(edit, Edit::RemoveContainer(_)) && owner.as_deref() != Some(peer_id)
+            {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "container belongs to another owner").into());
+            }
+            persist_inventory(&tx, &mut saved, edit.clone())?;
+            match edit {
+                Edit::SaveContainer(_) => {
+                    tx.execute("INSERT INTO compute_peer_containers VALUES(?1,?2) ON CONFLICT(container_id) DO UPDATE SET peer_id=excluded.peer_id", params![id, peer_id])?;
+                }
+                Edit::RemoveContainer(_) => {
+                    tx.execute("DELETE FROM compute_peer_containers WHERE container_id=?1", [id])?;
+                }
+                _ => unreachable!(),
+            }
             tx.commit()?;
             Ok(saved)
         })
@@ -124,6 +159,28 @@ impl HostDatabase {
     pub fn session_compute(&self, id: &str) -> Result<Selection> {
         self.with_connection(|db| session_selection(db, id))
     }
+}
+fn container_edit_id(edit: &Edit) -> Option<String> {
+    match edit {
+        Edit::SaveContainer(container) => Some(container.id.to_string()),
+        Edit::RemoveContainer(id) => Some(id.to_string()),
+        _ => None,
+    }
+}
+fn persist_inventory(tx: &Transaction<'_>, saved: &mut Snapshot, edit: Edit) -> Result<()> {
+    saved.inventory.apply(edit)?;
+    saved.inventory.validate()?;
+    let document = serde_json::to_string(&saved.inventory)?;
+    ensure!(document.len() <= MAX_INVENTORY_BYTES, "inventory too large");
+    saved.revision = saved
+        .revision
+        .checked_add(1)
+        .context("inventory revision overflow")?;
+    tx.execute(
+        "UPDATE compute_inventory SET revision=?1,document=?2 WHERE singleton=1",
+        params![i64::try_from(saved.revision)?, document],
+    )?;
+    Ok(())
 }
 /// Saved in the same transaction as the first session turn and its automation.
 pub struct SelectionCommit(Selection);

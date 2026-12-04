@@ -13,7 +13,7 @@ impl FleetCoordinationStore {
     pub fn open(db: HostDatabase) -> Result<Self> {
         db.migrate_schema(
             "fleet-coordination",
-            &[SCHEMA, INTRODUCERS, INTRODUCER_BACKFILL],
+            &[SCHEMA, INTRODUCERS, INTRODUCER_BACKFILL, HOST_NAME],
         )?;
         db.with_connection(|connection| {
             connection.execute_batch("CREATE TABLE IF NOT EXISTS fleet_execution_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL);")?;
@@ -50,6 +50,8 @@ CREATE TABLE fleet_coordination_introducers(host_id TEXT PRIMARY KEY, introducer
 const INTRODUCER_BACKFILL: &str = "
 INSERT OR IGNORE INTO fleet_coordination_introducers SELECT id,'master' FROM fleet_coordination_peers;
 ";
+
+const HOST_NAME: &str = "CREATE TABLE fleet_host_display_name(singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL);";
 
 /// Trusted-host connection material; intentionally has no Serialize or Debug.
 /// The pairing protocol provides the token.
@@ -224,6 +226,30 @@ impl FleetCoordinationStore {
                 [],
                 |row| row.get(0),
             )?)
+        })
+    }
+
+    pub fn host_display_name(&self) -> Result<String> {
+        self.db.with_connection(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT name FROM fleet_host_display_name WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or_default())
+        })
+    }
+
+    pub fn set_host_display_name(&self, name: &str) -> Result<()> {
+        ensure!(
+            name.len() <= 80 && !name.chars().any(char::is_control),
+            "invalid Hive host display name"
+        );
+        self.db.with_connection(|db| {
+            db.execute("INSERT INTO fleet_host_display_name(singleton,name) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET name=excluded.name", [name])?;
+            Ok(())
         })
     }
 }

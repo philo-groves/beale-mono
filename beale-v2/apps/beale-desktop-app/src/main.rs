@@ -4216,6 +4216,7 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
             | SelectionMenu::FeatureWorkspaces { .. }
             | SelectionMenu::ClusterWorkspaces { .. }
             | SelectionMenu::ClusterMembers(_)
+            | SelectionMenu::Container(hive_inventory_view::ContainerField::Host)
     ) && !(menu == SelectionMenu::SurfaceFilter && value == "show_out_of_scope")
     {
         state.selection_menu = None;

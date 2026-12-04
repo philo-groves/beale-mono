@@ -771,6 +771,7 @@ mod tests {
             name: "Example container".into(),
             engine: beale_contracts::compute::ContainerEngine::Docker,
             host: "local".into(),
+            hosts: Vec::new(),
             image: "example.test/research:1".into(),
             dockerfile: None,
             allow_auto_scaling: false,

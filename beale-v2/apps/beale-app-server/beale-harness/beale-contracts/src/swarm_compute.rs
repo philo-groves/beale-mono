@@ -121,6 +121,7 @@ mod tests {
                             name: "Example container".into(),
                             engine: ContainerEngine::Docker,
                             host: "local".into(),
+                            hosts: Vec::new(),
                             image: dockerfile_image(id, source),
                             dockerfile: Some(source.into()),
                             allow_auto_scaling: false,

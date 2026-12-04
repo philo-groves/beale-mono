@@ -63,7 +63,11 @@ pub fn runs_on_host(
     Ok(cluster
         .members
         .iter()
-        .any(|member| matches!(&member.id, MemberId::Server { id } if id == LOCAL_HOST)))
+        .any(|member| matches!(&member.id, MemberId::Server { id } if id == LOCAL_HOST))
+        && !cluster
+            .members
+            .iter()
+            .any(|member| matches!(member.id, MemberId::Vm { .. } | MemberId::Container { .. })))
 }
 
 pub fn eligible_hosts(
@@ -92,17 +96,16 @@ pub fn eligible_hosts(
     );
     let mut hosts = Vec::new();
     for member in &cluster.members {
-        let host = match &member.id {
-            MemberId::Server { id } => Some(id.clone()),
-            MemberId::Vm { host, .. } => Some(host.clone()),
+        match &member.id {
+            MemberId::Server { id } => hosts.push(id.clone()),
+            MemberId::Vm { host, .. } => hosts.push(host.clone()),
             MemberId::Container { id } => inventory
                 .containers
                 .iter()
                 .find(|c| c.id == *id)
-                .map(|c| c.host.clone()),
-        };
-        if let Some(host) = host {
-            hosts.push(host);
+                .into_iter()
+                .flat_map(|c| c.host_ids())
+                .for_each(|host| hosts.push(host.to_owned())),
         }
     }
     hosts.sort();
@@ -166,7 +169,7 @@ pub fn candidates(
         let mut containers = inventory
             .containers
             .iter()
-            .filter(|c| c.host == host)
+            .filter(|c| c.host_ids().contains(&host.as_str()))
             .collect::<Vec<_>>();
         containers.sort_by_key(|c| {
             (

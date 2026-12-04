@@ -27,6 +27,7 @@ fn imports_once_preserving_existing_settings_and_rejects_stale_edits() {
         name: "Example container".into(),
         engine: ContainerEngine::Podman,
         host: LOCAL_HOST.into(),
+        hosts: Vec::new(),
         image: "registry.example.test/os:stable".into(),
         dockerfile: None,
         allow_auto_scaling: true,

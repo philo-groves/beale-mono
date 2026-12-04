@@ -154,6 +154,7 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
                         id: Uuid::new_v4(),
                         name: "Example unused container".into(),
                         host: "local".into(),
+                        hosts: Vec::new(),
                         engine: beale_contracts::compute::ContainerEngine::Docker,
                         image: "example/image:latest".into(),
                         dockerfile: None,

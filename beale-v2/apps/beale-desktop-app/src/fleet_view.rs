@@ -299,7 +299,7 @@ impl FleetState {
             id: MemberId::Server {
                 id: LOCAL_HOST.into(),
             },
-            label: "Local app server".into(),
+            label: server_name(&self.local).to_owned(),
         }];
         members.extend(self.servers.iter().map(|server| Member {
             id: MemberId::Server {
@@ -334,7 +334,7 @@ impl FleetState {
 
     pub(crate) fn container_host_name(&self, host: &str) -> &str {
         if host == LOCAL_HOST {
-            "Local app server"
+            server_name(&self.local)
         } else {
             self.servers
                 .iter()
@@ -518,13 +518,16 @@ pub(crate) fn poll_status(state: &mut State) {
     if state.fleet.status_loading
         || state.fleet.loading
         || state.fleet.busy
-        || (state.primary_view == PrimaryView::Fleet
-            && state.fleet_section == FleetSection::AppServers)
         || state
             .fleet
             .last_status_check
             .is_some_and(|checked| checked.elapsed() < std::time::Duration::from_secs(15))
     {
+        return;
+    }
+    if state.primary_view == PrimaryView::Fleet && state.fleet_section == FleetSection::AppServers {
+        state.fleet.last_status_check = Some(std::time::Instant::now());
+        start_server_load(state);
         return;
     }
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
@@ -1446,8 +1449,12 @@ fn container_card(item: &Container, state: &State, text_width: f32, theme: Theme
         .child(icon(glyph, 40.0).color(theme.color(color)));
     let stats = [
         stat_row(
-            "Host",
-            state.fleet.container_host_name(&item.host).to_owned(),
+            "App Servers",
+            if item.host_ids().len() == 1 {
+                state.fleet.container_host_name(&item.host).to_owned()
+            } else {
+                format!("{} selected", item.host_ids().len())
+            },
             theme,
         ),
         stat_row("Engine", item.engine.label().to_owned(), theme),

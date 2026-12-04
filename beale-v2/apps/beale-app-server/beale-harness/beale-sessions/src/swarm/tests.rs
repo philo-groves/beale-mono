@@ -14,6 +14,7 @@ fn test_container() -> beale_contracts::compute::Container {
         name: "Example container".into(),
         engine: beale_contracts::compute::ContainerEngine::Docker,
         host: "local".into(),
+        hosts: Vec::new(),
         image: "ubuntu:24.04".into(),
         dockerfile: None,
         allow_auto_scaling: false,

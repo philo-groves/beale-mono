@@ -17,7 +17,7 @@ authenticated, workspace-scoped task inspection through
 workspace. The read-only version 1 JSON envelope publishes bounded task plans,
 cross-run attempt history and recorded assessments. See the
 [Swarm documentation](../../extensions/features/beale-swarm/README.md#desktop-inspection).
-Update Desktop and app servers together; the current protocol is 3.36 and Swarm database schema is 16.
+Update Desktop and app servers together; the current protocol is 3.37 and Swarm database schema is 16.
 
 Authenticated `GET /v1/sessions/{id}/metrics` returns named session metrics with explicit units and scopes, committed event history, and Swarm status samples when compiled. `after_event`, `after_swarm`, and `limit` (1–256) page the two histories independently; optional `run_id` selects one Swarm run. Totals derive from canonical committed records, including older sessions. Host schema 7 starts turn event collection and Swarm schema 16 starts lineage status sampling; history-complete flags indicate when a session predates either collection point. Swarm samples describe state after each lineage revision and do not imply continuous occupancy between revisions. No composite score is assigned.
 

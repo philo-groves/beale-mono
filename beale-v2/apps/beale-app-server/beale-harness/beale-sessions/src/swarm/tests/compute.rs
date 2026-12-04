@@ -93,6 +93,27 @@ fn local_only_and_child_purpose_do_not_inherit_the_lead_guest_route() {
         )
         .unwrap()
     );
+    let mixed = cluster(vec![
+        MemberId::Server {
+            id: LOCAL_HOST.into(),
+        },
+        MemberId::Vm {
+            host: LOCAL_HOST.into(),
+            id: "vm-example".into(),
+        },
+    ]);
+    assert!(
+        !allocation::runs_on_host(
+            &Inventory {
+                clusters: vec![mixed.clone()],
+                containers: vec![]
+            },
+            &Selection::for_purpose(Some(mixed.id), Purpose::Discovery),
+            "workspace-example",
+            Purpose::Discovery
+        )
+        .unwrap()
+    );
 }
 
 #[test]
@@ -145,6 +166,47 @@ fn warm_vms_are_reused_before_cold_vms_but_still_precede_containers() {
         }
     );
     assert!(matches!(ranked[2].resource, Resource::Container { .. }));
+}
+
+#[test]
+fn shared_container_candidates_rank_available_app_servers() {
+    let mut container = test_container();
+    container.hosts = vec![LOCAL_HOST.into(), "server-example".into()];
+    let selected = cluster(vec![MemberId::Container { id: container.id }]);
+    let inventory = Inventory {
+        clusters: vec![selected.clone()],
+        containers: vec![container.clone()],
+    };
+    let selection = Selection::for_purpose(Some(selected.id), Purpose::Discovery);
+    assert_eq!(
+        allocation::eligible_hosts(
+            &inventory,
+            &selection,
+            "workspace-example",
+            Purpose::Discovery
+        )
+        .unwrap(),
+        [LOCAL_HOST, "server-example"]
+    );
+    let candidates = allocation::candidates(
+        &inventory,
+        &selection,
+        "workspace-example",
+        Purpose::Discovery,
+        vec![
+            (LOCAL_HOST.into(), snapshot(2, 2)),
+            ("server-example".into(), snapshot(8, 8)),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate.host.as_str())
+            .collect::<Vec<_>>(),
+        ["server-example", LOCAL_HOST]
+    );
+    assert!(candidates.iter().all(|candidate| matches!(&candidate.resource, Resource::Container { definition } if definition.id == container.id)));
 }
 
 struct LostReserve {

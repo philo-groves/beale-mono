@@ -53,38 +53,51 @@ pub(crate) fn owner_steps(inventory: &Inventory, edit: &Edit) -> Vec<OwnerStep> 
         inventory
             .containers
             .iter()
-            .find(|container| container.id == id && container.host != LOCAL_HOST)
-            .map(|container| container.host.clone())
+            .find(|container| container.id == id)
+            .map(|container| {
+                container
+                    .host_ids()
+                    .into_iter()
+                    .filter(|host| *host != LOCAL_HOST)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
     };
     match edit {
         Edit::SaveContainer(container) => {
             let mut steps = Vec::new();
-            if let Some(host) = previous(container.id).filter(|host| *host != container.host) {
+            let selected = container.host_ids();
+            for host in selected.iter().copied().filter(|host| *host != LOCAL_HOST) {
+                steps.push(OwnerStep {
+                    host: host.to_owned(),
+                    edit: Edit::SaveContainer(Container {
+                        host: LOCAL_HOST.to_owned(),
+                        hosts: Vec::new(),
+                        ..container.clone()
+                    }),
+                    required: true,
+                });
+            }
+            for host in previous(container.id)
+                .into_iter()
+                .filter(|host| !selected.contains(&host.as_str()))
+            {
                 steps.push(OwnerStep {
                     host,
                     edit: Edit::RemoveContainer(container.id),
                     required: false,
                 });
             }
-            if container.host != LOCAL_HOST {
-                steps.push(OwnerStep {
-                    host: container.host.clone(),
-                    edit: Edit::SaveContainer(Container {
-                        host: LOCAL_HOST.to_owned(),
-                        ..container.clone()
-                    }),
-                    required: true,
-                });
-            }
             steps
         }
         Edit::RemoveContainer(id) => previous(*id)
+            .into_iter()
             .map(|host| OwnerStep {
                 host,
                 edit: Edit::RemoveContainer(*id),
                 required: false,
             })
-            .into_iter()
             .collect(),
         _ => Vec::new(),
     }
@@ -94,15 +107,37 @@ pub(crate) fn owner_steps(inventory: &Inventory, edit: &Edit) -> Vec<OwnerStep> 
 pub(crate) async fn apply_on_owner(step: &OwnerStep) -> Result<(), String> {
     use beale_contracts::compute::*;
     const FAILED: &str = "Could not save the container on its app server.";
-    let (client, base, token) = crate::fleet_connection::fleet_client(&step.host)
-        .await
-        .map_err(|error| {
-            if error == crate::fleet_connection::NEEDS_PAIRING {
-                error
-            } else {
-                "The container's app server is unavailable.".to_owned()
+    let (mut client, mut base, mut token, peer_sync) =
+        crate::fleet_connection::container_sync_client(&step.host)
+            .await
+            .map_err(|error| {
+                if error == crate::fleet_connection::NEEDS_PAIRING {
+                    error
+                } else {
+                    "The container's app server is unavailable.".to_owned()
+                }
+            })?;
+    if peer_sync {
+        let response = client
+            .post(format!("{base}{PEER_CONTAINER_SYNC_PATH}"))
+            .bearer_auth(&token)
+            .json(&step.edit)
+            .send()
+            .await
+            .map_err(|_| FAILED.to_owned())?;
+        match response.status() {
+            reqwest::StatusCode::OK => return Ok(()),
+            reqwest::StatusCode::BAD_REQUEST => {
+                return Err("The container's app server rejected this definition.".into());
             }
-        })?;
+            reqwest::StatusCode::FORBIDDEN => {
+                // An older operator-managed copy can still be updated with
+                // its paired Desktop connection.
+                (client, base, token) = crate::fleet_connection::fleet_client(&step.host).await?;
+            }
+            _ => return Err(FAILED.into()),
+        }
+    }
     // A concurrent edit there only moves the revision; read it again once.
     for _ in 0..2 {
         let response = client
@@ -227,6 +262,7 @@ mod tests {
             name: "Example container".into(),
             engine: ContainerEngine::Docker,
             host: host.into(),
+            hosts: Vec::new(),
             image: "example.test/research:1".into(),
             dockerfile: None,
             allow_auto_scaling: false,
@@ -254,18 +290,17 @@ mod tests {
                 required: true,
             }]
         );
-        // Moving a container retires it on the previous host without
-        // depending on that host being reachable.
+        // Save the new owner before retiring the old one.
         let moved = container(1, "server-other");
         let steps = owner_steps(&inventory, &Edit::SaveContainer(moved));
         assert_eq!(steps.len(), 2);
         assert_eq!(
             (steps[0].host.as_str(), steps[0].required),
-            ("server-example", false)
+            ("server-other", true)
         );
         assert_eq!(
             (steps[1].host.as_str(), steps[1].required),
-            ("server-other", true)
+            ("server-example", false)
         );
         let steps = owner_steps(&inventory, &Edit::RemoveContainer(remote.id));
         assert_eq!(
@@ -276,5 +311,28 @@ mod tests {
                 required: false,
             }]
         );
+    }
+
+    #[test]
+    fn custom_dockerfile_is_sent_to_every_selected_app_server() {
+        let source = "FROM example.test/research:1\nRUN echo example";
+        let mut shared = container(3, LOCAL_HOST);
+        shared.hosts = vec![LOCAL_HOST.into(), "server-a".into(), "server-b".into()];
+        shared.image = beale_contracts::compute::dockerfile_image(shared.id, source);
+        shared.dockerfile = Some(source.into());
+        let steps = owner_steps(&Inventory::default(), &Edit::SaveContainer(shared.clone()));
+        assert_eq!(steps.len(), 2);
+        for (step, host) in steps.iter().zip(["server-a", "server-b"]) {
+            assert_eq!(step.host, host);
+            assert!(step.required);
+            let Edit::SaveContainer(replica) = &step.edit else {
+                panic!("expected replica")
+            };
+            assert_eq!(replica.id, shared.id);
+            assert_eq!(replica.host, LOCAL_HOST);
+            assert!(replica.hosts.is_empty());
+            assert_eq!(replica.dockerfile.as_deref(), Some(source));
+            assert_eq!(replica.image, shared.image);
+        }
     }
 }

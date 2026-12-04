@@ -174,8 +174,10 @@ impl Host {
         })
     }
     pub async fn call(&self, owner: &str, request: Request) -> Result<Response> {
-        self.call_owning(owner, request, &|container| container.host == LOCAL_HOST)
-            .await
+        self.call_owning(owner, request, &|container| {
+            container.host_ids().contains(&LOCAL_HOST)
+        })
+        .await
     }
     /// `owned` selects the inventory containers this app server defines. It is
     /// a parameter only so one test database can stand in for several hosts.
@@ -679,6 +681,7 @@ mod endpoint_tests {
                 name: "example-container".into(),
                 engine,
                 host: LOCAL_HOST.into(),
+                hosts: Vec::new(),
                 image: "example:stable".into(),
                 dockerfile: None,
                 allow_auto_scaling: false,

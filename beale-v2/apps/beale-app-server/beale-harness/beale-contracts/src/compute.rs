@@ -98,6 +98,10 @@ pub struct Container {
     pub name: String,
     pub engine: ContainerEngine,
     pub host: String,
+    /// Additional Hive app servers carrying the same definition. Empty keeps
+    /// the legacy single-host record unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dockerfile: Option<String>,
@@ -105,6 +109,16 @@ pub struct Container {
     pub allow_auto_scaling: bool,
     #[serde(default = "default_max_concurrent_agents")]
     pub max_concurrent_agents: u32,
+}
+
+impl Container {
+    pub fn host_ids(&self) -> Vec<&str> {
+        if self.hosts.is_empty() {
+            vec![&self.host]
+        } else {
+            self.hosts.iter().map(String::as_str).collect()
+        }
+    }
 }
 
 pub const MAX_DOCKERFILE_BYTES: usize = 32 * 1024;
@@ -240,6 +254,20 @@ impl Inventory {
             Edit::RemoveCluster(id) => self.clusters.retain(|item| item.id != id),
             Edit::SaveContainer(container) => {
                 validate_name(&container.name)?;
+                if !crate::valid_id(&container.host)
+                    || container.hosts.len() > 32
+                    || (!container.hosts.is_empty()
+                        && (!container.hosts.contains(&container.host)
+                            || container.hosts.iter().any(|host| !crate::valid_id(host))
+                            || container
+                                .hosts
+                                .iter()
+                                .collect::<std::collections::HashSet<_>>()
+                                .len()
+                                != container.hosts.len()))
+                {
+                    return Err(invalid("Choose one or more unique Hive app servers."));
+                }
                 if let Some(source) = &container.dockerfile {
                     validate_dockerfile(source)?;
                     if container.image != dockerfile_image(container.id, source) {
@@ -297,6 +325,8 @@ fn validate_name(name: &str) -> io::Result<()> {
 
 pub const INVENTORY_PATH: &str = "/v1/hive/inventory";
 pub const INVENTORY_EDIT_PATH: &str = "/v1/hive/inventory/edit";
+/// A container-only edit admitted from an enabled Hive peer.
+pub const PEER_CONTAINER_SYNC_PATH: &str = "/v1/hive/containers/sync";
 pub const DOCKERFILE_DRAFT_PATH: &str = "/v1/hive/containers/dockerfile/draft";
 pub const DOCKERFILE_DRAFT_STREAM_PATH: &str = "/v1/hive/containers/dockerfile/draft/stream";
 pub const DOCKERFILE_DRAFT_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
@@ -529,6 +559,7 @@ mod tests {
             name: "Example container".into(),
             engine: ContainerEngine::Docker,
             host: LOCAL_HOST.into(),
+            hosts: Vec::new(),
             image: dockerfile_image(id, source),
             dockerfile: Some(source.into()),
             allow_auto_scaling: false,
@@ -555,6 +586,35 @@ mod tests {
         .unwrap();
         assert!(old.dockerfile.is_none());
         inventory.apply(Edit::SaveContainer(old)).unwrap();
+    }
+
+    #[test]
+    fn multi_host_container_preserves_legacy_records_and_rejects_duplicate_hosts() {
+        let mut container = Container {
+            id: Uuid::new_v4(),
+            name: "Example shared container".into(),
+            engine: ContainerEngine::Docker,
+            host: LOCAL_HOST.into(),
+            hosts: vec![LOCAL_HOST.into(), "server-example".into()],
+            image: "example.test/research:1".into(),
+            dockerfile: None,
+            allow_auto_scaling: true,
+            max_concurrent_agents: 2,
+        };
+        let mut inventory = Inventory::default();
+        inventory
+            .apply(Edit::SaveContainer(container.clone()))
+            .unwrap();
+        assert_eq!(
+            inventory.containers[0].host_ids(),
+            [LOCAL_HOST, "server-example"]
+        );
+        container.hosts.push("server-example".into());
+        assert!(inventory.apply(Edit::SaveContainer(container)).is_err());
+        let mut legacy = serde_json::to_value(&inventory.containers[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("hosts");
+        let legacy: Container = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.host_ids(), [LOCAL_HOST]);
     }
     #[test]
     fn selections_require_workspace_but_local_is_always_available() {

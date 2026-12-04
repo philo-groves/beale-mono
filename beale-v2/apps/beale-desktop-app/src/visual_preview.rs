@@ -810,6 +810,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                         name: "Example Container".to_owned(),
                         engine: hive_inventory::ContainerEngine::Docker,
                         host: hive_inventory::LOCAL_HOST.to_owned(),
+                        hosts: Vec::new(),
                         image: "registry.example.test/containers/example:stable".to_owned(),
                         dockerfile: None,
                         allow_auto_scaling: true,

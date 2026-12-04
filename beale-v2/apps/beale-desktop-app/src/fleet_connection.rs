@@ -6,7 +6,7 @@ use beale_contracts::{
     FLEET_VIRTUAL_MACHINE_SETTINGS_PATH, FLEET_VIRTUAL_MACHINES_PATH, PROTOBUF_CONTENT_TYPE,
     PROTOCOL_MAJOR, PROTOCOL_MINOR, SERVICE_NAME,
     hive::{self, GrantRequest, GrantResponse, JoinRequest, JoinResponse, Peer, PeersResponse},
-    hive::{HOST_IDENTITY_PATH, HOST_IDENTITY_VERSION, HostIdentityDescriptor},
+    hive::{HOST_IDENTITY_PATH, HOST_IDENTITY_VERSION, HostIdentityDescriptor, HostNameUpdate},
     v1::{
         FleetAppServerDescriptor, FleetCpuArchitecture, FleetPairingAdminAction,
         FleetPairingAdminRequest, FleetPairingRequest, FleetPairingResponse, FleetPairingStatus,
@@ -872,6 +872,9 @@ async fn probe_with(server: &mut FleetServer, client: &Client) -> Result<(), Str
     if !apply_descriptor(server, descriptor) {
         return Err("Remote app-server contract is incompatible.".to_owned());
     }
+    if let Ok(identity) = host_identity(client, &server.endpoint, &server.token).await {
+        server.display_name = identity.display_name;
+    }
     Ok(())
 }
 
@@ -1100,6 +1103,11 @@ async fn probe_local(server: &mut FleetServer, connection: &HostConnection) -> R
     if !apply_descriptor(server, descriptor) {
         return Err("Local app-server contract is incompatible.".to_owned());
     }
+    if let Ok(identity) =
+        host_identity(&connection.client, &connection.base, &connection.token).await
+    {
+        server.display_name = identity.display_name;
+    }
     Ok(())
 }
 
@@ -1207,7 +1215,11 @@ async fn hive_remove(
     }
 }
 
-async fn execution_host_id(client: &Client, base: &str, token: &str) -> Result<String, String> {
+async fn host_identity(
+    client: &Client,
+    base: &str,
+    token: &str,
+) -> Result<HostIdentityDescriptor, String> {
     let response = client
         .get(format!("{base}{HOST_IDENTITY_PATH}"))
         .bearer_auth(token)
@@ -1225,7 +1237,35 @@ async fn execution_host_id(client: &Client, base: &str, token: &str) -> Result<S
     {
         return Err("Invalid Hive host identity.".to_owned());
     }
-    Ok(descriptor.host_id)
+    if !descriptor.display_name.is_empty() && !valid_text(&descriptor.display_name, 80) {
+        return Err("Invalid Hive host display name.".to_owned());
+    }
+    Ok(descriptor)
+}
+
+async fn execution_host_id(client: &Client, base: &str, token: &str) -> Result<String, String> {
+    Ok(host_identity(client, base, token).await?.host_id)
+}
+
+async fn update_host_name(
+    client: &Client,
+    base: &str,
+    token: &str,
+    display_name: &str,
+) -> Result<(), String> {
+    let response = client
+        .put(format!("{base}{HOST_IDENTITY_PATH}"))
+        .bearer_auth(token)
+        .json(&HostNameUpdate {
+            display_name: display_name.to_owned(),
+        })
+        .send()
+        .await
+        .map_err(|_| "Could not update the app-server display name.".to_owned())?;
+    if response.status() != reqwest::StatusCode::NO_CONTENT {
+        return Err("The app server rejected its display name update.".to_owned());
+    }
+    Ok(())
 }
 
 fn server_from_peer(peer: Peer) -> Option<FleetServer> {
@@ -1560,6 +1600,27 @@ pub(crate) async fn fleet_client(host_id: &str) -> Result<(Client, String, Strin
     Ok((client, server.endpoint, server.token))
 }
 
+/// Prefer the container-only Hive peer route. A paired operator connection
+/// remains available for hosts without a current peer token.
+pub(crate) async fn container_sync_client(
+    host_id: &str,
+) -> Result<(Client, String, String, bool), String> {
+    if let Ok((local_client, local_base, local_token)) = local_fleet_client().await
+        && let Ok(roster) = hive_peers(&local_client, &local_base, &local_token).await
+        && let Some(peer) = roster
+            .peers
+            .into_iter()
+            .find(|peer| peer.host_id == host_id && peer.enabled && !peer.control_token.is_empty())
+    {
+        let status = tailnet_status().await?;
+        let client = remote_client(&peer.endpoint, &status)?;
+        return Ok((client, peer.endpoint, peer.control_token, true));
+    }
+    fleet_client(host_id)
+        .await
+        .map(|(client, base, token)| (client, base, token, false))
+}
+
 async fn fetch_virtual_machines(
     client: &Client,
     base: &str,
@@ -1817,7 +1878,13 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                 operator: true,
                 resources: None,
             };
+            let requested_name = server.display_name.clone();
             probe(&mut server, &status).await?;
+            if !requested_name.is_empty() {
+                let client = remote_client(&server.endpoint, &status)?;
+                update_host_name(&client, &server.endpoint, &server.token, &requested_name).await?;
+                server.display_name = requested_name;
+            }
             if let Some(existing) = saved.servers.iter_mut().find(|entry| entry.id == server.id) {
                 if server.display_name.is_empty() {
                     server.display_name = existing.display_name.clone();
@@ -1840,6 +1907,15 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
         } => {
             if !display_name.is_empty() && !valid_text(&display_name, 80) {
                 return Err("Invalid display name.".to_owned());
+            }
+            if saved
+                .servers
+                .iter()
+                .find(|server| server.id == id)
+                .is_none_or(|server| server.display_name != display_name)
+            {
+                let (client, base, token) = fleet_client(&id).await?;
+                update_host_name(&client, &base, &token, &display_name).await?;
             }
             let (client, base, token) = local_fleet_client().await?;
             let roster = hive_peers(&client, &base, &token).await?;
@@ -1924,6 +2000,8 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
             if !display_name.is_empty() && !valid_text(&display_name, 80) {
                 return Err("Invalid display name.".to_owned());
             }
+            let (client, base, token) = local_fleet_client().await?;
+            update_host_name(&client, &base, &token, &display_name).await?;
             saved.local_display_name = display_name.clone();
             write_at(&path, &saved)?;
             Ok(MutationResult::LocalName(display_name))

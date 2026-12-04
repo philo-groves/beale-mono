@@ -11,7 +11,7 @@ use axum::{
 };
 use beale_contracts::{
     hive::{self, GrantRequest, GrantResponse, JoinRequest, JoinResponse, Peer, PeersResponse},
-    hive::{HOST_IDENTITY_PATH, HOST_IDENTITY_VERSION, HostIdentityDescriptor},
+    hive::{HOST_IDENTITY_PATH, HOST_IDENTITY_VERSION, HostIdentityDescriptor, HostNameUpdate},
     valid_id,
 };
 use beale_storage::{
@@ -30,7 +30,7 @@ struct HiveState {
 
 pub(super) fn router(master: String, db: HostDatabase) -> Router {
     Router::new()
-        .route(HOST_IDENTITY_PATH, get(identity))
+        .route(HOST_IDENTITY_PATH, get(identity).put(update_identity))
         .route(hive::PEERS_PATH, get(peers).post(register))
         .route(hive::PEER_PATH, axum::routing::delete(remove))
         .route(hive::JOIN_PATH, post(join))
@@ -311,10 +311,29 @@ async fn identity(
     if !authorized(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
+    let store =
+        FleetCoordinationStore::open(state.db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(HostIdentityDescriptor {
         version: HOST_IDENTITY_VERSION,
-        host_id: local_host_id(&state)?,
+        host_id: store
+            .host_id()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+        display_name: store
+            .host_display_name()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     }))
+}
+
+async fn update_identity(
+    State(state): State<HiveState>,
+    headers: HeaderMap,
+    Json(update): Json<HostNameUpdate>,
+) -> Result<StatusCode, StatusCode> {
+    crate::http::operator(&headers, &state.master, &state.db)?;
+    FleetCoordinationStore::open(state.db)
+        .and_then(|store| store.set_host_display_name(&update.display_name))
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
@@ -359,6 +378,37 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let rename = serde_json::to_vec(&HostNameUpdate {
+            display_name: "Example app server".into(),
+        })
+        .unwrap();
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(HOST_IDENTITY_PATH)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(rename.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let updated = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(HOST_IDENTITY_PATH)
+                    .header(header::AUTHORIZATION, format!("Bearer {master}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(rename))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status(), StatusCode::NO_CONTENT);
         let response = app
             .oneshot(
                 Request::builder()
@@ -374,6 +424,7 @@ mod tests {
         let identity: HostIdentityDescriptor = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(identity.version, HOST_IDENTITY_VERSION);
         assert_eq!(identity.host_id, expected);
+        assert_eq!(identity.display_name, "Example app server");
         drop(store);
         drop(db);
         let reopened = HostDatabase::open(&root).unwrap();
@@ -383,6 +434,13 @@ mod tests {
                 .host_id()
                 .unwrap(),
             expected
+        );
+        assert_eq!(
+            FleetCoordinationStore::open(reopened.clone())
+                .unwrap()
+                .host_display_name()
+                .unwrap(),
+            "Example app server"
         );
         drop(reopened);
         std::fs::remove_dir_all(root).unwrap();

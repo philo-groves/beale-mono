@@ -14,6 +14,8 @@
 
 #### Changed
 
+- V2 Hive app-server names are stored by the host and refreshed on each connected Desktop. Container definitions can target multiple Hive app servers; custom Dockerfiles sync to each selected host through a container-only peer route, and Swarm allocation considers available capacity across those hosts. Fleet coordination migration 4, compute migration 2, and protocol 3.37 require updating Desktop and participating app servers together.
+
 - V2 Swarm app-server cards are shorter and omit resource labels. Hovering a capacity pie opens the same agent detail menu used by the session sidenav.
 
 - V2 Desktop Session Tracking now opens with an activity overview of committed turns, time, model calls, tool outcomes, and recorded turn cadence. Swarm sessions add current agent states and lineage samples; the existing token analysis remains on a separate tab. Compare shows the same measures beside another session in the workspace, including per-turn and tool-error denominators, without a composite score. Incomplete legacy history and bounded previews are labeled.
