@@ -113,7 +113,7 @@ pub(super) fn visible(state: &State, task: &Task) -> bool {
         .is_some_and(|c| c.pending.is_some() || !c.error.is_empty())
         || (!requeue::pending(state, &task.id)
             && state.tasks.detail.can_cancel
-            && task.status == TaskStatus::Queued
+            && matches!(task.status, TaskStatus::Queued | TaskStatus::Blocked)
             && !state
                 .tasks
                 .compute_edits
@@ -142,7 +142,7 @@ pub(super) fn control(state: &State, task: &Task, theme: ThemeStyle<'_>) -> El {
     }
     if !requeue::pending(state, &task.id)
         && state.tasks.detail.can_cancel
-        && task.status == TaskStatus::Queued
+        && matches!(task.status, TaskStatus::Queued | TaskStatus::Blocked)
         && !state
             .tasks
             .compute_edits

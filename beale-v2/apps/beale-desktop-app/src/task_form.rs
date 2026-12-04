@@ -123,20 +123,15 @@ pub(crate) fn open(state: &mut State) {
 }
 fn available_clusters(state: &State) -> Vec<&beale_contracts::compute::Cluster> {
     let form = &state.tasks.form;
-    let purpose = if form.validation {
-        Purpose::Validation
-    } else {
-        Purpose::Discovery
-    };
     let inventory = &state.fleet.inventory_view.inventory;
     inventory
         .clusters
         .iter()
-        .filter(|cluster| cluster.available_for(&form.workspace, purpose))
+        .filter(|cluster| cluster.available_for(&form.workspace))
         .collect()
 }
-// Only explicit workspace/purpose changes reset the draft selection. Inventory
-// changes must not silently redirect an already selected or submitted task.
+// A workspace change can invalidate the draft selection. Inventory changes
+// must not silently redirect an already submitted task.
 fn reconcile_cluster(state: &mut State) {
     if state.tasks.form.pending.is_none()
         && state
@@ -711,17 +706,13 @@ mod tests {
         assert!(runtime.find("new-task-queue").is_some());
     }
     #[test]
-    fn task_clusters_filter_workspace_and_purpose_and_preserve_pending_selection() {
+    fn task_clusters_filter_workspace_and_preserve_pending_selection() {
         use beale_contracts::compute::*;
         let mut state = State::default();
         preview(&mut state);
         let cluster = Cluster {
             id: uuid::Uuid::from_u128(10),
             name: "Example discovery".into(),
-            used_for: ClusterUsage {
-                discovery: true,
-                validation: false,
-            },
             workspace_scope: WorkspaceScope {
                 all_workspaces: false,
                 workspace_ids: vec![state.tasks.form.workspace.clone()],
@@ -736,10 +727,6 @@ mod tests {
         let mut validation = cluster.clone();
         validation.id = uuid::Uuid::from_u128(11);
         validation.name = "Example validation".into();
-        validation.used_for = ClusterUsage {
-            discovery: false,
-            validation: true,
-        };
         validation.workspace_scope = WorkspaceScope::default();
         let mut foreign = cluster.clone();
         foreign.id = uuid::Uuid::from_u128(12);
@@ -754,7 +741,7 @@ mod tests {
                 .iter()
                 .map(|c| c.id)
                 .collect::<Vec<_>>(),
-            vec![cluster.id]
+            vec![cluster.id, validation.id]
         );
         assert_eq!(cluster_label(&state), LOCAL_ONLY);
         state.tasks.form.cluster_id = Some(cluster.id);
@@ -762,13 +749,13 @@ mod tests {
         assert_eq!(request.cluster_id, Some(cluster.id));
         state.tasks.form.validation = true;
         reconcile_cluster(&mut state);
-        assert_eq!(state.tasks.form.cluster_id, None);
+        assert_eq!(state.tasks.form.cluster_id, Some(cluster.id));
         assert_eq!(
             available_clusters(&state)
                 .iter()
                 .map(|c| c.id)
                 .collect::<Vec<_>>(),
-            vec![validation.id]
+            vec![cluster.id, validation.id]
         );
         state.tasks.form.validation = false;
         state.tasks.form.cluster_id = Some(cluster.id);

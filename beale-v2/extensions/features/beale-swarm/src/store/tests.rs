@@ -84,6 +84,49 @@ impl Fixture {
 }
 
 #[test]
+fn guest_review_uses_only_operator_task_instructions() {
+    use beale_contracts::swarm::tasks::{Origin, Priority, TaskSpec};
+    let f = Fixture::new();
+    let tasks = crate::tasks::TaskStore::open(f.store.db.clone()).unwrap();
+    let task = tasks
+        .create(
+            "workspace-example",
+            "operator-task-example",
+            Origin::Operator,
+            TaskSpec {
+                description: "Example tool setup".into(),
+                instructions: "The operator allows installing example CLI tools.".into(),
+                invalidation_condition: "The example fixture is unavailable.".into(),
+                completion_criteria: "Record the synthetic result.".into(),
+                priority: Priority::Normal,
+                purpose: beale_contracts::runner::Purpose::Discovery,
+                depends_on: vec![],
+            },
+        )
+        .unwrap();
+    f.store.db.with_connection(|db| {
+        db.execute(
+            "INSERT INTO swarm_manual_tasks(task_id,run_id,session_id,agent_id,attempt_id,queued_at_ms) VALUES(?1,'run-operator-example','session-operator-example','agent-operator-example','attempt-operator-example',1)",
+            [&task.id],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        f.store
+            .operator_session_prompt("session-operator-example")
+            .unwrap()
+            .as_deref(),
+        Some("Example tool setup\n\nThe operator allows installing example CLI tools.")
+    );
+    assert!(
+        f.store
+            .operator_session_prompt("session-agent-example")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn nested_lineage_scopes_results_and_joins_descendants() {
     let f = Fixture::new();
     f.running("root-example");
@@ -330,7 +373,7 @@ fn removed_swarms_receipts_do_not_collide_with_new_lineage_or_change() {
     for _ in 0..2 {
         Store::open(db.clone(), Registry::default()).unwrap();
     }
-    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 14);
+    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 15);
     assert_eq!(db.schema_version("swarms").unwrap(), 1);
     db.with_connection(|connection| {
         let row: (String, String) = connection.query_row(
@@ -374,7 +417,7 @@ fn schema_one_upgrade_preserves_lineage_and_delegation_replay() {
             )
             .unwrap();
         assert_eq!(replay, child);
-        assert_eq!(store.db.schema_version(crate::FEATURE_ID).unwrap(), 14);
+        assert_eq!(store.db.schema_version(crate::FEATURE_ID).unwrap(), 15);
     }
 }
 

@@ -342,7 +342,8 @@ fn valid_scoped_snapshots(detail: &SessionDetail) -> bool {
 }
 
 pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
-    if detail.committed_turn_number > i64::MAX as u64
+    if detail.finding_score.is_some_and(|score| score > 200)
+        || detail.committed_turn_number > i64::MAX as u64
         || (detail.committed_turn_number > 0
             && detail.committed_turn_number < detail.first_turn_number)
     {
@@ -502,7 +503,11 @@ fn valid_subagent_summary(item: &SessionSubagentSummary) -> bool {
 }
 
 fn valid_stream_event(event: &SessionStreamEvent) -> bool {
-    if event.turn_number > i64::MAX as u64 {
+    if event.finding_score.is_some_and(|score| score > 200)
+        || (event.finding_score.is_some()
+            && event.kind != SessionStreamKind::FindingRatingUpdated as i32)
+        || event.turn_number > i64::MAX as u64
+    {
         return false;
     }
     if !event.subagent_id.is_empty() && uuid::Uuid::parse_str(&event.subagent_id).is_err() {
@@ -523,6 +528,13 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
         return false;
     }
     match SessionStreamKind::try_from(event.kind) {
+        Ok(SessionStreamKind::FindingRatingUpdated) => {
+            event.text.is_empty()
+                && event.tool.is_none()
+                && event.detail.is_none()
+                && event.tool_detail.is_none()
+                && event.subagent_id.is_empty()
+        }
         Ok(SessionStreamKind::MessageDelta | SessionStreamKind::ReasoningDelta) => {
             !event.text.is_empty()
                 && event.text.len() <= 1_048_576
@@ -606,6 +618,22 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
                 })
         }
         _ => false,
+    }
+}
+
+fn normalize_legacy_assigned_commentary(event: &mut SessionStreamEvent, cursor: u64) {
+    // Assigned-compute hosts previously stored main-agent commentary without
+    // a segment index. Use its durable stream position to keep steps distinct.
+    if event.kind == SessionStreamKind::MessageDelta as i32
+        && event.segment_index == 0
+        && event.turn_number > 0
+        && event.agent_role == "main"
+        && event.subagent_id.is_empty()
+        && let Some(index) = u32::try_from(cursor)
+            .ok()
+            .and_then(|position| position.checked_mul(17))
+    {
+        event.segment_index = index;
     }
 }
 
@@ -958,7 +986,7 @@ async fn submit_authenticated_stream(
             let Some(chunk) = chunk else {
                 break;
             };
-            for event in decoder.push(&chunk)? {
+            for mut event in decoder.push(&chunk)? {
                 cursor = cursor.checked_add(1).ok_or("Session cursor overflow")?;
                 failures = 0;
                 // A newer host may send event kinds this build does not know.
@@ -966,6 +994,7 @@ async fn submit_authenticated_stream(
                 if SessionStreamKind::try_from(event.kind).is_err() {
                     continue;
                 }
+                normalize_legacy_assigned_commentary(&mut event, cursor);
                 if !valid_stream_event(&event) {
                     return Err("Invalid app-server session stream event".to_owned());
                 }
@@ -1042,3 +1071,49 @@ async fn stop_authenticated(
 #[cfg(test)]
 #[path = "sessions_transport_tests.rs"]
 mod transport_tests;
+
+#[cfg(test)]
+mod finding_rating_tests {
+    use super::*;
+    #[test]
+    fn streamed_ratings_are_bounded_and_only_valid_on_rating_events() {
+        let mut event = SessionStreamEvent {
+            kind: SessionStreamKind::FindingRatingUpdated as i32,
+            ..Default::default()
+        };
+        for score in [None, Some(0), Some(100), Some(200)] {
+            event.finding_score = score;
+            assert!(valid_stream_event(&event));
+        }
+        event.finding_score = Some(201);
+        assert!(!valid_stream_event(&event));
+        event.finding_score = Some(100);
+        event.kind = SessionStreamKind::SubagentsSpawned as i32;
+        assert!(!valid_stream_event(&event));
+    }
+}
+
+#[cfg(test)]
+mod assigned_commentary_tests {
+    use super::*;
+
+    #[test]
+    fn saved_zero_segment_assigned_commentary_remains_readable() {
+        let mut event = SessionStreamEvent {
+            kind: SessionStreamKind::MessageDelta as i32,
+            text: "Synthetic progress".into(),
+            turn_number: 1,
+            agent_role: "main".into(),
+            ..Default::default()
+        };
+        assert!(!valid_stream_event(&event));
+        normalize_legacy_assigned_commentary(&mut event, 2);
+        assert_eq!(event.segment_index, 34);
+        assert!(valid_stream_event(&event));
+
+        event.segment_index = 0;
+        event.agent_role = "reviewer".into();
+        normalize_legacy_assigned_commentary(&mut event, 3);
+        assert!(!valid_stream_event(&event));
+    }
+}

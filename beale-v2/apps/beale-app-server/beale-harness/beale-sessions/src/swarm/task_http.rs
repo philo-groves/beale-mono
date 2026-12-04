@@ -4,7 +4,26 @@ use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
 };
+use beale_contracts::swarm::execution;
 use beale_contracts::swarm::tasks::client;
+
+pub(crate) async fn execution(
+    State(state): State<SessionState>,
+    headers: HeaderMap,
+    Json(request): Json<execution::Request>,
+) -> Result<Json<execution::Response>, StatusCode> {
+    request.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    authorize_workspace(&state, &headers, &request.workspace_id)?;
+    let service = state.swarm.get().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let response = service
+        .execution_snapshot(&request)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    response
+        .validate(&request)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(response))
+}
 
 pub(super) fn authorize_workspace(
     state: &SessionState,
@@ -203,6 +222,41 @@ pub(crate) async fn cancel(
             StatusCode::CONFLICT,
             matches!(
                 service.task_cancellation_exists(&request.workspace_id, &request.operation_id),
+                Ok(false)
+            ),
+        )
+    })
+}
+
+pub(crate) async fn abandon(
+    State(state): State<SessionState>,
+    headers: HeaderMap,
+    Json(request): Json<client::abandon::Request>,
+) -> Result<Json<client::abandon::Abandoned>, (StatusCode, Json<client::operator::Rejected>)> {
+    let reject = |code, uncommitted| {
+        (
+            code,
+            Json(client::operator::Rejected {
+                version: client::VERSION,
+                operation_id: request.operation_id.clone(),
+                uncommitted,
+            }),
+        )
+    };
+    authorize_workspace(&state, &headers, &request.workspace_id)
+        .map_err(|code| reject(code, false))?;
+    request
+        .validate()
+        .map_err(|_| reject(StatusCode::BAD_REQUEST, false))?;
+    let service = state
+        .swarm
+        .get()
+        .ok_or_else(|| reject(StatusCode::SERVICE_UNAVAILABLE, false))?;
+    service.abandon_task(&request).await.map(Json).map_err(|_| {
+        reject(
+            StatusCode::CONFLICT,
+            matches!(
+                service.task_abandonment_exists(&request.workspace_id, &request.operation_id),
                 Ok(false)
             ),
         )

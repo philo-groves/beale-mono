@@ -77,6 +77,7 @@ async fn execute_claim(state: SessionState, claim: AutomationClaim) {
         goal_max_duration_minutes: claim.options.goal_max_duration_minutes,
         repeat_preset: String::new(),
         agent_role: String::new(),
+        time_limit_minutes: 0,
     };
     let heartbeat_db = state.db.clone();
     let heartbeat_id = claim.run_id.clone();

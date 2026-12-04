@@ -32,7 +32,7 @@ async fn task_compute_edit_roundtrip_replays_after_start_and_preserves_creation_
     assert_eq!(compute.label, cluster.name);
     assert!(compute.editable);
     assert!(!compute.inherited);
-    let request = change(&saved.task, None);
+    let request = change(&saved.task, Some(uuid::Uuid::from_u128(2)));
     let body = serde_json::to_value(&request).unwrap();
     assert_eq!(
         send_to(
@@ -66,7 +66,7 @@ async fn task_compute_edit_roundtrip_replays_after_start_and_preserves_creation_
             .compute
             .unwrap()
             .label,
-        LOCAL_ONLY
+        "Example cluster"
     );
     let reopened = restart_manual(&f);
     reopened.tick().await.unwrap();
@@ -95,14 +95,13 @@ async fn task_compute_edit_roundtrip_replays_after_start_and_preserves_creation_
 }
 
 #[tokio::test]
-async fn task_compute_edit_rejects_stale_foreign_ineligible_and_nonqueued_requests() {
+async fn task_compute_edit_rejects_stale_foreign_missing_and_nonqueued_requests() {
     let f = Fixture::new().await;
     let app = router(&f);
     let cluster = remote_cluster(&f);
     let create = operator_request(&f, "compute-validation", Priority::Normal);
     let saved = f.service.store.submit_task(&create).unwrap();
-    let mut request = change(&saved.task, Some(cluster.id)); // validation-only cluster, discovery task
-    assert!(f.service.change_task_compute(&request).await.is_err());
+    let mut request = change(&saved.task, Some(cluster.id));
     request.cluster_id = Some(uuid::Uuid::from_u128(999));
     assert!(f.service.change_task_compute(&request).await.is_err());
     request.cluster_id = None;
@@ -241,7 +240,6 @@ async fn task_compute_edit_recovers_reserved_work_after_lost_release_and_same_ho
     let cluster = Cluster {
         id: uuid::Uuid::from_u128(21),
         name: "Example alternate compute".into(),
-        used_for: ClusterUsage::default(),
         workspace_scope: WorkspaceScope::default(),
         members: vec![Member {
             id: MemberId::Container { id: container.id },
@@ -343,10 +341,18 @@ async fn task_compute_edit_overrides_inherited_run_without_changing_other_agents
     f.service
         .db
         .with_connection(|db| {
+            db.execute(
+                "DELETE FROM session_compute WHERE session_id=?1",
+                [&f.root.session_id],
+            )?;
             beale_storage::compute::insert_session_selection(
                 db,
                 &f.root.session_id,
-                &Selection::for_purpose(Some(cluster.id), Purpose::Validation),
+                &Selection {
+                    discovery: Some(uuid::Uuid::from_u128(2)),
+                    validation: Some(cluster.id),
+                    ..Default::default()
+                },
             )
         })
         .unwrap();
@@ -355,7 +361,7 @@ async fn task_compute_edit_overrides_inherited_run_without_changing_other_agents
     let detail = read(&app, &query(&f, &task.id)).await.compute.unwrap();
     assert!(detail.inherited && detail.editable);
     assert_eq!(detail.cluster_id, Some(cluster.id));
-    let request = change(&current(&f, &task.id), None);
+    let request = change(&current(&f, &task.id), Some(uuid::Uuid::from_u128(2)));
     f.service.change_task_compute(&request).await.unwrap();
     f.service.tick().await.unwrap();
     f.service.tick().await.unwrap();

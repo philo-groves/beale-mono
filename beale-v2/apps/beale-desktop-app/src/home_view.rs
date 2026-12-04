@@ -82,7 +82,6 @@ fn session_row(
     session: &SessionSummary,
     workspace: Option<&WorkspaceSummary>,
     now: u64,
-    first: bool,
     theme: ThemeStyle<'_>,
 ) -> El {
     let id = session.id.clone();
@@ -107,7 +106,7 @@ fn session_row(
                     .color(theme.color("#969696")),
             );
     }
-    let mut item = row()
+    let item = row()
         .key(format!("overview-session-{}", session.id))
         .role("button")
         .label(format!("Continue {}", session.title))
@@ -155,15 +154,14 @@ fn session_row(
                 crate::start_session_load(state, id.clone());
             }
         });
-    if !first {
-        item = item.child(
-            el().pin(Some(14.0), Some(0.0), Some(14.0), None)
-                .h(1.0)
-                .fill(theme.color("#262626"))
-                .inert(),
-        );
-    }
-    item
+    item.child(
+        el().key(format!("overview-session-divider-{}", session.id))
+            .pin(None, None, Some(0.0), Some(0.0))
+            .w_full()
+            .h(1.0)
+            .fill(theme.color("#303030"))
+            .inert(),
+    )
 }
 
 fn workspace_card(
@@ -314,20 +312,19 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> E
                 )),
         );
     } else {
-        let mut list = col()
-            .key("overview-recent-list")
-            .w_full()
-            .padding(4.0)
-            .radius(design::CARD_RADIUS)
-            .continuous_corners()
-            .fill(theme.color("#191919"))
-            .border(1.0, theme.color("#2a2a2a"));
-        for (index, session) in recent.into_iter().enumerate() {
+        let mut list = col().key("overview-recent-list").w_full().child(
+            el().key("overview-recent-top-divider")
+                .w_full()
+                .h(1.0)
+                .fill(theme.color("#303030"))
+                .inert(),
+        );
+        for session in recent {
             let workspace = state
                 .workspaces
                 .iter()
                 .find(|item| item.id == session.workspace_id);
-            list = list.child(session_row(session, workspace, now, index == 0, theme));
+            list = list.child(session_row(session, workspace, now, theme));
         }
         continue_section = continue_section.child(list);
     }
@@ -401,6 +398,33 @@ fn scroll(page: El, state: &State, theme: ThemeStyle<'_>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn recent_sessions_have_shared_dividers_and_no_global_tracking_rail_entry() {
+        let state = crate::visual_preview::fixture("home");
+        let session_ids: Vec<_> = recent_sessions(&state.session_summaries)
+            .iter()
+            .map(|session| session.id.clone())
+            .collect();
+        assert!(!session_ids.is_empty());
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("overview-recent-top-divider").is_some());
+        for id in session_ids {
+            assert!(
+                runtime
+                    .find(&format!("overview-session-divider-{id}"))
+                    .is_some()
+            );
+        }
+        assert!(runtime.find("nav-tracking").is_none());
+        let mut session = crate::visual_preview::fixture("session-insights");
+        session.session_insights_open = true;
+        let mut runtime = Runtime::new(session, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("tracking-metrics").is_some());
+    }
 
     #[test]
     fn relative_time_labels_recent_activity() {

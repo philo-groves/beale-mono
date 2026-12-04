@@ -42,6 +42,8 @@ pub(crate) fn fixture(variant: &str) -> State {
         "home-collapsed" => "home",
         "home-usage" => "home",
         "session-insights"
+        | "session-swarm"
+        | "session-swarm-popup"
         | "session-insights-empty"
         | "session-insights-missing"
         | "session-insights-compact"
@@ -174,6 +176,7 @@ pub(crate) fn fixture(variant: &str) -> State {
             workspace_id: workspace.id.clone(),
             title: title.to_string(),
             last_message_at_ms: preview_now_ms().saturating_sub((index as u64 * 5 + 2) * 3_600_000),
+            ..Default::default()
         });
     }
     for (index, (title, instruction)) in [
@@ -639,6 +642,51 @@ pub(crate) fn fixture(variant: &str) -> State {
                     ], token_usage: Some(SessionTokenUsage { input_tokens: 18200, output_tokens: 2400, cache_read_tokens: 12000, cache_input_tokens: 18200, measured_calls: 4, total_calls: 4, cache_measured_calls: 4 }), ..Default::default()
                 });
                 s.session_sidenav_visible = name == "session";
+                if matches!(variant, "session-swarm" | "session-swarm-popup") {
+                    use beale_contracts::swarm::execution;
+                    s.features.push(extensions_view::FeatureEntry {
+                        id: beale_contracts::swarm::FEATURE_ID.into(),
+                        name: "Swarm".into(),
+                        description: String::new(),
+                        enabled: true,
+                        has_prompt_extension: true,
+                        tool_count: 0,
+                        workspace_ids: vec![],
+                        all_workspaces: true,
+                    });
+                    s.session_sidenav_visible = true;
+                    s.session_execution = Some(execution::Response {
+                        version: execution::VERSION,
+                        workspace_id: workspace.id.clone(),
+                        session_id: s.session_summaries[0].id.clone(),
+                        servers: vec![execution::Server {
+                            id: "local".into(),
+                            resources: vec![
+                                execution::Resource {
+                                    id: "resource-example-1".into(),
+                                    key: "container:example-one".into(),
+                                    max_concurrent_agents: 3,
+                                    prepared: true,
+                                    agents: vec![execution::Agent {
+                                        id: "agent-example-1".into(),
+                                        role: "worker".into(),
+                                        last_message: "Inspecting the example input".into(),
+                                    }],
+                                },
+                                execution::Resource {
+                                    id: "resource-example-2".into(),
+                                    key: "vm:example-two".into(),
+                                    max_concurrent_agents: 2,
+                                    prepared: false,
+                                    agents: vec![],
+                                },
+                            ],
+                        }],
+                    });
+                    if variant == "session-swarm-popup" {
+                        s.session_execution_popup = Some("resource-example-1".into());
+                    }
+                }
                 if variant == "session-activity" {
                     let message = &mut s.active_session.as_mut().unwrap().messages[1];
                     message.reasoning_summaries = vec![
@@ -706,6 +754,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                         engine: hive_inventory::ContainerEngine::Docker,
                         host: hive_inventory::LOCAL_HOST.to_owned(),
                         image: "registry.example.test/containers/example:stable".to_owned(),
+                        dockerfile: None,
                         allow_auto_scaling: true,
                         max_concurrent_agents: 1,
                     });

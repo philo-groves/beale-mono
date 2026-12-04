@@ -1337,6 +1337,31 @@ impl HostDatabase {
         })
     }
 
+    /// The initial and recent operator turns relevant to a session tool review.
+    /// Automatic continuations are task execution, not user authorization.
+    pub fn session_user_prompts(&self, id: &str) -> Result<Vec<String>> {
+        self.with_connection(|connection| {
+            let first: Option<(i64, String)> = connection
+                .query_row(
+                    "SELECT number, prompt FROM session_turns WHERE session_id = ?1 AND COALESCE(internal_prompt, 0) = 0 ORDER BY number ASC LIMIT 1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let mut statement = connection.prepare(
+                "SELECT number, prompt FROM session_turns WHERE session_id = ?1 AND COALESCE(internal_prompt, 0) = 0 ORDER BY number DESC LIMIT 4",
+            )?;
+            let mut prompts = statement
+                .query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+            if let Some(first) = first && !prompts.iter().any(|(number, _)| *number == first.0) {
+                prompts.push(first);
+            }
+            prompts.sort_by_key(|(number, _)| *number);
+            Ok(prompts.into_iter().map(|(_, prompt)| prompt).collect())
+        })
+    }
+
     /// Host-only context reconstruction; never projected into client transcripts.
     pub fn session_model_prompts(
         &self,
@@ -1715,8 +1740,8 @@ impl HostDatabase {
             "provider context is too large"
         );
         ensure!(
-            repeat_preset.is_none() || new_session,
-            "repeat requires a new session"
+            repeat_preset.is_none() || new_session || turn.number == 1,
+            "repeat requires the first session turn"
         );
         ensure!(
             agent_role
@@ -1758,10 +1783,17 @@ impl HostDatabase {
                 }
             }
             if !new_session {
-                transaction.execute(
-                    "UPDATE sessions SET last_message_at_ms = MAX(last_message_at_ms, ?2) WHERE id = ?1",
-                    params![session.id, session.last_message_at_ms],
-                )?;
+                if turn.number == 1 {
+                    transaction.execute(
+                        "UPDATE sessions SET title=?3, last_message_at_ms=MAX(last_message_at_ms,?2) WHERE id=?1",
+                        params![session.id, session.last_message_at_ms, session.title],
+                    )?;
+                } else {
+                    transaction.execute(
+                        "UPDATE sessions SET last_message_at_ms = MAX(last_message_at_ms, ?2) WHERE id = ?1",
+                        params![session.id, session.last_message_at_ms],
+                    )?;
+                }
             }
             let context_role = agent_role.unwrap_or_default();
             if let Some(context_json) = provider_context_json {
@@ -2749,6 +2781,62 @@ mod tests {
             Some("xai")
         );
         drop(reopened);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn provisional_guest_session_finishes_title_and_repeat_with_first_turn() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        let provisional = SessionRow {
+            agent_name: String::new(),
+            id: "session-example".into(),
+            workspace_id: "workspace-example".into(),
+            title: "Example prompt".into(),
+            created_at_ms: 1,
+            last_message_at_ms: 1,
+        };
+        db.create_session(&provisional, None, |_| Ok(())).unwrap();
+        let finished = SessionRow {
+            title: "Example research title".into(),
+            last_message_at_ms: 2,
+            ..provisional.clone()
+        };
+        db.append_turn_with_metadata(
+            &finished,
+            &TurnRow {
+                number: 1,
+                provider: 1,
+                method: 1,
+                model: "model-example".into(),
+                prompt: "Example prompt".into(),
+                answer: "Synthetic answer".into(),
+                duration_ms: 1,
+                internal_prompt: false,
+            },
+            false,
+            TurnActivity {
+                tools: &[],
+                reasoning: &[],
+                commentary: &[],
+            },
+            Some(("minute", AutomationOptions::default())),
+            TurnMetadata::default(),
+        )
+        .unwrap();
+        let saved = db.session("session-example").unwrap().unwrap();
+        assert_eq!(saved.session.title, "Example research title");
+        let jobs: i64 = db
+            .with_connection(|db| {
+                Ok(db.query_row(
+                    "SELECT count(*) FROM automation_jobs WHERE session_id='session-example'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(jobs, 1);
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 

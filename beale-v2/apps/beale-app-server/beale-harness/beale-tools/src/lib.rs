@@ -87,18 +87,21 @@ async fn run_command_policy(
         process
     };
     #[cfg(not(windows))]
-    let process = bash_command(command);
+    let process = bash_command(command, workspace);
 
     run_process(process, workspace, timeout_seconds).await
 }
 
 #[cfg(not(windows))]
-fn bash_command(command: &str) -> Command {
+fn bash_command(command: &str, workspace: &Path) -> Command {
     let mut process = process::contained_command(bash_executable());
     {
         process.arg("-lc");
     }
-    process.arg(command);
+    process.env("RESEARCH_TOOL_BIN", workspace.join(".beale/tools/bin"));
+    process.arg(format!(
+        "export PATH=\"$RESEARCH_TOOL_BIN:$PATH\"\n{command}"
+    ));
     process
 }
 
@@ -132,6 +135,7 @@ async fn run_process(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    process::add_workspace_tool_path(&mut process, workspace)?;
     #[cfg(windows)]
     enable_git_long_paths(&mut process);
     let mut child = process.spawn().context("start command")?;
@@ -803,6 +807,25 @@ mod tests {
             );
         }
         tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn workspace_tool_directory_is_on_each_command_path() {
+        let root = std::env::temp_dir().join(format!("beale-tool-path-example-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = if cfg!(windows) {
+            "$env:PATH.Split([IO.Path]::PathSeparator)[0]"
+        } else {
+            "printf '%s' \"${PATH%%:*}\""
+        };
+        let output = run_command(script, &root, 30).await.unwrap();
+        assert!(output.success, "{}", output.stderr);
+        assert_eq!(
+            Path::new(output.stdout.trim()),
+            root.join(".beale/tools/bin")
+        );
+        assert!(root.join(".beale/tools/bin").is_dir());
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

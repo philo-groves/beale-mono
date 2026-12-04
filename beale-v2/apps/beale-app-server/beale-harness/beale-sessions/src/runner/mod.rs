@@ -11,6 +11,11 @@ use std::{
 use uuid::Uuid;
 
 mod backend;
+#[cfg(feature = "swarm")]
+pub(crate) mod local;
+
+// This identity has no transport credential and is never enrolled as a guest.
+pub(crate) const HOST_RUNNER: &str = "beale-in-process-host";
 mod journal;
 mod resources;
 #[cfg(feature = "swarm")]
@@ -49,6 +54,15 @@ pub enum Action {
 /// Adapters own provider calls, existing review/feature dispatch and redaction.
 /// Returning an error means an effect's outcome is uncertain, not retryable.
 pub trait Backend: Send + Sync {
+    /// Host-only paths for in-process artifact IO; never serialized to a worker.
+    #[cfg(feature = "swarm")]
+    fn host_paths(
+        &self,
+        _assignment: &Assignment,
+    ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        anyhow::bail!("host workspace adapter unavailable")
+    }
+
     /// Host-only fingerprint of the current authorization scope and review policy.
     /// Implementations must fail closed if their policy cannot be loaded.
     fn execution_scope(&self, assignment: &Assignment) -> anyhow::Result<String>;
@@ -115,7 +129,9 @@ fn attempt(request: &Request) -> u32 {
 }
 
 fn redact_runner_credential(response: &mut Response, principal: &Principal) {
-    if let Response::ToolResult(result) = response {
+    if let Response::ToolResult(result) = response
+        && !principal.credential.is_empty()
+    {
         result.model_output = result
             .model_output
             .replace(&principal.credential, "[REDACTED]");
@@ -142,6 +158,14 @@ fn context(request: &Request) -> Option<&OperationContext> {
     }
 }
 
+/// Inference and host tool calls in flight across all guest runners.
+const HOST_EFFECTS: usize = 64;
+/// Inference and host tool calls in flight for one runner connection. The
+/// rest of its requests wait in arrival order instead of taking every slot.
+const RUNNER_EFFECTS: usize = 16;
+/// Requests one connection may have accepted but not yet answered.
+const RUNNER_BACKLOG: usize = 256;
+
 #[derive(Clone)]
 pub struct Proxy {
     journal: Journal,
@@ -164,7 +188,7 @@ impl Proxy {
         Ok(Self {
             journal: Journal::open(db)?,
             backend,
-            slots: Arc::new(tokio::sync::Semaphore::new(32)),
+            slots: Arc::new(tokio::sync::Semaphore::new(HOST_EFFECTS)),
         })
     }
     pub fn journal(&self) -> &Journal {
@@ -192,6 +216,14 @@ impl Proxy {
 
     async fn dispatch(&self, principal: &Principal, request: &Request) -> anyhow::Result<Response> {
         self.journal.principal(principal, now())?;
+        self.dispatch_owned(principal, request).await
+    }
+
+    async fn dispatch_owned(
+        &self,
+        principal: &Principal,
+        request: &Request,
+    ) -> anyhow::Result<Response> {
         request.validate().map_err(|_| fault(ErrorCode::Invalid))?;
         let context = context(request).ok_or_else(|| fault(ErrorCode::Invalid))?;
         // Authorization, reads and heartbeats are fresh observations, never cached effects.

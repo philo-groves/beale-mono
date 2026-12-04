@@ -217,6 +217,37 @@ fn session_row(key: String, label: &str, italic: bool, active: bool, theme: Them
         .child(label_text)
 }
 
+fn activity_pill(
+    key: String,
+    count: u32,
+    singular: &'static str,
+    plural: &'static str,
+    workspace_id: uuid::Uuid,
+    tab: crate::workspace_view::WorkspaceTab,
+    theme: ThemeStyle<'_>,
+) -> El {
+    let label = format!("+{count} {}", if count == 1 { singular } else { plural });
+    el().key(key)
+        .role("button")
+        .label(format!("Open {label}"))
+        .help(label.clone())
+        .h(20.0)
+        .px(6.0)
+        .center()
+        .radius(7.0)
+        .continuous_corners()
+        .fill(theme.color("#254d3a"))
+        .hover(theme.color("#32694d"))
+        .on_press(move |state: &mut State| {
+            state.navigate_to(crate::ViewLocation::Workspace(workspace_id, tab));
+        })
+        .child(
+            text(label)
+                .font(ui_font(10.0, 600.0))
+                .color(theme.color("#e4f5e9")),
+        )
+}
+
 pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
     let color = |value| theme.color(value);
     let collection_header_height = 28.0;
@@ -480,6 +511,8 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                 )
                 .grow(1.0)
                 .min_w(0.0)
+                .fill(Color::TRANSPARENT)
+                .hover(Color::TRANSPARENT)
                 .on_press(move |state: &mut State| {
                     if state
                         .active_session
@@ -494,59 +527,90 @@ pub(crate) fn render(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                 });
                 let archive_id = session.id.clone();
                 let hover_id = session.id.clone();
-                group = group.child(
-                    row()
-                        .key(format!("home-session-container-{}", session.id))
-                        .w_full()
-                        .center_y()
-                        .hover_group()
-                        .on_hover_change(move |state: &mut State, inside, _| {
-                            if inside {
-                                state.hovered_session_id = Some(hover_id.clone());
-                                state.hovered_workspace_id = None;
-                            } else if state.hovered_session_id.as_deref() == Some(hover_id.as_str())
-                            {
-                                state.hovered_session_id = None;
-                            }
-                        })
-                        .hover_delays(Duration::from_millis(250), Duration::ZERO)
-                        .child(opener)
-                        .child(
-                            el().key(format!("home-session-archive-fade-{}", session.id))
-                                .inert()
-                                .pin(None, Some(0.0), Some(28.0), Some(0.0))
-                                .w(32.0)
-                                .group_opacity(0.0, 1.0)
-                                .linear_gradient(
-                                    std::f32::consts::FRAC_PI_2,
-                                    [(0.0, Color::TRANSPARENT), (1.0, color("#282828"))],
-                                ),
-                        )
-                        .child(
-                            el().key(format!("home-archive-session-{}", session.id))
-                                .role("button")
-                                .label(format!("Archive {}", session.title))
-                                .help("Archive Session")
-                                .pin(
-                                    None,
-                                    Some((SIDENAV_ROW_HEIGHT - 26.0) / 2.0),
-                                    Some(2.0),
-                                    None,
-                                )
-                                .size(26.0, 26.0)
-                                .center()
-                                .radius(8.0)
-                                .continuous_corners()
-                                .group_opacity(0.0, 1.0)
-                                .fill(color("#282828"))
-                                .hover(color("#303030"))
-                                .on_press(move |state: &mut State| {
-                                    state.archive_session_id = Some(archive_id.clone());
-                                    state.archive_session_error.clear();
-                                })
-                                .child(icon(&ARCHIVE, 15.0).color(color("#bdbdbd"))),
-                        ),
-                );
+                let mut session_container = row()
+                    .key(format!("home-session-container-{}", session.id))
+                    .w_full()
+                    .center_y()
+                    .gap(3.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(if active {
+                        color("#303030")
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(color("#282828"))
+                    .hover_group()
+                    .on_hover_change(move |state: &mut State, inside, _| {
+                        if inside {
+                            state.hovered_session_id = Some(hover_id.clone());
+                            state.hovered_workspace_id = None;
+                        } else if state.hovered_session_id.as_deref() == Some(hover_id.as_str()) {
+                            state.hovered_session_id = None;
+                        }
+                    })
+                    .hover_delays(Duration::from_millis(250), Duration::ZERO)
+                    .child(opener);
+                if let Some(id) = id {
+                    let findings = if crate::extensions_view::findings_enabled(state, &workspace.id)
+                    {
+                        state
+                            .session_checks
+                            .unread(session, crate::home_activity::Kind::Findings)
+                    } else {
+                        0
+                    };
+                    let surfaces = if crate::extensions_view::surfaces_enabled(state, &workspace.id)
+                    {
+                        state
+                            .session_checks
+                            .unread(session, crate::home_activity::Kind::Surfaces)
+                    } else {
+                        0
+                    };
+                    if findings > 0 {
+                        session_container = session_container.child(activity_pill(
+                            format!("home-session-findings-{}", session.id),
+                            findings,
+                            "Finding",
+                            "Findings",
+                            id,
+                            crate::workspace_view::WorkspaceTab::Findings,
+                            theme,
+                        ));
+                    }
+                    if surfaces > 0 {
+                        session_container = session_container.child(activity_pill(
+                            format!("home-session-surfaces-{}", session.id),
+                            surfaces,
+                            "Surface",
+                            "Surfaces",
+                            id,
+                            crate::workspace_view::WorkspaceTab::Surfaces,
+                            theme,
+                        ));
+                    }
+                }
+                if state.hovered_session_id.as_deref() == Some(session.id.as_str()) {
+                    session_container = session_container.child(
+                        el().key(format!("home-archive-session-{}", session.id))
+                            .role("button")
+                            .label(format!("Archive {}", session.title))
+                            .help("Archive Session")
+                            .size(26.0, 26.0)
+                            .center()
+                            .radius(8.0)
+                            .continuous_corners()
+                            .fill(color("#282828"))
+                            .hover(color("#303030"))
+                            .on_press(move |state: &mut State| {
+                                state.archive_session_id = Some(archive_id.clone());
+                                state.archive_session_error.clear();
+                            })
+                            .child(icon(&ARCHIVE, 15.0).color(color("#bdbdbd"))),
+                    );
+                }
+                group = group.child(session_container);
             }
             if sessions.len() > 5 {
                 let workspace_id = workspace.id.clone();
@@ -884,6 +948,105 @@ pub(crate) fn archive_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn session_activity_pills_sit_right_of_title_and_open_independent_views() {
+        let mut state = crate::visual_preview::fixture("home");
+        let session_id = state.session_summaries[0].id.clone();
+        state.session_summaries[0].finding_creations = 1;
+        state.session_summaries[0].surface_creations = 2;
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let title_key = format!("home-session-{session_id}");
+        let findings_key = format!("home-session-findings-{session_id}");
+        let surfaces_key = format!("home-session-surfaces-{session_id}");
+        let (title, _) = runtime.presented(&title_key).unwrap();
+        let (findings, _) = runtime.presented(&findings_key).unwrap();
+        let (surfaces, _) = runtime.presented(&surfaces_key).unwrap();
+        assert!(findings[0] >= title[0] + title[2]);
+        assert!(surfaces[0] >= findings[0] + findings[2]);
+        assert!((findings[1] - title[1]).abs() < SIDENAV_ROW_HEIGHT);
+
+        let (x, y) = runtime.find(&findings_key).unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(
+            runtime.state.workspace_tab,
+            crate::workspace_view::WorkspaceTab::Findings
+        );
+        assert_eq!(
+            runtime.state.session_checks.unread(
+                &runtime.state.session_summaries[0],
+                crate::home_activity::Kind::Findings
+            ),
+            0
+        );
+        assert_eq!(
+            runtime.state.session_checks.unread(
+                &runtime.state.session_summaries[0],
+                crate::home_activity::Kind::Surfaces
+            ),
+            2
+        );
+        runtime.state.navigate_to(crate::ViewLocation::Home);
+        runtime.frame(2.0);
+        assert!(runtime.find(&findings_key).is_none());
+        assert!(runtime.find(&surfaces_key).is_some());
+        let (x, y) = runtime.find(&surfaces_key).unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(3.0);
+        assert_eq!(
+            runtime.state.workspace_tab,
+            crate::workspace_view::WorkspaceTab::Surfaces
+        );
+        assert_eq!(
+            runtime.state.session_checks.unread(
+                &runtime.state.session_summaries[0],
+                crate::home_activity::Kind::Surfaces
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn session_activity_pills_respect_each_optional_feature() {
+        let render_keys = |findings_enabled: bool, surfaces_enabled: bool| {
+            let mut state = crate::visual_preview::fixture("home");
+            let session_id = state.session_summaries[0].id.clone();
+            state.session_summaries[0].finding_creations = 1;
+            state.session_summaries[0].surface_creations = 1;
+            state
+                .features
+                .iter_mut()
+                .find(|feature| feature.id == beale_findings::FEATURE_ID)
+                .unwrap()
+                .enabled = findings_enabled;
+            state
+                .features
+                .iter_mut()
+                .find(|feature| feature.id == beale_surfaces::FEATURE_ID)
+                .unwrap()
+                .enabled = surfaces_enabled;
+            let mut runtime =
+                Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            (
+                runtime
+                    .find(&format!("home-session-findings-{session_id}"))
+                    .is_some(),
+                runtime
+                    .find(&format!("home-session-surfaces-{session_id}"))
+                    .is_some(),
+            )
+        };
+        assert_eq!(render_keys(true, true), (true, true));
+        assert_eq!(render_keys(false, true), (false, true));
+        assert_eq!(render_keys(false, false), (false, false));
+        assert_eq!(render_keys(true, false), (true, false));
+    }
 
     #[test]
     fn tasks_selector_requires_enabled_swarm_and_stale_selection_shows_workspaces() {

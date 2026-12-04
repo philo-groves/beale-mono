@@ -190,12 +190,20 @@ are scoped to the caller and descendants. New tool-call identities obtain fresh
 observations; retries of the same operation reuse its receipt. Aggregate results
 are bounded, and individual descendants can be queried directly.
 
-The harness resolves each agent's purpose against the session's saved Discovery
-or Validation cluster. It filters by workspace and cluster membership, ranks
-reachable app servers by available RAM, then available disk, with host ID as a
-stable tie-breaker. Server members include their virtualization resources; explicit
-VM/container members include only those resources. Local Only selects local
-virtualization resources. There is no implicit host-execution fallback.
+Local Only executes the main agent and subagents in the app-server process with
+the current user's host privileges. It does not select local VMs or containers
+and needs no guest package or proxy URL. Host assignments retain the shared loop,
+durable operation receipts, tool review, cancellation, and artifact handling.
+
+Lead Compute selects the main agent independently. Each child's purpose selects
+the saved Discovery or Validation cluster, unless its task has a compute override.
+Only explicit VM/container members select guest execution; server membership does
+not expand into virtualization resources. A local server member selects the host.
+Remote host-process execution is not implemented; select explicit VM/container
+members to execute on remote app servers. For guests, the harness filters by
+workspace and membership and ranks reachable app servers by available RAM, then
+available disk, with host ID as a stable tie-breaker. Unavailable guest capacity
+never falls back to host execution.
 
 On each host, registered enabled VMs with matching workspace/purpose are preferred
 to containers. Within either kind, existing prepared runtimes are preferred. The
@@ -232,7 +240,7 @@ identities and launch receipts. Version 2 of `/v1/swarm/compute` authenticates
 paired app servers and derives ownership from their tokens. No peer credentials,
 provider configuration or host paths enter model-visible Swarm records.
 
-Native startup supports PowerShell Direct for registered Hyper-V VMs with saved
+Optional guest startup supports PowerShell Direct for registered Hyper-V VMs with saved
 guest credentials, Tart Guest Agent, Docker and Podman. Install the matching
 versioned runner package on each execution app server: extract each archive into
 `<app-server-data>/guest-packages/<target>/`, retaining `manifest.json` and its
@@ -243,7 +251,7 @@ individual agents receive all configuration from the harness. The launcher
 checks package hashes, platform, versions, launch protocol 1, and required shells
 before dispatch. Rebuild older packages without a `launch_protocol` manifest
 field; they are rejected before startup.
-Minimal images without Bash or Windows PowerShell require an appropriate image.
+Minimal images without Bash or Windows PowerShell require an appropriate image. Container definitions can carry a user-approved Dockerfile; the owning app server builds it without local files in the context before probing and launching the local image. Peer compute protocol 3 carries this source and requires participating app servers to update together.
 
 Warm guests remain running after slots are released; automatic idle shutdown is
 not implemented. Concurrent workers share their virtualization resource; this
@@ -253,7 +261,7 @@ are not implicitly converted into Swarms.
 
 ## Recovery and completion
 
-The app-server-owned database uses Swarm schema 10. Migration 6 adds durable task
+The app-server-owned database uses Swarm schema 14. Migration 6 adds durable task
 decisions and replay receipts without changing existing plans or attempts.
 Migration 5 adds task admission receipts and enqueue-time indexing.
 Portable run schema 2 and delegation inputs
@@ -264,7 +272,7 @@ and its operation receipt atomically in `swarm_lineage_receipts`. Upgrading sche
 by the removed Swarms implementation are retained unchanged. Dispatch intents are saved before guest
 assignment. Guest-runner schema 4 adds atomic dispatch receipts so replay remains
 safe after a host crash or after the guest checkpoint advances. Existing guest
-wire protocol 1.3 is unchanged.
+wire protocol is currently 1.6.
 
 A parent that has answered waits for descendants to settle; joining does not
 rewrite its answer or synthesize a new one. Agents should collect child results
@@ -275,18 +283,21 @@ disablement or session archival also requests cancellation.
 Stop is a request, not proof of termination. Queued work can be cancelled without
 dispatch. Dispatched work remains unresolved until the guest journal establishes
 its outcome. Lease expiry or an indeterminate operation never creates a new
-attempt. Runner process replacement and execution reconciliation continue through
-the existing guest protocol. A socket reconnect alone is not a restarted process.
+attempt. A socket reconnect alone is not a restarted process. The journal
+provides `replace_process` and `renew_enrollment` for a restarted guest process,
+but the harness does not call them yet: a guest whose process restarts, or whose
+lease expires, stays unresolved until an operator cancels and requeues its work.
 
 Placement is saved before contacting a remote resource owner. Lost reservation or
 launch responses replay the same intent, never allocate elsewhere. Startup
 preparation is retryable; a process-launch attempt is durably recorded before
-spawning and is not automatically repeated after an ambiguous failure. A guest
+spawning and is not automatically repeated after an ambiguous failure. A launch
+that fails before any guest process could start is launched again. A guest
 must complete enrollment before assignments are dispatched. Known completion
 releases capacity, including while its lineage waits for descendants; lease
 expiry and unresolved execution keep their reservations. Cancellation during
-startup is rechecked before dispatch. Interrupted process replacement still uses
-the host reconciliation API; this launcher does not infer a restart from silence.
+startup is rechecked before dispatch. This launcher does not infer a restart
+from silence.
 
 ## Verification
 
@@ -309,7 +320,7 @@ require platform smoke tests.
 
 Protocol 3.12 uses authenticated JSON `/v1/swarm/tasks/create` with an operation
 ID, workspace, task spec, boolean `queue` and nullable `cluster_id` (Local Only).
-Cluster admission validates the workspace, Discovery/Validation purpose and membership. Registered workspace and feature
+Cluster admission validates the workspace and membership. Registered workspace and feature
 scope checks precede access. No active run, parent agent or configured provider
 is required to save the queue intent. The accepting-agent endpoint is removed.
 
@@ -319,7 +330,7 @@ and the queue intent commit atomically; identical request retries reuse them.
 The harness merges manual startup intents into the existing priority/FIFO dispatch
 order, reconciles capacity first, and uses the existing RAM and concurrency
 allocator. A task has no execution attempt or run while waiting for capacity.
-After guest readiness, session/run/root/attempt creation commits in one transaction.
+After the selected host route or guest is ready, session/run/root/attempt creation commits in one transaction.
 A crash or lost reservation response replays the same intent and placement.
 
 Startup uses the app server's default research model (the shared default lead-model
@@ -394,8 +405,9 @@ worker's conversation. It independently inspects the plan, report and evidence,
 then records a revision-checked completion or invalidation decision when
 supported. If more work is needed, its answer becomes feedback to the same
 worker, preserving that worker's conversation and task attempt. Failed
-assessors retry in the same run up to three times; after that the task is
-Failed and eligible for requeue. Assessment is not a verifier verdict.
+assessors retry in the same run, up to three assessors per worker segment; after
+that the task is Failed and eligible for requeue. A cancelled assessor is not
+replaced: its task becomes Cancelled and can be requeued. Assessment is not a verifier verdict.
 
 Swarm migration 14 records assessor identities per worker segment. Existing
 assessment tasks and migration 10 links remain readable, but no new assessment
@@ -404,3 +416,85 @@ tasks are scheduled. Task document schema 1 and guest wire versions are unchange
 Swarm is enabled by default when compiled, unless a saved toggle disables it.
 Protocol 3.19 advertises separate task-list and assessment tools; workspace scoping,
 canonical decisions and replay receipts are unchanged.
+
+## Unresolved work, capacity lifecycle and placement
+
+Task details provide **Abandon Execution** when a dispatched execution is stuck:
+its lease expired, a host operation was left indeterminate, or a requested stop
+was never acknowledged. Abandoning fences the lease so that runner can commit
+nothing further and records the assignment as interrupted. The ordinary
+reconciliation pass then fails the attempt, releases its capacity and makes the
+task eligible for Requeue. It never starts replacement work and does not claim
+that a guest process stopped. Healthy running work cannot be abandoned.
+Protocol 3.32 adds authenticated `POST /v1/swarm/tasks/abandon` with an
+operation ID and expected task revision, plus `can_abandon` and
+`placement_issue` in task details. Receipts replay after restart. Non-task
+lineage agents have no equivalent operator action yet.
+
+Swarm-compute schema 6 gives reservations a lifetime on the resource owner.
+Repeating a reservation renews it: the origin does so on every placement pass
+and about once a minute while dispatched work runs. An undispatched reservation
+that is not renewed for 10 minutes, or a dispatched one whose origin has been
+silent for an hour, is reclaimed, including reservations of removed peers and of
+session turns that ended before dispatch. The origin releases placements it no
+longer asks for. A guest session releases its reservation when setup fails or
+the turn is stopped before dispatch.
+
+A runtime whose launch is known to have stopped before spawning a runner can be
+launched again by its next reservation. An attempted launch retains its receipt
+after its reservation ends, because an idle connected runner may still exist.
+A changed non-scaling
+container definition is usable as soon as work on the previous definition has
+been released; the previous container remains operator-managed.
+
+Guest setup runs per runtime, so one image build does not delay other guests,
+and it completes even when the requesting peer stops waiting. A scheduler pass
+waits a quarter of a second for each placement; longer setup continues in the
+background while other dispatch, Stop and cancellation proceed. A failed
+placement is retried on the next pass once and then backs off up to 30 seconds.
+Task details show a fixed description of the placement problem. A Swarm session
+whose own lead cannot be placed because of a guest setup problem ends that turn
+with the specific compute error.
+
+A task waiting on an invalidated dependency says so, and a task that is Blocked
+only by unfinished dependencies can be cancelled. One attempt goes through at
+most five assessor feedback rounds; after that the task is Failed and eligible
+for requeue. Rebuild Desktop and app servers together; guest wire and task
+document schemas are unchanged.
+
+## Storage limits
+
+Artifact admission counts the sizes a manifest declares. One assignment may hold
+4 GiB in unfinished transfers, which also bounds one publication or workspace
+download. One workspace may hold 64 GiB across published artifacts and transfers
+whose staged bytes have not been reclaimed. The entry that would exceed either
+limit ends its transfer with a durable failure result; replaying the transfer
+returns the same result. Swarm schema 15 keeps a per-transfer total so admission
+does not rescan manifests, and removes it when the transfer is reclaimed. A host
+capture for a workspace download is copied before its entries are admitted, so
+an oversized selection briefly occupies staging space until it is reclaimed.
+There is no operator action that deletes a published artifact; a workspace at
+its limit accepts no further publications.
+
+## Container ownership
+
+A container definition belongs to the app server that runs it. That server
+keeps the definition in its own inventory with the host `local`, and uses its
+own image, Dockerfile, Max Concurrent Agents and auto-scaling for every
+reservation, whichever copy the requesting host holds. A requested container it
+does not define is refused, the task stays queued, and task details say the
+container is not defined on its app server. Dockerfile source is not sent
+between hosts.
+
+Other app servers hold a reference with the same ID and the owner's host ID so
+the container can join clusters. Desktop saves a remote container on its owning
+app server before saving the local reference, and removes it there on a
+best-effort basis when the container is removed or moved to another host.
+References saved before this behavior have no definition on their host until
+they are saved again from Desktop.
+
+A host's inventory is read and edited only by an operator: its local control
+token or a Desktop paired with it by authenticator code. Another Hive app
+server's token is refused, so a member can neither supply a definition through
+a reservation nor write one into the owner's inventory. Desktop needs its own
+pairing with a remote app server to save containers there.

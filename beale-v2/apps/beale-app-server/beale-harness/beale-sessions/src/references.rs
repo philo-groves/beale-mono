@@ -169,7 +169,7 @@ mod tests {
             evidence_role: None,
             pending: &[],
         };
-        beale_findings::execute(&db,&context,"findings_create",&serde_json::json!({"title":"Example","summary":"Synthetic claim","hypothesis":"Synthetic hypothesis"})).unwrap();
+        beale_findings::execute(&db,&context,"findings_create",&serde_json::json!({"title":"Example","summary":"Synthetic claim","hypothesis":"Synthetic hypothesis","impact_score":50,"reachability_score":50})).unwrap();
         let resolver = ResearchReferences {
             db: db.clone(),
             workspaces: WorkspaceStore::at(root.join("workspaces")).unwrap(),

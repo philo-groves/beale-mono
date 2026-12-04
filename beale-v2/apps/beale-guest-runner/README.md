@@ -26,8 +26,10 @@ and runs this preflight before starting workers.
 
 Start `beale-guest-runner --state-dir <guest-local-directory>`. The first stdout
 line is a JSON `ready` record with fresh `instance_id`, `previous_instance_id`,
-protocol and binary versions. On restart, the host uses `replace_process` with
-these identities before writing one bounded JSON line to stdin:
+protocol and binary versions. The host journal's `replace_process` accepts these
+identities for a restarted process, but the Swarm launcher does not call it yet,
+so a restarted guest is not re-enrolled automatically. A launcher writes one
+bounded JSON line to stdin:
 
 ```json
 {"bootstrap":{"endpoint":"wss://runner.example.test/v1/runners/connect","enrollment_token":"<host-issued scoped token>","expires_at_ms":1},"environment":"container"}
@@ -117,7 +119,9 @@ the static CRT. Linux x64/ARM64 use static musl builds compatible with musl or
 glibc images that provide Bash. macOS x64/ARM64 packages use their native targets.
 Unsupported targets and version/platform/shell mismatches are explicit failures.
 The `Guest runner` CI workflow tests and packages all five native targets; no
-package is automatically deployed or published as a release.
+package is automatically deployed or published as a release. The
+`Beale V2 workspace` workflow lints and tests every workspace crate, including
+the fleet, storage, core and Desktop crates, on Windows.
 
 Tests use synthetic loopback proxies, deliberate lost frames, real bounded local
 child processes, journal reopen, control changes and lease expiry. They cover

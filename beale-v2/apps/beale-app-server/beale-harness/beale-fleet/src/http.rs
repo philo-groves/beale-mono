@@ -184,12 +184,37 @@ pub fn router(token: String, db: HostDatabase, data_root: PathBuf) -> Router {
         .merge(hive)
 }
 
-/// Fleet control routes accept the master token or a paired-peer token.
+/// The descriptor is readable by any paired token, including a Hive member.
 fn require_fleet_access(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCode> {
     if !fleet_authorized(headers, &state.token, &state.db) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     Ok(())
+}
+
+/// Host settings and inventory are an operator's to read and change. Another
+/// Hive app server is refused rather than treated as unauthenticated.
+fn require_operator(state: &HttpState, headers: &HeaderMap) -> Result<(), StatusCode> {
+    operator(headers, &state.token, &state.db)
+}
+
+pub(crate) fn operator(
+    headers: &HeaderMap,
+    token: &str,
+    db: &HostDatabase,
+) -> Result<(), StatusCode> {
+    use beale_storage::fleet_pairing::{Access, access};
+    match access(
+        db,
+        token,
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+    ) {
+        Some(Access::Operator) => Ok(()),
+        Some(Access::Member) => Err(StatusCode::FORBIDDEN),
+        None => Err(StatusCode::UNAUTHORIZED),
+    }
 }
 
 fn protobuf_request(headers: &HeaderMap) -> Result<(), StatusCode> {
@@ -207,7 +232,7 @@ async fn list_browsers(
     State(state): State<HttpState>,
     headers: HeaderMap,
 ) -> Result<([(header::HeaderName, &'static str); 2], Vec<u8>), StatusCode> {
-    require_fleet_access(&state, &headers)?;
+    require_operator(&state, &headers)?;
     let manual = state
         .db
         .manual_browsers()
@@ -244,7 +269,7 @@ async fn list_virtual_machines(
     State(state): State<HttpState>,
     headers: HeaderMap,
 ) -> Result<([(header::HeaderName, &'static str); 2], Vec<u8>), StatusCode> {
-    require_fleet_access(&state, &headers)?;
+    require_operator(&state, &headers)?;
     let mut virtual_machines = crate::virtual_machines::inventory()
         .await
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -276,7 +301,7 @@ async fn set_virtual_machine_settings(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    require_fleet_access(&state, &headers)?;
+    require_operator(&state, &headers)?;
     protobuf_request(&headers)?;
     let request =
         FleetSetVirtualMachineSettingsRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -371,7 +396,7 @@ async fn add_browser(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    require_fleet_access(&state, &headers)?;
+    require_operator(&state, &headers)?;
     protobuf_request(&headers)?;
     let request = FleetAddBrowserRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
     let path = crate::browsers::validate_manual(&request.name, &request.executable)
@@ -408,7 +433,7 @@ async fn remove_browser(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    require_fleet_access(&state, &headers)?;
+    require_operator(&state, &headers)?;
     protobuf_request(&headers)?;
     let request = FleetRemoveBrowserRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
     if uuid::Uuid::parse_str(&request.id).is_err() {
@@ -430,7 +455,7 @@ async fn set_browser_settings(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    require_fleet_access(&state, &headers)?;
+    require_operator(&state, &headers)?;
     protobuf_request(&headers)?;
     let request =
         FleetSetBrowserSettingsRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -472,7 +497,7 @@ async fn set_preferred_browser(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, StatusCode> {
-    require_fleet_access(&state, &headers)?;
+    require_operator(&state, &headers)?;
     protobuf_request(&headers)?;
     let request =
         FleetSetPreferredBrowserRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -520,9 +545,10 @@ pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
             == 0
 }
 
-/// Master token (constant time) or an unrevoked paired-peer token. Used by
-/// every Fleet control route a paired peer may reach; provisioning and pairing
-/// administration stay master-token-only through [`authorized`].
+/// Master token (constant time) or any unrevoked paired token, operator or
+/// member. Used by the descriptor and Hive membership routes. Host settings
+/// use [`operator`]; provisioning and pairing administration stay
+/// master-token-only through [`authorized`].
 pub(crate) fn fleet_authorized(headers: &HeaderMap, token: &str, db: &HostDatabase) -> bool {
     beale_storage::fleet_pairing::authorize_bearer(
         db,
@@ -1573,8 +1599,7 @@ mod tests {
         );
         let (paired, peer) = pair_with(&app, current_code(&db)).await;
         assert_eq!(paired, StatusCode::OK);
-        // The peer token authenticates every Fleet control route the master
-        // token served for paired hosts.
+        // A client paired with the authenticator is an operator.
         for path in [
             FLEET_DESCRIPTOR_PATH,
             FLEET_BROWSERS_PATH,
@@ -1641,6 +1666,35 @@ mod tests {
             status(bearer_request(
                 "GET",
                 FLEET_DESCRIPTOR_PATH,
+                &second.issued_token,
+                vec![]
+            ))
+            .await,
+            StatusCode::OK
+        );
+        // A host token identifies a Hive member. It reaches the descriptor
+        // and membership routes but not this host's settings.
+        for path in [FLEET_BROWSERS_PATH, FLEET_VIRTUAL_MACHINES_PATH] {
+            assert_eq!(
+                status(bearer_request("GET", path, &second.issued_token, vec![])).await,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+        assert_eq!(
+            status(bearer_request(
+                "POST",
+                FLEET_VIRTUAL_MACHINE_SETTINGS_PATH,
+                &second.issued_token,
+                vec![]
+            ))
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            status(bearer_request(
+                "GET",
+                HOST_IDENTITY_PATH,
                 &second.issued_token,
                 vec![]
             ))

@@ -73,7 +73,7 @@ fn tab(
         .center_y()
         .radius(11.0)
         .continuous_corners()
-        .hover(theme.color("#303030"))
+        .hover(theme.color("#303030").alpha(0.72))
         .on_hover_change(move |state: &mut State, inside, _| {
             if inside {
                 state.hovered_header_tab = Some(hover_key.clone());
@@ -83,8 +83,8 @@ fn tab(
         });
     if active {
         item = item
-            .fill(theme.color("#303030"))
-            .border(1.0, theme.color("#3a3a3a"));
+            .fill(theme.color("#303030").alpha(0.6))
+            .border(1.0, theme.color("#3a3a3a").alpha(0.7));
     }
     if separators.left {
         item = item.child(

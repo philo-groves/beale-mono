@@ -1,5 +1,15 @@
 # Beale App Server
 
+On Windows Docker Desktop, a locally selected Docker container connects to the loopback app server through `host.docker.internal`; `BEALE_GUEST_PROXY_URL` remains available for VM and remote guest routes. Guest execution requires a matching guest-runner package under the app server's guest-packages directory (or `BEALE_GUEST_PACKAGES`) and Bash in Linux images. A plain Alpine image needs Bash added before it can run a guest session. Missing setup now fails the turn with a specific message.
+
+Protocol 3.30 carries the New Research Swarm mode and distinct Agent, Lead, Discovery, and Validation compute selections. Older session selections remain readable. Local Only runs standalone agents, Swarm leads, and subagents on the app-server host with the current user privileges. Lead Compute selects the main agent independently from Discovery and Validation Compute for children. Only explicitly selected VM/container members use guest runners; selecting a server does not implicitly select its virtualization resources. Guest packages and `BEALE_GUEST_PROXY_URL` are not required for host execution. Guest provider calls, tool review, and canonical session records remain on the app server. Update Desktop and app servers together.
+
+The authenticated Dockerfile draft stream sends bounded model progress, reasoning, and candidate source events to Desktop. Closing the progress panel cancels the provider call. Only the validated final Dockerfile populates the editable container draft; the existing nonstreaming draft route remains available. Protocol 3.29 requires updating Desktop and app servers together.
+
+Research sessions may set a whole-minute wall-clock time limit on their first turn. Host-owned session-time-limit schema 1 persists the soft and hard deadlines. At the soft deadline, main and guest inference receives wrap-up guidance, new Swarm delegation is rejected, and Goal Mode stops automatic continuation. Ten minutes later, active turns receive Stop and Swarm runs are canceled. A zero limit is unlimited. Protocol 3.28 requires updating Desktop and app servers together.
+
+For a new research session, the app server asks the selected provider's configured small model to name the session while the first turn runs. If no small model is configured, it uses the turn's model. The generated title is saved with the first turn; a bounded prompt-derived title remains if title generation fails. Title generation does not block session startup or change the agent's transcript.
+
 Protocol 3.9 adds task sidebar summaries and exact status counts across registered,
 Swarm-enabled workspaces through `POST /v1/swarm/tasks/sidebar`, alongside
 authenticated, workspace-scoped task inspection through
@@ -7,7 +17,9 @@ authenticated, workspace-scoped task inspection through
 workspace. The read-only version 1 JSON envelope publishes bounded task plans,
 cross-run attempt history and recorded assessments. See the
 [Swarm documentation](../../extensions/features/beale-swarm/README.md#desktop-inspection).
-Update Desktop and app servers together; the current protocol is 3.24 and Swarm database schema is 12.
+Update Desktop and app servers together; the current protocol is 3.31 and Swarm database schema is 14.
+
+Authenticated `POST /v1/swarm/execution` returns session scoped resource occupancy and recent agent commentary for a registered Swarm-enabled workspace. The origin queries each participating app server through peer compute protocol 4 and includes host workers plus prepared or starting guest instances retained for that session. Desktop refreshes this snapshot while its session sidenav is visible.
 
 The app server is Beale's host process. It owns provider credentials, research sessions, workspace records, durable storage, Hive coordination, and research execution. Desktop and other clients connect to it; they do not open its database or run the research engine.
 
@@ -24,6 +36,8 @@ cargo run -p beale-core -- serve
 The server listens on `127.0.0.1:43831` by default. `BEALE_V2_APP_SERVER_ADDR` can select another loopback address and nonzero port. A non-loopback bind is rejected. `GET /v1/health` reports the service and protocol version. Windows provides a notification-area icon with an **Exit** action. The v2 macOS host currently has no menu-bar icon; Ctrl+C stops the terminal process on every platform. The [v2 workspace README](../../README.md) covers running Desktop and the app server together.
 
 The host creates a private control token for local clients. Remote clients use operator-managed Tailscale Serve HTTPS and Hive pairing. The host control API stays on loopback. Pairing issues revocable peer control tokens; provider credentials remain on their original host. Rebuild connected clients and app servers together when their shared protocol changes.
+
+An app server runs only containers defined in its own inventory, recorded there with the host `local`. An inventory entry naming another host is a reference used for cluster membership and placement; its image and limits are not authoritative. A reservation names a container by ID and the owning host substitutes its own definition, answering an ID it does not define with 404. Hive membership fixes each paired host's first introducer; hosts paired before introducers were recorded belong to the local operator. Paired tokens have two classes. An operator is the local control token or a client paired with the authenticator. A member is another Hive app server, holding a host token. Browser, VM and VM-settings routes and inventory reads and edits require an operator and answer a member with 403. A member reaches the descriptor, Hive membership, where it may renew itself or a host it introduced, and compute placement. Desktop keeps its own authenticator pairing for each remote app server and no longer replaces it with the member token; a server it knows only through the local roster, or saved before pairings were kept, is shown as a Hive member until it is added again with an authenticator code. Provider credentials, sessions and workspace data were never reachable with either class.
 
 ## Data and execution
 
@@ -46,6 +60,10 @@ Host schema 6 stores successful guest tool evidence digests and provenance atomi
 The server creates `SYSTEM.md` in that directory if absent, preserves operator edits, and rereads it for each session turn. Workspace guidance and authorized scope live in the selected workspace. The app server owns workspace creation, sessions, archives, Quick Chats, feature state, plugin installation, and provider settings. Its storage owners migrate their own schemas; an incompatible database from an earlier v2 development build is left unchanged and requires operator inspection before replacement.
 
 Beale and its tools run with the current user's host privileges. Auto-Review and Guardian review selected tool calls, but they do not provide OS isolation. Run risky target code inside an operator-managed VM or container when isolation is needed. Generated files and verifier output remain candidate artifacts until accepted into durable storage.
+
+Shell commands include `.beale/tools/bin` from their current workspace on `PATH` across calls; guest runner workspaces are assignment-specific. Agents check CLI availability on the execution machine and may use its package manager or this local directory through the configured shell review. Explicit Hive VM commands use that VM's own environment. Container Dockerfiles are stored with canonical compute inventory, reviewed in Desktop, built on the owning app server at preparation time without local files in the context, and probed before launch. Image references remain supported; Dockerfile builds never fall back to pulling their generated local tag.
+
+When the user permits tool installation or use in a session prompt or workspace `AGENTS.md`, the agent may set up needed CLI tools in its execution environment. Auto-Review and Guardian receive the initial and recent user prompts alongside workspace guidance; operator-submitted Swarm task instructions are included for their guest session. Automatic continuations and agent-created task text are excluded. Review still applies enabled rules and the recorded research scope.
 
 Hive VM availability follows registration, enabled state, running state, and workspace scope. Operators provision and start Hyper-V or Tart VMs themselves; Beale does not clone, boot, stop, or delete them. Hyper-V commands use saved Windows guest credentials with PowerShell Direct, or configured OpenSSH when no guest credentials are saved. Tart commands use Tart Guest Agent. Guest commands are invoked once, without automatic retries. The host workspace is not copied into guests.
 
@@ -87,8 +105,10 @@ Workspace registration uses authenticated protobuf `POST /v1/workspaces/register
 
 Guest runner contracts are defined in `beale-contracts::runner`, with shared checkpoint state in `agent_state` and session descriptor projection in `runner_contract`. `SessionRuntime` serves `/v1/runners/connect` using runner-scoped credentials. Its host-only proxy API enrolls runners, assigns work and fences leases; the canonical database stores request fingerprints, cached responses, execution outcomes and checkpoints. Reconnects reuse receipts; interrupted effects remain indeterminate until reconciled. See [Guest runner contract v1](docs/guest-runner.md) for implemented adapters and remaining boundaries. Host-owned workspace/plugin staging, resumable blob transfer and atomic artifact publication are implemented. The [guest executable](../beale-guest-runner/README.md) provides AgentPorts, local base execution and a recovery journal, with reconnect/renewal, heartbeat and lease-scoped controls. The optional [Swarm feature](../../extensions/features/beale-swarm/README.md) coordinates versioned parent/child lineages with durable dispatch, nested delegation, result joins and subtree cancellation. Its harness allocates Discovery/Validation workers from session clusters, enforces Max Concurrent Agents, and starts registered VM guests or selected containers using compatible runner packages. See the Swarm README for host package/proxy setup. Session UI integration and guest Runbook/verifier orchestration remain separate; Hive clusters provide infrastructure.
 
-Hive inventory is stored by app-server compute schema 1. Startup imports `desktop-hive-inventory.json` once, retaining the source file but never using it as a fallback. Authenticated JSON `GET /v1/hive/inventory` and `POST /v1/hive/inventory/edit` expose shared contracts and revision-checked edits. Protocol 3.6 adds compute selections to session submission/detail; sessions retain their selection and recurring jobs inherit it. Local Only remains available in both purposes. Swarm allocation consumes these selections; ordinary session turns retain their existing execution routing.
+Hive inventory is stored by app-server compute schema 1. Startup imports `desktop-hive-inventory.json` once, retaining the source file but never using it as a fallback. Authenticated JSON `GET /v1/hive/inventory` and `POST /v1/hive/inventory/edit` expose shared contracts and revision-checked edits. Protocol 3.30 carries compute selections in session submission/detail; sessions retain their selection and recurring jobs inherit it. Local Only remains available in both purposes. Standalone Agent Compute and Subagents Lead Compute select the main agent route; Discovery and Validation Compute independently select child routes. Local Only uses host execution; explicit VM/container members use guest loops.
 
+
+The runner journal keeps a fingerprint and cached response for every operation, but not every request body. Once a checkpoint commits, the inference requests it incorporated and all committed checkpoint requests lose their stored bodies, as do both kinds when an assignment completes; each repeats the whole conversation or state, so retaining them grew the database quadratically with turn length. Replays and conflicting retries are still decided by fingerprint. The latest attempt of a retryable inference keeps its body until it is superseded. Guest-runner schema 7 applies the same rule to existing rows; SQLite reuses the freed pages without shrinking the file. Across all guest runners 64 inference and host tool calls run at once, 16 per runner connection; further ones wait in arrival order. Heartbeats, checkpoints and other brief journal operations are not queued behind them. A connection is closed only when it has 256 unanswered requests.
 
 Research sessions use host-owned session-recovery schema 2, which adds durable operator acknowledgements. A submission's `x-beale-turn-id` is a durable idempotency key: replay the identical request to attach to the same work; changed requests conflict. Streaming responses advertise `x-beale-session-recovery: 1` and accept `x-beale-after-event`, the number of fully consumed events. Events are persisted before delivery, independently of client connections. `GET /v1/sessions/{id}/recovery` returns the original pending submission for reattachment after a client restart. Protocol 3.7 adds this lookup and recovery progress events; rebuild Desktop and hosts together.
 
@@ -101,7 +121,7 @@ choice. Manual queueing needs no active run or provider configuration at admissi
 Swarm migration 7 persists startup identities before provisioning. The harness
 uses the default research model and selected compute cluster, retains recoverable
 startup failures with a bounded retry delay, and commits session/run/attempt
-creation together after capacity and guest readiness. Existing guest protocol
+creation together after the selected host route or guest is ready. Existing guest protocol
 and task document schema versions are unchanged.
 
 Task details show the selected compute cluster, including inherited run selections.
@@ -193,7 +213,12 @@ there is no global search or cloud synchronization.
 Artifact bytes live in private app-server files beside canonical storage, not
 SQLite blobs or model responses. SHA-256 manifests cover up to 16,384 entries;
 1 MiB chunks and 64-bit offsets support files beyond the staging path's former
-32 MiB limit, subject to available disk space. Directory manifests are paged.
+32 MiB limit. Declared content is bounded: one assignment may hold 4 GiB in
+unfinished transfers, which also bounds a single publication or workspace
+download, and one workspace may hold 64 GiB of spooled and published content.
+A manifest entry beyond either limit ends the transfer with a failure receipt
+the agent can read, and its staged bytes are reclaimed. Published artifacts are
+never removed to make room. Directory manifests are paged.
 Capture pins file copies and records the initial inventory; changed uncopied
 sources fail instead of silently changing a resumed snapshot. This is not an
 atomic snapshot of a concurrently modified filesystem.
@@ -261,6 +286,10 @@ policy, workspace scope and guest app-server routing apply to the new names.
 The ordinary tool catalog grows from 28 to 37 tools (including Goal Mode when
 active); Swarm adds its own 13 tools on assigned workers. Update Desktop and app
 servers together.
+
+### Candidate ratings and session heat
+
+Candidate findings require initial impact and reachability assessments (integer 0–100 each); screening can revise them. Summary ratings prefer screening values and otherwise use the candidate assessments. Findings schema 5 preserves legacy missing scores and indexes creation lineage. Protocol 3.31 adds the highest non-rejected finding score to session detail and durable rating updates to the session stream, covering host and guest subagents. Session heat uses the highest sum: Critical above 175, High above 140, Medium above 100, and Low otherwise. Sessions without findings have no heat. Unscored legacy and non-Security findings activate Low without acquiring invented scores. Update Desktop and app servers together.
 
 ## Workspace modes
 
@@ -356,6 +385,8 @@ to omit unchanged graph records. Update Desktop and app-server together.
 
 
 ## Research identity and optional references
+
+Protocol 3.25 adds per-session Finding and Surface creation counts to session summaries. Counts derive from successful committed tool calls, including delegated agents, and are available independently of optional feature enablement. Desktop tracks which counts have been checked locally. Update Desktop and app servers together.
 
 Protocol 3.24 adds target snapshots to surface definitions and explicit
 `related_finding_ids` to threat scenarios. Legacy `related_claim_ids` remain

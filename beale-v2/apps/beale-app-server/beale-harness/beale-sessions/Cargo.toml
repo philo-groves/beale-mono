@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-swarm = ["dep:beale-swarm", "dep:sysinfo"]
+swarm = ["dep:beale-swarm", "dep:sysinfo", "dep:beale-artifact-io"]
 webfetch = ["dep:beale-webfetch"]
 default = []
 agent-feedback = ["dep:beale-agent-feedback"]
@@ -16,6 +16,7 @@ memories = ["dep:beale-memories"]
 runbooks = ["dep:beale-runbooks"]
 
 [dependencies]
+beale-artifact-io = { path = "../beale-artifact-io", optional = true }
 sysinfo = { version = "0.27.8", optional = true }
 beale-swarm = { path = "../../../../extensions/features/beale-swarm", optional = true }
 beale-feature-api = { path = "../beale-feature-api" }

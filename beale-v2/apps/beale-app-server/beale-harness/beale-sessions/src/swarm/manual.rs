@@ -33,7 +33,7 @@ impl Service {
         if !self.store.manual_task_ready(job)? {
             return self.store.manual_task_wait(
                 job,
-                "Waiting for task dependencies.",
+                self.store.dependency_wait_reason(job)?,
                 crate::runner::now() + 5_000,
             );
         }
@@ -69,11 +69,7 @@ impl Service {
         );
         let selection =
             beale_contracts::compute::Selection::for_purpose(job.cluster_id, job.task.spec.purpose);
-        let Some(_runner) = self
-            .allocator
-            .allocate_with_selection(&template.root, &selection)
-            .await?
-        else {
+        let Placement::Settled(Some(_runner)) = self.place(&template.root, selection).await? else {
             self.store.manual_task_wait(
                 job,
                 "Waiting for compute capacity or guest startup.",
@@ -221,7 +217,7 @@ async fn prepare_with_profile(
             )
         )
     });
-    let mut catalog = crate::runner_contract::worker_catalog_for_mode(
+    let mut catalog = crate::runner_contract::catalog_for_mode(
         workspace_mode,
         &definitions,
         &enabled,
@@ -266,7 +262,7 @@ async fn prepare_with_profile(
             &context,
             &guidance,
             &mode_section,
-            "This task runs in a managed guest. Use only the assigned guest base tools and staged relative paths. Use the shell in the assigned tool catalog; host OS guidance does not describe this guest. The app server retains credentials and canonical records. Assess the task's completion and invalidation criteria using evidence.",
+            "The harness routes this task to its selected compute. Local Only executes on the app-server host; explicit VM and container selections execute in that guest. Use the shell in the assigned tool catalog. The app server retains credentials and canonical records. Assess the task's completion and invalidation criteria using evidence.",
         ],
     )?;
     let prompt = format!(
@@ -477,7 +473,31 @@ mod tests {
                 beale_contracts::swarm::artifacts::CAPABILITY.into(),
             ],
         };
-        template.root.validate(&hello).unwrap();
+        // Templates retain host capabilities until the selected destination is known.
+        let mut guest = template.root.clone();
+        crate::runner_contract::restrict_worker_execution(&mut guest);
+        guest.validate(&hello).unwrap();
+        let mut host = template.root.clone();
+        crate::runner::local::prepare(&mut host).unwrap();
+        assert!(
+            host.tools
+                .iter()
+                .filter(|tool| tool.owner == ToolOwner::Base)
+                .all(|tool| tool.location == ToolLocation::AppServer)
+        );
+        for tool in template
+            .root
+            .tools
+            .iter()
+            .filter(|tool| matches!(tool.name.as_str(), "findings_verify" | "runbook_run"))
+        {
+            assert!(
+                host.tools
+                    .iter()
+                    .any(|host_tool| host_tool.name == tool.name
+                        && host_tool.location == ToolLocation::AppServer)
+            );
+        }
         assert!(state.db.session(&job.session_id).unwrap().is_none());
         assert!(store.active().unwrap().is_empty());
         let encoded = serde_json::to_string(&template.root).unwrap();

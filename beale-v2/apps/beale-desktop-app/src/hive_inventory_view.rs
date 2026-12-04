@@ -1,4 +1,4 @@
-use rune::{El, Icon, TextEdit, col, el, icon, row, text};
+use rune::{Cx, El, FileDialogOptions, Icon, TextEdit, col, el, icon, row, text, text_input};
 use uuid::Uuid;
 
 use crate::{
@@ -11,10 +11,10 @@ use crate::{
         checkbox, icon_action_button, max_concurrent_agents_field, parse_max_concurrent_agents,
     },
     hive_inventory::{
-        Cluster, ClusterUsage, Container, ContainerEngine, Edit, Inventory, LOCAL_HOST, LOCAL_ONLY,
-        Member, MemberId, WorkspaceScope,
+        Cluster, Container, ContainerEngine, Edit, Inventory, LOCAL_HOST, LOCAL_ONLY, Member,
+        MemberId, WorkspaceScope,
     },
-    icons::{FLEET, PEN, WORKSPACE_SURFACES},
+    icons::{CLOSE, FLEET, PEN, WORKSPACE_SURFACES},
     in_place_menu::MenuItem,
     modal_dialog, selection_button, settings_form_card, toggle_selection_menu, ui_font,
     workspace_creation::{field, row_with_control},
@@ -38,18 +38,23 @@ struct Editor {
     value: Draft,
     error: String,
     confirm_remove: bool,
+    drafting: bool,
+    draft_request_id: Option<Uuid>,
+    draft_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    draft_transcript: Vec<beale_contracts::compute::DockerfileDraftEvent>,
 }
 
 enum Draft {
     Cluster {
         members: Vec<Member>,
         scope: WorkspaceScope,
-        used_for: ClusterUsage,
     },
     Container {
         engine: ContainerEngine,
         host: String,
         image: Box<TextEdit>,
+        dockerfile: Box<TextEdit>,
+        dockerfile_instructions: Box<TextEdit>,
         image_preset: ContainerImage,
         max_concurrent_agents: Box<TextEdit>,
         allow_auto_scaling: bool,
@@ -107,6 +112,7 @@ enum ContainerImage {
     Alpine,
     Fedora,
     Other,
+    Dockerfile,
 }
 
 impl ContainerImage {
@@ -118,6 +124,7 @@ impl ContainerImage {
                 Self::Alpine,
                 Self::Fedora,
                 Self::Other,
+                Self::Dockerfile,
             ],
             ContainerEngine::Podman => &[
                 Self::Fedora,
@@ -125,6 +132,7 @@ impl ContainerImage {
                 Self::Debian,
                 Self::Alpine,
                 Self::Other,
+                Self::Dockerfile,
             ],
         }
     }
@@ -136,6 +144,7 @@ impl ContainerImage {
             Self::Alpine => "Alpine Linux",
             Self::Fedora => "Fedora",
             Self::Other => "Other",
+            Self::Dockerfile => "Dockerfile",
         }
     }
 
@@ -146,7 +155,7 @@ impl ContainerImage {
             (Self::Alpine, _) => Some("docker.io/library/alpine:latest"),
             (Self::Fedora, ContainerEngine::Docker) => Some("docker.io/library/fedora:latest"),
             (Self::Fedora, ContainerEngine::Podman) => Some("quay.io/fedora/fedora:latest"),
-            (Self::Other, _) => None,
+            (Self::Other | Self::Dockerfile, _) => None,
         }
     }
 
@@ -199,13 +208,29 @@ impl InventoryView {
         self.busy = true;
         let editing = edit.is_some();
         let editor_id = self.editor.as_ref().map(|e| e.id);
+        let owner_steps = edit
+            .as_ref()
+            .map(|edit| crate::hive_inventory::owner_steps(&self.inventory, edit))
+            .unwrap_or_default();
         let mutation = edit.map(|edit| self.mutation(edit));
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|_| "Could not initialize Hive connection.".to_owned())
-                .and_then(|runtime| runtime.block_on(crate::hive_inventory::request(mutation)));
+                .and_then(|runtime| {
+                    runtime.block_on(async {
+                        // The owning app server accepts the definition before
+                        // this inventory refers to it.
+                        for step in &owner_steps {
+                            let applied = crate::hive_inventory::apply_on_owner(step).await;
+                            if step.required {
+                                applied?;
+                            }
+                        }
+                        crate::hive_inventory::request(mutation).await
+                    })
+                });
             handle.update(move |state, _| {
                 let view = &mut state.fleet.inventory_view;
                 view.busy = false;
@@ -258,7 +283,6 @@ impl InventoryView {
             existing.map_or("", |item| &item.name),
             Draft::Cluster {
                 members,
-                used_for: existing.map_or_else(ClusterUsage::default, |item| item.used_for),
                 scope: existing
                     .map_or_else(WorkspaceScope::default, |item| item.workspace_scope.clone()),
             },
@@ -273,7 +297,11 @@ impl InventoryView {
             id.and_then(|id| self.inventory.containers.iter().find(|item| item.id == id));
         let engine = existing.map_or(ContainerEngine::default(), |item| item.engine);
         let image_preset = existing.map_or(ContainerImage::choices(engine)[0], |item| {
-            ContainerImage::from_reference(engine, &item.image)
+            if item.dockerfile.is_some() {
+                ContainerImage::Dockerfile
+            } else {
+                ContainerImage::from_reference(engine, &item.image)
+            }
         });
         let value = Draft::Container {
             engine,
@@ -282,6 +310,12 @@ impl InventoryView {
             image: Box::new(TextEdit::new(
                 existing.map_or("", |item| item.image.as_str()),
             )),
+            dockerfile: Box::new(TextEdit::new(
+                existing
+                    .and_then(|item| item.dockerfile.as_deref())
+                    .unwrap_or(""),
+            )),
+            dockerfile_instructions: Box::new(TextEdit::new("")),
             max_concurrent_agents: Box::new(TextEdit::new(
                 existing
                     .map_or(1, |item| item.max_concurrent_agents)
@@ -313,6 +347,64 @@ impl InventoryView {
 }
 
 impl Editor {
+    fn append_draft_event(&mut self, event: beale_contracts::compute::DockerfileDraftEvent) {
+        use beale_contracts::compute::DockerfileDraftEvent;
+        match event {
+            DockerfileDraftEvent::ReasoningDelta {
+                text,
+                output_index,
+                summary_index,
+            } => {
+                if let Some(DockerfileDraftEvent::ReasoningDelta {
+                    text: last,
+                    output_index: prior_output,
+                    summary_index: prior_summary,
+                }) = self.draft_transcript.last_mut()
+                    && *prior_output == output_index
+                    && *prior_summary == summary_index
+                {
+                    last.push_str(&text);
+                } else {
+                    self.draft_transcript
+                        .push(DockerfileDraftEvent::ReasoningDelta {
+                            text,
+                            output_index,
+                            summary_index,
+                        });
+                }
+            }
+            DockerfileDraftEvent::DraftDelta { text } => {
+                if let Some(DockerfileDraftEvent::DraftDelta { text: last }) =
+                    self.draft_transcript.last_mut()
+                {
+                    last.push_str(&text);
+                } else {
+                    self.draft_transcript
+                        .push(DockerfileDraftEvent::DraftDelta { text });
+                }
+            }
+            DockerfileDraftEvent::Progress { text } => self
+                .draft_transcript
+                .push(DockerfileDraftEvent::Progress { text }),
+            DockerfileDraftEvent::Completed { .. } | DockerfileDraftEvent::Failed { .. } => return,
+        }
+        while self.draft_transcript.len() > 128
+            || self
+                .draft_transcript
+                .iter()
+                .map(|event| match event {
+                    DockerfileDraftEvent::Progress { text }
+                    | DockerfileDraftEvent::ReasoningDelta { text, .. }
+                    | DockerfileDraftEvent::DraftDelta { text } => text.len(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+                > 48_000
+        {
+            self.draft_transcript.remove(0);
+        }
+    }
+
     fn new(revision: u64, id: Option<Uuid>, name: &str, value: Draft) -> Self {
         Self {
             revision,
@@ -322,18 +414,17 @@ impl Editor {
             value,
             error: String::new(),
             confirm_remove: false,
+            drafting: false,
+            draft_request_id: None,
+            draft_cancel: None,
+            draft_transcript: Vec::new(),
         }
     }
 
     fn save(&self) -> Result<Edit, &'static str> {
         let name = self.name.text.trim().to_owned();
         Ok(match &self.value {
-            Draft::Cluster {
-                members,
-                scope,
-                used_for,
-            } => Edit::SaveCluster(Cluster {
-                used_for: *used_for,
+            Draft::Cluster { members, scope } => Edit::SaveCluster(Cluster {
                 workspace_scope: scope.clone(),
                 id: self.id,
                 name,
@@ -343,6 +434,8 @@ impl Editor {
                 engine,
                 host,
                 image,
+                dockerfile,
+                dockerfile_instructions: _,
                 image_preset,
                 allow_auto_scaling,
                 max_concurrent_agents,
@@ -351,10 +444,16 @@ impl Editor {
                 name,
                 engine: *engine,
                 host: host.clone(),
-                image: image_preset
-                    .reference(*engine)
-                    .unwrap_or(image.text.trim())
-                    .to_owned(),
+                image: if *image_preset == ContainerImage::Dockerfile {
+                    beale_contracts::compute::dockerfile_image(self.id, dockerfile.text.trim())
+                } else {
+                    image_preset
+                        .reference(*engine)
+                        .unwrap_or(image.text.trim())
+                        .to_owned()
+                },
+                dockerfile: (*image_preset == ContainerImage::Dockerfile)
+                    .then(|| dockerfile.text.trim().to_owned()),
                 allow_auto_scaling: *allow_auto_scaling,
                 max_concurrent_agents: parse_max_concurrent_agents(max_concurrent_agents)?,
             }),
@@ -372,17 +471,135 @@ fn editor(state: &mut State) -> &mut Editor {
 }
 
 pub(crate) fn close(state: &mut State) {
+    cancel_dockerfile_draft(state);
     if matches!(
         state.selection_menu,
-        Some(
-            SelectionMenu::ClusterMembers(_)
-                | SelectionMenu::ClusterUsage
-                | SelectionMenu::Container(_)
-        )
+        Some(SelectionMenu::ClusterMembers(_) | SelectionMenu::Container(_))
     ) {
         state.selection_menu = None;
     }
     state.fleet.inventory_view.editor = None;
+}
+
+pub(crate) fn cancel_dockerfile_draft(state: &mut State) {
+    if let Some(current) = state.fleet.inventory_view.editor.as_mut() {
+        if let Some(cancel) = current.draft_cancel.take() {
+            let _ = cancel.send(());
+        }
+        current.draft_request_id = None;
+        current.drafting = false;
+        current.draft_transcript.clear();
+    }
+}
+
+pub(crate) fn render_draft_progress(
+    state: &State,
+    theme: ThemeStyle<'_>,
+    cx: &mut Cx<State>,
+) -> Option<El> {
+    use crate::new_research::{transcript_message_compact, transcript_reasoning};
+    use crate::quick_chat::{composer_shell, import_status, panel_base, panel_body, panel_header};
+    use beale_contracts::compute::DockerfileDraftEvent;
+    let current = state
+        .fleet
+        .inventory_view
+        .editor
+        .as_ref()
+        .filter(|item| item.drafting)?;
+    let Draft::Container {
+        dockerfile_instructions,
+        ..
+    } = &current.value
+    else {
+        return None;
+    };
+    let heading = text("Preparing Dockerfile")
+        .font(ui_font(13.0, 550.0))
+        .color(theme.color(theme.palette().text));
+    let close = el()
+        .key("dockerfile-draft-chat-close")
+        .role("button")
+        .label("Cancel Dockerfile generation")
+        .size(27.0, 27.0)
+        .radius(8.0)
+        .center()
+        .hover(theme.color(theme.palette().border))
+        .on_press(cancel_dockerfile_draft)
+        .child(icon(&CLOSE, 15.0).color(theme.color(theme.palette().muted)));
+    let header = panel_header(theme, heading, Some(close), "dockerfile-draft-chat-ribbon");
+    let window_height = cx.layout_size("app-surface").map_or(720.0, |size| size[1]);
+    let body_height = (window_height - 155.0).clamp(150.0, 350.0);
+    let mut content = col()
+        .key("dockerfile-draft-chat-content-list")
+        .w_full()
+        .gap(16.0)
+        .px(14.0)
+        .py(14.0)
+        .child(transcript_message_compact(
+            "dockerfile-draft-chat-request".into(),
+            dockerfile_instructions.text.clone(),
+            true,
+            false,
+            theme,
+        ));
+    if current.draft_transcript.is_empty() {
+        content = content.child(import_status(
+            "Connecting to the model…",
+            "dockerfile-draft-chat-connecting",
+            theme,
+        ));
+    }
+    for (index, event) in current.draft_transcript.iter().enumerate() {
+        let key = format!("dockerfile-draft-entry-{index}");
+        content = content.child(match event {
+            DockerfileDraftEvent::Progress { text } => import_status(text, key, theme),
+            DockerfileDraftEvent::ReasoningDelta { text, .. } => {
+                transcript_reasoning(text.clone(), key, true, theme)
+            }
+            DockerfileDraftEvent::DraftDelta { text: draft_text } => col()
+                .key(key)
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Dockerfile draft")
+                        .font(ui_font(12.5, 550.0))
+                        .color(theme.color("#969696")),
+                )
+                .child(
+                    text(draft_text.clone())
+                        .font(ui_font(12.5, 400.0))
+                        .color(theme.color(theme.palette().text))
+                        .wrap(),
+                ),
+            _ => el(),
+        });
+    }
+    content = content.child(import_status(
+        "Working…",
+        "dockerfile-draft-chat-working",
+        theme,
+    ));
+    Some(
+        panel_base(
+            theme,
+            "dockerfile-draft-chat",
+            "Preparing Dockerfile",
+            header,
+        )
+        .child(col().w_full().px(20.0).child(panel_body(
+            theme,
+            content,
+            body_height,
+            "dockerfile-draft-chat",
+        )))
+        .child(
+            composer_shell(theme, "dockerfile-draft-chat-composer").child(
+                text("Preparing editable Dockerfile…")
+                    .font(ui_font(13.5, 400.0))
+                    .color(theme.color(theme.palette().muted)),
+            ),
+        ),
+    )
 }
 
 fn save(state: &mut State) {
@@ -397,6 +614,97 @@ fn save(state: &mut State) {
         .fleet
         .inventory_view
         .commit(edit, "Could not save Hive inventory.");
+}
+
+fn draft_dockerfile(state: &mut State) {
+    let current = editor(state);
+    if current.drafting {
+        return;
+    }
+    let Draft::Container {
+        dockerfile_instructions,
+        dockerfile,
+        ..
+    } = &current.value
+    else {
+        return;
+    };
+    let instructions = dockerfile_instructions.text.trim().to_owned();
+    if instructions.is_empty()
+        || instructions.len() > beale_contracts::compute::MAX_DOCKERFILE_INSTRUCTIONS_BYTES
+    {
+        current.error = "Describe the tools and runtime this container needs (up to 8 KiB).".into();
+        return;
+    }
+    let Some(handle) = crate::AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    let id = current.id;
+    let request_id = Uuid::new_v4();
+    let previous_source = dockerfile.text.clone();
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    current.drafting = true;
+    current.draft_request_id = Some(request_id);
+    current.draft_cancel = Some(cancel_tx);
+    current.draft_transcript.clear();
+    current.error.clear();
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Could not initialize Dockerfile drafting.".to_owned())
+            .and_then(|runtime| {
+                runtime.block_on(crate::hive_inventory::draft_dockerfile_stream(
+                    instructions.clone(),
+                    cancel_rx,
+                    |event| {
+                        let handle = handle.clone();
+                        handle.update(move |state, _| {
+                            if let Some(current) = state.fleet.inventory_view.editor.as_mut()
+                                && current.id == id
+                                && current.draft_request_id == Some(request_id)
+                            {
+                                current.append_draft_event(event);
+                            }
+                        });
+                    },
+                ))
+            });
+        handle.update(move |state, _| {
+            let Some(current) = state
+                .fleet
+                .inventory_view
+                .editor
+                .as_mut()
+                .filter(|item| item.id == id && item.draft_request_id == Some(request_id))
+            else {
+                return;
+            };
+            current.drafting = false;
+            current.draft_request_id = None;
+            current.draft_cancel = None;
+            current.draft_transcript.clear();
+            let Draft::Container {
+                dockerfile,
+                dockerfile_instructions,
+                image_preset,
+                ..
+            } = &mut current.value
+            else {
+                return;
+            };
+            if *image_preset != ContainerImage::Dockerfile
+                || dockerfile_instructions.text.trim() != instructions
+                || dockerfile.text != previous_source
+            {
+                return;
+            }
+            match result {
+                Ok(source) => dockerfile.text = source,
+                Err(message) => current.error = message,
+            }
+        });
+    });
 }
 
 fn remove(state: &mut State) {
@@ -434,17 +742,10 @@ fn cluster_card(
     mark: &'static Icon,
     name: &str,
     members: usize,
-    used_for: ClusterUsage,
     resources: Option<beale_contracts::v1::FleetSystemResources>,
     edit: Option<El>,
     theme: ThemeStyle<'_>,
 ) -> El {
-    let usage_label = match (used_for.discovery, used_for.validation) {
-        (true, true) => "Discovery, Validation",
-        (true, false) => "Discovery",
-        (false, true) => "Validation",
-        (false, false) => "None",
-    };
     let mut header = row()
         .w_full()
         .min_h(40.0)
@@ -470,7 +771,7 @@ fn cluster_card(
     col()
         .w_full()
         .min_w(0.0)
-        .min_h(170.0)
+        .min_h(145.0)
         .px(12.0)
         .pt(16.0)
         .pb(14.0)
@@ -480,12 +781,9 @@ fn cluster_card(
         .child(header)
         .child(
             stat_block(
-                [
-                    stat_row("Members", members.to_string(), theme),
-                    stat_row("Used For", usage_label.to_owned(), theme),
-                ]
-                .into_iter()
-                .chain(resource_rows(resources.as_ref(), theme)),
+                [stat_row("Members", members.to_string(), theme)]
+                    .into_iter()
+                    .chain(resource_rows(resources.as_ref(), theme)),
                 theme,
                 true,
             )
@@ -606,7 +904,6 @@ pub(crate) fn clusters(state: &State, theme: ThemeStyle<'_>, columns: usize) -> 
                 &FLEET,
                 LOCAL_ONLY,
                 1,
-                ClusterUsage::default(),
                 state.fleet.cluster_resources([LOCAL_HOST]),
                 None,
                 theme,
@@ -635,7 +932,6 @@ pub(crate) fn clusters(state: &State, theme: ThemeStyle<'_>, columns: usize) -> 
                 &WORKSPACE_SURFACES,
                 &cluster.name,
                 cluster.members.len(),
-                cluster.used_for,
                 state
                     .fleet
                     .cluster_resources(cluster.members.iter().filter_map(
@@ -696,43 +992,6 @@ pub(crate) fn cluster_member_items(state: &State, field: ClusterMemberField) -> 
             })
         })
         .collect()
-}
-
-pub(crate) fn cluster_usage_items(state: &State) -> Vec<MenuItem> {
-    let Some(Editor {
-        value: Draft::Cluster { used_for, .. },
-        ..
-    }) = state.fleet.inventory_view.editor.as_ref()
-    else {
-        return Vec::new();
-    };
-    [
-        ("discovery", "Discovery", used_for.discovery),
-        ("validation", "Validation", used_for.validation),
-    ]
-    .into_iter()
-    .map(|(value, label, selected)| MenuItem {
-        value: value.into(),
-        label: label.into(),
-        detail: None,
-        selected,
-    })
-    .collect()
-}
-
-pub(crate) fn toggle_cluster_usage(state: &mut State, value: &str) {
-    let Some(Editor {
-        value: Draft::Cluster { used_for, .. },
-        ..
-    }) = state.fleet.inventory_view.editor.as_mut()
-    else {
-        return;
-    };
-    match value {
-        "discovery" => used_for.discovery = !used_for.discovery,
-        "validation" => used_for.validation = !used_for.validation,
-        _ => {}
-    }
 }
 
 pub(crate) fn toggle_cluster_member(state: &mut State, value: &str) {
@@ -810,9 +1069,12 @@ pub(crate) fn container_menu_items(state: &State, field: ContainerField) -> Vec<
 }
 
 pub(crate) fn select_container_field(state: &mut State, field: ContainerField, value: String) {
+    let id = editor(state).id;
     let Draft::Container {
         engine,
         host,
+        image,
+        dockerfile,
         image_preset,
         ..
     } = &mut editor(state).value
@@ -833,6 +1095,13 @@ pub(crate) fn select_container_field(state: &mut State, field: ContainerField, v
                 .iter()
                 .find(|option| option.label() == value)
             {
+                if *image_preset == ContainerImage::Dockerfile
+                    && *option == ContainerImage::Other
+                    && image.text
+                        == beale_contracts::compute::dockerfile_image(id, dockerfile.text.trim())
+                {
+                    image.text.clear();
+                }
                 *image_preset = *option;
             }
         }
@@ -882,30 +1151,6 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 .label("Name"),
                 theme,
             )];
-            let selected_uses = cluster_usage_items(state)
-                .into_iter()
-                .filter(|item| item.selected)
-                .map(|item| item.label)
-                .collect::<Vec<_>>();
-            let value = if selected_uses.is_empty() {
-                "None selected".to_owned()
-            } else {
-                selected_uses.join(", ")
-            };
-            rows.push(row_with_control(
-                "Used For",
-                "Show this cluster in the selected New Research compute lists.",
-                selection_button(
-                    value.clone(),
-                    state.selection_menu == Some(SelectionMenu::ClusterUsage),
-                    |state| toggle_selection_menu(state, SelectionMenu::ClusterUsage),
-                    theme,
-                )
-                .key("hive-cluster-used-for")
-                .role("button")
-                .label(format!("Used For: {value}")),
-                theme,
-            ));
             let available = state.fleet.inventory_members();
             rows.extend(ClusterMemberField::ALL.map(|field| {
                 let count = selected
@@ -949,6 +1194,8 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             engine,
             host,
             image,
+            dockerfile,
+            dockerfile_instructions,
             image_preset,
             max_concurrent_agents,
             allow_auto_scaling,
@@ -975,7 +1222,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 ),
                 row_with_control(
                     ContainerField::Image.label(),
-                    "Choose an operating-system image or Other for a custom image.",
+                    "Choose an existing image, or Dockerfile to build one on this container's app server.",
                     container_selector(state, ContainerField::Image, image_preset.label(), theme),
                     theme,
                 ),
@@ -1049,6 +1296,81 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                     ),
                 );
             }
+            if *image_preset == ContainerImage::Dockerfile {
+                rows.insert(3, row_with_control(
+                    "Instructions",
+                    "Describe the software to include. The default model drafts a Dockerfile for your review.",
+                    text_input(dockerfile_instructions, ui_font(14.0, 400.0))
+                        .key("hive-container-dockerfile-instructions")
+                        .w_full().h(90.0).padding(10.0)
+                        .fill(theme.color("#282828"))
+                        .on_edit(|state: &mut State| {
+                            let Draft::Container { dockerfile_instructions, .. } = &mut editor(state).value else { unreachable!() };
+                            dockerfile_instructions
+                        }),
+                    theme,
+                ));
+                rows.insert(
+                    4,
+                    row_with_control(
+                        "Draft",
+                        "Generate a candidate. You can edit it before approving and saving.",
+                        form_button(
+                            if draft.drafting {
+                                "Drafting..."
+                            } else {
+                                "Generate Dockerfile"
+                            },
+                            theme,
+                        )
+                        .key("hive-container-dockerfile-generate")
+                        .disabled(draft.drafting)
+                        .on_press(draft_dockerfile),
+                        theme,
+                    ),
+                );
+                rows.insert(5, row_with_control(
+                    "Dockerfile",
+                    "Builds on the selected app server when this container starts. No local files are included in the build context; multi-stage COPY --from works.",
+                    text_input(dockerfile, ui_font(13.0, 400.0))
+                        .key("hive-container-dockerfile")
+                        .w_full().h(220.0).padding(10.0)
+                        .fill(theme.color("#282828"))
+                        .on_edit(|state: &mut State| {
+                            let Draft::Container { dockerfile, .. } = &mut editor(state).value else { unreachable!() };
+                            dockerfile
+                        }),
+                    theme,
+                ));
+                rows.insert(6, row_with_control(
+                    "Local file",
+                    "Load a Dockerfile from this computer into the editable draft. Its contents are saved with the container definition.",
+                    form_button("Load Dockerfile", theme)
+                        .key("hive-container-dockerfile-load")
+                        .on_press_tx(|state: &mut State, tx| {
+                            let id = state.fleet.inventory_view.editor.as_ref().map(|item| item.id);
+                            tx.open_file(FileDialogOptions { title: "Choose Dockerfile".into(), ..Default::default() }, move |state: &mut State, result, _| {
+                                let Some(current) = state.fleet.inventory_view.editor.as_mut().filter(|item| Some(item.id) == id) else { return; };
+                                let Draft::Container { dockerfile, image_preset, .. } = &mut current.value else { return; };
+                                if *image_preset != ContainerImage::Dockerfile { return; }
+                                match result {
+                                    Ok(Some(path)) => {
+                                        let source = std::fs::metadata(&path)
+                                            .ok().filter(|meta| meta.is_file() && meta.len() <= beale_contracts::compute::MAX_DOCKERFILE_BYTES as u64)
+                                            .and_then(|_| std::fs::read_to_string(&path).ok());
+                                        match source {
+                                            Some(source) => { dockerfile.text = source; current.error.clear(); },
+                                            None => current.error = "Could not read a UTF-8 Dockerfile of up to 32 KiB.".into(),
+                                        }
+                                    }
+                                    Ok(None) => {},
+                                    Err(_) => current.error = "Could not open the file picker.".into(),
+                                }
+                            });
+                        }),
+                    theme,
+                ));
+            }
 
             (
                 rows,
@@ -1092,9 +1414,23 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .child(el().grow(1.0))
         .child(form_button("Cancel", theme).on_press(close))
         .child(
-            form_button("Save", theme)
-                .disabled(state.fleet.inventory_view.busy)
-                .on_press(save),
+            form_button(
+                if matches!(
+                    &draft.value,
+                    Draft::Container {
+                        image_preset: ContainerImage::Dockerfile,
+                        ..
+                    }
+                ) {
+                    "Approve Dockerfile & Save"
+                } else {
+                    "Save"
+                },
+                theme,
+            )
+            .key("hive-inventory-save")
+            .disabled(state.fleet.inventory_view.busy || draft.drafting)
+            .on_press(save),
         );
     modal_dialog::render(
         modal_dialog::DialogSpec {
@@ -1137,71 +1473,19 @@ mod tests {
     }
 
     #[test]
-    fn cluster_used_for_multiselect_sits_below_name_and_round_trips() {
-        for existing in [false, true] {
-            let mut state = visual_preview::fixture("clusters");
-            let id = Uuid::new_v4();
-            if existing {
-                state.fleet.inventory_view.inventory.clusters.push(Cluster {
-                    id,
-                    name: "Example Cluster".into(),
-                    members: Vec::new(),
-                    workspace_scope: WorkspaceScope::default(),
-                    used_for: ClusterUsage {
-                        discovery: false,
-                        validation: true,
-                    },
-                });
-            }
-            state
-                .fleet
-                .inventory_view
-                .start_cluster(existing.then_some(id));
-            let choices = cluster_usage_items(&state);
-            assert_eq!(choices[0].label, "Discovery");
-            assert_eq!(choices[1].label, "Validation");
-            assert_eq!(choices[0].selected, !existing);
-            assert!(choices[1].selected);
-            let mut runtime = Runtime::new(state, view, (840.0, 720.0), Env::new(true, 1.0));
-            runtime.frame(0.0);
-            let (_, name_y) = runtime.find("hive-inventory-name").unwrap();
-            let (x, y) = runtime.find("hive-cluster-used-for").unwrap();
-            let (_, members_y) = runtime.find(ClusterMemberField::AppServers.key()).unwrap();
-            assert!(name_y < y && y < members_y);
-            runtime.pointer_down(x, y);
-            runtime.pointer_up(x, y);
-            runtime.frame(1.0);
-            for index in if existing { vec![0, 1] } else { vec![1] } {
-                let (x, y) = runtime
-                    .find(&format!("selection-menu-item-{index}"))
-                    .unwrap();
-                runtime.pointer_down(x, y);
-                runtime.pointer_up(x, y);
-                runtime.frame(2.0);
-                assert_eq!(
-                    runtime.state.selection_menu,
-                    Some(SelectionMenu::ClusterUsage)
-                );
-            }
-            let Edit::SaveCluster(saved) = editor(&mut runtime.state).save().unwrap() else {
-                unreachable!()
-            };
-            assert_eq!(
-                saved.used_for,
-                ClusterUsage {
-                    discovery: true,
-                    validation: false
-                }
-            );
-            let id = saved.id;
-            runtime.state.fleet.inventory_view.inventory.clusters = vec![saved];
-            close(&mut runtime.state);
-            assert!(runtime.state.selection_menu.is_none());
-            runtime.state.fleet.inventory_view.start_cluster(Some(id));
-            let choices = cluster_usage_items(&runtime.state);
-            assert!(choices[0].selected);
-            assert!(!choices[1].selected);
-        }
+    fn cluster_editor_shows_members_directly_after_name() {
+        let mut state = visual_preview::fixture("clusters");
+        state.fleet.inventory_view.start_cluster(None);
+        let mut runtime = Runtime::new(state, view, (840.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (_, name_y) = runtime.find("hive-inventory-name").unwrap();
+        let (_, members_y) = runtime.find(ClusterMemberField::AppServers.key()).unwrap();
+        assert!(name_y < members_y);
+        assert!(runtime.find("hive-cluster-used-for").is_none());
+        assert!(matches!(
+            editor(&mut runtime.state).save(),
+            Ok(Edit::SaveCluster(_))
+        ));
     }
 
     #[test]
@@ -1209,7 +1493,6 @@ mod tests {
         let mut state = visual_preview::fixture("clusters");
         let id = Uuid::new_v4();
         state.fleet.inventory_view.inventory.clusters.push(Cluster {
-            used_for: ClusterUsage::default(),
             id,
             name: "Example Cluster".into(),
             members: vec![Member {
@@ -1369,6 +1652,7 @@ mod tests {
                     engine: ContainerEngine::Docker,
                     host: LOCAL_HOST.to_owned(),
                     image: "example/image".to_owned(),
+                    dockerfile: None,
                     allow_auto_scaling: false,
                     max_concurrent_agents: 1,
                 });
@@ -1411,11 +1695,19 @@ mod tests {
             state.fleet.inventory_view.start_container(None);
             select_container_field(&mut state, ContainerField::Engine, engine.label().into());
             let choices = container_menu_items(&state, ContainerField::Image);
-            assert_eq!(choices.len(), 5);
-            assert_eq!(choices.last().unwrap().label, "Other");
+            assert_eq!(choices.len(), 6);
+            assert_eq!(choices[4].label, "Other");
+            assert_eq!(choices[5].label, "Dockerfile");
             assert!(choices.iter().all(|item| {
-                ["Ubuntu", "Debian", "Alpine Linux", "Fedora", "Other"]
-                    .contains(&item.label.as_str())
+                [
+                    "Ubuntu",
+                    "Debian",
+                    "Alpine Linux",
+                    "Fedora",
+                    "Other",
+                    "Dockerfile",
+                ]
+                .contains(&item.label.as_str())
             }));
             let mut runtime = Runtime::new(state, view, (840.0, 800.0), Env::new(true, 1.0));
             runtime.frame(0.0);
@@ -1452,7 +1744,7 @@ mod tests {
             runtime.state.fleet.inventory_view.start_container(Some(id));
             assert!(
                 container_menu_items(&runtime.state, ContainerField::Image)
-                    .last()
+                    .get(4)
                     .unwrap()
                     .selected
             );
@@ -1464,15 +1756,116 @@ mod tests {
     }
 
     #[test]
+    fn dockerfile_progress_chat_streams_and_cancels_without_closing_editor() {
+        use beale_contracts::compute::DockerfileDraftEvent;
+        let mut state = visual_preview::fixture("containers");
+        state.fleet.inventory_view.start_container(None);
+        select_container_field(&mut state, ContainerField::Image, "Dockerfile".into());
+        let current = editor(&mut state);
+        let Draft::Container {
+            dockerfile_instructions,
+            ..
+        } = &mut current.value
+        else {
+            unreachable!()
+        };
+        dockerfile_instructions.text = "Include Python and example tools".into();
+        current.drafting = true;
+        current.draft_request_id = Some(Uuid::new_v4());
+        current.append_draft_event(DockerfileDraftEvent::ReasoningDelta {
+            text: "Select ".into(),
+            output_index: 1,
+            summary_index: 2,
+        });
+        current.append_draft_event(DockerfileDraftEvent::ReasoningDelta {
+            text: "packages".into(),
+            output_index: 1,
+            summary_index: 2,
+        });
+        current.append_draft_event(DockerfileDraftEvent::DraftDelta {
+            text: "FROM example.test/base:1\n".into(),
+        });
+        assert_eq!(current.draft_transcript.len(), 2);
+        assert!(
+            matches!(&current.draft_transcript[0], DockerfileDraftEvent::ReasoningDelta { text, .. } if text == "Select packages")
+        );
+        let mut runtime = Runtime::new(state, view, (1000.0, 900.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("dockerfile-draft-chat").is_some());
+        assert!(runtime.find("dockerfile-draft-chat-request").is_some());
+        assert!(runtime.find("dockerfile-draft-entry-1").is_some());
+        let (x, y) = runtime.find("dockerfile-draft-chat-close").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.find("dockerfile-draft-chat").is_none());
+        assert!(runtime.find("hive-inventory-dialog").is_some());
+        assert!(!editor(&mut runtime.state).drafting);
+    }
+
+    #[test]
+    fn dockerfile_draft_is_reviewed_and_saved_as_a_local_image() {
+        let mut state = visual_preview::fixture("containers");
+        state.fleet.inventory_view.start_container(None);
+        select_container_field(&mut state, ContainerField::Image, "Dockerfile".into());
+        editor(&mut state).name.text = "Example Dockerfile container".into();
+        let mut runtime = Runtime::new(state, view, (1000.0, 1100.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(
+            runtime
+                .find("hive-container-dockerfile-instructions")
+                .is_some()
+        );
+        assert!(runtime.find("hive-container-dockerfile-generate").is_some());
+        assert!(runtime.find("hive-container-dockerfile-load").is_some());
+        assert!(runtime.find("hive-container-dockerfile").is_some());
+        assert!(runtime.find("hive-inventory-save").is_some());
+        let Draft::Container { dockerfile, .. } = &mut editor(&mut runtime.state).value else {
+            unreachable!()
+        };
+        dockerfile.text = "FROM example.test/research:1\nRUN echo example".into();
+        let Edit::SaveContainer(saved) = editor(&mut runtime.state).save().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            saved.dockerfile.as_deref(),
+            Some("FROM example.test/research:1\nRUN echo example")
+        );
+        assert_eq!(
+            saved.image,
+            beale_contracts::compute::dockerfile_image(
+                saved.id,
+                saved.dockerfile.as_deref().unwrap()
+            )
+        );
+        let mut inventory = Inventory::default();
+        inventory.apply(Edit::SaveContainer(saved.clone())).unwrap();
+        runtime.state.fleet.inventory_view.inventory = inventory;
+        runtime
+            .state
+            .fleet
+            .inventory_view
+            .start_container(Some(saved.id));
+        let Edit::SaveContainer(reopened) = editor(&mut runtime.state).save().unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(reopened, saved);
+        select_container_field(&mut runtime.state, ContainerField::Image, "Other".into());
+        let Draft::Container { image, .. } = &editor(&mut runtime.state).value else {
+            unreachable!()
+        };
+        assert!(image.text.is_empty());
+    }
+
+    #[test]
     fn image_presets_round_trip_and_engine_changes_preserve_custom_drafts() {
         let mut state = visual_preview::fixture("containers");
         state.fleet.inventory_view.start_container(None);
         for engine in ContainerEngine::ALL {
             select_container_field(&mut state, ContainerField::Engine, engine.label().into());
-            for preset in ContainerImage::choices(engine)
-                .iter()
-                .filter(|preset| **preset != ContainerImage::Other)
-            {
+            for preset in ContainerImage::choices(engine).iter().filter(|preset| {
+                !matches!(**preset, ContainerImage::Other | ContainerImage::Dockerfile)
+            }) {
                 select_container_field(&mut state, ContainerField::Image, preset.label().into());
                 let Edit::SaveContainer(saved) = editor(&mut state).save().unwrap() else {
                     unreachable!()
@@ -1554,7 +1947,6 @@ mod tests {
             Env::new(true, 1.0),
         );
         runtime.frame(0.0);
-        assert!(runtime.find("new-research-discovery-compute").is_some());
-        assert!(runtime.find("new-research-validation-compute").is_some());
+        assert!(runtime.find("new-research-agent-compute").is_some());
     }
 }

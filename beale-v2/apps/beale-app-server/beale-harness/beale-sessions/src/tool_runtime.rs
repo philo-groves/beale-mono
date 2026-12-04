@@ -90,6 +90,45 @@ pub(crate) fn live_review_context(state: &SessionState, workspace: &str) -> anyh
     Ok(context)
 }
 
+pub(crate) fn operator_review_context(
+    state: &SessionState,
+    workspace: &str,
+    session_id: &str,
+    current_user_prompt: Option<&str>,
+) -> anyhow::Result<String> {
+    let mut context = live_review_context(state, workspace)?;
+    append_operator_prompts(state, session_id, current_user_prompt, &mut context)?;
+    Ok(context)
+}
+
+pub(crate) fn append_operator_prompts(
+    state: &SessionState,
+    session_id: &str,
+    current_user_prompt: Option<&str>,
+    context: &mut String,
+) -> anyhow::Result<()> {
+    let mut prompts = state.db.session_user_prompts(session_id)?;
+    #[cfg(feature = "swarm")]
+    if let Some(service) = state.swarm.get()
+        && let Some(prompt) = service.operator_session_prompt(session_id)?
+    {
+        prompts.insert(0, prompt);
+    }
+    if let Some(prompt) = current_user_prompt.filter(|prompt| !prompt.trim().is_empty()) {
+        prompts.push(prompt.to_owned());
+    }
+    if !prompts.is_empty() {
+        context.push_str(
+            "\nOperator session and task instructions (oldest to newest; automatic continuations omitted):",
+        );
+        for prompt in prompts {
+            context.push_str("\n- ");
+            context.push_str(&super::bounded_context(&prompt, 16_384));
+        }
+    }
+    Ok(())
+}
+
 fn scope_unavailable() -> ReviewDecision {
     ReviewDecision { approved: false, reviewed: false,
         reason: "Review unavailable: workspace scope changed or could not be loaded. Retry with current scope.".into() }
@@ -98,13 +137,18 @@ fn scope_unavailable() -> ReviewDecision {
 pub(crate) async fn review_current_scope<F: std::future::Future<Output = ReviewDecision>>(
     state: &SessionState,
     workspace: &str,
+    session_id: &str,
+    current_user_prompt: Option<&str>,
     review: impl FnOnce(String) -> F,
 ) -> ReviewDecision {
-    let Ok(context) = live_review_context(state, workspace) else {
+    let Ok(context) = operator_review_context(state, workspace, session_id, current_user_prompt)
+    else {
         return scope_unavailable();
     };
     let decision = review(context.clone()).await;
-    if !live_review_context(state, workspace).is_ok_and(|current| current == context) {
+    if !operator_review_context(state, workspace, session_id, current_user_prompt)
+        .is_ok_and(|current| current == context)
+    {
         return scope_unavailable();
     }
     decision
@@ -171,6 +215,8 @@ pub(crate) struct ToolRuntime<'a> {
     pub state: &'a SessionState,
     pub workspace_id: &'a str,
     pub session_id: &'a str,
+    /// The current operator turn; automatic continuation prompts are excluded.
+    pub current_user_prompt: Option<&'a str>,
     /// Main node ID or subagent ID, used where a feature records its author.
     pub agent_id: &'a str,
     /// Stored top-level role of the calling agent.
@@ -192,22 +238,28 @@ impl ToolRuntime<'_> {
     }
 
     async fn review_call(&self, name: &str, arguments: &Value) -> ReviewDecision {
-        review_current_scope(self.state, self.workspace_id, |context| async move {
-            beale_safety::review(
-                &self.state.db,
-                &self.state.provider,
-                &self.state.credentials,
-                ReviewRequest {
-                    provider: self.review.provider,
-                    mode: self.review.mode,
-                    model: self.review.model,
-                    name,
-                    arguments,
-                    workspace_context: &context,
-                },
-            )
-            .await
-        })
+        review_current_scope(
+            self.state,
+            self.workspace_id,
+            self.session_id,
+            self.current_user_prompt,
+            |context| async move {
+                beale_safety::review(
+                    &self.state.db,
+                    &self.state.provider,
+                    &self.state.credentials,
+                    ReviewRequest {
+                        provider: self.review.provider,
+                        mode: self.review.mode,
+                        model: self.review.model,
+                        name,
+                        arguments,
+                        workspace_context: &context,
+                    },
+                )
+                .await
+            },
+        )
         .await
     }
 
@@ -300,6 +352,22 @@ impl ToolRuntime<'_> {
         let mut result = self
             .run(call_id, name, arguments, approval.reviewed, pending, stop)
             .await;
+        #[cfg(feature = "findings")]
+        if !result.is_error
+            && beale_findings::is_tool(name)
+            && !matches!(
+                name,
+                "findings_query"
+                    | "findings_read"
+                    | "findings_history"
+                    | "research_findings_query"
+                    | "research_findings_read"
+            )
+            && let Err(error) =
+                super::finding_heat::publish(&self.state.db, self.workspace_id, self.session_id)
+        {
+            beale_host_log::error!("could not publish finding rating: {error:#}");
+        }
         result.output = self.redactor.redact(&result.output).into_owned();
         result
     }

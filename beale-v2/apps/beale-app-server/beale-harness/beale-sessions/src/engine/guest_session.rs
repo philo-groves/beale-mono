@@ -1,0 +1,958 @@
+//! Durable top-level assigned turns executed on the host or selected guest.
+use super::*;
+use crate::runner::Profile;
+use beale_contracts::{
+    agent_state::{LoopState, Phase},
+    compute::{Selection, SwarmConfiguration},
+    runner::{
+        Assignment, Checkpoint, Control, GuestOs, InferenceResult, Lease, Progress, ProgressUpdate,
+        Purpose, Request as RunnerRequest, Response as RunnerResponse,
+    },
+    swarm::FlowId,
+};
+use beale_storage::rusqlite::{OptionalExtension, params};
+use std::time::Duration;
+
+fn internal(error: impl std::fmt::Display) -> TurnError {
+    beale_host_log::error!("guest session failed: {error}");
+    TurnError::Internal
+}
+fn compute_error(error: anyhow::Error) -> TurnError {
+    if let Some(setup) = error.downcast_ref::<crate::swarm::SetupError>() {
+        beale_host_log::error!("guest compute setup failed: {setup}");
+        return match setup {
+            crate::swarm::SetupError::Endpoint => TurnError::ComputeEndpoint,
+            crate::swarm::SetupError::Package => TurnError::ComputePackage,
+            crate::swarm::SetupError::Shell => TurnError::ComputeShell,
+            crate::swarm::SetupError::Image => TurnError::ComputeImage,
+        };
+    }
+    internal(error)
+}
+
+fn commentary_event(turn: i64, sequence: i64, text: String) -> Option<SessionStreamEvent> {
+    let segment_index = u32::try_from(sequence).ok()?.checked_mul(17)?;
+    if segment_index == 0 || text.is_empty() || text.len() > 1_048_576 {
+        return None;
+    }
+    Some(SessionStreamEvent {
+        turn_number: turn as u64,
+        kind: SessionStreamKind::MessageDelta as i32,
+        text,
+        segment_index,
+        agent_role: "main".into(),
+        ..Default::default()
+    })
+}
+
+fn session_row(session: &StoredSession) -> Result<SessionRow, TurnError> {
+    Ok(SessionRow {
+        id: session.id.clone(),
+        workspace_id: session.workspace_id.clone(),
+        title: session.title.clone(),
+        agent_name: session.agent_name.clone(),
+        created_at_ms: i64::try_from(session.created_at_ms).map_err(internal)?,
+        last_message_at_ms: i64::try_from(session.last_message_at_ms).map_err(internal)?,
+    })
+}
+
+struct Activity {
+    tools: Vec<ToolCallRow>,
+    reasoning: Vec<ReasoningSummaryRow>,
+    commentary: Vec<CommentaryRow>,
+    usage: Vec<ModelUsageRow>,
+}
+
+fn goal_signal(activity: &Activity) -> Option<beale_goals::Signal> {
+    activity
+        .tools
+        .iter()
+        .rev()
+        .filter(|row| row.name == beale_goals::TOOL_NAME && !row.is_error)
+        .find_map(|row| {
+            serde_json::from_str::<Value>(&row.arguments)
+                .ok()
+                .and_then(|value| beale_goals::parse_signal(&value).ok())
+        })
+}
+
+/// Read only committed host receipts. The guest checkpoint is authoritative
+/// for the answer, while these rows supply the transcript and usage detail.
+fn activity(
+    db: &HostDatabase,
+    assignment_id: &str,
+    request: &SubmitSessionTurnRequest,
+    turn_number: i64,
+) -> Result<Activity, TurnError> {
+    let operations: Vec<(String, Option<String>, String, i64)> = db
+        .with_connection(|db| {
+            let mut query = db.prepare(
+                "SELECT id,CASE WHEN kind='call_tool' THEN request END,response,started_at_ms FROM runner_operations
+             WHERE assignment_id=?1 AND state='committed' AND kind IN ('infer','call_tool')
+             ORDER BY rowid",
+            )?;
+            Ok(query
+                .query_map([assignment_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+        .map_err(internal)?;
+    let mut result = Activity {
+        tools: Vec::new(),
+        reasoning: Vec::new(),
+        commentary: Vec::new(),
+        usage: Vec::new(),
+    };
+    for (id, encoded_request, encoded_response, started_at_ms) in operations {
+        // Inference request bodies are not retained; only tool calls are read.
+        let operation: Option<RunnerRequest> = encoded_request
+            .map(|request| serde_json::from_str(&request))
+            .transpose()
+            .map_err(internal)?;
+        let response: RunnerResponse = serde_json::from_str(&encoded_response).map_err(internal)?;
+        match (operation, response) {
+            (Some(RunnerRequest::CallTool(call)), RunnerResponse::ToolResult(output)) => {
+                let arguments: Value =
+                    serde_json::from_str(&call.payload.call.arguments).unwrap_or(Value::Null);
+                let summary = base_tool_summary(&call.payload.call.name, &arguments);
+                result.tools.push(ToolCallRow {
+                    id,
+                    turn_number,
+                    ordinal: result.tools.len() as i64,
+                    name: call.payload.call.name,
+                    summary,
+                    arguments: call.payload.call.arguments,
+                    output: output.model_output,
+                    is_error: output.is_error,
+                    agent_role: "main".into(),
+                    created_at_ms: started_at_ms.max(0),
+                });
+            }
+            (
+                None,
+                RunnerResponse::Inference(InferenceResult::Completed {
+                    text,
+                    calls,
+                    reasoning_summaries,
+                    usage,
+                    ..
+                }),
+            ) => {
+                for text in reasoning_summaries
+                    .into_iter()
+                    .filter(|text| !text.trim().is_empty())
+                {
+                    result.reasoning.push(ReasoningSummaryRow {
+                        turn_number,
+                        ordinal: result.reasoning.len() as i64,
+                        after_tool_count: result.tools.len() as i64,
+                        text,
+                        agent_role: "main".into(),
+                    });
+                }
+                if !calls.is_empty() && !text.trim().is_empty() {
+                    result.commentary.push(CommentaryRow {
+                        turn_number,
+                        ordinal: result.commentary.len() as i64,
+                        after_tool_count: result.tools.len() as i64,
+                        text,
+                        agent_role: "main".into(),
+                    });
+                }
+                result.usage.push(ModelUsageRow {
+                    agent_id: "main".into(),
+                    role: "main".into(),
+                    provider: request.provider,
+                    method: request.method,
+                    model: request.model.clone(),
+                    input_tokens: usage.as_ref().map(|usage| usage.input_tokens as i64),
+                    output_tokens: usage.as_ref().map(|usage| usage.output_tokens as i64),
+                    cache_read_tokens: usage
+                        .as_ref()
+                        .and_then(|usage| usage.cache_read_tokens.map(|value| value as i64)),
+                    work_elapsed_ms: None,
+                    duration_ms: 0,
+                    observed_at_ms: started_at_ms.max(0),
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare(
+    state: &SessionState,
+    request: &SubmitSessionTurnRequest,
+    session: &StoredSession,
+    turns: &[StoredTurn],
+    assignment_id: &str,
+    turn_number: i64,
+    swarm: bool,
+    goal: Option<&GoalRow>,
+) -> Result<(Assignment, Profile), TurnError> {
+    let details = state.workspaces.details_for_host(&request.workspace_id)?;
+    let workspace_mode = state
+        .db
+        .registered_workspace_mode(&request.workspace_id)
+        .map_err(internal)?;
+    let mut enabled = Vec::new();
+    let mut definitions = beale_tools::definitions();
+    for feature in features::native_features() {
+        if feature.id == beale_goals::FEATURE_ID
+            || feature.id == beale_fleet::FEATURE_ID
+            || feature.id == beale_swarm::FEATURE_ID
+        {
+            continue;
+        }
+        if features::applies(&state.db, feature.id, &request.workspace_id).map_err(internal)? {
+            enabled.push(feature.id.to_owned());
+            definitions.extend(feature.for_mode(workspace_mode).definitions);
+        }
+    }
+    let goal_active = goal.is_some_and(|goal| goal.status == GoalStatus::Active as i32);
+    if goal_active {
+        enabled.push(beale_goals::FEATURE_ID.into());
+        definitions.push(beale_goals::definition());
+    }
+    let mut plugins = Vec::new();
+    for plugin in state
+        .plugins
+        .available(&request.workspace_id)
+        .map_err(internal)?
+    {
+        plugins.push(
+            state
+                .plugins
+                .snapshot(&plugin.name, &request.workspace_id)
+                .await
+                .map_err(internal)?,
+        );
+    }
+    if plugins.iter().any(|plugin| plugin.manifest.has_tools) {
+        definitions.push(beale_tools::plugin_call_definition());
+    }
+    let catalog = crate::runner_contract::catalog_for_mode(
+        workspace_mode,
+        &definitions,
+        &enabled,
+        GuestOs::Linux,
+    )
+    .map_err(internal)?;
+    let journal = state
+        .swarm
+        .get()
+        .ok_or(TurnError::ComputeUnavailable)?
+        .session_journal();
+    let root = state.workspaces.directory(&request.workspace_id)?;
+    let mut paths = Vec::new();
+    for name in ["workspace.json", "AGENTS.md", "RULES.md"] {
+        if root.join(name).try_exists().map_err(internal)? {
+            paths.push(name.to_owned());
+        }
+    }
+    let old = journal.workspace_snapshot(&request.workspace_id).ok();
+    let snapshot = journal
+        .stage_task_workspace(
+            &state.workspaces,
+            &request.workspace_id,
+            &paths,
+            &plugins,
+            old.as_ref().map(|snapshot| snapshot.revision.as_str()),
+        )
+        .map_err(internal)?;
+    let context =
+        review_workspace_context(&details.guidance, &details.rules, &details.surfaces, true);
+    let mut guidance = catalog
+        .features
+        .iter()
+        .map(|feature| feature.guidance.as_str())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if swarm {
+        guidance.push_str("\n\n");
+        guidance.push_str(beale_swarm::GUIDANCE);
+    }
+    let mode_section = system_prompt::workspace_mode(&details).map_err(internal)?;
+    let goal_section = goal
+        .filter(|_| goal_active)
+        .map(|goal| {
+            beale_goals::system_section(
+                beale_goals::Limits {
+                    max_turns: goal.max_turns as u64,
+                    max_duration_minutes: goal.max_duration_minutes as u64,
+                },
+                goal.turns_used as u64,
+                goal.active_ms as u64,
+            )
+        })
+        .unwrap_or_default();
+    let guest_section = "The harness routes each agent to its selected compute. Local Only executes on the app-server host; explicit VM and container selections execute in that guest. The app server retains credentials and canonical research records.";
+    let mut instructions = system_prompt::load(
+        state.workspaces.root(),
+        &[
+            &context,
+            &guidance,
+            &mode_section,
+            &goal_section,
+            guest_section,
+        ],
+    )
+    .map_err(internal)?;
+    instructions.push_str(&format!(
+        "\n\nMain research agent name: {}. Session identity: {}. Use this stable name when identifying yourself as an author.",
+        session.agent_name, session.id
+    ));
+    if swarm {
+        instructions.push_str("\n\nYou are the lead agent for this Subagents session. Delegate only when it helps complete the user's research request.");
+    }
+    let mut messages = Vec::with_capacity(turns.len() * 2 + 1);
+    for turn in turns {
+        messages.push(TextMessage {
+            role: TextRole::User,
+            text: turn.prompt.clone(),
+        });
+        messages.push(TextMessage {
+            role: TextRole::Assistant,
+            text: turn.answer.clone(),
+        });
+    }
+    messages.push(TextMessage {
+        role: TextRole::User,
+        text: request.prompt.clone(),
+    });
+    let mut input = input_messages(&messages);
+    let provider = match ProviderId::try_from(request.provider) {
+        Ok(ProviderId::Openai) => Provider::OpenAi,
+        Ok(ProviderId::Anthropic) => Provider::Anthropic,
+        Ok(ProviderId::Xai) => Provider::Xai,
+        Ok(ProviderId::Zai) => Provider::Zai,
+        Ok(ProviderId::Openrouter) => Provider::OpenRouter,
+        Ok(ProviderId::Custom) => Provider::Custom,
+        _ => return Err(TurnError::Invalid),
+    };
+    let mode = match AuthMethod::try_from(request.method) {
+        Ok(AuthMethod::Subscription) => AuthMode::Subscription,
+        Ok(AuthMethod::ApiKey) => AuthMode::ApiKey,
+        _ => return Err(TurnError::Invalid),
+    };
+    if provider != Provider::OpenAi {
+        input.insert(0, json!({"role":"system","content":instructions}));
+    }
+    let profile = Profile {
+        id: assignment_id.to_owned(),
+        provider: request.provider,
+        method: request.method,
+        model: request.model.clone(),
+        reasoning_effort: request.reasoning_effort,
+        custom_provider_id: String::new(),
+    };
+    let assignment = Assignment {
+        lease: Lease {
+            assignment_id: assignment_id.to_owned(),
+            epoch: 1,
+        },
+        runner_id: "pending-allocation".into(),
+        lease_expires_at_ms: crate::runner::now() + 300_000,
+        workspace_id: request.workspace_id.clone(),
+        session_id: session.id.clone(),
+        agent_id: format!("main-{turn_number}"),
+        parent_agent_id: None,
+        role: "main".into(),
+        turn_number: turn_number as u64,
+        purpose: Purpose::Discovery,
+        config_revision: 1,
+        inference_profile_id: profile.id.clone(),
+        instructions,
+        tools: catalog.tools,
+        features: catalog.features,
+        plugins: snapshot.plugins,
+        workspace_revision: snapshot.revision,
+        files: snapshot.files,
+        required_capabilities: catalog.required_capabilities,
+        checkpoint: Checkpoint {
+            schema_version: beale_contracts::agent_state::SCHEMA_VERSION,
+            revision: 0,
+            state: LoopState::new(beale_providers::message_format(provider, mode), input),
+        },
+    };
+    Ok((assignment, profile))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run(
+    state: &SessionState,
+    request: SubmitSessionTurnRequest,
+    _progress: Option<mpsc::Sender<SessionStreamEvent>>,
+    stop: Option<watch::Receiver<bool>>,
+    recovery: &recovery::Recovery,
+    mut session: StoredSession,
+    mut turns: Vec<StoredTurn>,
+    compute: Selection,
+    compute_commit: beale_storage::compute::SelectionCommit,
+    _provider: Provider,
+    _mode: AuthMode,
+    turn_number: i64,
+    automatic: bool,
+) -> Result<SessionDetail, TurnError> {
+    let service = state.swarm.get().ok_or(TurnError::ComputeUnavailable)?;
+    let assignment_key = format!("{}.{}", recovery.id, turn_number);
+    let is_swarm = compute.swarm_configuration == Some(SwarmConfiguration::Subagents);
+    if is_swarm
+        && !features::applies(&state.db, beale_swarm::FEATURE_ID, &session.workspace_id)
+            .map_err(internal)?
+    {
+        return Err(TurnError::Conflict);
+    }
+    if !request.agent_role.is_empty() {
+        return Err(TurnError::Invalid);
+    }
+    let history_bytes = request.prompt.len()
+        + turns
+            .iter()
+            .map(|turn| turn.prompt.len().saturating_add(turn.answer.len()))
+            .sum::<usize>();
+    if history_bytes.saturating_add(INTERRUPTED_ANSWER.len()) > MAX_HISTORY_BYTES {
+        return Err(TurnError::Conflict);
+    }
+    let mut goal = saved_goal(&state.db, &session.id).map_err(internal)?;
+    if request.goal_mode {
+        if !turns.is_empty() || goal.is_some() {
+            return Err(TurnError::Invalid);
+        }
+        goal = Some(GoalRow {
+            session_id: session.id.clone(),
+            objective: request.prompt.clone(),
+            status: GoalStatus::Active as i32,
+            turns_used: 0,
+            required_state: String::new(),
+            max_turns: request.goal_max_turns as i64,
+            max_duration_minutes: request.goal_max_duration_minutes as i64,
+            active_ms: 0,
+        });
+    } else if !automatic
+        && let Some(saved) = goal.as_mut()
+        && matches!(
+            GoalStatus::try_from(saved.status),
+            Ok(GoalStatus::Waiting | GoalStatus::Paused)
+        )
+    {
+        let limits = beale_goals::Limits {
+            max_turns: saved.max_turns as u64,
+            max_duration_minutes: saved.max_duration_minutes as u64,
+        };
+        if !limits.reached(saved.turns_used as u64, saved.active_ms as u64) {
+            saved.status = GoalStatus::Active as i32;
+            saved.required_state.clear();
+        }
+    }
+    // A guest must have a durable session owner before it can call feature
+    // tools. Retry observes this row instead of creating a second session.
+    if state.db.session(&session.id).map_err(internal)?.is_none() {
+        let row = session_row(&session)?;
+        state
+            .db
+            .create_session(&row, None, |tx| {
+                beale_storage::compute::insert_session_selection(tx, &session.id, &compute)
+            })
+            .map_err(internal)?;
+    }
+    // One recovery job may advance several Goal Mode turns. Give each turn a
+    // distinct runner and Swarm identity while retaining the recovery owner.
+    let assignment_id = assignment_key.as_str();
+    let journal = service.session_journal();
+    if is_swarm {
+        if service.get(assignment_id).is_err() {
+            let (assignment, profile) = prepare(
+                state,
+                &request,
+                &session,
+                &turns,
+                assignment_id,
+                turn_number,
+                true,
+                goal.as_ref(),
+            )
+            .await?;
+            service
+                .start(
+                    assignment,
+                    profile,
+                    FlowId::lineage(),
+                    request.prompt.clone(),
+                )
+                .map_err(internal)?;
+        }
+    } else if journal
+        .observation(assignment_id, crate::runner::now())
+        .map_err(internal)?
+        .is_none()
+    {
+        let (mut assignment, profile) = prepare(
+            state,
+            &request,
+            &session,
+            &turns,
+            assignment_id,
+            turn_number,
+            false,
+            goal.as_ref(),
+        )
+        .await?;
+        loop {
+            if stop_requested(&stop) {
+                // Nothing was dispatched, so give the reserved capacity back
+                // now instead of leaving it to expire on its owner.
+                let _ = service.release_session(assignment_id).await;
+                return Err(TurnError::Conflict);
+            }
+            let placement = match service.allocate_session(&assignment, compute.agent).await {
+                Ok(placement) => placement,
+                Err(error) => {
+                    let error = compute_error(error);
+                    // An internal failure is retried under this same identity
+                    // and replays its reservation. Any other failure ends the
+                    // turn, so its reservation would never be used.
+                    if !matches!(error, TurnError::Internal) {
+                        let _ = service.release_session(assignment_id).await;
+                    }
+                    return Err(error);
+                }
+            };
+            match placement {
+                Some(runner_id) => {
+                    assignment.runner_id = runner_id;
+                    assignment.lease_expires_at_ms = crate::runner::now() + 300_000;
+                    if assignment.runner_id == crate::runner::HOST_RUNNER {
+                        service
+                            .start_host_assignment(&mut assignment, &profile)
+                            .map_err(internal)?;
+                    } else {
+                        crate::runner_contract::restrict_worker_execution(&mut assignment);
+                        let guest = journal
+                            .descriptor(&assignment.runner_id)
+                            .map_err(internal)?
+                            .ok_or(TurnError::Internal)?;
+                        crate::runner_contract::retarget_shell(&mut assignment.tools, guest.os)
+                            .map_err(internal)?;
+                        journal
+                            .assign_once(&assignment, &profile)
+                            .map_err(internal)?;
+                    }
+                    service
+                        .session_dispatched(assignment_id)
+                        .await
+                        .map_err(internal)?;
+                    break;
+                }
+                None => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
+        }
+    }
+    let started = Instant::now();
+    let mut last_progress = recovery
+        .guest_progress_cursor(assignment_id)
+        .map_err(internal)?;
+    let mut stop_sent = false;
+    let (mut answer, ending) = loop {
+        service
+            .resume_host_assignment(assignment_id)
+            .map_err(internal)?;
+        if is_swarm {
+            // The pass is host-wide. A failure in another run, workspace or
+            // peer must not end this turn; the scheduler reports it and the
+            // loop below still observes this assignment's own outcome.
+            let _ = service.tick().await;
+            // This turn's own lead cannot start until the operator fixes the
+            // guest setup. End the run and report that specific problem.
+            if let Some(setup) = service
+                .placement_setup_failure(assignment_id)
+                .map_err(internal)?
+            {
+                service.cancel(assignment_id).map_err(internal)?;
+                return Err(compute_error(anyhow::Error::new(setup)));
+            }
+        }
+        if stop_requested(&stop) && !stop_sent {
+            if is_swarm {
+                service.cancel(assignment_id).map_err(internal)?;
+            }
+            if let Some(observation) = journal
+                .observation(assignment_id, crate::runner::now())
+                .map_err(internal)?
+            {
+                journal
+                    .control(&observation.assignment.lease, Control::Stop)
+                    .map_err(internal)?;
+            }
+            stop_sent = true;
+        }
+        let documents: Vec<(i64, String)> = state.db.with_connection(|db| {
+            let mut query = db.prepare("SELECT sequence,document FROM runner_progress WHERE assignment_id=?1 AND sequence>?2 ORDER BY sequence")?;
+            Ok(query.query_map(params![assignment_id,last_progress], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<Vec<_>, _>>()?)
+        }).map_err(internal)?;
+        for (sequence, document) in documents {
+            let stream_event = if let Ok(ProgressUpdate {
+                event: Progress::Commentary { text },
+                ..
+            }) = serde_json::from_str(&document)
+            {
+                commentary_event(turn_number, sequence, text)
+            } else {
+                None
+            };
+            recovery
+                .append_guest_progress(assignment_id, sequence, stream_event.as_ref())
+                .map_err(internal)?;
+            last_progress = sequence;
+        }
+        if let Some(observation) = journal
+            .observation(assignment_id, crate::runner::now())
+            .map_err(internal)?
+        {
+            if observation.uncertain {
+                return Err(TurnError::Uncertain);
+            }
+            if observation.completed {
+                if let Phase::Done { answer, ending, .. } =
+                    observation.assignment.checkpoint.state.phase
+                {
+                    break (answer, ending);
+                }
+                return Err(TurnError::Internal);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    };
+    if history_bytes.saturating_add(answer.len()) > MAX_HISTORY_BYTES {
+        answer = beale_agent_loop::answers::interrupted(
+            "The provider answer exceeded the session history boundary.",
+        );
+    }
+    if matches!(ending, beale_contracts::agent_state::Ending::Interrupted) {
+        recovery
+            .failure_message("Assigned agent loop was interrupted.")
+            .map_err(internal)?;
+    }
+    session.last_message_at_ms = u64::try_from(time_limit::now_ms()).map_err(internal)?;
+    let title_request = (turn_number == 1).then(|| session_title::TitleRequest {
+        client: state.provider.clone(),
+        credentials: state.credentials.clone(),
+        provider: _provider,
+        mode: _mode,
+        model: request.model.clone(),
+        prompt: request.prompt.clone(),
+        recovery: recovery.clone(),
+        session_id: session.id.clone(),
+    });
+    if let Some(title_request) = title_request
+        && let Some(title) = session_title::generate_and_seed(title_request).await
+    {
+        session.title = title;
+    }
+    turns.push(StoredTurn {
+        number: turn_number,
+        provider: request.provider,
+        method: request.method,
+        model: request.model.clone(),
+        prompt: request.prompt.clone(),
+        answer,
+        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        internal_prompt: automatic,
+        agent_role: "main".into(),
+    });
+    let row = session_row(&session)?;
+    let latest = turns.last().ok_or(TurnError::Internal)?;
+    let mut activity = activity(&state.db, assignment_id, &request, turn_number)?;
+    let mut child_turns = Vec::new();
+    if is_swarm {
+        let run = service.get(assignment_id).map_err(internal)?;
+        for child in run.agents.iter().filter(|agent| agent.parent_id.is_some()) {
+            let Some(outcome) = &child.outcome else {
+                continue;
+            };
+            let mut child_activity =
+                self::activity(&state.db, &child.assignment_id, &request, turn_number)?;
+            let profile: Option<Profile> = state
+                .db
+                .with_connection(|db| {
+                    let encoded: Option<String> = db
+                        .query_row(
+                            "SELECT profile FROM runner_assignments WHERE id=?1",
+                            [&child.assignment_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    encoded
+                        .map(|value| serde_json::from_str(&value).map_err(Into::into))
+                        .transpose()
+                })
+                .map_err(internal)?;
+            let mut messages = vec![json!({"role":"user","text":child.task})];
+            for reasoning in &child_activity.reasoning {
+                messages.push(json!({"role":"reasoning","text":reasoning.text}));
+            }
+            for tool in &mut child_activity.tools {
+                tool.agent_role = child.role.clone();
+                tool.ordinal = activity.tools.len() as i64;
+                messages.push(json!({"role":"tool","tool_call_id":tool.id,"name":tool.name,"summary":tool.summary,"is_error":tool.is_error}));
+                activity.tools.push(tool.clone());
+            }
+            for usage in &mut child_activity.usage {
+                usage.agent_id = child.id.clone();
+                usage.role = child.role.clone();
+                if let Some(profile) = &profile {
+                    usage.provider = profile.provider;
+                    usage.method = profile.method;
+                    usage.model = profile.model.clone();
+                }
+            }
+            activity.usage.extend(child_activity.usage);
+            messages.push(json!({"role":"assistant","text":outcome.answer}));
+            child_turns.push(ChildTurnRow {
+                agent_id: child.id.clone(),
+                role: child.role.clone(),
+                task: child.task.clone(),
+                result: outcome.answer.clone(),
+                is_error: child.status != beale_contracts::swarm::AgentStatus::Completed,
+                messages_json: Value::Array(messages).to_string(),
+                reasoning_json: "[]".into(),
+                completed_at_ms: time_limit::now_ms(),
+            });
+        }
+    }
+    if let Some(saved) = goal
+        .as_mut()
+        .filter(|saved| saved.status == GoalStatus::Active as i32)
+    {
+        saved.turns_used = saved.turns_used.checked_add(1).ok_or(TurnError::Conflict)?;
+        saved.active_ms = saved
+            .active_ms
+            .saturating_add(i64::try_from(latest.duration_ms).map_err(internal)?);
+        let signal = goal_signal_for_answer(&latest.answer, goal_signal(&activity));
+        match beale_goals::after_turn(
+            if matches!(
+                ending,
+                beale_contracts::agent_state::Ending::Stopped
+                    | beale_contracts::agent_state::Ending::Interrupted
+            ) {
+                None
+            } else {
+                signal
+            },
+            saved.turns_used as u64,
+            saved.active_ms as u64,
+            beale_goals::Limits {
+                max_turns: saved.max_turns as u64,
+                max_duration_minutes: saved.max_duration_minutes as u64,
+            },
+        ) {
+            beale_goals::Outcome::Active => {}
+            beale_goals::Outcome::Complete => saved.status = GoalStatus::Complete as i32,
+            beale_goals::Outcome::Waiting(required) => {
+                saved.status = GoalStatus::Waiting as i32;
+                saved.required_state = required;
+            }
+            beale_goals::Outcome::Paused => saved.status = GoalStatus::Paused as i32,
+        }
+    }
+    if is_swarm {
+        // Best effort: the scheduler reconciles the finished run again.
+        let _ = service.tick().await;
+    } else {
+        service
+            .release_session(assignment_id)
+            .await
+            .map_err(internal)?;
+    }
+    {
+        let goal_commit = goal.as_ref().map(beale_goals::GoalCommit);
+        let automation = AutomationOptions {
+            reasoning_effort: request.reasoning_effort,
+            goal_mode: request.goal_mode,
+            goal_max_turns: request.goal_max_turns,
+            goal_max_duration_minutes: request.goal_max_duration_minutes,
+        };
+        let repeat = (turn_number == 1 && !request.repeat_preset.is_empty())
+            .then_some((request.repeat_preset.as_str(), automation));
+        let mut extensions: Vec<&dyn beale_storage::TurnExtension> =
+            vec![&compute_commit, recovery];
+        if let Some(commit) = &goal_commit {
+            extensions.push(commit);
+        }
+        state
+            .db
+            .append_turn_with_metadata(
+                &row,
+                &TurnRow {
+                    number: turn_number,
+                    provider: latest.provider,
+                    method: latest.method,
+                    model: latest.model.clone(),
+                    prompt: latest.prompt.clone(),
+                    answer: latest.answer.clone(),
+                    duration_ms: i64::try_from(latest.duration_ms).map_err(internal)?,
+                    internal_prompt: latest.internal_prompt,
+                },
+                false,
+                TurnActivity {
+                    tools: &activity.tools,
+                    reasoning: &activity.reasoning,
+                    commentary: &activity.commentary,
+                },
+                repeat,
+                TurnMetadata {
+                    model_usage: Some(&activity.usage),
+                    child_turns: &child_turns,
+                    extensions: &extensions,
+                    ..Default::default()
+                },
+            )
+            .map_err(internal)?;
+    }
+    trim_recent_turns(&mut turns);
+    detail(&state.db, &session, &turns).map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beale_contracts::{
+        agent_state::PendingCall,
+        inference::{InferenceCall, InferenceUsage},
+        runner::{Infer, Operation, OperationContext, ToolResult},
+    };
+
+    #[test]
+    fn guest_progress_cursor_and_stream_event_commit_once_across_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "beale-guest-progress-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&path).unwrap();
+        recovery::migrate(&db).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let request = SubmitSessionTurnRequest::default();
+        let first = recovery::Recovery::admit(&db, &id, &request).unwrap();
+        let update = commentary_event(1, 1, "Synthetic progress".into()).unwrap();
+        assert_eq!(update.segment_index, 17);
+        assert_eq!(
+            commentary_event(1, 2, "Next synthetic progress".into())
+                .unwrap()
+                .segment_index,
+            34
+        );
+        assert!(commentary_event(1, 0, "Invalid sequence".into()).is_none());
+        assert!(commentary_event(1, 3, String::new()).is_none());
+        first
+            .append_guest_progress("assignment-example", 1, Some(&update))
+            .unwrap();
+        let reopened =
+            recovery::Recovery::admit(&HostDatabase::open(&path).unwrap(), &id, &request).unwrap();
+        reopened
+            .append_guest_progress("assignment-example", 1, Some(&update))
+            .unwrap();
+        assert_eq!(
+            reopened
+                .guest_progress_cursor("assignment-example")
+                .unwrap(),
+            1
+        );
+        assert_eq!(reopened.events(0).unwrap().0.len(), 1);
+        reopened
+            .append_guest_progress("assignment-example", 2, None)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .guest_progress_cursor("assignment-example")
+                .unwrap(),
+            2
+        );
+        assert_eq!(reopened.events(0).unwrap().0.len(), 1);
+        drop(reopened);
+        drop(first);
+        drop(db);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn committed_guest_receipts_become_session_activity() {
+        let path = std::env::temp_dir().join(format!(
+            "beale-guest-session-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&path).unwrap();
+        let _journal = crate::runner::Journal::open(db.clone()).unwrap();
+        let context = |id: &str| OperationContext {
+            lease: Lease {
+                assignment_id: "assignment-example".into(),
+                epoch: 1,
+            },
+            operation_id: id.into(),
+            config_revision: 1,
+        };
+        let infer = RunnerRequest::Infer(Operation {
+            context: context("infer-example"),
+            payload: Infer {
+                input: vec![],
+                attempt: 0,
+            },
+        });
+        let inferred = RunnerResponse::Inference(InferenceResult::Completed {
+            text: "Inspecting the example fixture".into(),
+            calls: vec![InferenceCall {
+                id: "call-example".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"example.txt"}"#.into(),
+            }],
+            continuation: vec![],
+            reasoning_summaries: vec!["Check the example input.".into()],
+            usage: Some(InferenceUsage {
+                input_tokens: 12,
+                output_tokens: 8,
+                cache_read_tokens: Some(3),
+            }),
+        });
+        let tool = RunnerRequest::CallTool(Operation {
+            context: context("tool-example"),
+            payload: PendingCall::new(InferenceCall {
+                id: "call-example".into(),
+                name: "read".into(),
+                arguments: r#"{"path":"example.txt"}"#.into(),
+            }),
+        });
+        let output = RunnerResponse::ToolResult(ToolResult {
+            model_output: "Synthetic contents".into(),
+            is_error: false,
+            review_unavailable: false,
+            committed_operations: vec![],
+        });
+        for (id, kind, request, response) in [
+            ("infer-example", "infer", infer, inferred),
+            ("tool-example", "call_tool", tool, output),
+        ] {
+            db.with_connection(|db| {
+                db.execute(
+                    "INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request,started_at_ms) VALUES('assignment-example',?1,0,?2,'example','committed',?3,?4,100)",
+                    params![id, kind, serde_json::to_string(&response)?, serde_json::to_string(&request)?],
+                )?;
+                Ok(())
+            }).unwrap();
+        }
+        let request = SubmitSessionTurnRequest {
+            provider: ProviderId::Openai as i32,
+            method: AuthMethod::ApiKey as i32,
+            model: "model-example".into(),
+            ..Default::default()
+        };
+        let rows = activity(&db, "assignment-example", &request, 1).unwrap();
+        assert_eq!(rows.tools.len(), 1);
+        assert_eq!(rows.tools[0].output, "Synthetic contents");
+        assert_eq!(rows.reasoning.len(), 1);
+        assert_eq!(rows.commentary.len(), 1);
+        assert_eq!(rows.usage[0].input_tokens, Some(12));
+        let _ = std::fs::remove_dir_all(path);
+    }
+}

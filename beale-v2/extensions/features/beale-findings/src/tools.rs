@@ -24,8 +24,13 @@ const PATCHES: &[(&str, &str, &str, &[&str])] = &[
     (
         CANDIDATE,
         "candidate",
-        "Revise the candidate hypothesis and its supporting references.",
-        &["hypothesis", "evidence_refs"],
+        "Revise the candidate hypothesis, provisional impact/reachability scores, and supporting references.",
+        &[
+            "hypothesis",
+            "impact_score",
+            "reachability_score",
+            "evidence_refs",
+        ],
     ),
     (
         VALIDATION,

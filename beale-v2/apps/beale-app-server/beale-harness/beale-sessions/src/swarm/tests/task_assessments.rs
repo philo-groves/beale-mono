@@ -407,7 +407,7 @@ async fn interrupted_assessor_scheduling_rolls_back_and_recovers_after_restart()
             .db
             .schema_version(beale_swarm::FEATURE_ID)
             .unwrap(),
-        14
+        15
     );
     restarted.tick().await.unwrap();
     restarted.tick().await.unwrap();
@@ -474,5 +474,146 @@ async fn delegated_task_assessor_uses_its_parent_run_and_resumes_that_worker() {
     let worker = run.agent(&admitted.agent.id).unwrap();
     assert_eq!(worker.status, AgentStatus::Queued);
     assert_ne!(worker.assignment_id, admitted.agent.assignment_id);
+    assert_eq!(attempts(&f, &task).len(), 1);
+}
+
+#[tokio::test]
+async fn cancelled_assessor_is_not_replaced_and_leaves_a_requeueable_task() {
+    let f = Fixture::new().await;
+    let (task, job, review) = completed_source(&f).await;
+    let root = f.service.get(&job.run_id).unwrap().root_agent_id;
+    f.service
+        .store
+        .cancel(&job.run_id, &root, &review.id)
+        .unwrap();
+    for _ in 0..3 {
+        f.service.tick().await.unwrap();
+    }
+    let run = f.service.get(&job.run_id).unwrap();
+    let assessors = run
+        .agents
+        .iter()
+        .filter(|agent| agent.role == "task-assessor")
+        .collect::<Vec<_>>();
+    assert_eq!(assessors.len(), 1);
+    assert_eq!(assessors[0].status, AgentStatus::Cancelled);
+    assert_eq!(
+        run.agent(&job.agent_id).unwrap().status,
+        AgentStatus::Completed
+    );
+    let cancelled = current(&f, &task.id);
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    assert_eq!(attempts(&f, &task).len(), 1);
+    f.service
+        .requeue_task(&client::requeue::Request {
+            version: client::VERSION,
+            workspace_id: task.workspace_id.clone(),
+            task_id: task.id.clone(),
+            operation_id: "assessor-cancel-requeue-example".into(),
+            expected_revision: cancelled.revision,
+        })
+        .await
+        .unwrap();
+    assert_eq!(current(&f, &task.id).status, TaskStatus::Queued);
+}
+
+#[tokio::test]
+async fn artifacts_stay_listed_after_their_worker_is_continued() {
+    use beale_contracts::swarm::artifacts::client as wire;
+    let f = Fixture::new().await;
+    let _app = router(&f);
+    let task = f
+        .service
+        .store
+        .submit_task(&operator_request(
+            &f,
+            "continued-artifact-example",
+            Priority::Normal,
+        ))
+        .unwrap()
+        .task;
+    let job = prepare_manual(&f, &task);
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    let worker = f.assignment(&job.run_id);
+    let artifact =
+        super::artifacts::publish(&f, &worker, "continued-artifact-output", true).unwrap();
+    f.complete(&job.run_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    let review = assessor(&f, &job.run_id);
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    f.complete(&review.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    let continued = f.service.get(&job.run_id).unwrap();
+    assert_ne!(
+        continued.agent(&job.agent_id).unwrap().assignment_id,
+        worker.lease.assignment_id
+    );
+    let listed = beale_swarm::artifacts::Store::open(f.service.db.clone())
+        .unwrap()
+        .task_artifacts(&wire::List {
+            version: wire::VERSION,
+            workspace_id: task.workspace_id.clone(),
+            task_id: task.id.clone(),
+            after: String::new(),
+        })
+        .unwrap();
+    assert_eq!(listed.items.len(), 1);
+    assert_eq!(listed.items[0].artifact.id, artifact.id);
+}
+
+#[tokio::test]
+async fn assessment_that_never_decides_fails_after_bounded_feedback_rounds() {
+    let f = Fixture::new().await;
+    let (task, job, first) = completed_source(&f).await;
+    let mut review = first;
+    let mut worker_assignment = job.run_id.clone();
+    let rounds = beale_swarm::store::MAX_FEEDBACK_ROUNDS;
+    for round in 0..=rounds {
+        // The assessor answers without recording a decision.
+        f.service.tick().await.unwrap();
+        f.service.tick().await.unwrap();
+        f.complete(&review.assignment_id, Ending::Answer);
+        f.service.tick().await.unwrap();
+        if round == rounds {
+            break;
+        }
+        // The same worker continues, finishes again and gets a new assessor.
+        let run = f.service.get(&job.run_id).unwrap();
+        let worker = run.agent(&job.agent_id).unwrap();
+        assert_ne!(worker.assignment_id, worker_assignment);
+        worker_assignment = worker.assignment_id.clone();
+        f.service.tick().await.unwrap();
+        f.service.tick().await.unwrap();
+        f.complete(&worker_assignment, Ending::Answer);
+        f.service.tick().await.unwrap();
+        review = f
+            .service
+            .get(&job.run_id)
+            .unwrap()
+            .agents
+            .into_iter()
+            .rfind(|agent| agent.role == "task-assessor")
+            .unwrap();
+    }
+    let failed = current(&f, &task.id);
+    assert_eq!(failed.status, TaskStatus::Failed);
+    assert!(
+        failed
+            .status_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("without a decision"))
+    );
+    // The worker was not continued again and the single attempt is retained.
+    assert_eq!(
+        f.service
+            .get(&job.run_id)
+            .unwrap()
+            .agent(&job.agent_id)
+            .unwrap()
+            .assignment_id,
+        worker_assignment
+    );
     assert_eq!(attempts(&f, &task).len(), 1);
 }

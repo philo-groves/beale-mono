@@ -11,7 +11,10 @@ pub struct FleetCoordinationStore {
 
 impl FleetCoordinationStore {
     pub fn open(db: HostDatabase) -> Result<Self> {
-        db.migrate_schema("fleet-coordination", &[SCHEMA])?;
+        db.migrate_schema(
+            "fleet-coordination",
+            &[SCHEMA, INTRODUCERS, INTRODUCER_BACKFILL],
+        )?;
         db.with_connection(|connection| {
             connection.execute_batch("CREATE TABLE IF NOT EXISTS fleet_execution_identity(singleton INTEGER PRIMARY KEY CHECK(singleton=1), id TEXT NOT NULL);")?;
             connection.execute("INSERT OR IGNORE INTO fleet_execution_identity VALUES(1,?1)", [uuid::Uuid::new_v4().to_string()])?;
@@ -32,6 +35,20 @@ impl FleetCoordinationStore {
 const SCHEMA: &str = "
 CREATE TABLE fleet_coordination_peers(id TEXT PRIMARY KEY, endpoint TEXT NOT NULL, control_token TEXT NOT NULL,
  enabled INTEGER NOT NULL, protocol_major INTEGER NOT NULL);
+";
+
+// The caller that first introduced each Hive host to this app server. Only
+// that caller, the host itself or the local operator may later replace the
+// host's saved pairing or its inbound token.
+const INTRODUCERS: &str = "
+CREATE TABLE fleet_coordination_introducers(host_id TEXT PRIMARY KEY, introducer TEXT NOT NULL);
+";
+
+// Hosts paired before introducers were recorded have no known introducer.
+// They are assigned to the local operator, so another member can no longer
+// claim one by being the first to replace it.
+const INTRODUCER_BACKFILL: &str = "
+INSERT OR IGNORE INTO fleet_coordination_introducers SELECT id,'master' FROM fleet_coordination_peers;
 ";
 
 /// Trusted-host connection material; intentionally has no Serialize or Debug.
@@ -85,6 +102,22 @@ impl FleetCoordinationStore {
         })
     }
 
+    /// Check ownership and save the peer in one write transaction. A caller
+    /// that passed an earlier HTTP check cannot replace a host introduced by
+    /// another request while peer identity was being verified over the network.
+    pub fn save_peer_as(&self, peer: &FleetPeer, caller: &str) -> Result<bool> {
+        Self::validate_peer(peer)?;
+        let endpoint = url::Url::parse(&peer.endpoint)?;
+        self.transaction(|tx| {
+            if !introduction_allowed_on(tx, &peer.id, caller)? {
+                return Ok(false);
+            }
+            tx.execute("INSERT INTO fleet_coordination_peers VALUES(?1,?2,?3,?4,?5) ON CONFLICT(id) DO UPDATE SET endpoint=excluded.endpoint,control_token=excluded.control_token,enabled=excluded.enabled,protocol_major=excluded.protocol_major", params![peer.id, endpoint.as_str(), peer.control_token, peer.enabled, peer.protocol_major])?;
+            record_introducer_on(tx, &peer.id, caller)?;
+            Ok(true)
+        })
+    }
+
     /// Resolve one saved pairing without decoding unrelated peers.
     pub fn peer(&self, id: &str) -> Result<Option<FleetPeer>> {
         self.db.with_connection(|db| {
@@ -104,9 +137,83 @@ impl FleetCoordinationStore {
     pub fn remove_peer(&self, id: &str) -> Result<bool> {
         ensure!(valid_id(id), "invalid Hive host id");
         self.transaction(|tx| {
+            tx.execute(
+                "DELETE FROM fleet_coordination_introducers WHERE host_id=?1",
+                [id],
+            )?;
             Ok(tx.execute("DELETE FROM fleet_coordination_peers WHERE id=?1", [id])? > 0)
         })
     }
+
+    /// The caller recorded as having introduced `host_id`, if any.
+    pub fn introducer(&self, host_id: &str) -> Result<Option<String>> {
+        self.db.with_connection(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT introducer FROM fleet_coordination_introducers WHERE host_id=?1",
+                    [host_id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+    }
+
+    /// Records the first introducer of `host_id`; later calls keep it.
+    pub fn record_introducer(&self, host_id: &str, introducer: &str) -> Result<()> {
+        ensure!(valid_id(host_id), "invalid Hive host id");
+        self.transaction(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO fleet_coordination_introducers VALUES(?1,?2)",
+                params![host_id, introducer],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+/// This check must run inside the same immediate transaction as the pairing
+/// or token write. A disabled member cannot renew even its own introduction.
+pub(crate) fn introduction_allowed_on(
+    tx: &Transaction<'_>,
+    host_id: &str,
+    caller: &str,
+) -> Result<bool> {
+    ensure!(valid_id(host_id), "invalid Hive host id");
+    if let Some(member_id) = caller.strip_prefix("peer:") {
+        let enabled: Option<bool> = tx
+            .query_row(
+                "SELECT enabled FROM fleet_coordination_peers WHERE id=?1",
+                [member_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if enabled != Some(true) {
+            return Ok(false);
+        }
+    }
+    if caller == "master" || caller.starts_with("client:") || caller == format!("peer:{host_id}") {
+        return Ok(true);
+    }
+    let introducer: Option<String> = tx
+        .query_row(
+            "SELECT introducer FROM fleet_coordination_introducers WHERE host_id=?1",
+            [host_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(introducer.is_none_or(|introducer| introducer == caller))
+}
+
+pub(crate) fn record_introducer_on(
+    tx: &Transaction<'_>,
+    host_id: &str,
+    caller: &str,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO fleet_coordination_introducers VALUES(?1,?2)",
+        params![host_id, caller],
+    )?;
+    Ok(())
 }
 
 impl FleetCoordinationStore {
@@ -118,5 +225,45 @@ impl FleetCoordinationStore {
                 |row| row.get(0),
             )?)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hosts_paired_before_introducers_were_recorded_belong_to_the_local_operator() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-fleet-coordination-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        db.migrate_schema("fleet-coordination", &[SCHEMA, INTRODUCERS])
+            .unwrap();
+        db.with_connection(|db| {
+            db.execute(
+                "INSERT INTO fleet_coordination_peers VALUES('host-example','https://host-example.example.ts.net/',?1,1,?2)",
+                params!["a".repeat(64), beale_contracts::PROTOCOL_MAJOR],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let store = FleetCoordinationStore::open(db.clone()).unwrap();
+        assert_eq!(
+            store.introducer("host-example").unwrap().as_deref(),
+            Some("master")
+        );
+        // A later introduction does not replace the recorded one.
+        store
+            .record_introducer("host-example", "peer:host-other")
+            .unwrap();
+        assert_eq!(
+            store.introducer("host-example").unwrap().as_deref(),
+            Some("master")
+        );
+        assert_eq!(store.introducer("host-new").unwrap(), None);
+        drop(store);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

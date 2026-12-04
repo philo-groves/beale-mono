@@ -153,6 +153,8 @@ pub fn migrate(db: &HostDatabase) -> Result<()> {
             MIGRATION,
             super::task_compute::MIGRATION,
             super::task_cancel::MIGRATION,
+            super::task_abandon::MIGRATION,
+            super::host::LIFECYCLE_MIGRATION,
         ],
     )
 }

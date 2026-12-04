@@ -1,0 +1,126 @@
+//! Session scoped, operator visible Swarm execution topology.
+use serde::{Deserialize, Serialize};
+
+pub const PATH: &str = "/v1/swarm/execution";
+pub const VERSION: u32 = 1;
+pub const MAX_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub version: u32,
+    pub workspace_id: String,
+    pub session_id: String,
+}
+impl Request {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.version != VERSION
+            || !super::identifier(&self.workspace_id)
+            || !super::identifier(&self.session_id)
+        {
+            return Err("invalid execution snapshot request");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Agent {
+    pub id: String,
+    pub role: String,
+    pub last_message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resource {
+    pub id: String,
+    pub key: String,
+    pub max_concurrent_agents: u32,
+    pub prepared: bool,
+    pub agents: Vec<Agent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Server {
+    pub id: String,
+    pub resources: Vec<Resource>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Response {
+    pub version: u32,
+    pub workspace_id: String,
+    pub session_id: String,
+    pub servers: Vec<Server>,
+}
+impl Response {
+    pub fn validate(&self, request: &Request) -> Result<(), &'static str> {
+        if self.version != VERSION
+            || self.workspace_id != request.workspace_id
+            || self.session_id != request.session_id
+            || self.servers.len() > 64
+            || self.servers.iter().any(|server| {
+                !super::identifier(&server.id)
+                    || server.resources.len() > 256
+                    || server.resources.iter().any(|resource| {
+                        !super::identifier(&resource.id)
+                            || resource.key.len() > 256
+                            || resource.max_concurrent_agents == 0
+                            || resource.agents.len() > 1024
+                            || resource.agents.iter().any(|agent| {
+                                !super::identifier(&agent.id)
+                                    || agent.role.len() > 256
+                                    || agent.last_message.len() > 2048
+                            })
+                    })
+            })
+        {
+            return Err("invalid execution snapshot response");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_response_is_bound_to_its_session_and_bounded() {
+        let request = Request {
+            version: VERSION,
+            workspace_id: "workspace-example".into(),
+            session_id: "session-example".into(),
+        };
+        request.validate().unwrap();
+        let mut response = Response {
+            version: VERSION,
+            workspace_id: request.workspace_id.clone(),
+            session_id: request.session_id.clone(),
+            servers: vec![Server {
+                id: "local".into(),
+                resources: vec![Resource {
+                    id: "resource-example".into(),
+                    key: "container:example".into(),
+                    max_concurrent_agents: 2,
+                    prepared: true,
+                    agents: vec![Agent {
+                        id: "agent-example".into(),
+                        role: "worker".into(),
+                        last_message: "Checking example evidence".into(),
+                    }],
+                }],
+            }],
+        };
+        response.validate(&request).unwrap();
+        response.session_id = "session-other".into();
+        assert!(response.validate(&request).is_err());
+        response.session_id = request.session_id.clone();
+        response.servers[0].resources[0].max_concurrent_agents = 0;
+        assert!(response.validate(&request).is_err());
+    }
+}

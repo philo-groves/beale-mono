@@ -4,6 +4,8 @@ use crate::{AUTH_HANDLE, ConnectionStatus, PrimaryView, State, ThemeStyle, form_
 use beale_contracts::swarm::tasks::{client, *};
 use client::sidebar as feed;
 use rune::{El, ScrollSpec, col, el, row, text};
+#[path = "task_abandon_view.rs"]
+mod abandonment;
 #[path = "task_cancel_view.rs"]
 mod cancellation;
 #[path = "task_requeue_view.rs"]
@@ -23,6 +25,7 @@ pub(crate) struct TasksState {
     compute_edits: std::collections::HashMap<String, ComputeEdit>,
     cancellations: std::collections::HashMap<String, cancellation::CancelState>,
     requeues: std::collections::HashMap<String, requeue::RequeueState>,
+    abandons: std::collections::HashMap<String, abandonment::AbandonState>,
     downloads: std::collections::HashMap<String, artifacts::Download>,
     expanded_plans: std::collections::BTreeSet<String>,
 }
@@ -53,6 +56,8 @@ struct Page {
     compute: Option<client::compute::Compute>,
     can_cancel: bool,
     can_requeue: bool,
+    can_abandon: bool,
+    placement_issue: Option<String>,
     back: Vec<String>,
     generation: u64,
     loading: bool,
@@ -71,6 +76,8 @@ impl Default for Page {
             compute: None,
             can_cancel: false,
             can_requeue: false,
+            can_abandon: false,
+            placement_issue: None,
             back: vec![],
             generation: 0,
             loading: false,
@@ -103,6 +110,8 @@ impl Page {
             Ok(response) => {
                 self.can_cancel = response.can_cancel;
                 self.can_requeue = response.can_requeue;
+                self.can_abandon = response.can_abandon;
+                self.placement_issue = response.placement_issue;
                 self.compute = response.compute;
                 self.value = Some(response.observation);
                 self.error.clear();
@@ -255,7 +264,7 @@ fn compute_control(state: &State, task: &Task, theme: ThemeStyle<'_>) -> El {
         .inventory
         .clusters
         .iter()
-        .filter(|c| c.available_for(&task.workspace_id, task.spec.purpose))
+        .filter(|c| c.available_for(&task.workspace_id))
         .collect::<Vec<_>>();
     let label = match edit.cluster_id {
         None => "Local Only".to_owned(),
@@ -1177,8 +1186,14 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
             if requeue::visible(state, task) {
                 detail = detail.child(requeue::control(state, task, theme));
             }
+            if abandonment::visible(state, task) {
+                detail = detail.child(abandonment::control(state, task, theme));
+            }
             if let Some(reason) = &task.status_reason {
                 detail = detail.child(field("Status reason", reason, theme));
+            }
+            if let Some(issue) = &state.tasks.detail.placement_issue {
+                detail = detail.child(field("Placement", issue, theme));
             }
             detail = detail
                 .child(compute_control(state, task, theme))
@@ -1433,6 +1448,8 @@ mod tests {
                 workspace_id: "workspace-example".into(),
                 can_cancel: false,
                 can_requeue: false,
+                can_abandon: false,
+                placement_issue: None,
                 compute: Some(client::compute::Compute {
                     cluster_id: None,
                     label: "Local Only".into(),
@@ -1476,6 +1493,8 @@ mod tests {
             workspace_id: request.workspace_id.clone(),
             can_cancel: false,
             can_requeue: false,
+            can_abandon: false,
+            placement_issue: None,
             compute: Some(client::compute::Compute {
                 cluster_id: None,
                 label: "Local Only".into(),
@@ -1533,10 +1552,6 @@ mod tests {
         let eligible = Cluster {
             id: uuid::Uuid::from_u128(22),
             name: "Example validation".into(),
-            used_for: ClusterUsage {
-                discovery: false,
-                validation: true,
-            },
             workspace_scope: WorkspaceScope::default(),
             members: vec![Member {
                 id: MemberId::Server {
@@ -1547,10 +1562,6 @@ mod tests {
         };
         let mut wrong = eligible.clone();
         wrong.id = uuid::Uuid::from_u128(23);
-        wrong.used_for = ClusterUsage {
-            discovery: true,
-            validation: false,
-        };
         let mut foreign = eligible.clone();
         foreign.id = uuid::Uuid::from_u128(24);
         foreign.workspace_scope = WorkspaceScope {
@@ -1579,7 +1590,7 @@ mod tests {
         assert!(rt.find("task-compute-option-").is_some());
         assert!(
             rt.find(&format!("task-compute-option-{}", wrong.id))
-                .is_none()
+                .is_some()
         );
         assert!(
             rt.find(&format!("task-compute-option-{}", foreign.id))

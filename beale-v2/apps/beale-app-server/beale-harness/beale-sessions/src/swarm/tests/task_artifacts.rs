@@ -1,7 +1,7 @@
 use super::*;
 use beale_contracts::swarm::artifacts::{self as artifact, client as wire};
 
-fn publish(
+pub(super) fn publish(
     f: &Fixture,
     assignment: &Assignment,
     operation: &str,

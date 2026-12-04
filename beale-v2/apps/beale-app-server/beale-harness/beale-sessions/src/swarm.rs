@@ -2,10 +2,12 @@
 //! lineage, allocation, guest startup, durable dispatch and control.
 pub mod allocation;
 mod artifacts;
+mod execution;
 pub(crate) mod host;
 mod launch;
 mod manual;
 mod memory;
+mod task_abandon;
 pub(crate) mod task_artifacts;
 mod task_cancel;
 mod task_compute;
@@ -30,6 +32,32 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+/// A directive (or manual startup when `None`) with its global dispatch order.
+type PendingEffect = (
+    (u8, swarm::tasks::Priority, u64, String),
+    String,
+    Option<Directive>,
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SetupError {
+    Endpoint,
+    Package,
+    Shell,
+    Image,
+}
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Endpoint => "guest runner WebSocket endpoint is unavailable",
+            Self::Package => "compatible guest runner package is missing or invalid",
+            Self::Shell => "selected guest image is missing its required command shell",
+            Self::Image => "selected guest image and runner package are incompatible",
+        })
+    }
+}
+impl std::error::Error for SetupError {}
+
 #[derive(Clone)]
 pub struct Service {
     db: HostDatabase,
@@ -38,6 +66,19 @@ pub struct Service {
     dispatch: Arc<Mutex<()>>,
     scheduler: Arc<tokio::sync::Mutex<()>>,
     allocator: allocation::Allocator,
+    local: Arc<std::sync::OnceLock<crate::runner::local::Executor>>,
+    /// Placements whose guest setup outlasted one scheduler pass.
+    placing: Arc<Mutex<BTreeMap<String, PlacementTask>>>,
+}
+type PlacementTask = tokio::task::JoinHandle<Result<Option<String>>>;
+/// How long a scheduler pass waits for one placement before letting its guest
+/// setup continue in the background.
+const PLACEMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+enum Placement {
+    /// A runner is ready, or `None` when no capacity is available yet.
+    Settled(Option<String>),
+    /// Guest setup is still running; a later pass picks up its result.
+    Pending,
 }
 #[derive(Serialize, Deserialize)]
 struct Template {
@@ -61,12 +102,127 @@ pub(crate) fn compute_router(hosts: &host::NetworkHosts, token: String) -> axum:
 }
 
 impl Service {
+    pub(crate) fn attach_host_executor(&self, proxy: crate::runner::Proxy) -> Result<()> {
+        self.local
+            .set(crate::runner::local::Executor::new(proxy))
+            .map_err(|_| anyhow::anyhow!("host executor already attached"))
+    }
+
+    pub(crate) fn start_host_assignment(
+        &self,
+        assignment: &mut Assignment,
+        profile: &Profile,
+    ) -> Result<()> {
+        ensure!(
+            assignment.runner_id == crate::runner::HOST_RUNNER,
+            "assignment is not local"
+        );
+        let executor = self.local.get().context("host executor unavailable")?;
+        crate::runner::local::prepare(assignment)?;
+        self.journal.assign_once(assignment, profile)?;
+        executor.start(&assignment.lease.assignment_id)
+    }
+
+    pub(crate) fn resume_host_assignment(&self, id: &str) -> Result<()> {
+        if let Some(executor) = self.local.get() {
+            executor.start(id)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn session_journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    pub(crate) async fn allocate_session(
+        &self,
+        assignment: &Assignment,
+        cluster_id: Option<uuid::Uuid>,
+    ) -> Result<Option<String>> {
+        self.allocator
+            .allocate_with_selection(
+                assignment,
+                &beale_contracts::compute::Selection {
+                    agent: cluster_id,
+                    ..Default::default()
+                },
+            )
+            .await
+    }
+
+    pub(crate) async fn session_dispatched(&self, id: &str) -> Result<()> {
+        self.allocator.dispatched(id).await
+    }
+
+    /// Places an assignment without holding up the scheduler pass. Reserving
+    /// and replaying a finished setup are quick and settle within the pass.
+    /// An image build, VM start or package copy that takes longer continues in
+    /// the background, so other dispatch, Stop and cancellation keep working.
+    async fn place(
+        &self,
+        assignment: &Assignment,
+        selection: beale_contracts::compute::Selection,
+    ) -> Result<Placement> {
+        let id = assignment.lease.assignment_id.clone();
+        let finished = {
+            let mut placing = self
+                .placing
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Swarm placement lock failed"))?;
+            match placing.get(&id) {
+                Some(task) if !task.is_finished() => return Ok(Placement::Pending),
+                Some(_) => placing.remove(&id),
+                None => None,
+            }
+        };
+        if let Some(task) = finished {
+            // Report a failed setup. A successful one is replayed below under
+            // the scheduler lock, which honours any cancellation or compute
+            // change made while it ran.
+            task.await.context("placement task failed")??;
+        }
+        let allocator = self.allocator.clone();
+        let assignment = assignment.clone();
+        let mut task = tokio::spawn(async move {
+            allocator
+                .allocate_with_selection(&assignment, &selection)
+                .await
+        });
+        match tokio::time::timeout(PLACEMENT_WAIT, &mut task).await {
+            Ok(result) => Ok(Placement::Settled(
+                result.context("placement task failed")??,
+            )),
+            Err(_) => {
+                self.placing
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Swarm placement lock failed"))?
+                    .insert(id, task);
+                Ok(Placement::Pending)
+            }
+        }
+    }
+
+    /// A guest setup problem that currently prevents this assignment from
+    /// being placed. Transient placement failures are not reported.
+    pub(crate) fn placement_setup_failure(&self, id: &str) -> Result<Option<SetupError>> {
+        self.allocator.setup_failure(id)
+    }
+
+    pub(crate) async fn release_session(&self, id: &str) -> Result<()> {
+        self.allocator.release(id).await
+    }
+
+    pub(crate) fn operator_session_prompt(&self, session_id: &str) -> Result<Option<String>> {
+        self.store.operator_session_prompt(session_id)
+    }
+
     pub fn new(
         db: HostDatabase,
         journal: Journal,
         flows: Registry,
         hosts: Arc<dyn allocation::Hosts>,
     ) -> Result<Self> {
+        crate::time_limit::migrate(&db)?;
         Ok(Self {
             store: Store::open(db.clone(), flows)?,
             allocator: allocation::Allocator::new(db.clone(), journal.clone(), hosts)?,
@@ -74,6 +230,8 @@ impl Service {
             journal,
             dispatch: Arc::new(Mutex::new(())),
             scheduler: Arc::new(tokio::sync::Mutex::new(())),
+            local: Arc::new(std::sync::OnceLock::new()),
+            placing: Arc::default(),
         })
     }
     /// Called by the host session boundary after assembling resources. The
@@ -93,6 +251,13 @@ impl Service {
             crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &root.workspace_id)?,
             "Swarm is disabled for this workspace"
         );
+        if self.store.get(&root.lease.assignment_id).is_err() {
+            ensure!(
+                !crate::time_limit::get(&self.db, &root.session_id)?
+                    .is_some_and(|limit| limit.soft(crate::time_limit::now_ms())),
+                "Session time limit reached; no new Swarm run can start"
+            );
+        }
         ensure!(
             root.parent_agent_id.is_none()
                 && root.checkpoint.revision == 0
@@ -273,6 +438,11 @@ impl Service {
                 && !self.db.session_archived(&run.session_id)?,
             "Swarm task admission is unavailable"
         );
+        ensure!(
+            !crate::time_limit::get(&self.db, &run.session_id)?
+                .is_some_and(|limit| limit.soft(crate::time_limit::now_ms())),
+            "Session time limit reached; no new task can be queued"
+        );
         self.store.queue_task(run_id, parent_id, operation, request)
     }
     /// Fresh tool calls are scoped from the authenticated assignment, never an
@@ -312,6 +482,16 @@ impl Service {
                 && !self.db.session_archived(&run.session_id)?,
             "Swarm tools are unavailable"
         );
+        if matches!(
+            name,
+            beale_swarm::TASK_CREATE | beale_swarm::TASK_QUEUE | beale_swarm::DELEGATE
+        ) {
+            ensure!(
+                !crate::time_limit::get(&self.db, &run.session_id)?
+                    .is_some_and(|limit| limit.soft(crate::time_limit::now_ms())),
+                "Session time limit reached; finish current work"
+            );
+        }
         match name {
             beale_swarm::TASK_CREATE => {
                 let spec: swarm::tasks::TaskSpec = serde_json::from_value(arguments)?;
@@ -410,81 +590,54 @@ impl Service {
     }
     pub(crate) async fn tick_manual(&self, context: Option<&crate::SessionState>) -> Result<()> {
         let _guard = self.scheduler.lock().await;
+        // One run, peer or task must not stop reconciliation and dispatch for
+        // the rest of the host. Every step records its first failure and the
+        // pass continues with the remaining work.
         let mut failure = None;
+        let mut note = |result: Result<()>| {
+            if let Err(error) = result
+                && failure.is_none()
+            {
+                failure = Some(error);
+            }
+        };
         let mut pending = Vec::new();
         for id in self.store.active()? {
-            match self.prepare(&id).await {
-                Ok(effects) => {
-                    let run = self.store.get(&id)?;
-                    for effect in effects {
-                        let key = match &effect {
-                            Directive::Dispatch(agent_id) => {
-                                let agent =
-                                    run.agent(agent_id).context("missing dispatch agent")?;
-                                let (priority, queued, id) =
-                                    self.store.dispatch_priority(&agent.assignment_id)?;
-                                (1, priority, queued, id)
-                            }
-                            _ => (0, swarm::tasks::Priority::Normal, 0, id.clone()),
-                        };
-                        pending.push((key, id.clone(), Some(effect)));
-                    }
-                }
-                Err(error) if failure.is_none() => failure = Some(error),
-                Err(_) => {}
+            match self.planned(&id).await {
+                Ok(effects) => pending.extend(effects),
+                Err(error) => note(Err(error)),
             }
         }
         // Free known completed capacity before considering this pass's ready
         // work. Uncertain reservations retain ownership regardless of priority.
-        if let Err(error) = self.allocator.reap().await
-            && failure.is_none()
-        {
-            failure = Some(error);
-        }
-        for feedback in self.store.pending_assessor_feedback()? {
-            let run = self.store.get(&feedback.run_id)?;
-            if !crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
-                || self.db.session_archived(&run.session_id)?
-            {
-                continue;
+        note(self.allocator.reap().await);
+        match self.store.pending_assessor_feedback() {
+            Ok(feedback) => {
+                for feedback in feedback {
+                    note(self.continue_assessed_worker(&feedback));
+                }
             }
-            let message = if feedback.answer.trim().is_empty() {
-                "The assessor recorded no decision. Reinspect the task criteria and missing evidence."
-            } else {
-                feedback.answer.as_str()
-            };
-            let mut end = message.len().min(16_384);
-            while !message.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.continue_task_worker(
-                &feedback.run_id,
-                &feedback.worker_agent_id,
-                &feedback.source_assignment_id,
-                run.revision,
-                &message[..end],
-            )?;
+            Err(error) => note(Err(error)),
         }
-        let mut enabled_workspaces = Vec::new();
-        for workspace in self.db.workspaces()? {
-            if crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &workspace.id)? {
-                enabled_workspaces.push(workspace.id);
-            }
-        }
-        self.store.schedule_task_assessors(&enabled_workspaces)?;
+        note(self.schedule_assessors());
         let mut manual = std::collections::BTreeMap::new();
-        for job in self.store.pending_manual_tasks(crate::runner::now())? {
-            pending.push((
-                (
-                    1,
-                    job.task.spec.priority,
-                    job.queued_at_ms,
-                    job.attempt_id.clone(),
-                ),
-                job.run_id.clone(),
-                None,
-            ));
-            manual.insert(job.run_id.clone(), job);
+        match self.store.pending_manual_tasks(crate::runner::now()) {
+            Ok(jobs) => {
+                for job in jobs {
+                    pending.push((
+                        (
+                            1,
+                            job.task.spec.priority,
+                            job.queued_at_ms,
+                            job.attempt_id.clone(),
+                        ),
+                        job.run_id.clone(),
+                        None,
+                    ));
+                    manual.insert(job.run_id.clone(), job);
+                }
+            }
+            Err(error) => note(Err(error)),
         }
         pending.sort_by(|a, b| a.0.cmp(&b.0));
         for (_, id, effect) in pending {
@@ -495,32 +648,92 @@ impl Service {
             } else {
                 Ok(())
             };
-            if let Err(error) = result
-                && failure.is_none()
-            {
-                failure = Some(error);
-            }
+            note(result);
         }
         // Release acknowledgements can be lost after a run finishes. Reconcile
         // those intents independently of the active-run list on every tick.
-        if let Err(error) = self.allocator.reap().await
-            && failure.is_none()
-        {
-            failure = Some(error);
-        }
-        if let Some(error) = failure {
-            Err(error)
-        } else {
-            Ok(())
-        }
+        note(self.allocator.reap().await);
+        failure.map_or(Ok(()), Err)
     }
-    async fn prepare(&self, id: &str) -> Result<Vec<Directive>> {
+    /// Reconciles one run and returns its directives with their dispatch order.
+    async fn planned(&self, id: &str) -> Result<Vec<PendingEffect>> {
+        let effects = self.prepare(id).await?;
         let run = self.store.get(id)?;
+        let mut pending = Vec::with_capacity(effects.len());
+        for effect in effects {
+            let key = match &effect {
+                Directive::Dispatch(agent_id) => {
+                    let agent = run.agent(agent_id).context("missing dispatch agent")?;
+                    let (priority, queued, id) =
+                        self.store.dispatch_priority(&agent.assignment_id)?;
+                    (1, priority, queued, id)
+                }
+                _ => (0, swarm::tasks::Priority::Normal, 0, id.to_owned()),
+            };
+            pending.push((key, id.to_owned(), Some(effect)));
+        }
+        Ok(pending)
+    }
+    fn continue_assessed_worker(
+        &self,
+        feedback: &beale_swarm::store::AssessorFeedback,
+    ) -> Result<()> {
+        let run = self.store.get(&feedback.run_id)?;
         if !crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
             || self.db.session_archived(&run.session_id)?
         {
+            return Ok(());
+        }
+        if self.store.fail_exhausted_assessment(feedback)? {
+            return Ok(());
+        }
+        let message = if feedback.answer.trim().is_empty() {
+            "The assessor recorded no decision. Reinspect the task criteria and missing evidence."
+        } else {
+            feedback.answer.as_str()
+        };
+        let mut end = message.len().min(16_384);
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.continue_task_worker(
+            &feedback.run_id,
+            &feedback.worker_agent_id,
+            &feedback.source_assignment_id,
+            run.revision,
+            &message[..end],
+        )?;
+        Ok(())
+    }
+    fn schedule_assessors(&self) -> Result<()> {
+        let mut enabled_workspaces = Vec::new();
+        for workspace in self.db.workspaces()? {
+            if crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &workspace.id)? {
+                enabled_workspaces.push(workspace.id);
+            }
+        }
+        self.store.schedule_task_assessors(&enabled_workspaces)?;
+        Ok(())
+    }
+    async fn prepare(&self, id: &str) -> Result<Vec<Directive>> {
+        let run = self.store.get(id)?;
+        let limit = crate::time_limit::get(&self.db, &run.session_id)?;
+        if !crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
+            || self.db.session_archived(&run.session_id)?
+            || limit.is_some_and(|limit| limit.hard(crate::time_limit::now_ms()))
+        {
             self.store
                 .cancel(id, &run.root_agent_id, &run.root_agent_id)?;
+        }
+        if limit.is_some_and(|limit| limit.soft(crate::time_limit::now_ms())) {
+            for agent in &run.agents {
+                if agent.role != "task-assessor"
+                    && matches!(agent.status, AgentStatus::Queued | AgentStatus::Dispatching)
+                    && !agent.cancel_requested
+                {
+                    self.store.cancel(id, &run.root_agent_id, &agent.id)?;
+                }
+            }
         }
         for agent in run
             .agents
@@ -532,6 +745,9 @@ impl Service {
             }
         }
         for agent in run.agents.iter().filter(|a| !a.status.terminal()) {
+            if let Some(local) = self.local.get() {
+                local.start(&agent.assignment_id)?;
+            }
             if let Some(observation) = self
                 .journal
                 .observation(&agent.assignment_id, crate::runner::now())?
@@ -543,8 +759,14 @@ impl Service {
                         && observation.assignment.parent_agent_id == agent.parent_id,
                     "guest assignment ownership differs from Swarm lineage"
                 );
-                if !observation.completed {
-                    self.allocator.dispatched(&agent.assignment_id).await?;
+                if !observation.completed
+                    && let Err(error) = self.allocator.dispatched(&agent.assignment_id).await
+                {
+                    // The acknowledgement only settles pending-memory
+                    // accounting on the owner and is retried on the next pass.
+                    // An unreachable owner must not block lineage
+                    // reconciliation, Stop or completion for this run.
+                    beale_host_log::error!("Swarm dispatch acknowledgement deferred: {error:#}");
                 }
                 let outcome = if observation.completed {
                     let Phase::Done { answer, ending, .. } =
@@ -589,6 +811,13 @@ impl Service {
                     self.store.cancel(id, &run.root_agent_id, &agent_id)?;
                     return Ok(());
                 }
+                if agent.role != "task-assessor"
+                    && crate::time_limit::get(&self.db, &run.session_id)?
+                        .is_some_and(|limit| limit.soft(crate::time_limit::now_ms()))
+                {
+                    self.store.cancel(id, &run.root_agent_id, &agent_id)?;
+                    return Ok(());
+                }
                 if !crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
                     || self.db.session_archived(&run.session_id)?
                 {
@@ -600,34 +829,66 @@ impl Service {
                     assignment(&template.root, agent, template.continuations.get(&agent.id));
                 // Never change a dispatched contract. Old queued templates can
                 // shed adapters the shipped worker cannot execute.
-                if let Some(prior) = self
+                let prior = self
                     .journal
-                    .observation(&agent.assignment_id, crate::runner::now())?
-                {
-                    assignment.tools = prior.assignment.tools;
-                    assignment.required_capabilities = prior.assignment.required_capabilities;
-                    assignment.instructions = prior.assignment.instructions;
-                } else {
-                    crate::runner_contract::restrict_worker_execution(&mut assignment);
+                    .observation(&agent.assignment_id, crate::runner::now())?;
+                if let Some(prior) = &prior {
+                    assignment.tools = prior.assignment.tools.clone();
+                    assignment.required_capabilities =
+                        prior.assignment.required_capabilities.clone();
+                    assignment.instructions = prior.assignment.instructions.clone();
                 }
-                let runner = match self.allocator.allocate(&assignment).await {
-                    Ok(Some(runner)) => runner,
-                    Ok(None) => {
+                if prior.is_none() && self.allocator.deferred(&agent.assignment_id)? {
+                    return Ok(());
+                }
+                let placement = if let Some(prior) = &prior {
+                    Ok(Placement::Settled(Some(prior.assignment.runner_id.clone())))
+                } else {
+                    let selection = if agent.parent_id.is_none() && agent.role == "main" {
+                        beale_contracts::compute::Selection {
+                            agent: self.db.session_compute(&run.session_id)?.lead,
+                            ..Default::default()
+                        }
+                    } else {
+                        self.allocator.selection(&assignment)?
+                    };
+                    self.place(&assignment, selection).await
+                };
+                let runner = match placement {
+                    Ok(Placement::Pending) => return Ok(()),
+                    Ok(Placement::Settled(Some(runner))) => {
+                        self.allocator.recovered(&agent.assignment_id)?;
+                        runner
+                    }
+                    Ok(Placement::Settled(None)) => {
+                        self.allocator.recovered(&agent.assignment_id)?;
                         if !self.allocator.reserved(&agent.assignment_id)? {
                             self.store.queue(id, &agent_id)?;
                         }
                         return Ok(());
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        self.allocator.failed(&agent.assignment_id, &error)?;
+                        return Err(error);
+                    }
                 };
                 assignment.runner_id = runner;
                 assignment.lease_expires_at_ms = crate::runner::now() + 300_000;
-                let guest = self
-                    .journal
-                    .descriptor(&assignment.runner_id)?
-                    .context("allocated guest has not enrolled")?;
-                crate::runner_contract::retarget_shell(&mut assignment.tools, guest.os)
-                    .map_err(anyhow::Error::msg)?;
+                let local = assignment.runner_id == crate::runner::HOST_RUNNER;
+                if local {
+                    ensure!(self.local.get().is_some(), "host executor is unavailable");
+                    if prior.is_none() {
+                        crate::runner::local::prepare(&mut assignment)?;
+                    }
+                } else if prior.is_none() {
+                    crate::runner_contract::restrict_worker_execution(&mut assignment);
+                    let guest = self
+                        .journal
+                        .descriptor(&assignment.runner_id)?
+                        .context("allocated guest has not enrolled")?;
+                    crate::runner_contract::retarget_shell(&mut assignment.tools, guest.os)
+                        .map_err(anyhow::Error::msg)?;
+                }
                 {
                     let _guard = self
                         .dispatch
@@ -659,7 +920,14 @@ impl Service {
                     // durable assignment intent, never a second execution.
                     self.store.observe(id, &agent_id, None, false)?;
                 }
-                self.allocator.dispatched(&agent.assignment_id).await?;
+                if local {
+                    self.local
+                        .get()
+                        .context("host executor unavailable")?
+                        .start(&agent.assignment_id)?;
+                } else {
+                    self.allocator.dispatched(&agent.assignment_id).await?;
+                }
             }
             Directive::Stop(agent_id) => {
                 let agent = run.agent(&agent_id).context("missing cancellation agent")?;

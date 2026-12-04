@@ -1,6 +1,8 @@
 use super::*;
 use beale_contracts::{agent_state::SCHEMA_VERSION, inference::MessageFormat};
 use beale_storage::rusqlite::params;
+use prost::Message;
+use tower::ServiceExt;
 mod artifact_cleanup;
 mod compute;
 mod task_http;
@@ -13,15 +15,318 @@ fn test_container() -> beale_contracts::compute::Container {
         engine: beale_contracts::compute::ContainerEngine::Docker,
         host: "local".into(),
         image: "ubuntu:24.04".into(),
+        dockerfile: None,
         allow_auto_scaling: false,
         max_concurrent_agents: 1024,
+    }
+}
+
+#[tokio::test]
+async fn new_research_guest_turn_commits_with_and_without_swarm_enabled() {
+    use beale_contracts::compute::{
+        Cluster, Edit, Member, MemberId, Mutation, Selection, SwarmConfiguration, WorkspaceScope,
+    };
+    for (feature_enabled, subagents, goal_limit) in [
+        (false, false, 0),
+        (true, false, 0),
+        (true, true, 0),
+        (false, false, 1),
+        (true, true, 2),
+    ] {
+        let goal_mode = goal_limit > 0;
+        let path = std::env::temp_dir().join(format!(
+            "beale-guest-research-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let _cleanup = Cleanup(path.clone());
+        let workspaces = beale_workspaces::WorkspaceStore::at(path.join("host")).unwrap();
+        let route = beale_workspaces::router("example-token".into(), workspaces.clone());
+        let created = route
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(beale_contracts::WORKSPACES_PATH)
+                    .header("authorization", "Bearer example-token")
+                    .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
+                    .body(axum::body::Body::from(
+                        beale_contracts::v1::CreateWorkspaceRequest {
+                            name: "Example workspace".into(),
+                            directory: path.join("workspace").to_string_lossy().into(),
+                            guidance: "Inspect synthetic fixtures only.".into(),
+                            rules: vec!["Only synthetic examples are in scope.".into()],
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), axum::http::StatusCode::CREATED);
+        let workspace = beale_contracts::v1::WorkspaceSummary::decode(
+            axum::body::to_bytes(created.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let state = crate::build_state("example-token".into(), workspaces).unwrap();
+        state
+            .db
+            .set_feature_enabled(beale_swarm::FEATURE_ID, feature_enabled)
+            .unwrap();
+        let container = test_container();
+        let inventory = state.db.compute_inventory().unwrap();
+        state
+            .db
+            .edit_compute_inventory(Mutation {
+                expected_revision: inventory.revision,
+                edit: Edit::SaveContainer(container.clone()),
+            })
+            .unwrap();
+        let inventory = state.db.compute_inventory().unwrap();
+        let cluster_id = uuid::Uuid::new_v4();
+        state
+            .db
+            .edit_compute_inventory(Mutation {
+                expected_revision: inventory.revision,
+                edit: Edit::SaveCluster(Cluster {
+                    id: cluster_id,
+                    name: "Example compute".into(),
+                    workspace_scope: WorkspaceScope::default(),
+                    members: vec![Member {
+                        id: MemberId::Container { id: container.id },
+                        label: "Example container".into(),
+                    }],
+                }),
+            })
+            .unwrap();
+        let journal = Journal::open(state.db.clone()).unwrap();
+        let host = host::Host {
+            db: state.db.clone(),
+            root: path.join("host"),
+            launcher: Arc::new(FakeLauncher(state.db.clone())),
+            effects: Default::default(),
+            memory_poll: Arc::new(tokio::sync::Mutex::new(())),
+        };
+        let service = Service::new(
+            state.db.clone(),
+            journal.clone(),
+            Registry::default(),
+            Arc::new(FakeHosts(host)),
+        )
+        .unwrap();
+        state
+            .swarm
+            .set(service)
+            .unwrap_or_else(|_| panic!("service already initialized"));
+        let id = uuid::Uuid::new_v4();
+        let compute = if subagents {
+            Selection {
+                lead: Some(cluster_id),
+                discovery: Some(cluster_id),
+                validation: Some(cluster_id),
+                swarm_configuration: Some(SwarmConfiguration::Subagents),
+                ..Default::default()
+            }
+        } else {
+            Selection {
+                agent: Some(cluster_id),
+                swarm_configuration: Some(SwarmConfiguration::None),
+                ..Default::default()
+            }
+        };
+        let request = beale_contracts::v1::SubmitSessionTurnRequest {
+            workspace_id: workspace.id.clone(),
+            provider: beale_contracts::v1::ProviderId::Openai as i32,
+            method: beale_contracts::v1::AuthMethod::ApiKey as i32,
+            model: "model-example".into(),
+            prompt: "Inspect the synthetic fixture.".into(),
+            goal_mode,
+            goal_max_turns: goal_limit,
+            repeat_preset: if !feature_enabled && !goal_mode {
+                "minute".into()
+            } else {
+                String::new()
+            },
+            compute: Some(compute.into()),
+            ..Default::default()
+        };
+        let running = tokio::spawn(crate::engine::run_turn_named(
+            state.clone(),
+            request.clone(),
+            None,
+            None,
+            id,
+        ));
+        let mut session_id = String::new();
+        let mut child_id = None;
+        for turn in 1..=goal_limit.max(1) {
+            let assignment_id = format!("{id}.{turn}");
+            let observation = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                loop {
+                    if let Some(observation) = journal
+                        .observation(&assignment_id, crate::runner::now())
+                        .unwrap()
+                    {
+                        break observation;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let mut assignment = observation.assignment;
+            assert_eq!(
+                assignment
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == beale_swarm::DELEGATE),
+                subagents,
+            );
+            session_id = assignment.session_id.clone();
+            if subagents && turn == 1 {
+                let service = state.swarm.get().unwrap();
+                let child: Agent = serde_json::from_value(service.tool(
+                    &assignment,
+                    "delegate-example",
+                    beale_swarm::DELEGATE,
+                    json!({"purpose":"discovery","role":"worker","task":"Inspect a synthetic example."}),
+                ).unwrap()).unwrap();
+                child_id = Some(child.id.clone());
+                service.tick().await.unwrap();
+                service.tick().await.unwrap();
+                let child_observation = journal
+                    .observation(&child.assignment_id, crate::runner::now())
+                    .unwrap()
+                    .unwrap();
+                let mut child_assignment = child_observation.assignment;
+                child_assignment.checkpoint.revision += 1;
+                child_assignment
+                    .checkpoint
+                    .state
+                    .finish(Ending::Answer, "Synthetic child answer".into());
+                state
+                    .db
+                    .with_connection(|db| {
+                        db.execute(
+                            "UPDATE runner_assignments SET document=?2,completed=1 WHERE id=?1",
+                            params![
+                                child.assignment_id,
+                                serde_json::to_string(&child_assignment)?
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                service.tick().await.unwrap();
+            }
+            if !feature_enabled && !goal_mode {
+                let before: i64 = state
+                    .db
+                    .with_connection(|db| {
+                        Ok(db.query_row(
+                            "SELECT count(*) FROM automation_jobs WHERE session_id=?1",
+                            [&session_id],
+                            |row| row.get(0),
+                        )?)
+                    })
+                    .unwrap();
+                assert_eq!(before, 0);
+            }
+            assignment.checkpoint.revision += 1;
+            assignment
+                .checkpoint
+                .state
+                .finish(Ending::Answer, "Synthetic answer".into());
+            state
+                .db
+                .with_connection(|db| {
+                    db.execute(
+                        "INSERT INTO runner_progress(assignment_id,operation_id,document,sequence) VALUES(?1,?2,?3,1)",
+                        params![
+                            assignment_id,
+                            format!("progress-{turn}"),
+                            serde_json::to_string(&ProgressUpdate {
+                                sequence: 1,
+                                event: Progress::Commentary { text: format!("Synthetic progress {turn}") },
+                            })?,
+                        ],
+                    )?;
+                    db.execute(
+                        "UPDATE runner_assignments SET document=?2,completed=1 WHERE id=?1",
+                        params![assignment_id, serde_json::to_string(&assignment)?],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let detail = tokio::time::timeout(std::time::Duration::from_secs(15), running)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.messages.last().unwrap().text, "Synthetic answer");
+        assert_eq!(detail.goal.is_some(), goal_mode);
+        if let Some(child_id) = child_id {
+            let saved = state
+                .db
+                .session_child(&session_id, &child_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.turn.result, "Synthetic child answer");
+        }
+        let progress_events =
+            crate::recovery::Recovery::admit(&state.db, &id.to_string(), &request)
+                .unwrap()
+                .events(0)
+                .unwrap()
+                .0
+                .into_iter()
+                .filter(|event| {
+                    event.kind == beale_contracts::v1::SessionStreamKind::MessageDelta as i32
+                })
+                .count();
+        assert_eq!(progress_events, goal_limit.max(1) as usize);
+        if !feature_enabled && !goal_mode {
+            let after: i64 = state
+                .db
+                .with_connection(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM automation_jobs WHERE session_id=?1",
+                        [&session_id],
+                        |row| row.get(0),
+                    )?)
+                })
+                .unwrap();
+            assert_eq!(after, 1);
+        }
+        let replay = crate::engine::run_turn_named(state.clone(), request, None, None, id)
+            .await
+            .unwrap();
+        assert_eq!(replay.messages.len(), detail.messages.len());
+        assert_eq!(
+            state.db.session(&session_id).unwrap().unwrap().turns.len(),
+            goal_limit.max(1) as usize
+        );
+        assert_eq!(
+            state
+                .db
+                .session_compute(&session_id)
+                .unwrap()
+                .swarm_configuration,
+            Some(if subagents {
+                SwarmConfiguration::Subagents
+            } else {
+                SwarmConfiguration::None
+            })
+        );
     }
 }
 struct FakeHosts(host::Host);
 impl allocation::Hosts for FakeHosts {
     fn call<'a>(
         &'a self,
-        _host: &'a str,
+        host: &'a str,
         request: beale_contracts::swarm_compute::Request,
     ) -> futures_util::future::BoxFuture<'a, Result<beale_contracts::swarm_compute::Response>> {
         Box::pin(async move {
@@ -34,7 +339,13 @@ impl allocation::Hosts for FakeHosts {
                     machines: vec![],
                 }));
             }
-            self.0.call("origin-example", request).await
+            // One database stands in for every host: each defines the
+            // inventory containers that name it.
+            self.0
+                .call_owning("origin-example", request, &|container| {
+                    container.host == host
+                })
+                .await
         })
     }
     fn endpoint(
@@ -165,6 +476,26 @@ impl Fixture {
             ),
         })
         .unwrap();
+        let cluster = compute::cluster(vec![beale_contracts::compute::MemberId::Container {
+            id: test_container().id,
+        }]);
+        db.edit_compute_inventory(beale_contracts::compute::Mutation {
+            expected_revision: db.compute_inventory().unwrap().revision,
+            edit: beale_contracts::compute::Edit::SaveCluster(cluster.clone()),
+        })
+        .unwrap();
+        db.with_connection(|db| {
+            beale_storage::compute::insert_session_selection(
+                db,
+                "session-example",
+                &beale_contracts::compute::Selection {
+                    discovery: Some(cluster.id),
+                    validation: Some(cluster.id),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
         let service = Service::new(
             db.clone(),
             journal,
@@ -173,7 +504,7 @@ impl Fixture {
                 db: db.clone(),
                 root: path.clone(),
                 launcher: Arc::new(FakeLauncher(db)),
-                effects: Arc::new(tokio::sync::Mutex::new(())),
+                effects: Default::default(),
                 memory_poll: Arc::new(tokio::sync::Mutex::new(())),
             })),
         )
@@ -250,6 +581,39 @@ fn profile() -> Profile {
         reasoning_effort: 0,
         custom_provider_id: String::new(),
     }
+}
+
+#[tokio::test]
+async fn session_time_limit_winds_down_and_then_cancels_swarm() {
+    let f = Fixture::new().await;
+    let now = crate::time_limit::now_ms();
+    crate::time_limit::set(&f.service.db, "session-example", (now - 120_000) as u128, 1).unwrap();
+    assert!(
+        f.service
+            .tool(
+                &f.root,
+                "late-delegate-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"worker","task":"New example task"}),
+            )
+            .is_err()
+    );
+    f.service.tick().await.unwrap();
+    let run = f.service.get("assignment-example").unwrap();
+    assert!(!run.agent(&run.root_agent_id).unwrap().cancel_requested);
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_time_limits SET soft_ms=?2,hard_ms=?3 WHERE session_id=?1",
+                params!["session-example", now - 2, now - 1],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.service.tick().await.unwrap();
+    let run = f.service.get("assignment-example").unwrap();
+    assert!(run.agent(&run.root_agent_id).unwrap().cancel_requested);
 }
 
 #[tokio::test]

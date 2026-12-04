@@ -4,6 +4,10 @@ use beale_contracts::inference::{InferenceCall, MessageFormat};
 use beale_storage::{SessionRow, TurnMetadata, TurnRow};
 use tower::ServiceExt;
 
+#[cfg(feature = "swarm")]
+#[path = "recovery_tests/local_swarm.rs"]
+mod local_swarm;
+
 #[tokio::test]
 async fn operator_acknowledgement_closes_unknown_effect_without_replaying_and_survives_retry() {
     let (root, state, recovery) = registered_fixture().await;
@@ -162,45 +166,58 @@ async fn tool_reviews_reload_scope_and_reject_scope_changes_during_review() {
     assert!(before.contains("Only inspect synthetic fixtures"));
     let app = beale_workspaces::router("example-token".into(), state.workspaces.clone());
     let path = beale_contracts::WORKSPACE_RULES_PATH.replace("{id}", &workspace);
-    let decision = tool_runtime::review_current_scope(&state, &workspace, |context| async move {
-        assert!(context.contains("Only inspect synthetic fixtures"));
-        let reply = app
-            .oneshot(
-                axum::http::Request::builder()
-                    .method("PUT")
-                    .uri(path)
-                    .header("authorization", "Bearer example-token")
-                    .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
-                    .body(Body::from(
-                        beale_contracts::v1::UpdateWorkspaceRulesRequest {
-                            expected_revision: 1,
-                            rules: vec![
-                                "All example.test target operations are now out of scope.".into(),
-                            ],
-                        }
-                        .encode_to_vec(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(reply.status(), StatusCode::OK);
-        beale_safety::ReviewDecision {
-            approved: true,
-            reviewed: true,
-            reason: "Synthetic initial approval".into(),
-        }
-    })
+    let decision = tool_runtime::review_current_scope(
+        &state,
+        &workspace,
+        "session-example",
+        None,
+        |context| async move {
+            assert!(context.contains("Only inspect synthetic fixtures"));
+            let reply = app
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("PUT")
+                        .uri(path)
+                        .header("authorization", "Bearer example-token")
+                        .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
+                        .body(Body::from(
+                            beale_contracts::v1::UpdateWorkspaceRulesRequest {
+                                expected_revision: 1,
+                                rules: vec![
+                                    "All example.test target operations are now out of scope."
+                                        .into(),
+                                ],
+                            }
+                            .encode_to_vec(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            beale_safety::ReviewDecision {
+                approved: true,
+                reviewed: true,
+                reason: "Synthetic initial approval".into(),
+            }
+        },
+    )
     .await;
     assert!(!decision.approved && !decision.reviewed);
-    let decision = tool_runtime::review_current_scope(&state, &workspace, |context| async move {
-        assert!(context.contains("now out of scope"));
-        beale_safety::ReviewDecision {
-            approved: false,
-            reviewed: true,
-            reason: "Synthetic current-scope denial".into(),
-        }
-    })
+    let decision = tool_runtime::review_current_scope(
+        &state,
+        &workspace,
+        "session-example",
+        None,
+        |context| async move {
+            assert!(context.contains("now out of scope"));
+            beale_safety::ReviewDecision {
+                approved: false,
+                reviewed: true,
+                reason: "Synthetic current-scope denial".into(),
+            }
+        },
+    )
     .await;
     assert!(!decision.approved && decision.reviewed);
     // An approval obtained before waiting for another tool must not run after
@@ -215,6 +232,7 @@ async fn tool_reviews_reload_scope_and_reject_scope_changes_during_review() {
         state: &state,
         workspace_id: &workspace,
         session_id: "session-example",
+        current_user_prompt: None,
         agent_id: "main",
         agent_role: "main",
         workspace: &directory,
@@ -250,6 +268,73 @@ async fn tool_reviews_reload_scope_and_reject_scope_changes_during_review() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn tool_review_includes_workspace_and_user_permission_but_not_automatic_prompts() {
+    let (root, state, recovery) = registered_fixture().await;
+    let workspace = recovery.current().unwrap().0.workspace_id;
+    let pending = tool_runtime::operator_review_context(
+        &state,
+        &workspace,
+        "new-session-example",
+        Some("I allow installing research CLI tools for this session."),
+    )
+    .unwrap();
+    assert!(pending.contains("I allow installing research CLI tools"));
+    let session_id = commit(&recovery);
+    let stored = state.db.session(&session_id).unwrap().unwrap().session;
+    state
+        .db
+        .append_turn(
+            &stored,
+            &TurnRow {
+                number: 2,
+                provider: 1,
+                method: 2,
+                model: "example-model".into(),
+                prompt: "Automatic continuation must not authorize tool installation".into(),
+                answer: "Synthetic answer".into(),
+                duration_ms: 1,
+                internal_prompt: true,
+            },
+            false,
+        )
+        .unwrap();
+    for number in 3..=8 {
+        state
+            .db
+            .append_turn(
+                &stored,
+                &TurnRow {
+                    number,
+                    provider: 1,
+                    method: 2,
+                    model: "example-model".into(),
+                    prompt: format!("Later operator note {number}"),
+                    answer: "Synthetic answer".into(),
+                    duration_ms: 1,
+                    internal_prompt: false,
+                },
+                false,
+            )
+            .unwrap();
+    }
+    let context = tool_runtime::operator_review_context(
+        &state,
+        &workspace,
+        &session_id,
+        Some("I allow installing research CLI tools for this session."),
+    )
+    .unwrap();
+    assert!(context.contains("Inspect synthetic fixtures only."));
+    assert!(context.contains("The operator permits CLI tool installation"));
+    assert!(context.contains("Inspect the synthetic fixture"));
+    assert!(context.contains("I allow installing research CLI tools"));
+    assert!(!context.contains("Automatic continuation must not authorize"));
+    drop(state);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn request() -> SubmitSessionTurnRequest {
     SubmitSessionTurnRequest {
         workspace_id: Uuid::new_v4().to_string(),
@@ -266,6 +351,40 @@ fn fixture() -> (std::path::PathBuf, Recovery) {
     migrate(&db).unwrap();
     let recovery = Recovery::admit(&db, &Uuid::new_v4().to_string(), &request()).unwrap();
     (root, recovery)
+}
+
+#[tokio::test]
+async fn generated_title_updates_pending_session_list() {
+    let (root, state, recovery) = registered_fixture().await;
+    let (request, _) = recovery.current().unwrap();
+    let session = StoredSession {
+        id: Uuid::new_v4().to_string(),
+        workspace_id: request.workspace_id,
+        title: "Inspect the synthetic fixture".into(),
+        agent_name: "ExampleAgent".into(),
+        created_at_ms: 1,
+        last_message_at_ms: 1,
+    };
+    recovery.seed(&session).unwrap();
+    assert!(
+        recovery
+            .update_seed_title("other-example-session", "Wrong title")
+            .is_err()
+    );
+    recovery
+        .update_seed_title(&session.id, "Example Fixture Boundaries")
+        .unwrap();
+    assert_eq!(
+        recovery.seed(&session).unwrap().title,
+        "Example Fixture Boundaries"
+    );
+    let mut summaries = Vec::new();
+    pending_summaries(&state, &mut summaries).unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].title, "Example Fixture Boundaries");
+    drop(state);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
 }
 fn snapshot() -> Snapshot {
     Snapshot {
@@ -298,7 +417,7 @@ async fn registered_fixture() -> (std::path::PathBuf, SessionState, Recovery) {
     let request = beale_contracts::v1::CreateWorkspaceRequest {
         name: "Example Workspace".into(),
         directory: root.join("workspace").to_string_lossy().into(),
-        guidance: "Inspect synthetic fixtures only.".into(),
+        guidance: "Inspect synthetic fixtures only. The operator permits CLI tool installation for this workspace.".into(),
         rules: vec!["Only inspect synthetic fixtures.".into()],
         ..Default::default()
     };

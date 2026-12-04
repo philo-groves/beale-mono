@@ -118,6 +118,7 @@ async fn command(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    beale_tools::process::add_workspace_tool_path(&mut process, workspace)?;
     let started = Instant::now();
     let (mut child, tree) = match beale_tools::process::ProcessTree::spawn_guest(process) {
         Ok(value) => value,

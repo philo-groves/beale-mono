@@ -1,4 +1,32 @@
+use beale_contracts::swarm::execution;
 use beale_contracts::swarm::tasks::client::{self, Request, Response};
+
+pub(crate) async fn execution(request: &execution::Request) -> Result<execution::Response, String> {
+    request.validate().map_err(str::to_owned)?;
+    let (http, base, token) = crate::fleet_connection::local_fleet_client().await?;
+    let response = http
+        .post(format!("{base}{}", execution::PATH))
+        .bearer_auth(token)
+        .json(request)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|_| "Could not refresh Swarm execution".to_owned())?;
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            != Some("application/json")
+    {
+        return Err("Swarm execution is unavailable".into());
+    }
+    let bytes = crate::fleet_connection::read_limited(response, execution::MAX_BYTES).await?;
+    let snapshot: execution::Response = serde_json::from_slice(&bytes)
+        .map_err(|_| "Invalid Swarm execution response".to_owned())?;
+    snapshot.validate(request).map_err(str::to_owned)?;
+    Ok(snapshot)
+}
 
 pub(crate) struct SubmitError {
     pub message: String,
@@ -269,6 +297,54 @@ pub(crate) async fn requeue(
     }
     let response: client::requeue::Requeued = serde_json::from_slice(&bytes)
         .map_err(|_| "Invalid requeue response. Retry the same request.".to_owned())?;
+    response.validate(request).map_err(str::to_owned)?;
+    Ok(response)
+}
+
+pub(crate) async fn abandon(
+    request: &client::abandon::Request,
+) -> Result<client::abandon::Abandoned, SubmitError> {
+    request.validate().map_err(str::to_owned)?;
+    let (http, base, token) = crate::fleet_connection::local_fleet_client().await?;
+    let response = http
+        .post(format!("{base}{}", client::abandon::PATH))
+        .bearer_auth(token)
+        .json(request)
+        .send()
+        .await
+        .map_err(|_| "Connection interrupted. Retry to confirm the same abandon.".to_owned())?;
+    let status = response.status();
+    if response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/json")
+    {
+        return Err("Could not confirm abandon. Retry the same request."
+            .to_owned()
+            .into());
+    }
+    let bytes = crate::fleet_connection::read_limited(response, client::MAX_REQUEST_BYTES).await?;
+    if status != reqwest::StatusCode::OK {
+        let uncommitted = serde_json::from_slice::<client::operator::Rejected>(&bytes)
+            .ok()
+            .is_some_and(|r| {
+                r.version == client::VERSION
+                    && r.operation_id == request.operation_id
+                    && r.uncommitted
+            });
+        return Err(SubmitError {
+            uncommitted,
+            message: if uncommitted {
+                "Execution was not abandoned. Refresh: it may have finished or resumed."
+            } else {
+                "Could not confirm abandon. Retry the same request."
+            }
+            .into(),
+        });
+    }
+    let response: client::abandon::Abandoned = serde_json::from_slice(&bytes)
+        .map_err(|_| "Invalid abandon response. Retry the same request.".to_owned())?;
     response.validate(request).map_err(str::to_owned)?;
     Ok(response)
 }

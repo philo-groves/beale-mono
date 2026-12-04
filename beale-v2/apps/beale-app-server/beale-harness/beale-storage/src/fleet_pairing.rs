@@ -8,7 +8,7 @@
 //! provisioning or pairing administration.
 use crate::HostDatabase;
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
 /// Upper bound on concurrently valid peer tokens. Pairing fails closed above
@@ -67,6 +67,38 @@ fn digest(token: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn issue_on(
+    tx: &Transaction<'_>,
+    token: &str,
+    label: &str,
+    replace: bool,
+    created_ms: i64,
+) -> Result<PairedToken> {
+    ensure!(valid_token(token), "invalid peer token");
+    ensure!(valid_label(label), "invalid peer token label");
+    let id = uuid::Uuid::new_v4().to_string();
+    let digest = digest(token);
+    if replace {
+        tx.execute("DELETE FROM fleet_pairing_tokens WHERE label = ?1", [label])?;
+    }
+    let active: i64 = tx.query_row("SELECT count(*) FROM fleet_pairing_tokens", [], |row| {
+        row.get(0)
+    })?;
+    ensure!(
+        usize::try_from(active).unwrap_or(usize::MAX) < MAX_ACTIVE_TOKENS,
+        "peer token limit reached"
+    );
+    tx.execute(
+        "INSERT INTO fleet_pairing_tokens(id, digest, label, created_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![id, digest.as_slice(), label, created_ms],
+    )?;
+    Ok(PairedToken {
+        id,
+        label: label.to_owned(),
+        created_ms,
+    })
+}
+
 /// Length-checked constant-time comparison for the master control token.
 fn same_secret(left: &str, right: &str) -> bool {
     left.len() == right.len()
@@ -92,6 +124,33 @@ pub fn authorize_bearer(db: &HostDatabase, master: &str, authorization: Option<&
         && FleetPairingStore::open(db.clone())
             .and_then(|store| store.authorize(presented))
             .unwrap_or(false)
+}
+
+/// What a Fleet bearer may do. An operator is the local control token or a
+/// client paired with the authenticator. A member is another Hive app server,
+/// which needs compute placement and membership but not this host's settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    Operator,
+    Member,
+}
+
+/// Classifies a Fleet control request from its raw `Authorization` header, or
+/// `None` when the bearer is unknown. Storage failures deny.
+pub fn access(db: &HostDatabase, master: &str, authorization: Option<&str>) -> Option<Access> {
+    let presented = authorization.and_then(|value| value.strip_prefix("Bearer "))?;
+    if same_secret(presented, master) {
+        return Some(Access::Operator);
+    }
+    let label = FleetPairingStore::open(db.clone())
+        .and_then(|store| store.label(presented))
+        .ok()
+        .flatten()?;
+    Some(if label == PAIRED_CLIENT_LABEL {
+        Access::Operator
+    } else {
+        Access::Member
+    })
 }
 
 impl FleetPairingStore {
@@ -136,6 +195,32 @@ impl FleetPairingStore {
         })
     }
 
+    /// A stable identity for a valid token's holder: the label of a host
+    /// token (which survives rotation), or the token ID of a paired client,
+    /// whose label is shared. The token and digest are never returned.
+    pub fn holder(&self, token: &str) -> Result<Option<String>> {
+        if !valid_token(token) {
+            return Ok(None);
+        }
+        let digest = digest(token);
+        let row: Option<(String, String)> = self.db.with_connection(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT id, label FROM fleet_pairing_tokens WHERE digest = ?1",
+                    [digest.as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?)
+        })?;
+        Ok(row.map(|(id, label)| {
+            if label == PAIRED_CLIENT_LABEL {
+                format!("client:{id}")
+            } else {
+                label
+            }
+        }))
+    }
+
     /// Records a newly generated peer token. With `replace`, earlier tokens
     /// carrying the same label are revoked in the same transaction.
     pub fn issue(
@@ -145,34 +230,34 @@ impl FleetPairingStore {
         replace: bool,
         created_ms: i64,
     ) -> Result<PairedToken> {
-        ensure!(valid_token(token), "invalid peer token");
-        ensure!(valid_label(label), "invalid peer token label");
-        let id = uuid::Uuid::new_v4().to_string();
-        let digest = digest(token);
         self.db.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if replace {
-                tx.execute("DELETE FROM fleet_pairing_tokens WHERE label = ?1", [label])?;
-            }
-            let active: i64 =
-                tx.query_row("SELECT count(*) FROM fleet_pairing_tokens", [], |row| {
-                    row.get(0)
-                })?;
-            ensure!(
-                usize::try_from(active).unwrap_or(usize::MAX) < MAX_ACTIVE_TOKENS,
-                "peer token limit reached"
-            );
-            tx.execute(
-                "INSERT INTO fleet_pairing_tokens(id, digest, label, created_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![id, digest.as_slice(), label, created_ms],
-            )?;
+            let issued = issue_on(&tx, token, label, replace, created_ms)?;
             tx.commit()?;
-            Ok(())
-        })?;
-        Ok(PairedToken {
-            id,
-            label: label.to_owned(),
-            created_ms,
+            Ok(issued)
+        })
+    }
+
+    /// Atomically claim or verify a host introduction and rotate its inbound
+    /// token. A concurrent member cannot pass an earlier check and then
+    /// replace the token after another member has claimed the host.
+    pub fn issue_host_token_as(
+        &self,
+        token: &str,
+        host_id: &str,
+        caller: &str,
+        created_ms: i64,
+    ) -> Result<Option<PairedToken>> {
+        crate::fleet_coordination::FleetCoordinationStore::open(self.db.clone())?;
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !crate::fleet_coordination::introduction_allowed_on(&tx, host_id, caller)? {
+                return Ok(None);
+            }
+            let issued = issue_on(&tx, token, &format!("peer:{host_id}"), true, created_ms)?;
+            crate::fleet_coordination::record_introducer_on(&tx, host_id, caller)?;
+            tx.commit()?;
+            Ok(Some(issued))
         })
     }
 
@@ -269,6 +354,7 @@ impl FleetPairingStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fleet_coordination::{FleetCoordinationStore, FleetPeer};
 
     fn open() -> (std::path::PathBuf, HostDatabase) {
         let root = std::env::temp_dir().join(format!(
@@ -352,6 +438,68 @@ mod tests {
                 .is_err()
         );
         drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_introduction_checks_cannot_replace_another_members_token_or_pairing() {
+        let (root, db) = open();
+        let coordination = FleetCoordinationStore::open(db.clone()).unwrap();
+        let pairing = FleetPairingStore::open(db.clone()).unwrap();
+        let peer = |id: &str, token: &str, enabled: bool| FleetPeer {
+            id: id.into(),
+            endpoint: format!("https://{id}.example.ts.net/"),
+            control_token: token.into(),
+            enabled,
+            protocol_major: beale_contracts::PROTOCOL_MAJOR,
+        };
+        coordination
+            .save_peer(&peer("host-a-example", &"a".repeat(64), true))
+            .unwrap();
+        coordination
+            .save_peer(&peer("host-b-example", &"b".repeat(64), true))
+            .unwrap();
+        assert_eq!(
+            coordination.introducer("host-target-example").unwrap(),
+            None
+        );
+        let first = "1".repeat(64);
+        let second = "2".repeat(64);
+        assert!(
+            pairing
+                .issue_host_token_as(&first, "host-target-example", "peer:host-a-example", 1)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            pairing
+                .issue_host_token_as(&second, "host-target-example", "peer:host-b-example", 2)
+                .unwrap(),
+            None
+        );
+        assert!(pairing.authorize(&first).unwrap());
+        assert!(!pairing.authorize(&second).unwrap());
+        assert!(
+            !coordination
+                .save_peer_as(
+                    &peer("host-target-example", &"c".repeat(64), true),
+                    "peer:host-b-example"
+                )
+                .unwrap()
+        );
+        assert!(coordination.peer("host-target-example").unwrap().is_none());
+        coordination
+            .save_peer(&peer("host-a-example", &"a".repeat(64), false))
+            .unwrap();
+        assert_eq!(
+            pairing
+                .issue_host_token_as(&second, "host-a-example", "peer:host-a-example", 3)
+                .unwrap(),
+            None
+        );
+        drop(pairing);
+        drop(coordination);
+        drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
 

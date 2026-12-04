@@ -22,9 +22,95 @@ fn snapshot(ram: u64, disk: u64) -> Snapshot {
 }
 
 #[test]
+fn local_only_and_child_purpose_do_not_inherit_the_lead_guest_route() {
+    let guest = cluster(vec![MemberId::Vm {
+        host: "local".into(),
+        id: "vm-example".into(),
+    }]);
+    let inventory = Inventory {
+        clusters: vec![guest.clone()],
+        containers: vec![],
+    };
+    let selection = Selection {
+        lead: Some(guest.id),
+        validation: Some(guest.id),
+        ..Default::default()
+    };
+    assert!(
+        allocation::runs_on_host(
+            &inventory,
+            &selection,
+            "workspace-example",
+            Purpose::Discovery
+        )
+        .unwrap()
+    );
+    assert!(
+        !allocation::runs_on_host(
+            &inventory,
+            &selection,
+            "workspace-example",
+            Purpose::Validation
+        )
+        .unwrap()
+    );
+    assert!(
+        !allocation::runs_on_host(
+            &inventory,
+            &Selection {
+                agent: Some(guest.id),
+                ..Default::default()
+            },
+            "workspace-example",
+            Purpose::Discovery
+        )
+        .unwrap()
+    );
+    assert!(
+        allocation::runs_on_host(
+            &inventory,
+            &Selection {
+                discovery: Some(uuid::Uuid::from_u128(999)),
+                ..Default::default()
+            },
+            "workspace-example",
+            Purpose::Discovery
+        )
+        .is_err()
+    );
+    let local = cluster(vec![MemberId::Server {
+        id: LOCAL_HOST.into(),
+    }]);
+    assert!(
+        allocation::runs_on_host(
+            &Inventory {
+                clusters: vec![local.clone()],
+                containers: vec![]
+            },
+            &Selection::for_purpose(Some(local.id), Purpose::Discovery),
+            "workspace-example",
+            Purpose::Discovery
+        )
+        .unwrap()
+    );
+}
+
+#[test]
 fn warm_vms_are_reused_before_cold_vms_but_still_precede_containers() {
     let inventory = Inventory {
-        clusters: vec![],
+        clusters: vec![cluster(vec![
+            MemberId::Vm {
+                host: "local".into(),
+                id: "vm-example".into(),
+            },
+            MemberId::Vm {
+                host: "local".into(),
+                id: "a-cold-vm".into(),
+            },
+            MemberId::Container {
+                id: test_container().id,
+            },
+        ])],
         containers: vec![test_container()],
     };
     let mut state = snapshot(1, 1);
@@ -37,7 +123,10 @@ fn warm_vms_are_reused_before_cold_vms_but_still_precede_containers() {
     ];
     let ranked = allocation::candidates(
         &inventory,
-        &Selection::default(),
+        &Selection {
+            discovery: Some(inventory.clusters[0].id),
+            ..Default::default()
+        },
         "workspace-example",
         Purpose::Discovery,
         vec![("local".into(), state)],
@@ -231,11 +320,10 @@ async fn cancellation_while_guest_startup_is_pending_never_dispatches_the_child(
         .unwrap();
     assert_eq!(occupied, 1);
 }
-fn cluster(members: Vec<MemberId>) -> Cluster {
+pub(super) fn cluster(members: Vec<MemberId>) -> Cluster {
     Cluster {
         id: uuid::Uuid::from_u128(2),
         name: "Example cluster".into(),
-        used_for: ClusterUsage::default(),
         workspace_scope: WorkspaceScope::default(),
         members: members
             .into_iter()
@@ -248,13 +336,63 @@ fn cluster(members: Vec<MemberId>) -> Cluster {
 }
 
 #[test]
+fn top_level_compute_is_independent_of_worker_purpose_flags() {
+    let selected = cluster(vec![MemberId::Vm {
+        host: "local".into(),
+        id: "vm-example".into(),
+    }]);
+    let id = selected.id;
+    let inventory = Inventory {
+        clusters: vec![selected],
+        containers: vec![],
+    };
+    let mut state = snapshot(1024, 2048);
+    state.machines[0].discovery = false;
+    state.machines[0].validation = false;
+    let selected = allocation::candidates(
+        &inventory,
+        &Selection {
+            agent: Some(id),
+            ..Default::default()
+        },
+        "workspace-example",
+        Purpose::Discovery,
+        vec![("local".into(), state.clone())],
+    )
+    .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert!(
+        allocation::candidates(
+            &inventory,
+            &Selection {
+                discovery: Some(id),
+                ..Default::default()
+            },
+            "workspace-example",
+            Purpose::Discovery,
+            vec![("local".into(), state)],
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
 fn placement_orders_ram_then_disk_and_vms_before_containers_within_each_server() {
     let cluster = cluster(vec![
-        MemberId::Server {
-            id: "server-a".into(),
+        MemberId::Vm {
+            host: "server-a".into(),
+            id: "vm-example".into(),
         },
-        MemberId::Server {
-            id: "server-b".into(),
+        MemberId::Container {
+            id: test_container().id,
+        },
+        MemberId::Vm {
+            host: "server-b".into(),
+            id: "vm-example".into(),
+        },
+        MemberId::Container {
+            id: uuid::Uuid::from_u128(3),
         },
     ]);
     let inventory = Inventory {
@@ -273,7 +411,7 @@ fn placement_orders_ram_then_disk_and_vms_before_containers_within_each_server()
     };
     let selection = Selection {
         discovery: Some(cluster.id),
-        validation: None,
+        ..Default::default()
     };
     let candidates = allocation::candidates(
         &inventory,
@@ -310,11 +448,10 @@ fn placement_orders_ram_then_disk_and_vms_before_containers_within_each_server()
     assert_eq!(tied[0].host, "server-a");
 }
 #[test]
-fn explicit_membership_workspace_and_purpose_are_required_and_local_is_local() {
+fn explicit_membership_and_workspace_are_required_and_local_is_local() {
     let mut c = cluster(vec![MemberId::Container {
         id: test_container().id,
     }]);
-    c.used_for.discovery = false;
     c.workspace_scope = WorkspaceScope {
         all_workspaces: false,
         workspace_ids: vec!["workspace-example".into()],
@@ -326,15 +463,17 @@ fn explicit_membership_workspace_and_purpose_are_required_and_local_is_local() {
     let selection = Selection {
         discovery: Some(c.id),
         validation: Some(c.id),
+        ..Default::default()
     };
-    assert!(
+    assert_eq!(
         allocation::eligible_hosts(
             &inventory,
             &selection,
             "workspace-example",
             Purpose::Discovery
         )
-        .is_err()
+        .unwrap(),
+        ["local"]
     );
     assert!(
         allocation::eligible_hosts(
@@ -366,8 +505,16 @@ fn explicit_membership_workspace_and_purpose_are_required_and_local_is_local() {
         ],
     )
     .unwrap();
-    assert_eq!(local.len(), 2);
-    assert!(local.iter().all(|c| c.host == "local"));
+    assert!(local.is_empty());
+    assert!(
+        allocation::runs_on_host(
+            &inventory,
+            &Selection::default(),
+            "other-workspace",
+            Purpose::Discovery
+        )
+        .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -527,10 +674,10 @@ async fn child_purpose_selects_its_session_cluster_and_is_not_inherited_from_par
         .db
         .with_connection(|db| {
             db.execute(
-                "INSERT INTO session_compute VALUES('session-example',?1)",
+                "INSERT OR REPLACE INTO session_compute VALUES('session-example',?1)",
                 [serde_json::to_string(&Selection {
-                    discovery: None,
                     validation: Some(c.id),
+                    ..Default::default()
                 })?],
             )?;
             Ok(())
@@ -621,12 +768,8 @@ async fn ram_pressure_tries_another_server_and_keeps_work_queued_until_one_fits(
         ..test_container()
     };
     let selected = cluster(vec![
-        MemberId::Server {
-            id: "server-a".into(),
-        },
-        MemberId::Server {
-            id: "server-b".into(),
-        },
+        MemberId::Container { id: a.id },
+        MemberId::Container { id: b.id },
     ]);
     for edit in [
         Edit::SaveContainer(a),
@@ -645,10 +788,10 @@ async fn ram_pressure_tries_another_server_and_keeps_work_queued_until_one_fits(
         .db
         .with_connection(|db| {
             db.execute(
-                "INSERT INTO session_compute VALUES('session-example',?1)",
+                "INSERT OR REPLACE INTO session_compute VALUES('session-example',?1)",
                 [serde_json::to_string(&Selection {
                     discovery: Some(selected.id),
-                    validation: None,
+                    ..Default::default()
                 })?],
             )?;
             Ok(())
@@ -772,10 +915,11 @@ async fn peer_route_derives_owner_and_rejects_client_tokens_and_wrong_versions()
         ),
         "a".repeat(64),
     );
+    let version = beale_contracts::swarm_compute::VERSION;
     for (token, version, status) in [
-        (&client_token, 2, 401),
-        (&peer_token, 1, 400),
-        (&peer_token, 2, 200),
+        (&client_token, version, 401),
+        (&peer_token, version - 1, 400),
+        (&peer_token, version, 200),
     ] {
         let response = app
             .clone()
@@ -810,6 +954,46 @@ async fn peer_route_derives_owner_and_rejects_client_tokens_and_wrong_versions()
         })
         .unwrap();
     assert_eq!(owner, peer_id);
+
+    let resource = Resource::Container {
+        definition: beale_contracts::compute::Container {
+            max_concurrent_agents: 2,
+            ..test_container()
+        },
+    };
+    f.service.db.with_connection(|db| {
+        db.execute("INSERT INTO swarm_compute_instances(id,owner,resource_key,resource,prepared) VALUES(?1,?2,?3,?4,0)",
+            params!["resource-peer-example", peer_id, resource.key(), serde_json::to_string(&resource)?])?;
+        Ok(())
+    }).unwrap();
+    let response = app
+        .oneshot(
+            axum::http::Request::post(beale_contracts::swarm_compute::PATH)
+                .header("authorization", format!("Bearer {peer_token}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&beale_contracts::swarm_compute::Envelope {
+                        version,
+                        request: Request::Topology,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let response: Response = serde_json::from_slice(&bytes).unwrap();
+    let Response::Topology { instances } = response else {
+        panic!("expected topology")
+    };
+    assert_eq!(instances.len(), 1);
+    assert_eq!(instances[0].id, "resource-peer-example");
+    assert_eq!(instances[0].max_concurrent_agents, 2);
+    assert!(!instances[0].prepared);
 }
 impl host::Launcher for CountingLauncher {
     fn prepare<'a>(
@@ -837,7 +1021,7 @@ fn host_fixture(f: &Fixture, launcher: Arc<dyn host::Launcher>) -> host::Host {
         db: f.service.db.clone(),
         root: f.path.clone(),
         launcher,
-        effects: Arc::new(tokio::sync::Mutex::new(())),
+        effects: Default::default(),
         memory_poll: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
@@ -974,4 +1158,481 @@ async fn concurrent_reservations_and_lost_launch_reply_do_not_duplicate_processe
         .await
         .unwrap();
     assert!(reopened.reserve("origin-a", &request, 1, false).is_err());
+}
+
+/// Fails its first launch before any process could have been spawned.
+struct UnstartedOnceLauncher {
+    launches: AtomicUsize,
+}
+impl host::Launcher for UnstartedOnceLauncher {
+    fn prepare<'a>(
+        &'a self,
+        _id: &'a str,
+        _resource: &'a Resource,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn launch<'a>(
+        &'a self,
+        _id: &'a str,
+        _resource: &'a Resource,
+        _bootstrap: Bootstrap,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            if self.launches.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(anyhow::anyhow!("synthetic staging failure").context(host::NotStarted));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn launch_that_never_started_can_be_launched_again() {
+    let f = Fixture::new().await;
+    let launcher = Arc::new(UnstartedOnceLauncher {
+        launches: AtomicUsize::new(0),
+    });
+    let host = host_fixture(&f, launcher.clone());
+    let request = reservation(
+        "unstarted-example",
+        Resource::Vm {
+            id: "vm-unstarted-example".into(),
+        },
+    );
+    let runtime_id = reserved(host.reserve("origin-a", &request, 1, false).unwrap());
+    let prepare = Request::Prepare {
+        runtime_id: runtime_id.clone(),
+    };
+    host.call("origin-a", prepare.clone()).await.unwrap();
+    let launch = Request::Launch {
+        runtime_id,
+        bootstrap: Bootstrap {
+            endpoint: "ws://example.test/v1/runners/connect".into(),
+            enrollment_token: "example-enrollment".into(),
+            expires_at_ms: crate::runner::now() + 60_000,
+        },
+    };
+    assert!(host.call("origin-a", launch.clone()).await.is_err());
+    // The owner reports the runtime as not yet attempted, so the origin
+    // launches it again instead of waiting forever.
+    assert!(matches!(
+        host.call("origin-a", prepare).await.unwrap(),
+        Response::Prepared { attempted: false }
+    ));
+    assert!(matches!(
+        host.call("origin-a", launch.clone()).await.unwrap(),
+        Response::Launched
+    ));
+    assert!(matches!(
+        host.call("origin-a", launch).await.unwrap(),
+        Response::Launched
+    ));
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn released_idle_launch_is_not_repeated_without_proof_it_stopped() {
+    let f = Fixture::new().await;
+    let launcher = Arc::new(CountingLauncher {
+        launches: AtomicUsize::new(0),
+        fail: false,
+    });
+    let host = host_fixture(&f, launcher.clone());
+    let vm = Resource::Vm {
+        id: "vm-idle-example".into(),
+    };
+    let first = reservation("idle-first-example", vm.clone());
+    let runtime_id = reserved(host.reserve("origin-a", &first, 1, false).unwrap());
+    host.call(
+        "origin-a",
+        Request::Prepare {
+            runtime_id: runtime_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    host.call(
+        "origin-a",
+        Request::Launch {
+            runtime_id: runtime_id.clone(),
+            bootstrap: Bootstrap {
+                endpoint: "ws://example.test/v1/runners/connect".into(),
+                enrollment_token: "example-enrollment".into(),
+                expires_at_ms: crate::runner::now() + 60_000,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    host.call(
+        "origin-a",
+        Request::Release {
+            assignment_id: first.assignment_id,
+        },
+    )
+    .await
+    .unwrap();
+    let next = reservation("idle-next-example", vm);
+    assert_eq!(
+        reserved(host.reserve("origin-a", &next, 1, false).unwrap()),
+        runtime_id
+    );
+    assert!(matches!(
+        host.call("origin-a", Request::Prepare { runtime_id })
+            .await
+            .unwrap(),
+        Response::Prepared { attempted: true }
+    ));
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+}
+
+fn age_slots(host: &host::Host, filter: &str) {
+    host.db
+        .with_connection(|db| {
+            db.execute(
+                &format!("UPDATE swarm_compute_slots SET renewed_at=1 WHERE {filter}"),
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unrenewed_reservations_expire_and_repeating_a_reservation_renews_it() {
+    let f = Fixture::new().await;
+    let host = host_fixture(
+        &f,
+        Arc::new(CountingLauncher {
+            launches: AtomicUsize::new(0),
+            fail: false,
+        }),
+    );
+    let vm = Resource::Vm {
+        id: "vm-expiry-example".into(),
+    };
+    let kept = reservation("kept", vm.clone());
+    let leaked = reservation("leaked", vm.clone());
+    host.reserve("origin-a", &kept, 2, false).unwrap();
+    host.reserve("origin-b", &leaked, 2, false).unwrap();
+    let waiting = reservation("waiting", vm.clone());
+    assert!(matches!(
+        host.reserve("origin-c", &waiting, 2, false).unwrap(),
+        Response::Full
+    ));
+    // Both reservations go stale; only one origin is still placing its work.
+    age_slots(&host, "1=1");
+    host.reserve("origin-a", &kept, 2, false).unwrap();
+    assert!(matches!(
+        host.reserve("origin-c", &waiting, 2, false).unwrap(),
+        Response::Reserved { .. }
+    ));
+    assert!(matches!(
+        host.reserve("origin-d", &reservation("late", vm.clone()), 2, false)
+            .unwrap(),
+        Response::Full
+    ));
+    // Dispatched work outlives the pending window and expires only after
+    // its origin has been silent for the longer dispatched window.
+    host.call(
+        "origin-a",
+        Request::Dispatched {
+            assignment_id: "kept".into(),
+        },
+    )
+    .await
+    .unwrap();
+    host.db
+        .with_connection(|db| {
+            let stale =
+                i64::try_from(crate::runner::now() - host::PENDING_RESERVATION_MS - 60_000)?;
+            db.execute(
+                "UPDATE swarm_compute_slots SET renewed_at=?1 WHERE assignment_id='kept'",
+                [stale],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        host.reserve("origin-d", &reservation("late", vm.clone()), 2, false)
+            .unwrap(),
+        Response::Full
+    ));
+    age_slots(&host, "assignment_id='kept'");
+    assert!(matches!(
+        host.reserve("origin-d", &reservation("late", vm), 2, false)
+            .unwrap(),
+        Response::Reserved { .. }
+    ));
+}
+
+#[tokio::test]
+async fn changed_container_definition_is_usable_once_its_old_work_is_released() {
+    let f = Fixture::new().await;
+    let host = host_fixture(
+        &f,
+        Arc::new(CountingLauncher {
+            launches: AtomicUsize::new(0),
+            fail: false,
+        }),
+    );
+    let mut definition = test_container();
+    definition.id = uuid::Uuid::from_u128(77);
+    definition.allow_auto_scaling = false;
+    let old = Resource::Container {
+        definition: definition.clone(),
+    };
+    definition.image = "registry.example.test/os:next".into();
+    let new = Resource::Container { definition };
+    host.reserve("origin-a", &reservation("old-work", old), 2, false)
+        .unwrap();
+    assert!(
+        host.reserve("origin-a", &reservation("new-work", new.clone()), 2, false)
+            .is_err()
+    );
+    host.call(
+        "origin-a",
+        Request::Release {
+            assignment_id: "old-work".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        host.reserve("origin-a", &reservation("new-work", new), 2, false)
+            .unwrap(),
+        Response::Reserved { .. }
+    ));
+}
+
+#[tokio::test]
+async fn unresolved_launch_stays_fenced_after_its_reservation_is_released() {
+    let f = Fixture::new().await;
+    let launcher = Arc::new(CountingLauncher {
+        launches: AtomicUsize::new(0),
+        fail: true,
+    });
+    let host = host_fixture(&f, launcher.clone());
+    let vm = Resource::Vm {
+        id: "vm-unresolved-example".into(),
+    };
+    let first = reservation("first", vm.clone());
+    let runtime_id = reserved(host.reserve("origin-a", &first, 1, false).unwrap());
+    let prepare = Request::Prepare {
+        runtime_id: runtime_id.clone(),
+    };
+    let launch = |runtime_id: String| Request::Launch {
+        runtime_id,
+        bootstrap: Bootstrap {
+            endpoint: "ws://example.test/v1/runners/connect".into(),
+            enrollment_token: "example-enrollment".into(),
+            expires_at_ms: crate::runner::now() + 60_000,
+        },
+    };
+    host.call("origin-a", prepare.clone()).await.unwrap();
+    assert!(
+        host.call("origin-a", launch(runtime_id.clone()))
+            .await
+            .is_err()
+    );
+    // While the reservation waits, the ambiguous launch is never repeated.
+    assert!(matches!(
+        host.call("origin-a", prepare).await.unwrap(),
+        Response::Prepared { attempted: true }
+    ));
+    host.call(
+        "origin-a",
+        Request::Release {
+            assignment_id: "first".into(),
+        },
+    )
+    .await
+    .unwrap();
+    // An error after startup was attempted does not prove the runner stopped.
+    // Releasing its assignment must not authorize another process launch.
+    let next = reserved(
+        host.reserve("origin-a", &reservation("second", vm), 1, false)
+            .unwrap(),
+    );
+    assert_eq!(next, runtime_id);
+    assert!(matches!(
+        host.call("origin-a", Request::Prepare { runtime_id: next })
+            .await
+            .unwrap(),
+        Response::Prepared { attempted: true }
+    ));
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn repeated_placement_failures_back_off_and_report_setup_problems() {
+    let f = Fixture::new().await;
+    let allocator = &f.service.allocator;
+    let id = "placement-backoff-example";
+    assert!(!allocator.deferred(id).unwrap());
+    // One lost reply is replayed on the next pass.
+    allocator
+        .failed(id, &anyhow::anyhow!("synthetic lost reply"))
+        .unwrap();
+    assert!(!allocator.deferred(id).unwrap());
+    assert!(allocator.setup_failure(id).unwrap().is_none());
+    // A repeated failure waits, and a setup problem is reported as such.
+    allocator
+        .failed(id, &anyhow::Error::new(SetupError::Package))
+        .unwrap();
+    assert!(allocator.deferred(id).unwrap());
+    assert_eq!(
+        allocator.setup_failure(id).unwrap(),
+        Some(SetupError::Package)
+    );
+    allocator.recovered(id).unwrap();
+    assert!(!allocator.deferred(id).unwrap());
+    assert!(allocator.setup_failure(id).unwrap().is_none());
+}
+
+/// Delays the first guest preparation, like an image build or VM start.
+struct SlowPrepareHosts {
+    inner: Arc<dyn allocation::Hosts>,
+    slow: std::sync::atomic::AtomicBool,
+}
+impl allocation::Hosts for SlowPrepareHosts {
+    fn call<'a>(
+        &'a self,
+        host: &'a str,
+        request: Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            if matches!(request, Request::Prepare { .. }) && self.slow.swap(false, Ordering::SeqCst)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+            }
+            self.inner.call(host, request).await
+        })
+    }
+    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
+        self.inner.endpoint(host, resource)
+    }
+}
+
+#[tokio::test]
+async fn slow_guest_setup_continues_in_the_background_and_dispatches_when_ready() {
+    let mut f = Fixture::new().await;
+    f.service.allocator.hosts = Arc::new(SlowPrepareHosts {
+        inner: f.service.allocator.hosts.clone(),
+        slow: std::sync::atomic::AtomicBool::new(true),
+    });
+    let child = f.child(&f.root, "slow-setup-example");
+    let started = std::time::Instant::now();
+    f.service.tick().await.unwrap();
+    // The pass returned while setup was still running, and nothing was
+    // dispatched or re-queued in the meantime.
+    assert!(started.elapsed() < std::time::Duration::from_millis(800));
+    let waiting = f.service.get("assignment-example").unwrap();
+    assert_eq!(
+        waiting.agent(&child.id).unwrap().status,
+        AgentStatus::Dispatching
+    );
+    assert!(
+        f.service
+            .journal
+            .observation(&child.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_none()
+    );
+    let mut dispatched = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        f.service.tick().await.unwrap();
+        if f.service
+            .journal
+            .observation(&child.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_some()
+        {
+            dispatched = true;
+            break;
+        }
+    }
+    assert!(dispatched);
+    assert_eq!(
+        f.assignment(&child.assignment_id).runner_id,
+        f.root.runner_id
+    );
+}
+
+#[tokio::test]
+async fn owner_uses_its_own_container_definition_and_refuses_unknown_ones() {
+    let f = Fixture::new().await;
+    let host = host_fixture(
+        &f,
+        Arc::new(CountingLauncher {
+            launches: AtomicUsize::new(0),
+            fail: false,
+        }),
+    );
+    let save = |definition: Container| {
+        f.service
+            .db
+            .edit_compute_inventory(Mutation {
+                expected_revision: f.service.db.compute_inventory().unwrap().revision,
+                edit: Edit::SaveContainer(definition),
+            })
+            .unwrap();
+    };
+    let mut own = test_container();
+    own.id = uuid::Uuid::from_u128(201);
+    own.host = LOCAL_HOST.into();
+    own.max_concurrent_agents = 1;
+    own.allow_auto_scaling = false;
+    save(own.clone());
+    let mut mirror = test_container();
+    mirror.id = uuid::Uuid::from_u128(202);
+    mirror.host = "server-example".into();
+    save(mirror.clone());
+    let mut unknown = test_container();
+    unknown.id = uuid::Uuid::from_u128(203);
+    let reserve = |id: &str, definition: Container| {
+        host.call(
+            "origin-example",
+            Request::Reserve {
+                reservation: reservation(id, Resource::Container { definition }),
+            },
+        )
+    };
+    // Neither an undefined container nor one this host only refers to runs.
+    assert!(reserve("unknown", unknown).await.is_err());
+    assert!(reserve("mirror", mirror).await.is_err());
+    // The caller's image, Dockerfile and limits are not used.
+    let mut claimed = own.clone();
+    let source = "FROM example.test/other:1";
+    claimed.image = dockerfile_image(claimed.id, source);
+    claimed.dockerfile = Some(source.into());
+    claimed.max_concurrent_agents = 50;
+    claimed.allow_auto_scaling = true;
+    let runtime = reserved(reserve("first", claimed.clone()).await.unwrap());
+    let recorded: String = f
+        .service
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT resource FROM swarm_compute_instances WHERE id=?1",
+                [&runtime],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Resource>(&recorded).unwrap(),
+        Resource::Container {
+            definition: own.clone()
+        }
+    );
+    assert!(matches!(
+        reserve("second", claimed.clone()).await.unwrap(),
+        Response::Full
+    ));
+    // Renewal succeeds whichever copy of the definition the caller holds.
+    assert_eq!(reserved(reserve("first", own).await.unwrap()), runtime);
+    assert_eq!(reserved(reserve("first", claimed).await.unwrap()), runtime);
 }

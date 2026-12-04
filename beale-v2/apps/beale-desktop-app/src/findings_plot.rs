@@ -1,4 +1,4 @@
-//! Exact screening coordinates: missing ratings never become zero-valued observations.
+//! Exact finding coordinates: missing ratings never become zero-valued observations.
 use super::*;
 use crate::design::FadeText;
 use rune::{LineCap, Shape, canvas};

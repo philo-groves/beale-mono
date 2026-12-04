@@ -534,6 +534,7 @@ dependencies = [
  "base64 0.22.1",
  "beale-agent-feedback",
  "beale-agent-loop",
+ "beale-artifact-io",
  "beale-contracts",
  "beale-extender",
  "beale-feature-api",

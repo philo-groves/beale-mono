@@ -23,6 +23,12 @@ pub mod v1 {
         pub discovery_cluster_id: String,
         #[prost(string, tag = "2")]
         pub validation_cluster_id: String,
+        #[prost(string, tag = "3")]
+        pub agent_cluster_id: String,
+        #[prost(string, tag = "4")]
+        pub lead_cluster_id: String,
+        #[prost(string, tag = "5")]
+        pub swarm_configuration: String,
     }
     /// `proto/beale/v1/host.proto` is the source wire schema. Field tags and
     /// types must change together here and in that file.
@@ -830,10 +836,13 @@ pub mod v1 {
         SubagentStarted = 14,
         SubagentCompleted = 15,
         Recovering = 17,
+        FindingRatingUpdated = 18,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionStreamEvent {
+        #[prost(uint32, optional, tag = "13")]
+        pub finding_score: Option<u32>,
         /// Durable leader-session turn owning this live event; zero outside tagged streams.
         #[prost(uint64, tag = "12")]
         pub turn_number: u64,
@@ -929,6 +938,10 @@ pub mod v1 {
         pub last_message_at_ms: u64,
         #[prost(string, tag = "5")]
         pub agent_name: String,
+        #[prost(uint32, tag = "6")]
+        pub finding_creations: u32,
+        #[prost(uint32, tag = "7")]
+        pub surface_creations: u32,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -985,6 +998,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionDetail {
+        #[prost(uint32, optional, tag = "31")]
+        pub finding_score: Option<u32>,
         #[prost(message, optional, tag = "30")]
         pub compute: Option<ComputeSelection>,
         /// Highest committed transcript turn included by this projection.
@@ -1206,6 +1221,8 @@ pub mod v1 {
     pub struct SubmitSessionTurnRequest {
         #[prost(message, optional, tag = "21")]
         pub compute: Option<ComputeSelection>,
+        #[prost(uint64, tag = "22")]
+        pub time_limit_minutes: u64,
         #[prost(string, tag = "1")]
         pub workspace_id: String,
         #[prost(string, tag = "2")]
@@ -1802,7 +1819,8 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 24;
+pub const PROTOCOL_MINOR: u32 = 32;
+pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";
 pub const AUTH_STATUS_PATH: &str = "/v1/providers/status";
@@ -1907,6 +1925,22 @@ pub fn control_proof(token: &str, nonce: &[u8]) -> [u8; 32] {
 mod tracking_tests {
     use super::v1::TrackingModelDay;
     use prost::Message;
+
+    #[test]
+    fn session_creation_counts_round_trip_and_default_for_older_summaries() {
+        use super::v1::SessionSummary;
+
+        let legacy = SessionSummary::decode([].as_slice()).unwrap();
+        assert_eq!((legacy.finding_creations, legacy.surface_creations), (0, 0));
+        let summary = SessionSummary {
+            id: "session-example".into(),
+            finding_creations: 2,
+            surface_creations: 3,
+            ..Default::default()
+        };
+        let decoded = SessionSummary::decode(summary.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, summary);
+    }
 
     #[test]
     fn subagent_fields_round_trip_without_changing_legacy_frames() {
@@ -2125,3 +2159,32 @@ mod vm_contract_tests {
     }
 }
 pub mod swarm_compute;
+
+#[cfg(test)]
+mod finding_rating_wire_tests {
+    use super::v1::{SessionDetail, SessionStreamEvent, SessionStreamKind};
+    use prost::Message;
+    #[test]
+    fn ratings_distinguish_no_findings_from_low_and_round_trip() {
+        assert_eq!(SessionDetail::decode(&[][..]).unwrap().finding_score, None);
+        for score in [None, Some(0), Some(200)] {
+            let detail = SessionDetail {
+                finding_score: score,
+                ..Default::default()
+            };
+            assert_eq!(
+                SessionDetail::decode(detail.encode_to_vec().as_slice()).unwrap(),
+                detail
+            );
+            let event = SessionStreamEvent {
+                kind: SessionStreamKind::FindingRatingUpdated as i32,
+                finding_score: score,
+                ..Default::default()
+            };
+            assert_eq!(
+                SessionStreamEvent::decode(event.encode_to_vec().as_slice()).unwrap(),
+                event
+            );
+        }
+    }
+}

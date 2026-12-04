@@ -11,6 +11,7 @@ pub(super) struct EnginePorts<'a> {
     pub state: &'a SessionState,
     pub workspace_id: &'a str,
     pub session_id: &'a str,
+    pub current_user_prompt: Option<&'a str>,
     pub provider: Provider,
     pub mode: AuthMode,
     pub active_model: &'a SessionModel,
@@ -130,6 +131,7 @@ impl EnginePorts<'_> {
 
     fn event(&self, kind: SessionStreamKind) -> SessionStreamEvent {
         SessionStreamEvent {
+            finding_score: None,
             turn_number: self.next_turn_number as u64,
             runbook_progress: None,
             kind: kind as i32,
@@ -190,6 +192,10 @@ impl AgentPorts for EnginePorts<'_> {
         operation_id: &str,
         retry: bool,
     ) -> anyhow::Result<InferOutcome> {
+        let limit = crate::time_limit::get(&self.state.db, self.session_id)?;
+        if limit.is_some_and(|limit| limit.hard(crate::time_limit::now_ms())) {
+            return Ok(InferOutcome::Stopped);
+        }
         if let Some(saved) = self.recovery.inference(operation_id)? {
             self.segment_index = self.segment_index.saturating_add(17);
             if matches!(saved, InferOutcome::Safeguard) {
@@ -230,6 +236,7 @@ impl AgentPorts for EnginePorts<'_> {
                     };
                     if client_tx
                         .send(SessionStreamEvent {
+                            finding_score: None,
                             turn_number,
                             runbook_progress: None,
                             kind: kind as i32,
@@ -259,11 +266,30 @@ impl AgentPorts for EnginePorts<'_> {
         let provider = self.provider;
         let mode = self.mode;
 
+        let soft_limit = limit.is_some_and(|limit| limit.soft(crate::time_limit::now_ms()));
+        let instructions =
+            soft_limit.then(|| format!("{}\n\n{}", self.system, crate::time_limit::SOFT_NOTICE));
+        let mut updated_input = None;
+        if soft_limit && provider != Provider::OpenAi {
+            let mut value = input.to_vec();
+            if let Some(first) = value.first_mut()
+                && first.get("role").and_then(Value::as_str) == Some("system")
+            {
+                let original = first
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                first["content"] =
+                    json!(format!("{original}\n\n{}", crate::time_limit::SOFT_NOTICE));
+            }
+            updated_input = Some(value);
+        }
         let step_request = ToolStepRequest {
             model: &self.active_model.model,
-            input,
+            input: updated_input.as_deref().unwrap_or(input),
             tools: self.definitions,
-            instructions: (provider == Provider::OpenAi).then_some(self.system),
+            instructions: (provider == Provider::OpenAi)
+                .then_some(instructions.as_deref().unwrap_or(self.system)),
             reasoning_effort: self.reasoning_effort,
             workspace_root: Some(self.workspace),
         };
@@ -446,6 +472,7 @@ impl AgentPorts for EnginePorts<'_> {
             state: self.state,
             workspace_id: self.workspace_id,
             session_id: self.session_id,
+            current_user_prompt: self.current_user_prompt,
             agent_id: self.active_model.node_id.as_str(),
             agent_role: &self.active_model.node_id,
             workspace: self.workspace,

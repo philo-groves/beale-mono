@@ -19,11 +19,7 @@ pub(super) fn router(token: String, db: HostDatabase) -> Router {
         .with_state(Service { token, db })
 }
 fn authorize(s: &Service, h: &HeaderMap) -> Result<(), StatusCode> {
-    if super::http::fleet_authorized(h, &s.token, &s.db) {
-        Ok(())
-    } else {
-        Err(StatusCode::UNAUTHORIZED)
-    }
+    super::http::operator(h, &s.token, &s.db)
 }
 async fn read(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Snapshot>, StatusCode> {
     authorize(&s, &headers)?;
@@ -58,9 +54,7 @@ mod tests {
         body::{Body, to_bytes},
         http::Request,
     };
-    use beale_contracts::compute::{
-        Cluster, ClusterUsage, Edit, LOCAL_HOST, Member, MemberId, WorkspaceScope,
-    };
+    use beale_contracts::compute::{Cluster, Edit, LOCAL_HOST, Member, MemberId, WorkspaceScope};
     use tower::ServiceExt;
     #[tokio::test]
     async fn inventory_routes_require_control_auth_and_enforce_revision_checks() {
@@ -79,6 +73,55 @@ mod tests {
             app.clone().oneshot(request).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
+        // Another Hive app server is recognized but may not read or edit
+        // this host's inventory; a paired client may.
+        let pairing = beale_storage::fleet_pairing::FleetPairingStore::open(db.clone()).unwrap();
+        let member = "a".repeat(64);
+        let client = "b".repeat(64);
+        pairing
+            .issue(&member, "peer:host-example", true, 1)
+            .unwrap();
+        pairing
+            .issue(
+                &client,
+                beale_storage::fleet_pairing::PAIRED_CLIENT_LABEL,
+                false,
+                2,
+            )
+            .unwrap();
+        drop(pairing);
+        for (token, expected) in [(&member, StatusCode::FORBIDDEN), (&client, StatusCode::OK)] {
+            let request = Request::builder()
+                .uri(compute::INVENTORY_PATH)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                expected
+            );
+            let request = Request::builder()
+                .method("POST")
+                .uri(compute::INVENTORY_EDIT_PATH)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&Mutation {
+                        expected_revision: u64::MAX,
+                        edit: Edit::RemoveCluster(uuid::Uuid::new_v4()),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(request).await.unwrap().status(),
+                if expected == StatusCode::OK {
+                    StatusCode::CONFLICT
+                } else {
+                    expected
+                }
+            );
+        }
         let request = Request::builder()
             .uri(compute::INVENTORY_PATH)
             .header("authorization", "Bearer example-control-token")
@@ -101,7 +144,6 @@ mod tests {
                 },
                 label: "Local app server".into(),
             }],
-            used_for: ClusterUsage::default(),
             workspace_scope: WorkspaceScope::default(),
         };
         let body = serde_json::to_vec(&Mutation {

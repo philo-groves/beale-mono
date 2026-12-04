@@ -1,8 +1,11 @@
+mod dockerfile_draft;
 mod recovery;
 pub mod runner;
 pub mod runner_contract;
+mod session_title;
 #[cfg(feature = "swarm")]
 pub mod swarm;
+mod time_limit;
 
 #[cfg(feature = "runbooks")]
 use axum::Json;
@@ -367,19 +370,27 @@ fn scope_state_name(value: i32) -> &'static str {
 }
 
 #[cfg(feature = "runbooks")]
-fn runbook_review_context(state: &SessionState, workspace_id: &str) -> Result<String, StatusCode> {
+fn runbook_review_context(
+    state: &SessionState,
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<String, StatusCode> {
     let details = state.workspaces.details_for_host(workspace_id)?;
-    Ok(review_workspace_context(
+    let mut context = review_workspace_context(
         &details.guidance,
         &details.rules,
         &details.surfaces,
         surface_feature_enabled(&state.db, workspace_id)?,
-    ))
+    );
+    tool_runtime::append_operator_prompts(state, session_id, None, &mut context)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(context)
 }
 mod engine;
 
 mod http;
 
+mod finding_heat;
 mod quick_chat;
 #[cfg(feature = "surfaces")]
 mod surface_activity;
@@ -607,6 +618,12 @@ impl SessionRuntime {
                 Arc::new(hosts),
             )?)
             .map_err(|_| anyhow::anyhow!("Swarm service already initialized"))?;
+        #[cfg(feature = "swarm")]
+        state
+            .swarm
+            .get()
+            .ok_or_else(|| anyhow::anyhow!("Swarm service unavailable"))?
+            .attach_host_executor(runner.clone())?;
         Ok(Self {
             state,
             runner,
@@ -722,6 +739,14 @@ fn session_router(state: SessionState) -> Router {
         .route(SESSION_TURN_STREAM_PATH, post(stream_turn))
         .route(SESSION_TURN_STOP_PATH, post(stop_turn))
         .route(QUICK_CHAT_TURNS_PATH, post(quick_chat::turn))
+        .route(
+            beale_contracts::compute::DOCKERFILE_DRAFT_PATH,
+            post(dockerfile_draft::draft),
+        )
+        .route(
+            beale_contracts::compute::DOCKERFILE_DRAFT_STREAM_PATH,
+            post(dockerfile_draft::stream),
+        )
         .route(QUICK_CHAT_DETAIL_PATH, get(quick_chat::details));
     #[cfg(feature = "surfaces")]
     let router = router.route(
@@ -762,6 +787,11 @@ fn session_router(state: SessionState) -> Router {
     );
     #[cfg(feature = "swarm")]
     let router = router.route(
+        beale_contracts::swarm::execution::PATH,
+        post(swarm::task_http::execution).layer(DefaultBodyLimit::max(4096)),
+    );
+    #[cfg(feature = "swarm")]
+    let router = router.route(
         beale_contracts::swarm::tasks::client::operator::SUBMIT_PATH,
         post(swarm::task_http::submit).layer(DefaultBodyLimit::max(
             beale_contracts::swarm::tasks::client::operator::MAX_BYTES,
@@ -778,6 +808,13 @@ fn session_router(state: SessionState) -> Router {
     let router = router.route(
         beale_contracts::swarm::tasks::client::cancel::PATH,
         post(swarm::task_http::cancel).layer(DefaultBodyLimit::max(
+            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
+        )),
+    );
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::swarm::tasks::client::abandon::PATH,
+        post(swarm::task_http::abandon).layer(DefaultBodyLimit::max(
             beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
         )),
     );
@@ -808,6 +845,7 @@ fn build_state_with_runtime(
     let db = HostDatabase::open(workspaces.root())?;
     features::migrate(&db)?;
     recovery::migrate(&db)?;
+    time_limit::migrate(&db)?;
     system_prompt::ensure_file(workspaces.root())?;
     let credentials = Arc::new(CredentialStore::at(workspaces.root().to_path_buf()));
     sweep_agent_files_once();
@@ -970,14 +1008,57 @@ fn trim_recent_turns(turns: &mut Vec<StoredTurn>) {
     }
 }
 
-fn summary(session: &StoredSession) -> SessionSummary {
-    SessionSummary {
+fn creation_counts(
+    db: &HostDatabase,
+    session_ids: &[String],
+) -> Result<HashMap<String, (u32, u32)>, StatusCode> {
+    if session_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let ids = serde_json::to_string(session_ids).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    db.with_connection(|connection| {
+        let mut query = connection.prepare(
+            "SELECT session_id,
+                SUM(CASE WHEN name IN ('findings_create', 'research_findings_create') THEN 1 ELSE 0 END),
+                SUM(CASE WHEN name='surface_add' THEN 1
+                         WHEN name='surface_save' AND json_valid(arguments)
+                         THEN CASE WHEN json_extract(arguments,'$.operation')='create' THEN 1 ELSE 0 END
+                         ELSE 0 END)
+             FROM session_tool_calls
+             WHERE is_error=0 AND session_id IN (SELECT value FROM json_each(?1))
+               AND name IN ('findings_create','research_findings_create','surface_add','surface_save')
+             GROUP BY session_id",
+        )?;
+        let rows = query.query_map([ids], |row| {
+            let findings: i64 = row.get(1)?;
+            let surfaces: i64 = row.get(2)?;
+            Ok((
+                row.get::<_, String>(0)?,
+                (
+                    u32::try_from(findings).unwrap_or(u32::MAX),
+                    u32::try_from(surfaces).unwrap_or(u32::MAX),
+                ),
+            ))
+        })?;
+        Ok(rows.collect::<beale_storage::rusqlite::Result<HashMap<_, _>>>()?)
+    })
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn summary(db: &HostDatabase, session: &StoredSession) -> Result<SessionSummary, StatusCode> {
+    let (finding_creations, surface_creations) =
+        creation_counts(db, std::slice::from_ref(&session.id))?
+            .remove(&session.id)
+            .unwrap_or_default();
+    Ok(SessionSummary {
         id: session.id.clone(),
         workspace_id: session.workspace_id.clone(),
         title: session.title.clone(),
         last_message_at_ms: session.last_message_at_ms,
         agent_name: session.agent_name.clone(),
-    }
+        finding_creations,
+        surface_creations,
+    })
 }
 
 fn subagent_summary(row: &SessionChildSummaryRow) -> Result<SessionSubagentSummary, StatusCode> {
@@ -1173,6 +1254,8 @@ fn detail(
     let (runbook_count, active_runbook_count, runbooks) = session_runbook_summary(db, session)?;
     #[allow(unused_mut)]
     let mut result = SessionDetail {
+        finding_score: finding_heat::score(db, &session.workspace_id, &session.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         compute: Some(
             db.session_compute(&session.id)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -1189,7 +1272,7 @@ fn detail(
             .map(subagent_summary)
             .collect::<Result<Vec<_>, _>>()?,
         model_usage,
-        summary: Some(summary(session)),
+        summary: Some(summary(db, session)?),
         messages,
         provider: latest.provider,
         method: latest.method,
@@ -1258,8 +1341,13 @@ async fn list(
         .db
         .listed_sessions(quick_chat::WORKSPACE_ID, MAX_LISTED_SESSIONS)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut counts = creation_counts(
+        &state.db,
+        &rows.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
+    )?;
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
+        let (finding_creations, surface_creations) = counts.remove(&row.id).unwrap_or_default();
         sessions.push(SessionSummary {
             id: row.id,
             workspace_id: row.workspace_id,
@@ -1267,6 +1355,8 @@ async fn list(
             last_message_at_ms: u64::try_from(row.last_message_at_ms)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
             agent_name: row.agent_name,
+            finding_creations,
+            surface_creations,
         });
     }
     recovery::pending_summaries(&state, &mut sessions)
@@ -1586,7 +1676,7 @@ async fn run_runbook_cell(
         Ok(AuthMethod::ApiKey) => AuthMode::ApiKey,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    let review_context = runbook_review_context(&state, &request.workspace_id)?;
+    let review_context = runbook_review_context(&state, &request.workspace_id, &session_id)?;
     let review_args = serde_json::json!({"command":format!("# {language} runbook cell\n{source}")});
     let decision = beale_safety::review(
         &state.db,
@@ -1891,6 +1981,44 @@ mod tests {
 
     use prost::Message;
     use tower::ServiceExt;
+
+    #[test]
+    fn session_creation_counts_include_successful_main_and_child_tools() {
+        let root = std::env::temp_dir().join(format!("beale-activity-example-{}", Uuid::new_v4()));
+        let db = HostDatabase::open(&root).unwrap();
+        db.with_connection(|connection| {
+            connection.execute(
+                "INSERT INTO sessions(id, workspace_id, title, created_at_ms) VALUES ('session-example', 'workspace-example', 'Example session', 1)",
+                [],
+            )?;
+            connection.execute(
+                "INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer) VALUES ('session-example', 1, 1, 1, 'model-example', 'Example prompt', 'Example answer')",
+                [],
+            )?;
+            for (ordinal, name, arguments, is_error, agent_role) in [
+                (0, "findings_create", "{}", 0, "main"),
+                (1, "research_findings_create", "{}", 0, "child"),
+                (2, "surface_add", "{}", 0, "main"),
+                (3, "surface_save", "{\"operation\":\"create\"}", 0, "child"),
+                (4, "surface_save", "{\"operation\":\"revise\"}", 0, "main"),
+                (5, "surface_save", "invalid-json", 0, "main"),
+                (6, "findings_create", "{}", 1, "main"),
+                (7, "surface_add", "{}", 1, "main"),
+            ] {
+                connection.execute(
+                    "INSERT INTO session_tool_calls(id, session_id, turn_number, ordinal, name, summary, arguments, output, is_error, agent_role) VALUES (?1, 'session-example', 1, ?2, ?3, '', ?4, '', ?5, ?6)",
+                    beale_storage::rusqlite::params![format!("tool-example-{ordinal}"), ordinal, name, arguments, is_error, agent_role],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let counts = creation_counts(&db, &["session-example".into(), "missing".into()]).unwrap();
+        assert_eq!(counts.get("session-example"), Some(&(2, 2)));
+        assert!(!counts.contains_key("missing"));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn goal_status_summary_records_known_state_only() {
@@ -2345,11 +2473,13 @@ mod tests {
             goal_max_duration_minutes: 45,
             repeat_preset: String::new(),
             agent_role: String::new(),
+            time_limit_minutes: 30,
         };
         let decoded = SubmitSessionTurnRequest::decode(request.encode_to_vec().as_slice()).unwrap();
         assert!(decoded.goal_mode);
         assert_eq!(decoded.goal_max_turns, 12);
         assert_eq!(decoded.goal_max_duration_minutes, 45);
+        assert_eq!(decoded.time_limit_minutes, 30);
         assert_eq!(decoded.prompt, request.prompt);
     }
 
@@ -2865,6 +2995,34 @@ mod tests {
             WorkspaceStore::at(root.clone()).unwrap(),
         )
         .unwrap();
+        let draft_request = |authorized: bool| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(beale_contracts::compute::DOCKERFILE_DRAFT_STREAM_PATH)
+                .header("content-type", "application/json");
+            if authorized {
+                request = request.header("authorization", "Bearer example-token");
+            }
+            request
+                .body(Body::from(r#"{"instructions":"   "}"#))
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(draft_request(false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(draft_request(true))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
         let request = Request::builder()
             .uri(SESSIONS_PATH)
             .body(Body::empty())
@@ -2962,6 +3120,7 @@ mod tests {
             goal_max_duration_minutes: 0,
             repeat_preset: String::new(),
             agent_role: String::new(),
+            time_limit_minutes: 0,
         };
         let payload = request.encode_to_vec();
         let invalid_id = Request::builder()
@@ -3497,6 +3656,7 @@ mod tests {
             goal_max_duration_minutes: 0,
             repeat_preset: String::new(),
             agent_role: String::new(),
+            time_limit_minutes: 0,
         };
         let request = Request::builder()
             .method("POST")

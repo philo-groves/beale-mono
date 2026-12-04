@@ -704,6 +704,15 @@ impl Blob {
 }
 impl Assignment {
     pub fn validate(&self, hello: &Hello) -> Result<(), &'static str> {
+        self.validate_executor(hello.os, &hello.capabilities)
+    }
+
+    /// Validate an in-process host assignment without a guest descriptor.
+    pub fn validate_executor(
+        &self,
+        os: GuestOs,
+        capabilities: &[String],
+    ) -> Result<(), &'static str> {
         require(
             self.lease.epoch > 0
                 && self.config_revision > 0
@@ -714,12 +723,12 @@ impl Assignment {
                     &self.workspace_id,
                     &self.session_id,
                     &self.agent_id,
-                    &self.role,
                     &self.inference_profile_id,
                     &self.workspace_revision,
                 ]
                 .into_iter()
                 .all(|id| valid_id(id))
+                && crate::swarm::text(&self.role, 80)
                 && self
                     .parent_agent_id
                     .as_ref()
@@ -735,7 +744,7 @@ impl Assignment {
                 && self
                     .required_capabilities
                     .iter()
-                    .all(|required| hello.capabilities.contains(required)),
+                    .all(|required| capabilities.contains(required)),
             "unsupported runner capability",
         )?;
         require(
@@ -774,7 +783,7 @@ impl Assignment {
                 )?;
                 require(
                     !matches!(
-                        (hello.os, tool.name.as_str()),
+                        (os, tool.name.as_str()),
                         (GuestOs::Windows, "bash")
                             | (GuestOs::Linux | GuestOs::Macos, "powershell")
                     ),
@@ -829,7 +838,8 @@ fn validate_call(call: &agent_state::PendingCall) -> Result<(), &'static str> {
             && valid_id(&call.publish_id)
             && !call.call.id.is_empty()
             && call.call.id.len() <= 256
-            && valid_id(&call.call.name)
+            // Provider-chosen text: bounded like the shared loop's call
+            // policy. An unknown name is answered to the model, not rejected.
             && call.call.name.len() <= 128
             && call.call.arguments.len() <= 65_536,
         "invalid pending call",

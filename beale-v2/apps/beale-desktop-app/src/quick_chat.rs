@@ -210,7 +210,12 @@ fn next_input(state: &mut State) {
     }
 }
 
-fn panel_header(theme: ThemeStyle<'_>, heading: El, action: Option<El>, key: &'static str) -> El {
+pub(crate) fn panel_header(
+    theme: ThemeStyle<'_>,
+    heading: El,
+    action: Option<El>,
+    key: &'static str,
+) -> El {
     let mut header = row()
         .key(key)
         .w_full()
@@ -229,7 +234,12 @@ fn panel_header(theme: ThemeStyle<'_>, heading: El, action: Option<El>, key: &'s
     header
 }
 
-fn panel_base(theme: ThemeStyle<'_>, key: &'static str, label: &'static str, header: El) -> El {
+pub(crate) fn panel_base(
+    theme: ThemeStyle<'_>,
+    key: &'static str,
+    label: &'static str,
+    header: El,
+) -> El {
     col()
         .key(key)
         .raise()
@@ -251,7 +261,12 @@ fn panel_base(theme: ThemeStyle<'_>, key: &'static str, label: &'static str, hea
         .child(col().w_full().px(20.0).child(header))
 }
 
-fn panel_body(theme: ThemeStyle<'_>, content: El, height: f32, prefix: &'static str) -> El {
+pub(crate) fn panel_body(
+    theme: ThemeStyle<'_>,
+    content: El,
+    height: f32,
+    prefix: &'static str,
+) -> El {
     row()
         .key(format!("{prefix}-content"))
         .w_full()
@@ -280,7 +295,7 @@ fn panel_body(theme: ThemeStyle<'_>, content: El, height: f32, prefix: &'static 
         )
 }
 
-fn composer_shell(theme: ThemeStyle<'_>, key: &'static str) -> El {
+pub(crate) fn composer_shell(theme: ThemeStyle<'_>, key: &'static str) -> El {
     row()
         .key(key)
         .w_full()
@@ -401,7 +416,7 @@ pub(crate) fn render_import(state: &State, theme: ThemeStyle<'_>, cx: &mut Cx<St
     )
 }
 
-fn import_status(content: &str, key: impl Into<String>, theme: ThemeStyle<'_>) -> El {
+pub(crate) fn import_status(content: &str, key: impl Into<String>, theme: ThemeStyle<'_>) -> El {
     text(content.to_owned())
         .key(key.into())
         .font(ui_font(12.5, 400.0))

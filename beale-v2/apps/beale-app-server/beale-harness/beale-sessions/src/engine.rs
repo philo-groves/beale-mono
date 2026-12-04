@@ -7,6 +7,8 @@
 
 use super::*;
 
+#[cfg(feature = "swarm")]
+mod guest_session;
 mod ports;
 
 /// Why a turn could not run or complete.
@@ -24,9 +26,31 @@ pub(crate) enum TurnError {
     Internal,
     /// An interrupted tool has no trustworthy result yet.
     Uncertain,
+    /// This build does not include the selected compute or Subagents runtime.
+    ComputeUnavailable,
+    /// The selected guest compute needs operator setup before this turn can run.
+    ComputeEndpoint,
+    ComputePackage,
+    ComputeShell,
+    ComputeImage,
 }
 
 impl TurnError {
+    fn from_failed_event(status: StatusCode, message: &str) -> Self {
+        if status == StatusCode::UNPROCESSABLE_ENTITY {
+            for candidate in [
+                Self::ComputeEndpoint,
+                Self::ComputePackage,
+                Self::ComputeShell,
+                Self::ComputeImage,
+            ] {
+                if candidate.message() == message {
+                    return candidate;
+                }
+            }
+        }
+        Self::from(status)
+    }
     pub(crate) fn status(self) -> StatusCode {
         match self {
             TurnError::Invalid => StatusCode::BAD_REQUEST,
@@ -35,6 +59,11 @@ impl TurnError {
             TurnError::Provider => StatusCode::BAD_GATEWAY,
             TurnError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
             TurnError::Uncertain => StatusCode::PRECONDITION_FAILED,
+            TurnError::ComputeUnavailable => StatusCode::NOT_IMPLEMENTED,
+            TurnError::ComputeEndpoint
+            | TurnError::ComputePackage
+            | TurnError::ComputeShell
+            | TurnError::ComputeImage => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -43,11 +72,26 @@ impl TurnError {
         match self {
             TurnError::Invalid => "The session request is invalid.",
             TurnError::NotFound => "Workspace or session is unavailable.",
-            TurnError::Conflict => "Session changed or reached its turn limit.",
+            TurnError::Conflict => "Session changed or reached a turn or time limit.",
             TurnError::Provider => "The provider could not complete this turn.",
             TurnError::Internal => "Session request failed.",
             TurnError::Uncertain => {
                 "Work is retained, but an interrupted tool has an unknown outcome. Reconcile it before continuing."
+            }
+            TurnError::ComputeUnavailable => {
+                "The selected compute or Subagents runtime is not available in this app-server build."
+            }
+            TurnError::ComputeEndpoint => {
+                "The selected guest cannot reach the app server. Set BEALE_GUEST_PROXY_URL to a guest-reachable runner WebSocket URL."
+            }
+            TurnError::ComputePackage => {
+                "A compatible guest-runner package is required for the selected image platform."
+            }
+            TurnError::ComputeShell => {
+                "The selected container image needs Bash on Linux or PowerShell on Windows. Install Bash in the Alpine image."
+            }
+            TurnError::ComputeImage => {
+                "The selected image is incompatible with its guest-runner package."
             }
         }
     }
@@ -73,6 +117,7 @@ impl From<StatusCode> for TurnError {
             StatusCode::CONFLICT => TurnError::Conflict,
             StatusCode::BAD_GATEWAY => TurnError::Provider,
             StatusCode::PRECONDITION_FAILED => TurnError::Uncertain,
+            StatusCode::NOT_IMPLEMENTED => TurnError::ComputeUnavailable,
             _ => TurnError::Internal,
         }
     }
@@ -174,8 +219,9 @@ pub(crate) async fn run_turn_named(
                         )?)
                     })
                     .map_err(|_| TurnError::Internal)?;
-                return Err(TurnError::from(
+                return Err(TurnError::from_failed_event(
                     StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    &event.text,
                 ));
             }
             if let Some(tx) = &progress {
@@ -221,8 +267,12 @@ pub(crate) async fn run_recoverable(
         if let Some(goal) = &detail.goal
             && goal.status == GoalStatus::Active as i32
         {
-            if stop_requested(&stop) {
-                let id = &detail.summary.as_ref().ok_or(TurnError::Internal)?.id;
+            let session_id = &detail.summary.as_ref().ok_or(TurnError::Internal)?.id;
+            let time_limit_reached = time_limit::get(&state.db, session_id)
+                .map_err(|_| TurnError::Internal)?
+                .is_some_and(|limit| limit.soft(time_limit::now_ms()));
+            if stop_requested(&stop) || time_limit_reached {
+                let id = session_id;
                 state
                     .db
                     .set_goal_status(id, GoalStatus::Paused as i32)
@@ -233,6 +283,7 @@ pub(crate) async fn run_recoverable(
             if let Some(tx) = &progress {
                 let _ = tx
                     .send(SessionStreamEvent {
+                        finding_score: None,
                         runbook_progress: None,
                         kind: SessionStreamKind::TurnCompleted as i32,
                         text: String::new(),
@@ -320,6 +371,8 @@ fn validate_request_limit(
     }
     if request.goal_max_turns > i64::MAX as u64
         || request.goal_max_duration_minutes > i64::MAX as u64 / 60_000
+        || request.time_limit_minutes > time_limit::MAX_MINUTES
+        || (!request.session_id.is_empty() && request.time_limit_minutes != 0)
     {
         return Err(TurnError::Invalid);
     }
@@ -337,6 +390,20 @@ fn validate_request_limit(
         mode,
         reasoning_effort,
     })
+}
+
+fn require_top_level_compute_route(
+    compute: &beale_contracts::compute::Selection,
+) -> Result<(), TurnError> {
+    if cfg!(not(feature = "swarm"))
+        && (compute.agent.is_some()
+            || compute.lead.is_some()
+            || compute.swarm_configuration
+                == Some(beale_contracts::compute::SwarmConfiguration::Subagents))
+    {
+        return Err(TurnError::ComputeUnavailable);
+    }
+    Ok(())
 }
 
 /// Runtime state that decides which dynamic features apply to a turn.
@@ -505,6 +572,23 @@ pub(crate) async fn run_one_turn(
     };
     session = recovery.seed(&session).map_err(|_| TurnError::Internal)?;
     register_session_lock(state, &session.id, lock).await;
+    let limit = if request.session_id.is_empty() {
+        time_limit::set(
+            &state.db,
+            &session.id,
+            session.created_at_ms,
+            request.time_limit_minutes,
+        )
+        .map_err(|_| TurnError::Internal)?
+    } else {
+        time_limit::get(&state.db, &session.id).map_err(|_| TurnError::Internal)?
+    };
+    if limit.is_some_and(|limit| limit.soft(time_limit::now_ms()))
+        && !request.session_id.is_empty()
+        && !automatic
+    {
+        return Err(TurnError::Conflict);
+    }
     let saved_compute = state
         .db
         .session_compute(&session.id)
@@ -516,21 +600,25 @@ pub(crate) async fn run_one_turn(
         .transpose()
         .map_err(|_| TurnError::Invalid)?
         .unwrap_or_else(|| saved_compute.clone());
+    require_top_level_compute_route(&compute)?;
     if !request.session_id.is_empty() && compute != saved_compute {
         return Err(TurnError::Conflict);
     }
-    let compute_commit =
-        beale_storage::compute::SelectionCommit::admit(&state.db, &session.workspace_id, compute)
-            .map_err(|error| {
-            if error
-                .downcast_ref::<std::io::Error>()
-                .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)
-            {
-                TurnError::Conflict
-            } else {
-                TurnError::Internal
-            }
-        })?;
+    let compute_commit = beale_storage::compute::SelectionCommit::admit(
+        &state.db,
+        &session.workspace_id,
+        compute.clone(),
+    )
+    .map_err(|error| {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)
+        {
+            TurnError::Conflict
+        } else {
+            TurnError::Internal
+        }
+    })?;
     {
         session.agent_name = state
             .db
@@ -540,6 +628,29 @@ pub(crate) async fn run_one_turn(
     let next_turn_number = turns.last().map_or(Ok(1), |turn| {
         turn.number.checked_add(1).ok_or(TurnError::Conflict)
     })?;
+
+    #[cfg(feature = "swarm")]
+    if compute.agent.is_some()
+        || compute.swarm_configuration
+            == Some(beale_contracts::compute::SwarmConfiguration::Subagents)
+    {
+        return guest_session::run(
+            state,
+            request,
+            progress,
+            stop,
+            recovery,
+            session,
+            turns,
+            compute,
+            compute_commit,
+            provider,
+            mode,
+            next_turn_number,
+            automatic,
+        )
+        .await;
+    }
 
     let persisted_goal = saved_goal(&state.db, &session.id).map_err(|_| TurnError::Internal)?;
     let mut goal = persisted_goal;
@@ -756,6 +867,18 @@ pub(crate) async fn run_one_turn(
     if provider != Provider::OpenAi {
         input.insert(0, json!({"role":"system","content":system}));
     }
+    // Title inference has its own bounded call and runs alongside the first
+    // research turn. A title provider failure leaves the prompt fallback.
+    let title_request = (next_turn_number == 1).then(|| session_title::TitleRequest {
+        client: state.provider.clone(),
+        credentials: state.credentials.clone(),
+        provider,
+        mode,
+        model: request.model.clone(),
+        prompt: transcript_prompt.clone(),
+        recovery: recovery.clone(),
+        session_id: session.id.clone(),
+    });
     // The shared agent loop owns rounds, retries, call replay, and endings;
     // the engine ports stream progress and collect rows for one commit.
     let loop_config = beale_agent_loop::LoopConfig::session(provider == Provider::Anthropic);
@@ -770,6 +893,7 @@ pub(crate) async fn run_one_turn(
         state,
         workspace_id: &request.workspace_id,
         session_id: &session.id,
+        current_user_prompt: (!automatic).then_some(transcript_prompt.as_str()),
         provider,
         mode,
         active_model: &active_model,
@@ -802,10 +926,44 @@ pub(crate) async fn run_one_turn(
     recovery
         .save(&ports.snapshot(&loop_state))
         .map_err(|_| TurnError::Internal)?;
-    let finished = beale_agent_loop::run(&mut loop_state, &loop_config, &mut ports).await;
-    let elapsed_ms = ports
-        .elapsed_before_ms
-        .saturating_add(ports.started.elapsed().as_millis().min(u64::MAX as u128) as u64);
+    let (finished, generated_title, main_finished_at) = {
+        let main_turn = beale_agent_loop::run(&mut loop_state, &loop_config, &mut ports);
+        tokio::pin!(main_turn);
+        let title = async {
+            match title_request {
+                Some(request) => session_title::generate_and_seed(request).await,
+                None => None,
+            }
+        };
+        tokio::pin!(title);
+        tokio::select! {
+            result = &mut main_turn => {
+                let main_finished_at = Instant::now();
+                let generated = if result.is_ok() {
+                    if let Some(limit) = limit {
+                        let remaining_ms = limit.hard_ms.saturating_sub(time_limit::now_ms());
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(remaining_ms as u64),
+                            &mut title,
+                        ).await.ok().flatten()
+                    } else {
+                        title.await
+                    }
+                } else { None };
+                (result, generated, main_finished_at)
+            }
+            generated = &mut title => {
+                let result = main_turn.await;
+                (result, generated, Instant::now())
+            },
+        }
+    };
+    let elapsed_ms = ports.elapsed_before_ms.saturating_add(
+        main_finished_at
+            .saturating_duration_since(ports.started)
+            .as_millis()
+            .min(u64::MAX as u128) as u64,
+    );
     let ports::EnginePorts {
         stop: loop_stop,
         goal_signal,
@@ -851,6 +1009,7 @@ pub(crate) async fn run_one_turn(
             if let Some(tx) = &progress {
                 let _ = tx
                     .send(SessionStreamEvent {
+                        finding_score: None,
                         turn_number: 0,
                         runbook_progress: None,
                         kind: SessionStreamKind::Failed as i32,
@@ -940,6 +1099,9 @@ pub(crate) async fn run_one_turn(
             .as_millis(),
     )
     .map_err(|_| TurnError::Internal)?;
+    if let Some(generated) = generated_title {
+        session.title = generated;
+    }
     let session_row = SessionRow {
         agent_name: String::new(),
         id: session.id.clone(),
@@ -1060,6 +1222,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn guest_setup_errors_are_terminal_and_keep_their_messages() {
+        for error in [
+            TurnError::ComputeEndpoint,
+            TurnError::ComputePackage,
+            TurnError::ComputeShell,
+            TurnError::ComputeImage,
+        ] {
+            assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(
+                TurnError::from_failed_event(error.status(), error.message()),
+                error
+            );
+        }
+    }
+
+    #[test]
     fn saved_provider_context_is_bounded_after_compaction() {
         let small = vec![
             json!({"role":"user","content":"Older synthetic task"}),
@@ -1137,6 +1315,50 @@ mod tests {
     }
 
     #[test]
+    fn session_time_limit_is_optional_and_first_turn_only() {
+        let mut request = example_request();
+        assert!(validate_request(&request).is_ok());
+        request.time_limit_minutes = 30;
+        assert!(validate_request(&request).is_ok());
+        request.session_id = Uuid::new_v4().to_string();
+        assert_eq!(validate_request(&request), Err(TurnError::Invalid));
+        request.session_id.clear();
+        request.time_limit_minutes = time_limit::MAX_MINUTES + 1;
+        assert_eq!(validate_request(&request), Err(TurnError::Invalid));
+    }
+
+    #[test]
+    fn top_level_guest_route_requires_compiled_runner_support() {
+        use beale_contracts::compute::{Selection, SwarmConfiguration};
+        assert!(require_top_level_compute_route(&Selection::default()).is_ok());
+        for selection in [
+            Selection {
+                agent: Some(Uuid::new_v4()),
+                swarm_configuration: Some(SwarmConfiguration::None),
+                ..Default::default()
+            },
+            Selection {
+                swarm_configuration: Some(SwarmConfiguration::Subagents),
+                ..Default::default()
+            },
+            Selection {
+                lead: Some(Uuid::new_v4()),
+                swarm_configuration: Some(SwarmConfiguration::Subagents),
+                ..Default::default()
+            },
+        ] {
+            assert_eq!(
+                require_top_level_compute_route(&selection),
+                if cfg!(feature = "swarm") {
+                    Ok(())
+                } else {
+                    Err(TurnError::ComputeUnavailable)
+                }
+            );
+        }
+    }
+
+    #[test]
     fn request_validation_rejects_malformed_requests_before_host_reads() {
         let invalid: [fn(&mut SubmitSessionTurnRequest); 8] = [
             |request| request.prompt = "  ".to_owned(),
@@ -1166,6 +1388,7 @@ mod tests {
             TurnError::Conflict,
             TurnError::Provider,
             TurnError::Internal,
+            TurnError::ComputeUnavailable,
         ] {
             assert_eq!(TurnError::from(error.status()), error);
             assert!(!error.message().is_empty());

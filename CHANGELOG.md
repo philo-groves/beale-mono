@@ -6,6 +6,32 @@
 
 #### Changed
 
+- V2 Desktop keeps its own authenticator pairing with each remote app server instead of replacing it with the Hive host token. Remote servers saved earlier, or known only from the local roster, stay connected for compute but show as Hive members; add each again with an authenticator code to manage its virtual machines, browsers and containers.
+
+- V2 Hive saves a container that names another app server on that server first, then refers to it locally. Removing or moving one retires it on its previous host when that host is reachable.
+
+- V2 Add Finding uses the same labeled, divided form rows and input sizing as other desktop dialogs.
+
+- V2 session work labels sit closer to agent text. Session usage continues to combine main-agent and subagent token counts in the sidenav and Insights.
+
+- V2 Home shows Continue Research as a flat list with row dividers. Global Token Tracking is removed from the left rail and multi-workspace navigation; session usage and Insights remain available.
+
+- V2 session work headers no longer draw a divider, and the session sidenav omits the Swarm resource section when no resources are started.
+
+- V2 session heat follows the highest current finding rating instead of model-call volume and stays off until a finding exists. Ratings sum impact and reachability: Critical above 175, High above 140, Medium above 100, otherwise Low. Switching from session to workspace hides heat immediately. Finding creation collects provisional scores, and cards and details show ratings from the candidate stage.
+
+- V2 tool review now considers explicit tool-install permission from the user session prompt or workspace `AGENTS.md`. Ordinary authorized installs and CLI use can proceed under the configured Auto-Review and Guardian rules; automatic continuations and agent-created task text do not grant permission.
+
+- V2 container definitions can retain a reviewed local Dockerfile. Desktop can load one or draft it from instructions with the default model; the owning app server builds it before guest launch and probes the resulting image. Workspace-local CLI paths persist across shell calls. Protocol 3.26 and peer compute protocol 3 require updating Desktop and participating app servers together.
+
+- V2 Home shows clickable unread Finding and Surface counts beside each session title. Visiting a workspace's Findings or Surfaces view checks that kind independently; disabled features hide their pills. Protocol 3.25 adds per-session creation counts, so update Desktop and app servers together.
+
+- V2 new research sessions save short model-generated titles, using the configured small model when available. Desktop shows the titles in the Home workspaces sidenav and keeps its existing header behavior; a prompt-derived title remains if generation fails.
+
+- V2 research sessions tint the window background with the selected theme's Heat Palette color, advancing through activity levels as saved and live model calls accumulate.
+
+- V2 header tabs use a translucent active fill and hover state so session heat remains visible beneath them.
+
 - V2 Findings shows reference applicability separately from historical lifecycle status, preserves target snapshots during surface edits, and supports audited reopening of rejected findings. Protocol 3.24 requires updating Desktop and app servers together.
 
 #### Removed
@@ -17,6 +43,14 @@
 - Removed the v2 Swarms feature, templates, compute selection, and swarm session controls.
 
 #### Added
+
+- New Research offers None or Subagents when Swarm is enabled for the workspace and shows a muted Feature Disabled value otherwise. Standalone sessions show Agent Compute; Subagents sessions show Lead, Discovery, and Validation Compute. Protocol 3.30 carries the mode and selections. Selected guest compute now runs the full top-level agent loop through the app-server proxy, with durable session turns, progress, tool receipts, Goal Mode continuation, session titles, recurring jobs, and Swarm lead placement. Session recovery migration 3 tracks guest progress replay. Update Desktop and app servers together.
+
+- Dockerfile generation from custom instructions now streams model progress and the candidate source into a cancellable Quick Chat style panel while the container editor stays open. Protocol 3.29 adds the draft stream; update Desktop and app servers together.
+
+- New Research accepts an optional whole-minute session time limit. The app server persists its wall-clock deadline across restarts, asks the main agent and Swarm guests to wrap up at the limit, and stops remaining work after at most 10 minutes of grace. Protocol 3.28 requires rebuilding Desktop and app servers together.
+
+- V2 session sidenav shows Swarm app servers and started virtualization resources with capacity slices. Hovering a resource lists active agents and their latest commentary, refreshed while open. Protocol 3.27 and peer compute protocol 4 require updating Desktop and participating app servers together.
 
 - V2 surface graphs show blue active-agent circles and a top-right subagent count, derived automatically from successful individual surface tool calls. Live refresh includes agent-created graph records while preserving unsaved operator edits.
 
@@ -36,9 +70,9 @@
 
 - Task details add Cancel Task for queued work before execution starts. Cancelled tasks retain their history under Done, and interrupted requests can be retried. Protocol 3.14 requires updating Desktop and app servers together.
 
-- Task details show the selected compute cluster and allow workspace/purpose-filtered changes while queued before execution. Interrupted edits retain their request for Retry. Protocol 3.13 requires updating Desktop and app servers together.
+- Task details show the selected compute cluster and allow workspace-filtered changes while queued before execution. Interrupted edits retain their request for Retry. Protocol 3.13 requires updating Desktop and app servers together.
 
-- New Task adds a compute cluster selector filtered by workspace and Discovery/Validation purpose, with Local Only always available. The selection persists for queued tasks and saved plans. Protocol 3.12 requires updating Desktop and app servers together.
+- New Task adds a compute cluster selector filtered by workspace, with Local Only always available. The selection persists for queued tasks and saved plans. Protocol 3.12 requires updating Desktop and app servers together.
 
 - Tasks sidenav adds New Task with workspace, plan, criteria, priority and compute purpose fields. Operators can save a plan or queue it without an active Swarm agent; the harness starts a run when capacity is available, with durable startup identities. Protocol 3.11 requires updating Desktop and app servers together.
 
@@ -80,15 +114,15 @@
 
 - V2 App Server cards use a top-right pencil in place of the footer details button. Manual Add and Edit App Server use the shared settings-form layout.
 
-- V2 Hive defaults to Clusters and lists it first in the sidenav. Cluster cards show Members above Used For.
+- V2 Hive defaults to Clusters and lists it first in the sidenav.
 
-- V2 Cluster cards show Used For and a single Members total in place of separate app-server, VM, and container counts.
+- V2 Cluster cards show a single Members total in place of separate app-server, VM, and container counts.
 
 - V2 Cluster cards add CPU, Memory (Available), and Disk (Available), summed across distinct app-server members. Local Only uses the local server report; missing resource reports show Unavailable instead of partial totals.
 
 - V2 App Server cards label Memory and Disk as Available and show each total followed by available capacity in parentheses.
 
-- V2 cluster forms add a saved Used For multi-select below Name. Discovery and Validation control visibility in the matching New Research compute list alongside workspace scope. Existing and new clusters default to both; Local Only remains available in both lists.
+- V2 cluster forms omit the Used For field. Existing saved values are ignored, and clusters are available to all compute pickers within their workspace scope. Local Only remains available in every picker.
 
 - V2 New Research connects Discovery Compute and Validation Compute to saved clusters filtered by the selected workspace. Local Only is always available; each dropdown keeps its own draft choice and falls back to Local Only if unavailable. Execution routing remains unchanged.
 
@@ -147,6 +181,12 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Desktop lists Tart VMs alongside Hyper-V VMs instead of rejecting the host's whole VM inventory, and saves a paired remote app server under its Hive host ID so clusters, VMs, and containers on that host can be placed. Cluster members saved under an earlier Desktop-local ID must be re-added.
+
+- V2 Desktop accepts saved assigned-compute commentary events created without a segment index, so those turns can complete in the UI.
+
+- V2 Home session highlights span the full row, including the Archive button area. Titles use the available row width while the Archive button is hidden.
 
 - V2 Desktop offers explicit operator acknowledgement for interrupted session tools with unknown outcomes. Checking effects and closing the turn preserves error records without rerunning tools, allowing the session to continue. Protocol 3.23 requires rebuilding Desktop and app servers together.
 
@@ -568,6 +608,18 @@
 
 #### Changed
 
+- V2 guest runner connections are no longer closed when the host is busy. Inference and host tool calls beyond 64 across all runners, or 16 on one connection, wait in arrival order; heartbeats and checkpoints are not queued behind them.
+
+- V2 runner journal no longer retains inference and checkpoint request bodies that a committed checkpoint or completed assignment has superseded, which grew the database quadratically with turn length. Guest-runner schema 7 trims existing rows; fingerprints and cached responses are unchanged.
+
+- V2 Swarm artifact storage is bounded: 4 GiB of unfinished transfers per assignment and 64 GiB of spooled and published content per workspace. A transfer beyond either limit fails with a receipt the agent can read. Swarm schema 15 backfills usage for existing transfers.
+
+- V2 Swarm compute reservations now expire on the resource owner when their origin stops renewing them (10 minutes before dispatch, one hour after), covering removed peers, crashed origins, and session turns that ended before dispatch. A runtime whose launch never produced a runner is launched again by its next reservation, and a changed container definition is usable once work on the previous one is released. Guest setup runs per runtime, finishes even if the requesting peer stops waiting, and continues in the background when it outlasts a scheduler pass. Repeated placement failures back off up to 30 seconds and are described in task details. Tasks waiting on an invalidated dependency say so and can be cancelled, and an attempt goes through at most five assessor feedback rounds. Swarm-compute schema 6 migrates existing reservations in place; update participating app servers together.
+
+- Local Docker Desktop compute connects its guest runner through the host alias without a manually configured proxy URL. Missing guest packages and incompatible container shells now end the turn with a specific setup error instead of repeated recovery.
+
+- V2 candidate creation requires impact and reachability scores (0–100 each); screening may reassess them. Findings schema 5 preserves missing legacy scores. Protocol 3.31 adds current session finding scores and durable live updates, including subagent findings; rejected findings no longer contribute. Update Desktop and app servers together.
+
 - V2 task workers no longer receive Swarm task planning, queueing, backlog listing, or premature completion tools in their assignment catalog.
 
 
@@ -576,6 +628,8 @@
 - Memories schema 2 separates entities with different canonical identities despite matching names; extraction keys and entity IDs disambiguate assertion subjects. Migration preserves existing entities, assertions and history.
 
 #### Added
+
+- V2 Swarm task details add Abandon Execution for a dispatched execution whose lease expired, whose host operation outcome is unknown, or whose stop was never acknowledged. The host fences the lease and records the execution as interrupted, so the attempt fails, its capacity is released, and the task can be requeued; no replacement work starts. Protocol 3.32 adds `POST /v1/swarm/tasks/abandon`; update Desktop and app servers together.
 
 - Swarm migration 13 adds a durable host handoff for continuing a completed task worker in the same run and attempt. It preserves conversation context and replays the same assignment after restart.
 
@@ -639,6 +693,12 @@
 - V2 Swarms and Fleet documentation now describes implemented routing, allocation, pacing, and retention, with a Stage 10 acceptance matrix separating exercised boundaries from remaining platform and deployment validation.
 
 #### Security
+
+- V2 Hive tokens have two classes. Browser, VM and VM-settings routes and inventory reads and edits now require an operator, meaning the local control token or a client paired with the authenticator, and refuse another app server's host token with 403. Host tokens still reach the descriptor, Hive membership and compute placement. An operator may replace or remove any Hive host; a member only itself or a host it introduced.
+
+- V2 app servers run only containers defined in their own inventory. A reservation from this host or a Hive peer names a container by ID; the image, Dockerfile, Max Concurrent Agents and auto-scaling come from the owning host, and an ID it does not define is refused. Dockerfile source is no longer sent to peers. Containers previously saved for another host must be saved again from Desktop before they can run; task details name the problem. Update all app servers in a Hive together.
+
+- V2 Hive records which caller first introduced each host. Afterwards only that caller, the host itself, or the local operator can replace the host's saved pairing or inbound token through join, register, or grant, so one paired member cannot take over or disable another. Hosts paired before this change belong to the local operator. Removing a host clears the record.
 
 - V2 Guardian reviews directly when Auto-Review is disabled; either stage can be used independently. Reviewer failures continue to block execution.
 - V2 guest executions require fresh start authorization against current workspace scope and safety rules, including after reconnect or a lost acknowledgement. Guest protocol 1.6 and guest-runner schema 6 require updating app servers and packaged runners together; legacy pending executions without approval fingerprints cannot start.
@@ -716,6 +776,16 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 Hive rejects disabled members attempting to rejoin and commits introduction ownership with peer updates and inbound-token rotation. An idle guest whose launch may have succeeded retains its runtime receipt after its first reservation is released, preventing an unproven relaunch.
+
+- V2 Swarm reconciliation isolates failures: one run, peer, assessor or continuation that cannot proceed no longer stops dispatch for other work or ends unrelated session turns. A guest launch that failed before any process started can be launched again; ambiguous launches are still never repeated. Guest workers finish a turn as interrupted on a final provider failure instead of holding a live lease, tool calls outside the argument bounds are rejected before they are checkpointed, and a tool name outside the assignment is answered to the model. A cancelled task assessor is no longer replaced; its task becomes Cancelled and can be requeued. Task artifacts stay listed after their worker continues from assessor feedback. Rebuild guest packages to include the shared-loop changes.
+
+- V2 guest subagents accept bounded human-readable Swarm role names, preventing a rejected assignment from repeating indefinitely after placement.
+
+- V2 app-server assigns valid segment indexes to commentary from assigned-compute turns, including Local Only and guest runners, preventing Desktop from dropping the stream while the turn continues.
+
+- V2 Local Only runs Swarm main agents and subagents on the app-server host without guest packages or a proxy URL. Guest execution requires explicit VM/container selection; lead and child compute routes remain independent. Host workers retain durable receipts, tool review, cancellation, and artifact handling.
 
 - Fixed app-server startup when a database retains receipts from the removed Swarms implementation. Swarm schema 2 uses a distinct lineage-receipt table and preserves existing lineage receipts during upgrade; older Swarms records remain untouched.
 

@@ -426,3 +426,52 @@ async fn cancel_task_reconciles_unknown_reservation_without_creating_run() {
         })
         .unwrap();
 }
+#[tokio::test]
+async fn task_waiting_on_an_invalidated_dependency_says_so_and_can_be_cancelled() {
+    let f = Fixture::new().await;
+    let app = router(&f);
+    let dependency = tasks::create(&f, "dead-dependency", Priority::Normal, vec![]);
+    let dependent = tasks::create(
+        &f,
+        "dead-dependent",
+        Priority::Normal,
+        vec![dependency.id.clone()],
+    );
+    let admission = tasks::enqueue(&f, &dependent, "dead-dependent-queue");
+    f.service.tick().await.unwrap();
+    let waiting = current(&f, &dependent.id);
+    assert_eq!(waiting.status, TaskStatus::Blocked);
+    assert_eq!(
+        waiting.status_reason.as_deref(),
+        Some("Waiting for task dependencies.")
+    );
+    f.service
+        .tool(
+            &f.root,
+            "dead-dependency-invalidate",
+            beale_swarm::TASK_INVALIDATE,
+            json!({"task_id":dependency.id,"expected_revision":dependency.revision,
+                "reason":"Synthetic prerequisite was removed.","evidence_refs":[]}),
+        )
+        .unwrap();
+    f.service.tick().await.unwrap();
+    let dead = current(&f, &dependent.id);
+    assert_eq!(dead.status, TaskStatus::Blocked);
+    assert!(
+        dead.status_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("invalidated"))
+    );
+    // The dependent never started, so the operator can still cancel it.
+    assert!(read(&app, &query(&f, &dependent.id)).await.can_cancel);
+    f.service.cancel_task(&request(&dead)).await.unwrap();
+    f.service.tick().await.unwrap();
+    assert_eq!(current(&f, &dependent.id).status, TaskStatus::Cancelled);
+    assert!(
+        f.service
+            .journal
+            .observation(&admission.agent.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_none()
+    );
+}

@@ -1,6 +1,7 @@
 //! Version 1 JSON contract for read-only workspace task inspection. The task,
 //! attempt and assessment documents in this envelope use task schema 1.
 use super::*;
+pub mod abandon;
 pub mod cancel;
 pub mod compute;
 pub mod operator;
@@ -36,6 +37,12 @@ pub struct Response {
     pub compute: Option<compute::Compute>,
     pub can_cancel: bool,
     pub can_requeue: bool,
+    /// The task's dispatched execution is stuck and may be abandoned.
+    #[serde(default)]
+    pub can_abandon: bool,
+    /// Why the task's queued execution has not been placed on compute yet.
+    #[serde(default)]
+    pub placement_issue: Option<String>,
 }
 impl Response {
     pub fn validate(&self, request: &Request) -> Result<(), &'static str> {
@@ -52,9 +59,19 @@ impl Response {
             _ => return Err("invalid task compute detail"),
         }
         if self.can_cancel
-            && !matches!(&self.observation,TaskObservation::Detail {task,..} if task.status==TaskStatus::Queued)
+            && !matches!(&self.observation,TaskObservation::Detail {task,..} if matches!(task.status,TaskStatus::Queued|TaskStatus::Blocked))
         {
             return Err("invalid task cancellation eligibility");
+        }
+        if self.placement_issue.as_ref().is_some_and(|issue| {
+            issue.is_empty()
+                || issue.len() > 256
+                || !matches!(&self.observation, TaskObservation::Detail { .. })
+        }) {
+            return Err("invalid task placement detail");
+        }
+        if self.can_abandon && !matches!(&self.observation, TaskObservation::Detail { .. }) {
+            return Err("invalid task abandonment eligibility");
         }
         if self.can_requeue
             && !matches!(&self.observation,TaskObservation::Detail {task,..} if matches!(task.status,TaskStatus::Cancelled|TaskStatus::Failed))

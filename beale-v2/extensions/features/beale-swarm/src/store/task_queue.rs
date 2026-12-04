@@ -200,6 +200,20 @@ pub(super) fn dependencies_ready(db: &Connection, task: &Task) -> Result<bool> {
     }
     Ok(true)
 }
+pub(super) const DEPENDENCY_WAIT: &str = "Waiting for task dependencies.";
+pub(super) const DEPENDENCY_DEAD: &str =
+    "A dependency was invalidated and can never complete. Cancel this task or plan a replacement.";
+/// Why a task with unfinished dependencies is waiting. An invalidated
+/// dependency is terminal and cannot be requeued, so its dependents would
+/// otherwise wait forever with no indication.
+pub(super) fn dependency_wait_reason(db: &Connection, task: &Task) -> Result<&'static str> {
+    for id in &task.spec.depends_on {
+        if crate::tasks::read(db, &task.workspace_id, id)?.status == TaskStatus::Invalidated {
+            return Ok(DEPENDENCY_DEAD);
+        }
+    }
+    Ok(DEPENDENCY_WAIT)
+}
 pub(super) fn ready(db: &Connection, run: &Run, agent_id: &str) -> Result<bool> {
     let id: Option<String> = db
         .query_row(
@@ -233,7 +247,7 @@ pub(super) fn sync(db: &Connection, run: &Run) -> Result<()> {
             AgentStatus::Queued if !dependencies_ready(db, &task)? => (
                 AttemptStatus::Queued,
                 TaskStatus::Blocked,
-                Some("Waiting for task dependencies."),
+                Some(dependency_wait_reason(db, &task)?),
             ),
             AgentStatus::Queued => (AttemptStatus::Queued, TaskStatus::Queued, None),
             AgentStatus::Dispatching => (AttemptStatus::Dispatching, TaskStatus::Queued, None),

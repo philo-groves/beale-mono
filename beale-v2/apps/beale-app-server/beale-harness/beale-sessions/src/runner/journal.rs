@@ -214,22 +214,27 @@ fn check_checkpoint_receipts(
                 .all(|(id, call)| next.completed.get(id) == Some(call)),
         ErrorCode::OperationConflict,
     )?;
-    let mut statement = db.prepare("SELECT id,request,response FROM runner_operations WHERE assignment_id=?1 AND state='committed' AND kind IN ('infer','call_tool')")?;
+    // Only incorporated receipts can justify a transition. Inference requests
+    // are never read: they repeat the conversation and may have been dropped.
+    let mut statement = db.prepare("SELECT id,CASE WHEN kind='call_tool' THEN request END,response FROM runner_operations WHERE assignment_id=?1 AND state='committed' AND kind IN ('infer','call_tool')")?;
     let rows = statement
         .query_map([&assignment.lease.assignment_id], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(1)?,
                 r.get::<_, String>(2)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let receipts = rows
         .into_iter()
+        .filter(|(id, _, _)| save.incorporated_operations.contains(id))
         .map(|(id, request, response)| {
             Ok((
                 id,
-                serde_json::from_str::<Request>(&request)?,
+                request
+                    .map(|request| serde_json::from_str::<Request>(&request))
+                    .transpose()?,
                 serde_json::from_str::<Response>(&response)?,
             ))
         })
@@ -248,7 +253,7 @@ fn check_checkpoint_receipts(
             continue;
         }
         ensure_code(receipts.iter().any(|(operation, request, response)| {
-            matches!((request,response),(Request::CallTool(op),Response::ToolResult(result))
+            matches!((request,response),(Some(Request::CallTool(op)),Response::ToolResult(result))
                 if op.payload.call.id == *id && op.payload.call.name == completed.name
                     && op.payload.call.arguments == completed.arguments && result.model_output == completed.output
                     && save.incorporated_operations.contains(operation))
@@ -283,6 +288,55 @@ fn check_checkpoint_receipts(
             ErrorCode::OperationConflict,
         )?;
     }
+    Ok(())
+}
+
+/// A failed or empty inference may be repeated as the next attempt.
+fn retryable(response: &Response) -> bool {
+    matches!(
+        response,
+        Response::Inference(InferenceResult::Failed {
+            retryable: true,
+            ..
+        })
+    ) || matches!(response, Response::Inference(InferenceResult::Completed {text,calls,..}) if text.trim().is_empty() && calls.is_empty())
+}
+
+/// Drops the stored bodies of requests a committed checkpoint has superseded.
+/// Each inference request repeats the whole conversation and each checkpoint
+/// request repeats the whole state, so retaining them grows quadratically. The
+/// fingerprint still detects a conflicting replay, and the response is kept.
+/// The latest attempt of a retryable inference keeps its body, because the
+/// next attempt is compared with it.
+fn drop_superseded_requests(
+    db: &Connection,
+    assignment: &str,
+    incorporated: &[String],
+) -> anyhow::Result<()> {
+    for id in incorporated {
+        let latest: Option<(u32, Option<String>)> = db
+            .query_row(
+                "SELECT attempt,response FROM runner_operations WHERE assignment_id=?1 AND id=?2 AND kind='infer' ORDER BY attempt DESC LIMIT 1",
+                params![assignment, id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((attempt, response)) = latest else {
+            continue;
+        };
+        let keep = match response {
+            Some(response) => retryable(&serde_json::from_str(&response)?),
+            None => true,
+        };
+        db.execute(
+            "UPDATE runner_operations SET request='' WHERE assignment_id=?1 AND id=?2 AND kind='infer' AND state='committed' AND attempt<?3",
+            params![assignment, id, if keep { attempt } else { attempt.saturating_add(1) }],
+        )?;
+    }
+    db.execute(
+        "UPDATE runner_operations SET request='' WHERE assignment_id=?1 AND kind='checkpoint' AND state='committed'",
+        [assignment],
+    )?;
     Ok(())
 }
 
@@ -380,6 +434,8 @@ impl Journal {
                 DISPATCH_MIGRATION,
                 "ALTER TABLE runner_operations ADD COLUMN started_at_ms INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE runner_executions ADD COLUMN approved_scope TEXT;",
+                // Request bodies that no later operation can read.
+                "UPDATE runner_operations SET request='' WHERE state='committed' AND (kind='checkpoint' OR (kind='infer' AND assignment_id IN (SELECT id FROM runner_assignments WHERE completed=1)));",
             ],
         )?;
         super::resources::migrate(&db)?;
@@ -716,16 +772,45 @@ impl Journal {
                     return Ok(());
                 }
             }
-            let hello: Option<String> = tx.query_row(
-                "SELECT hello FROM runner_hosts WHERE id=?1",
-                [&assignment.runner_id],
-                |r| r.get(0),
-            )?;
-            assignment
-                .validate(&serde_json::from_str(
-                    &hello.ok_or_else(|| fault(ErrorCode::Unavailable))?,
-                )?)
-                .map_err(|_| fault(ErrorCode::UnsupportedCapability))?;
+            if assignment.runner_id == HOST_RUNNER {
+                ensure_code(
+                    assignment
+                        .tools
+                        .iter()
+                        .all(|tool| tool.location != ToolLocation::Guest),
+                    ErrorCode::UnsupportedCapability,
+                )?;
+                assignment
+                    .validate_executor(
+                        if cfg!(windows) {
+                            GuestOs::Windows
+                        } else if cfg!(target_os = "macos") {
+                            GuestOs::Macos
+                        } else {
+                            GuestOs::Linux
+                        },
+                        &assignment.required_capabilities,
+                    )
+                    .map_err(|_| fault(ErrorCode::UnsupportedCapability))?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO runner_hosts(id,resource_id) VALUES(?1,?1)",
+                    [HOST_RUNNER],
+                )?;
+            } else {
+                let hello: Option<String> = tx.query_row(
+                    "SELECT hello FROM runner_hosts WHERE id=?1",
+                    [&assignment.runner_id],
+                    |r| r.get(0),
+                )?;
+                assignment
+                    .validate(&serde_json::from_str(
+                        &hello.ok_or_else(|| fault(ErrorCode::Unavailable))?,
+                    )?)
+                    .map_err(|reason| {
+                        beale_host_log::error!("guest assignment rejected: {reason}");
+                        fault(ErrorCode::UnsupportedCapability)
+                    })?;
+            }
             ensure_code(
                 profile.id == assignment.inference_profile_id,
                 ErrorCode::ConfigChanged,
@@ -833,9 +918,7 @@ impl Journal {
                 params![context.lease.assignment_id,context.operation_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
             if let Some((prior,old_kind,response,old_request)) = previous {
                 let response: Response = serde_json::from_str(&response.ok_or_else(|| fault(ErrorCode::Indeterminate))?)?;
-                let retryable = matches!(&response, Response::Inference(InferenceResult::Failed { retryable:true,.. }))
-                    || matches!(&response, Response::Inference(InferenceResult::Completed {text,calls,..}) if text.trim().is_empty() && calls.is_empty());
-                ensure_code(kind == "infer" && old_kind == kind && prior.checked_add(1) == Some(attempt) && retryable, ErrorCode::OperationConflict)?;
+                ensure_code(kind == "infer" && old_kind == kind && prior.checked_add(1) == Some(attempt) && retryable(&response) && !old_request.is_empty(), ErrorCode::OperationConflict)?;
                 let mut old: serde_json::Value = serde_json::from_str(&old_request)?;
                 old["payload"]["context"]["lease"]["epoch"] = serde_json::json!(0);
                 old["payload"]["payload"]["attempt"] = serde_json::json!(attempt);
@@ -1057,7 +1140,9 @@ impl Journal {
             assignment.checkpoint = save.checkpoint.clone();
             tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![context.lease.assignment_id,encode(&assignment)?])?;
             let response = Response::CheckpointCommitted { revision: assignment.checkpoint.revision };
-            put_response(&tx,context,0,&response,"committed")?; tx.commit()?; Ok(response)
+            put_response(&tx,context,0,&response,"committed")?;
+            drop_superseded_requests(&tx,&context.lease.assignment_id,&save.incorporated_operations)?;
+            tx.commit()?; Ok(response)
         })
     }
 
@@ -1081,6 +1166,72 @@ impl Journal {
                 expires_at_ms: assignment.lease_expires_at_ms,
             })
         })
+    }
+
+    /// Whether an assignment is dispatched and unfinished, and if so whether
+    /// its outcome is uncertain. `None` when it was never dispatched or is
+    /// already complete.
+    pub(crate) fn unfinished_on(
+        db: &Connection,
+        id: &str,
+        now: u64,
+    ) -> anyhow::Result<Option<bool>> {
+        let exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runner_assignments WHERE id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            return Ok(None);
+        }
+        let (assignment, _, completed) = saved_assignment(db, id)?;
+        if completed {
+            return Ok(None);
+        }
+        let unresolved: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND state='indeterminate')",
+            [id],
+            |r| r.get(0),
+        )?;
+        Ok(Some(unresolved || assignment.lease_expires_at_ms <= now))
+    }
+
+    /// Host-only settlement of an execution that can no longer finish. The
+    /// lease is fenced so its runner can commit nothing further, unfinished
+    /// operations stay recorded as indeterminate, and the assignment completes
+    /// as interrupted. This does not assert that the old process has stopped.
+    pub(crate) fn abandon_on(
+        db: &Connection,
+        id: &str,
+        now: u64,
+        detail: &str,
+    ) -> anyhow::Result<()> {
+        let (mut assignment, _, completed) = saved_assignment(db, id)?;
+        ensure_code(!completed, ErrorCode::StaleLease)?;
+        assignment.lease.epoch = assignment
+            .lease
+            .epoch
+            .checked_add(1)
+            .ok_or_else(|| fault(ErrorCode::Invalid))?;
+        assignment.lease_expires_at_ms = now;
+        assignment.checkpoint.revision = assignment
+            .checkpoint
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| fault(ErrorCode::Invalid))?;
+        assignment.checkpoint.state.finish(
+            beale_contracts::agent_state::Ending::Interrupted,
+            beale_agent_loop::answers::interrupted(detail),
+        );
+        db.execute(
+            "UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND state IN ('running','executing')",
+            [id],
+        )?;
+        db.execute(
+            "UPDATE runner_assignments SET document=?2,completed=1 WHERE id=?1",
+            params![id, encode(&assignment)?],
+        )?;
+        Ok(())
     }
 
     /// Host-only recovery fence. Retains operation identities and receipts; this
@@ -1145,6 +1296,11 @@ impl Journal {
                 "UPDATE runner_assignments SET completed=1 WHERE id=?1",
                 [&context.lease.assignment_id],
             )?;
+            // Nothing can be retried once the assignment is complete.
+            tx.execute(
+                "UPDATE runner_operations SET request='' WHERE assignment_id=?1 AND kind IN ('infer','checkpoint') AND state='committed'",
+                [&context.lease.assignment_id],
+            )?;
             tx.commit()?;
             Ok(Response::Accepted)
         })
@@ -1174,7 +1330,7 @@ mod migration_tests {
         })
         .unwrap();
         let journal = Journal::open(db.clone()).unwrap();
-        assert_eq!(db.schema_version("guest-runner").unwrap(), 6);
+        assert_eq!(db.schema_version("guest-runner").unwrap(), 7);
         db.with_connection(|db| {
             let started: i64 = db.query_row(
                 "SELECT started_at_ms FROM runner_operations WHERE id='tool-example'",

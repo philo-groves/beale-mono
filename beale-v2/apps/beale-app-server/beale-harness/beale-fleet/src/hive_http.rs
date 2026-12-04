@@ -1,5 +1,8 @@
-//! Pairwise Hive membership. A redeemed authenticator token can join one
+//! Pairwise Hive membership. A redeemed authenticator token can join a
 //! verified host; only registered host tokens can introduce further peers.
+//! Whoever first introduces a host owns that introduction: afterwards only
+//! that caller, the host itself or the local operator can replace its saved
+//! pairing or inbound token, so one member cannot take over another.
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, State},
@@ -59,8 +62,48 @@ fn member_id(state: &HiveState, headers: &HeaderMap) -> Option<String> {
         })
 }
 
+/// The caller's stable identity, or `None` for an unknown bearer.
+fn caller(state: &HiveState, headers: &HeaderMap) -> Option<String> {
+    if crate::http::authorized(headers, &state.master) {
+        return Some("master".to_owned());
+    }
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))?;
+    FleetPairingStore::open(state.db.clone())
+        .and_then(|store| store.holder(token))
+        .ok()
+        .flatten()
+}
+
+/// Whether the caller may create or replace this host's pairing here. Hosts
+/// paired before introducers were recorded belong to the local operator.
+fn may_introduce(
+    state: &HiveState,
+    headers: &HeaderMap,
+    host_id: &str,
+) -> Result<String, StatusCode> {
+    let caller = caller(state, headers).ok_or(StatusCode::UNAUTHORIZED)?;
+    // An operator manages membership freely. A member may only renew itself
+    // or a host it introduced.
+    if caller == "master" || caller.starts_with("client:") || caller == format!("peer:{host_id}") {
+        return Ok(caller);
+    }
+    let introducer = FleetCoordinationStore::open(state.db.clone())
+        .and_then(|store| store.introducer(host_id))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match introducer {
+        Some(introducer) if introducer != caller => Err(StatusCode::FORBIDDEN),
+        _ => Ok(caller),
+    }
+}
+
 fn host_member_authorized(state: &HiveState, headers: &HeaderMap) -> bool {
-    crate::http::authorized(headers, &state.master) || member_id(state, headers).is_some()
+    // An operator, or an enabled Hive member. A paired client could always
+    // join a host and act through its token; it is now accepted directly.
+    crate::http::operator(headers, &state.master, &state.db).is_ok()
+        || member_id(state, headers).is_some()
 }
 
 fn local_host_id(state: &HiveState) -> Result<String, StatusCode> {
@@ -160,11 +203,12 @@ async fn register(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let peer = stored_peer(peer);
-    if peer.id == local_host_id(&state)? {
+    if !valid_id(&peer.id) || peer.id == local_host_id(&state)? {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let store =
-        FleetCoordinationStore::open(state.db).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let caller = may_introduce(&state, &headers, &peer.id)?;
+    let store = FleetCoordinationStore::open(state.db.clone())
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let unchanged_disabled_peer = !peer.enabled
         && store
             .peer(&peer.id)
@@ -175,9 +219,12 @@ async fn register(
     if !unchanged_disabled_peer {
         verify_peer(&peer).await?;
     }
-    store
-        .save_peer(&peer)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !store
+        .save_peer_as(&peer, &caller)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -189,7 +236,7 @@ async fn remove(
     if !valid_id(&id) || id == local_host_id(&state)? {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if !crate::http::authorized(&headers, &state.master)
+    if crate::http::operator(&headers, &state.master, &state.db).is_err()
         && member_id(&state, &headers).as_deref() != Some(&id)
     {
         return Err(StatusCode::UNAUTHORIZED);
@@ -208,36 +255,36 @@ async fn join(
     headers: HeaderMap,
     Json(request): Json<JoinRequest>,
 ) -> Result<Json<JoinResponse>, StatusCode> {
-    if !authorized(&state, &headers) {
+    if !host_member_authorized(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
     let peer = stored_peer(request.peer);
-    if !peer.enabled || peer.id == local_host_id(&state)? {
+    if !peer.enabled || !valid_id(&peer.id) || peer.id == local_host_id(&state)? {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let caller = may_introduce(&state, &headers, &peer.id)?;
     verify_peer(&peer).await?;
-    FleetCoordinationStore::open(state.db.clone())
-        .and_then(|store| store.save_peer(&peer))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let control_token = issue_host_token(&state.db, &peer.id)?;
+    if !FleetCoordinationStore::open(state.db.clone())
+        .and_then(|store| store.save_peer_as(&peer, &caller))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let control_token = issue_host_token(&state.db, &peer.id, &caller)?;
     Ok(Json(JoinResponse { control_token }))
 }
 
-fn issue_host_token(db: &HostDatabase, host_id: &str) -> Result<String, StatusCode> {
+fn issue_host_token(db: &HostDatabase, host_id: &str, caller: &str) -> Result<String, StatusCode> {
     if !valid_id(host_id) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let token = crate::http::random_hex_token()?;
     FleetPairingStore::open(db.clone())
         .and_then(|store| {
-            store.issue(
-                &token,
-                &format!("peer:{host_id}"),
-                true,
-                crate::http::unix_ms(),
-            )
+            store.issue_host_token_as(&token, host_id, caller, crate::http::unix_ms())
         })
-        .map_err(|_| StatusCode::CONFLICT)?;
+        .map_err(|_| StatusCode::CONFLICT)?
+        .ok_or(StatusCode::FORBIDDEN)?;
     Ok(token)
 }
 
@@ -249,12 +296,12 @@ async fn grant(
     if !host_member_authorized(&state, &headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    if request.host_id == local_host_id(&state)? {
+    if !valid_id(&request.host_id) || request.host_id == local_host_id(&state)? {
         return Err(StatusCode::BAD_REQUEST);
     }
-    Ok(Json(GrantResponse {
-        control_token: issue_host_token(&state.db, &request.host_id)?,
-    }))
+    let caller = may_introduce(&state, &headers, &request.host_id)?;
+    let control_token = issue_host_token(&state.db, &request.host_id, &caller)?;
+    Ok(Json(GrantResponse { control_token }))
 }
 
 async fn identity(
@@ -342,7 +389,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn roster_secrets_stay_local_and_only_host_members_can_grant_or_leave() {
+    async fn roster_secrets_stay_local_and_members_can_only_grant_or_leave_for_themselves() {
         let root =
             std::env::temp_dir().join(format!("beale-hive-example-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
@@ -384,18 +431,30 @@ mod tests {
             .0;
         assert_eq!(remote.peers.len(), 1);
         assert!(remote.peers[0].control_token.is_empty());
+        // A paired client is an operator: it may grant and remove hosts.
+        let operator_candidate = uuid::Uuid::new_v4().to_string();
+        let operator_grant = grant(
+            State(state.clone()),
+            bearer(&client_token),
+            Json(GrantRequest {
+                host_id: operator_candidate.clone(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(pairing.authorize(&operator_grant.control_token).unwrap());
         assert_eq!(
-            grant(
+            remove(
                 State(state.clone()),
-                bearer(&client_token),
-                Json(GrantRequest {
-                    host_id: uuid::Uuid::new_v4().to_string()
-                })
+                Path(operator_candidate),
+                bearer(&client_token)
             )
             .await
-            .err(),
-            Some(StatusCode::UNAUTHORIZED),
+            .unwrap(),
+            StatusCode::NO_CONTENT,
         );
+        assert!(!pairing.authorize(&operator_grant.control_token).unwrap());
         let candidate_id = uuid::Uuid::new_v4().to_string();
         let granted = grant(
             State(state.clone()),
@@ -408,11 +467,12 @@ mod tests {
         .unwrap()
         .0;
         assert!(pairing.authorize(&granted.control_token).unwrap());
+        // A member cannot remove a host other than itself.
         assert_eq!(
             remove(
                 State(state.clone()),
-                Path(peer_id.clone()),
-                bearer(&client_token)
+                Path(uuid::Uuid::new_v4().to_string()),
+                bearer(&host_token)
             )
             .await
             .err(),
@@ -426,6 +486,158 @@ mod tests {
         );
         assert!(store.peer(&peer_id).unwrap().is_none());
         assert!(!pairing.authorize(&host_token).unwrap());
+        drop(pairing);
+        drop(store);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_member_cannot_replace_a_host_another_member_introduced() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-hive-introducer-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        let master = "a".repeat(64);
+        let introducer_token = "b".repeat(64);
+        let other_token = "c".repeat(64);
+        let introducer_id = uuid::Uuid::new_v4().to_string();
+        let other_id = uuid::Uuid::new_v4().to_string();
+        let victim_id = uuid::Uuid::new_v4().to_string();
+        let store = FleetCoordinationStore::open(db.clone()).unwrap();
+        let pairing = FleetPairingStore::open(db.clone()).unwrap();
+        for (id, token) in [
+            (&introducer_id, &introducer_token),
+            (&other_id, &other_token),
+        ] {
+            store
+                .save_peer(&FleetPeer {
+                    id: id.clone(),
+                    endpoint: "https://node.example.ts.net:43832".to_owned(),
+                    control_token: "d".repeat(64),
+                    enabled: true,
+                    protocol_major: beale_contracts::PROTOCOL_MAJOR,
+                })
+                .unwrap();
+            pairing
+                .issue(token, &format!("peer:{id}"), false, 1)
+                .unwrap();
+        }
+        let state = HiveState {
+            master: master.clone(),
+            db: db.clone(),
+        };
+        let request = || {
+            Json(GrantRequest {
+                host_id: victim_id.clone(),
+            })
+        };
+        let first = grant(State(state.clone()), bearer(&introducer_token), request())
+            .await
+            .unwrap()
+            .0
+            .control_token;
+        // Another member can neither take over that host's inbound token nor
+        // disable or redirect its saved pairing.
+        assert_eq!(
+            grant(State(state.clone()), bearer(&other_token), request())
+                .await
+                .err(),
+            Some(StatusCode::FORBIDDEN),
+        );
+        assert!(pairing.authorize(&first).unwrap());
+        assert_eq!(
+            register(
+                State(state.clone()),
+                bearer(&other_token),
+                Json(Peer {
+                    host_id: victim_id.clone(),
+                    endpoint: "https://other.example.ts.net:43832".to_owned(),
+                    control_token: "e".repeat(64),
+                    enabled: false,
+                    protocol_major: beale_contracts::PROTOCOL_MAJOR,
+                }),
+            )
+            .await
+            .err(),
+            Some(StatusCode::FORBIDDEN),
+        );
+        // The introducer, the host itself and the operator keep control.
+        let second = grant(State(state.clone()), bearer(&introducer_token), request())
+            .await
+            .unwrap()
+            .0
+            .control_token;
+        assert!(!pairing.authorize(&first).unwrap());
+        let _ = grant(State(state.clone()), bearer(&master), request())
+            .await
+            .unwrap();
+        assert!(!pairing.authorize(&second).unwrap());
+        // Removing the host forgets its introducer so it can be paired again.
+        remove(
+            State(state.clone()),
+            Path(victim_id.clone()),
+            bearer(&master),
+        )
+        .await
+        .unwrap();
+        let _ = grant(State(state), bearer(&other_token), request())
+            .await
+            .unwrap();
+        drop(pairing);
+        drop(store);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_member_cannot_join_to_enable_itself() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-hive-disabled-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        let host_id = uuid::Uuid::new_v4().to_string();
+        let token = "b".repeat(64);
+        let store = FleetCoordinationStore::open(db.clone()).unwrap();
+        store
+            .save_peer(&FleetPeer {
+                id: host_id.clone(),
+                endpoint: "https://host.example.ts.net:43832/".into(),
+                control_token: "c".repeat(64),
+                enabled: false,
+                protocol_major: beale_contracts::PROTOCOL_MAJOR,
+            })
+            .unwrap();
+        let pairing = FleetPairingStore::open(db.clone()).unwrap();
+        pairing
+            .issue(&token, &format!("peer:{host_id}"), false, 1)
+            .unwrap();
+        let state = HiveState {
+            master: "a".repeat(64),
+            db: db.clone(),
+        };
+        assert!(authorized(&state, &bearer(&token)));
+        assert_eq!(
+            join(
+                State(state),
+                bearer(&token),
+                Json(JoinRequest {
+                    peer: Peer {
+                        host_id: host_id.clone(),
+                        endpoint: "https://host.example.ts.net:43832/".into(),
+                        control_token: "c".repeat(64),
+                        enabled: true,
+                        protocol_major: beale_contracts::PROTOCOL_MAJOR,
+                    }
+                })
+            )
+            .await
+            .err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert!(!store.peer(&host_id).unwrap().unwrap().enabled);
         drop(pairing);
         drop(store);
         drop(db);

@@ -30,6 +30,7 @@ use tokio::{process::Command, time::timeout};
 use url::Url;
 
 const MAX_CONNECTIONS: usize = 32;
+pub(crate) const NEEDS_PAIRING: &str = "Pair this Desktop with this app server to manage its virtual machines, browsers and containers: add it again with an authenticator code.";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct FleetServer {
@@ -45,6 +46,11 @@ pub(crate) struct FleetServer {
     pub(crate) protocol_major: u32,
     pub(crate) protocol_minor: u32,
     pub(crate) enabled: bool,
+    /// The token is this Desktop's own pairing with the app server, obtained
+    /// with an authenticator code. Otherwise it is the Hive member token the
+    /// local app server uses, which cannot manage the remote host's settings.
+    #[serde(default)]
+    pub(crate) operator: bool,
     #[serde(skip)]
     pub(crate) condition: String,
     #[serde(skip)]
@@ -943,6 +949,7 @@ pub(crate) fn local_placeholder() -> FleetServer {
         enabled: true,
         condition: "Checking".to_owned(),
         condition_detail: "Local app-server connection.".to_owned(),
+        operator: true,
         resources: None,
     }
 }
@@ -1053,6 +1060,8 @@ async fn connect() -> Result<FleetSnapshot, String> {
                     server.condition = "Offline".to_owned();
                 }
                 server.condition_detail = error.clone();
+            } else if !server.operator {
+                server.condition_detail = format!("Connected as a Hive member. {NEEDS_PAIRING}");
             }
             (server, connection)
         }
@@ -1245,6 +1254,7 @@ fn server_from_peer(peer: Peer) -> Option<FleetServer> {
         enabled: peer.enabled,
         condition: "Checking".to_owned(),
         condition_detail: String::new(),
+        operator: false,
         resources: None,
     })
 }
@@ -1258,7 +1268,10 @@ fn merge_roster(servers: &mut Vec<FleetServer>, peers: Vec<Peer>) {
             .iter_mut()
             .find(|server| server.endpoint == rostered.endpoint)
         {
-            saved.token = rostered.token;
+            // A Desktop pairing is never replaced by the member token.
+            if !saved.operator {
+                saved.token = rostered.token;
+            }
             saved.enabled = rostered.enabled;
         } else if servers.len() < MAX_CONNECTIONS {
             servers.push(rostered);
@@ -1337,12 +1350,22 @@ async fn sync_hive_now() -> Result<(), String> {
         if !saved.servers[index].enabled {
             continue;
         }
+        let other_ids = saved
+            .servers
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, server)| server.id.clone())
+            .collect::<HashSet<_>>();
         let outcome: Result<(), String> = async {
             let server = &mut saved.servers[index];
             let previous_token = server.token.clone();
-            if let Some(rostered) = local_peers
-                .iter()
-                .find(|peer| peer.endpoint.trim_end_matches('/') == server.endpoint)
+            // Without its own pairing, Desktop follows the local app server's
+            // member token as it is rotated.
+            if !server.operator
+                && let Some(rostered) = local_peers
+                    .iter()
+                    .find(|peer| peer.endpoint.trim_end_matches('/') == server.endpoint)
                 && server.token != rostered.control_token
             {
                 server.token = rostered.control_token.clone();
@@ -1365,6 +1388,16 @@ async fn sync_hive_now() -> Result<(), String> {
             };
             if remote_id == local_id {
                 return Err("A Hive host cannot join itself.".to_owned());
+            }
+            // App servers resolve cluster members, VM hosts and container
+            // hosts by Hive host ID. Save that identity instead of the
+            // placeholder chosen before the remote host was first reached.
+            if server.id != remote_id
+                && uuid::Uuid::parse_str(&remote_id).is_ok()
+                && !other_ids.contains(&remote_id)
+            {
+                server.id = remote_id.clone();
+                saved_changed = true;
             }
             let remote_peers = hive_peers(&client, &server.endpoint, &server.token)
                 .await?
@@ -1405,12 +1438,16 @@ async fn sync_hive_now() -> Result<(), String> {
                 {
                     return Err("Remote app server did not issue a Hive host token.".to_owned());
                 }
-                server.token = joined.control_token;
-                saved_changed = true;
+                // The issued token is the local app server's. Desktop keeps
+                // its own pairing when it has one.
+                if !server.operator {
+                    server.token = joined.control_token.clone();
+                    saved_changed = true;
+                }
                 let registration = Peer {
                     host_id: remote_id.clone(),
                     endpoint: server.endpoint.clone(),
-                    control_token: server.token.clone(),
+                    control_token: joined.control_token,
                     enabled: true,
                     protocol_major: PROTOCOL_MAJOR,
                 };
@@ -1515,6 +1552,9 @@ pub(crate) async fn fleet_client(host_id: &str) -> Result<(Client, String, Strin
         .find(|server| server.id == host_id && server.enabled)
         .ok_or("App server is unavailable.")?;
     let status = tailnet_status().await?;
+    if !server.operator {
+        return Err(NEEDS_PAIRING.to_owned());
+    }
     probe(&mut server, &status).await?;
     let client = remote_client(&server.endpoint, &status)?;
     Ok((client, server.endpoint, server.token))
@@ -1545,14 +1585,9 @@ async fn fetch_virtual_machines(
         .map_err(|_| "Invalid app-server VM inventory.".to_owned())?;
     if response.virtual_machines.len() > 256
         || response.virtual_machines.iter().any(|machine| {
-            machine
-                .id
-                .strip_prefix("hyper-v:")
-                .is_none_or(|id| uuid::Uuid::parse_str(id).is_err())
+            !valid_machine_identity(machine)
                 || !valid_text(&machine.name, 120)
-                || machine.provider != "Hyper-V"
                 || !valid_text(&machine.state, 40)
-                || !matches!(machine.generation, 1 | 2)
                 || !machine.used_for_discovery && !machine.used_for_validation
                 || machine.workspace_ids.len() > 128
                 || (machine.all_workspaces && !machine.workspace_ids.is_empty())
@@ -1574,6 +1609,26 @@ async fn fetch_virtual_machines(
         return Err("Invalid app-server VM inventory.".to_owned());
     }
     Ok(response.virtual_machines)
+}
+
+/// Hyper-V machines are identified by VM ID and generation; Tart machines by
+/// name, with no generation. One provider per ID prefix.
+fn valid_machine_identity(machine: &FleetVirtualMachine) -> bool {
+    if let Some(id) = machine.id.strip_prefix("hyper-v:") {
+        return uuid::Uuid::parse_str(id).is_ok()
+            && machine.provider == "Hyper-V"
+            && matches!(machine.generation, 1 | 2);
+    }
+    machine.id.strip_prefix("tart:").is_some_and(|name| {
+        !name.is_empty()
+            && name.len() <= 120
+            && !name.starts_with(['-', '.'])
+            && name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+            && machine.provider == "Tart"
+            && machine.generation == 0
+    })
 }
 
 pub(crate) async fn load_virtual_machines() -> VirtualMachineSnapshot {
@@ -1607,6 +1662,7 @@ pub(crate) async fn load_virtual_machines() -> VirtualMachineSnapshot {
                 let status = status.as_ref();
                 async move {
                     let result = match status {
+                        _ if !server.operator => Err(NEEDS_PAIRING.to_owned()),
                         Some(Ok(status)) => {
                             let mut verified = server.clone();
                             match probe(&mut verified, status).await {
@@ -1644,14 +1700,18 @@ pub(crate) async fn load_virtual_machines() -> VirtualMachineSnapshot {
                             machine,
                         }))
                     }
-                    Err(_) => errors.push(format!(
-                        "VM inventory unavailable on {}.",
-                        if server.display_name.is_empty() {
+                    Err(error) => {
+                        let name = if server.display_name.is_empty() {
                             &server.host_name
                         } else {
                             &server.display_name
-                        }
-                    )),
+                        };
+                        errors.push(if error == NEEDS_PAIRING {
+                            format!("{name}: {NEEDS_PAIRING}")
+                        } else {
+                            format!("VM inventory unavailable on {name}.")
+                        });
+                    }
                 }
             }
         }
@@ -1754,6 +1814,7 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
                 enabled: true,
                 condition: "Checking".to_owned(),
                 condition_detail: String::new(),
+                operator: true,
                 resources: None,
             };
             probe(&mut server, &status).await?;
@@ -1973,6 +2034,67 @@ mod tests {
         );
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[1].endpoint, "https://two.example.ts.net:43832");
+        // A server known only from the roster holds the member token.
+        assert!(!servers[1].operator);
+        // Desktop's own pairing survives rotation of the member token, and a
+        // file saved before pairings were kept loads as a member.
+        servers[0].operator = true;
+        servers[0].token = "d".repeat(64);
+        let endpoint = format!("{}/", servers[0].endpoint);
+        merge_roster(
+            &mut servers,
+            vec![Peer {
+                host_id: uuid::Uuid::new_v4().to_string(),
+                endpoint,
+                control_token: "e".repeat(64),
+                enabled: true,
+                protocol_major: PROTOCOL_MAJOR,
+            }],
+        );
+        assert_eq!(servers[0].token, "d".repeat(64));
+        assert!(servers[0].enabled);
+        let mut old = serde_json::to_value(&servers[0]).unwrap();
+        old.as_object_mut().unwrap().remove("operator");
+        assert!(!serde_json::from_value::<FleetServer>(old).unwrap().operator);
+    }
+
+    #[test]
+    fn vm_inventory_accepts_hyper_v_and_tart_identities_only() {
+        let machine = |id: &str, provider: &str, generation: u32| FleetVirtualMachine {
+            id: id.to_owned(),
+            provider: provider.to_owned(),
+            generation,
+            ..Default::default()
+        };
+        let hyper_v = format!("hyper-v:{}", uuid::Uuid::new_v4());
+        assert!(valid_machine_identity(&machine(&hyper_v, "Hyper-V", 2)));
+        assert!(valid_machine_identity(&machine(
+            "tart:example-vm",
+            "Tart",
+            0
+        )));
+        assert!(!valid_machine_identity(&machine(&hyper_v, "Tart", 2)));
+        assert!(!valid_machine_identity(&machine(&hyper_v, "Hyper-V", 0)));
+        assert!(!valid_machine_identity(&machine(
+            "tart:-example",
+            "Tart",
+            0
+        )));
+        assert!(!valid_machine_identity(&machine(
+            "tart:example vm",
+            "Tart",
+            0
+        )));
+        assert!(!valid_machine_identity(&machine(
+            "tart:example-vm",
+            "Hyper-V",
+            0
+        )));
+        assert!(!valid_machine_identity(&machine(
+            "other:example",
+            "Other",
+            0
+        )));
     }
 
     #[test]
@@ -2068,6 +2190,7 @@ mod tests {
             protocol_major: PROTOCOL_MAJOR,
             protocol_minor: PROTOCOL_MINOR,
             enabled: true,
+            operator: true,
             condition: "Online".to_owned(),
             condition_detail: "Connected".to_owned(),
             resources: Some(FleetSystemResources {

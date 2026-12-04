@@ -103,6 +103,11 @@ pub struct Completion {
 #[serde(deny_unknown_fields)]
 pub struct Candidate {
     pub hypothesis: String,
+    /// Initial assessments; absent only on records created before candidate scoring.
+    #[serde(default)]
+    pub impact_score: Option<u8>,
+    #[serde(default)]
+    pub reachability_score: Option<u8>,
     #[serde(default)]
     pub evidence_refs: Option<Vec<EvidenceRef>>,
     pub revision: u64,
@@ -403,6 +408,8 @@ pub struct GetResponse {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateRequest {
+    pub impact_score: u8,
+    pub reachability_score: u8,
     pub workspace_id: String,
     pub title: String,
     pub summary: String,
@@ -437,6 +444,42 @@ pub struct Summary {
     pub verified: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rating {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+impl Rating {
+    pub fn from_score(score: u16) -> Self {
+        match score {
+            176.. => Self::Critical,
+            141..=175 => Self::High,
+            101..=140 => Self::Medium,
+            _ => Self::Low,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::Critical => "Critical",
+        }
+    }
+}
+impl Summary {
+    pub fn score(&self) -> Option<u16> {
+        Some(
+            u16::from(self.impact_score.filter(|v| *v <= 100)?)
+                + u16::from(self.reachability_score.filter(|v| *v <= 100)?),
+        )
+    }
+    pub fn rating(&self) -> Option<Rating> {
+        self.score().map(Rating::from_score)
+    }
+}
 impl Finding {
     /// Distinct supporting evidence references (by kind and reference) cited by any stage,
     /// the root cause, or the attack path. Counter-evidence is not counted.
@@ -485,12 +528,14 @@ impl From<&Finding> for Summary {
                 .state
                 .screened
                 .as_ref()
-                .and_then(|stage| stage.impact_score),
+                .and_then(|stage| stage.impact_score)
+                .or(value.state.candidate.impact_score),
             reachability_score: value
                 .state
                 .screened
                 .as_ref()
-                .and_then(|stage| stage.reachability_score),
+                .and_then(|stage| stage.reachability_score)
+                .or(value.state.candidate.reachability_score),
             id: value.id.clone(),
             title: value.title.clone(),
             summary: value.summary.clone(),
@@ -642,5 +687,25 @@ impl Command {
             return Err("invalid verification oracle text");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod rating_tests {
+    use super::Rating;
+    #[test]
+    fn rating_uses_strict_sum_thresholds() {
+        for (score, expected) in [
+            (0, Rating::Low),
+            (100, Rating::Low),
+            (101, Rating::Medium),
+            (140, Rating::Medium),
+            (141, Rating::High),
+            (175, Rating::High),
+            (176, Rating::Critical),
+            (200, Rating::Critical),
+        ] {
+            assert_eq!(Rating::from_score(score), expected, "{score}");
+        }
     }
 }

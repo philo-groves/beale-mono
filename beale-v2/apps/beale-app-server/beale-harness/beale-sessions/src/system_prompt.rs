@@ -15,6 +15,7 @@ const DEFAULT: &str = include_str!("../SYSTEM.default.md");
 #[cfg(windows)]
 const WINDOWS_COMMAND_GUIDANCE: &str = "On this Windows host, use the `powershell` base tool for PowerShell commands; `bash` is not a base tool.";
 const COMMENTARY_GUIDANCE: &str = "While working, write brief, user-visible progress commentary before tool work and when results change your plan. Keep it separate from private reasoning. Give a final answer when the task is complete.";
+const CLI_GUIDANCE: &str = "CLI programs depend on the machine running your shell. Check availability there before relying on one. When the user permits tool installation or use in the session prompt or workspace AGENTS.md, set up and use the tools needed for research in the actual execution environment. Shell calls include the workspace's .beale/tools/bin on PATH across calls; a package manager is also an option. For reusable shared container tools, prefer an operator-approved Dockerfile. An explicit Hive VM command has its own environment. Verify the executable and version after setup. Follow configured Auto-Review and Guardian rules; no separate tool-install list is required. Do not silently retry a failed research command or assume host tools exist in a guest. If setup cannot work, explain the missing capability.";
 // Migration-only snapshots; never included in model prompts.
 const LEGACY_DEFAULTS: &[&str] = &[
     include_str!("../SYSTEM.default.scope.legacy.md"),
@@ -129,6 +130,10 @@ pub(crate) fn load(root: &Path, runtime_sections: &[&str]) -> Result<String> {
         prompt.push_str("\n\n");
         prompt.push_str(COMMENTARY_GUIDANCE);
     }
+    if !prompt.contains(CLI_GUIDANCE) {
+        prompt.push_str("\n\n");
+        prompt.push_str(CLI_GUIDANCE);
+    }
     #[cfg(windows)]
     if !prompt.contains(WINDOWS_COMMAND_GUIDANCE) {
         prompt.push_str("\n\n");
@@ -232,7 +237,7 @@ mod tests {
         let prompt = load(files.root(), &[&section]).unwrap();
         assert!(!prompt.contains("example-feature"));
         assert_eq!(prompt.matches("RULES.md").count(), 1);
-        assert_eq!(prompt.matches("AGENTS.md").count(), 1);
+        assert_eq!(prompt.matches("AGENTS.md").count(), 2);
         assert_eq!(prompt.matches("Base tools are").count(), 1);
         assert_eq!(prompt.matches(COMMENTARY_GUIDANCE).count(), 1);
         for removed in [
@@ -313,7 +318,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}{command_guidance}\n\n## Active tools\n\nRead files."
+                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}{command_guidance}\n\n## Active tools\n\nRead files."
             )
         );
         assert_eq!(
@@ -323,7 +328,7 @@ mod tests {
         fs::write(root.join(NAME), "# Updated").unwrap();
         assert_eq!(
             load(&root, &[]).unwrap(),
-            format!("# Updated\n\n{COMMENTARY_GUIDANCE}{command_guidance}")
+            format!("# Updated\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}{command_guidance}")
         );
         fs::remove_dir_all(root).unwrap();
     }

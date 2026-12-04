@@ -64,6 +64,26 @@ pub struct ManualTask {
     pub template: Option<Value>,
 }
 impl Store {
+    /// Only operator-submitted task instructions can serve as guest-session
+    /// permission context. Agent-created task text cannot grant permission.
+    pub fn operator_session_prompt(&self, session_id: &str) -> Result<Option<String>> {
+        self.db.with_connection(|db| {
+            let document: Option<String> = db
+                .query_row(
+                    "SELECT t.document FROM swarm_manual_tasks m JOIN swarm_task_records t ON t.id = m.task_id WHERE m.session_id = ?1",
+                    [session_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(document) = document else {
+                return Ok(None);
+            };
+            let task: Task = serde_json::from_str(&document)?;
+            ensure!(matches!(task.origin, Origin::Operator), "task is not operator-submitted");
+            Ok(Some(format!("{}\n\n{}", task.spec.description, task.spec.instructions)))
+        })
+    }
+
     pub fn task_submission_exists(&self, workspace: &str, operation: &str) -> Result<bool> {
         self.db.with_connection(|db| Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM swarm_task_create_receipts WHERE workspace_id=?1 AND operation_id=?2)",
@@ -263,11 +283,26 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Whether the task is Blocked only because its dependencies have not
+    /// completed. Such a task has not executed and may still be cancelled.
+    pub fn waiting_on_dependencies_on(db: &Connection, task: &Task) -> Result<bool> {
+        Ok(task.status == TaskStatus::Blocked && !task_queue::dependencies_ready(db, task)?)
+    }
+    /// The reason shown while a queued operator task waits on dependencies.
+    pub fn dependency_wait_reason(&self, job: &ManualTask) -> Result<&'static str> {
+        self.db.with_connection(|db| {
+            let task = crate::tasks::read(db, &job.task.workspace_id, &job.task.id)?;
+            task_queue::dependency_wait_reason(db, &task)
+        })
+    }
     /// Host must fence dispatch and prove no execution journal exists before
     /// calling this inside its cancellation receipt transaction.
     pub fn cancel_unstarted_task_on(db: &Connection, workspace: &str, id: &str) -> Result<Task> {
         let task = crate::tasks::read(db, workspace, id)?;
-        ensure!(task.status == TaskStatus::Queued, "task is not queued");
+        ensure!(
+            task.status == TaskStatus::Queued || Self::waiting_on_dependencies_on(db, &task)?,
+            "task is not queued"
+        );
         let attempts = {
             let mut q=db.prepare("SELECT run_id,agent_id FROM swarm_task_attempts WHERE task_id=?1 AND status IN ('queued','dispatching')")?;
             q.query_map([id], |r| {

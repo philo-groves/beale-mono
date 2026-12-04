@@ -1070,6 +1070,17 @@ pub(crate) fn stat_block(
     block
 }
 
+impl FleetState {
+    pub(crate) fn execution_server_name(&self, id: &str) -> String {
+        let server = if id == beale_contracts::compute::LOCAL_HOST {
+            Some(&self.local)
+        } else {
+            self.servers.iter().find(|server| server.id == id)
+        };
+        server.map_or_else(|| id.to_owned(), |server| server_name(server).to_owned())
+    }
+}
+
 fn server_name(server: &FleetServer) -> &str {
     if server.display_name.is_empty() {
         &server.host_name

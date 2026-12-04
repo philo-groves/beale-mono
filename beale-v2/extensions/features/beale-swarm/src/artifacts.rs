@@ -20,6 +20,20 @@ CREATE TABLE IF NOT EXISTS swarm_artifact_catalog(id TEXT PRIMARY KEY, workspace
 CREATE INDEX IF NOT EXISTS swarm_artifact_workspace ON swarm_artifact_catalog(workspace_id,id);
 ";
 
+/// Declared bytes one assignment may hold in unfinished transfers. This also
+/// bounds a single publication or workspace download.
+pub const MAX_ASSIGNMENT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Declared bytes of spooled and published artifact content per workspace.
+pub const MAX_WORKSPACE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Per-transfer totals keep admission independent of manifest length.
+pub const USAGE_MIGRATION: &str = "
+CREATE TABLE IF NOT EXISTS swarm_artifact_usage(transfer_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, assignment_id TEXT NOT NULL, bytes INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS swarm_artifact_usage_workspace ON swarm_artifact_usage(workspace_id);
+CREATE INDEX IF NOT EXISTS swarm_artifact_usage_assignment ON swarm_artifact_usage(assignment_id);
+INSERT OR IGNORE INTO swarm_artifact_usage SELECT t.id,t.workspace_id,t.assignment_id,sum(json_extract(e.document,'$.size')) FROM swarm_artifact_transfers t JOIN swarm_artifact_entries e ON e.transfer_id=t.id GROUP BY t.id;
+";
+const OVER_LIMIT: &str = "The selection exceeds the artifact storage limit for this agent or workspace. Nothing was transferred or published. Select less content.";
+
 /// Only accepted catalog entries are citable. This hook does not enable Swarm;
 /// the composing host must first check its availability in the workspace.
 pub fn accepted_manifest(
@@ -60,6 +74,8 @@ pub fn accepted_manifest(
 pub struct Store {
     db: HostDatabase,
     root: PathBuf,
+    /// Assignment and workspace byte limits.
+    limits: (u64, u64),
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Intent {
@@ -88,7 +104,11 @@ impl Store {
             .context("artifact database parent missing")?
             .join("swarm-artifacts");
         io::directory(&root)?;
-        Ok(Self { db, root })
+        Ok(Self {
+            db,
+            root,
+            limits: (MAX_ASSIGNMENT_BYTES, MAX_WORKSPACE_BYTES),
+        })
     }
     fn spool(&self, id: &str) -> Result<PathBuf> {
         ensure!(
@@ -262,10 +282,18 @@ impl Store {
             // runs under the scheduler lock or canonical database mutex.
             let source = io::resolve(workspace, &intent.artifact.source_path, false)?;
             let entries = io::capture(&source, &self.spool(&intent.transfer.id)?)?;
+            let mut admitted = true;
             for (index, entry) in entries.iter().enumerate() {
-                self.add_entry(&intent.transfer.id, index as u32, entry)?;
+                if !self.add_entry(&intent.transfer.id, index as u32, entry)? {
+                    admitted = false;
+                    break;
+                }
             }
-            self.seal(&intent.transfer.id, entries.len() as u32)?;
+            if admitted {
+                self.seal(&intent.transfer.id, entries.len() as u32)?;
+            } else {
+                self.reject(&intent.transfer.id)?;
+            }
         }
         let result = self.db.with_connection(|db| {
             Ok(db.query_row(
@@ -293,7 +321,28 @@ impl Store {
                 .collect::<Result<Vec<_>, _>>()?)
         })
     }
-    fn add_entry(&self, id: &str, index: u32, entry: &Entry) -> Result<()> {
+    /// Ends a transfer whose declared content exceeds a storage limit. Its
+    /// spool is reclaimed with the other failed transfers.
+    fn reject(&self, id: &str) -> Result<Value> {
+        let value = json!({"failed":true,"message":OVER_LIMIT});
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            tx.execute(
+                "UPDATE swarm_artifact_transfers SET result=?2 WHERE id=?1 AND result IS NULL",
+                params![id, serde_json::to_string(&value)?],
+            )?;
+            let saved: String = tx.query_row(
+                "SELECT result FROM swarm_artifact_transfers WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(serde_json::from_str(&saved)?)
+        })
+    }
+    /// Returns false, recording nothing, when the entry would exceed the
+    /// assignment or workspace storage limit.
+    fn add_entry(&self, id: &str, index: u32, entry: &Entry) -> Result<bool> {
         ensure!(
             entry.valid() && (index as usize) < MAX_ENTRIES,
             "invalid artifact entry"
@@ -302,10 +351,17 @@ impl Store {
             let tx=db.transaction()?;
             let old:Option<String>=tx.query_row("SELECT document FROM swarm_artifact_entries WHERE transfer_id=?1 AND ordinal=?2",params![id,index],|r|r.get(0)).optional()?;
             let encoded=serde_json::to_string(entry)?;
-            if let Some(old)=old {ensure!(old==encoded,"artifact manifest conflict");return Ok(());}
+            if let Some(old)=old {ensure!(old==encoded,"artifact manifest conflict");return Ok(true);}
             let sealed:bool=tx.query_row("SELECT sealed FROM swarm_artifact_transfers WHERE id=?1",[id],|r|r.get(0))?;ensure!(!sealed,"artifact manifest already sealed");
             let count:u32=tx.query_row("SELECT count(*) FROM swarm_artifact_entries WHERE transfer_id=?1",[id],|r|r.get(0))?;ensure!(count==index,"artifact manifest has a gap");
-            tx.execute("INSERT INTO swarm_artifact_entries VALUES(?1,?2,?3)",params![id,index,encoded])?;tx.commit()?;Ok(())
+            let (workspace,assignment):(String,String)=tx.query_row("SELECT workspace_id,assignment_id FROM swarm_artifact_transfers WHERE id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let held:i64=tx.query_row("SELECT coalesce(sum(u.bytes),0) FROM swarm_artifact_usage u JOIN swarm_artifact_transfers t ON t.id=u.transfer_id WHERE u.assignment_id=?1 AND t.result IS NULL",[&assignment],|r|r.get(0))?;
+            let stored:i64=tx.query_row("SELECT coalesce(sum(bytes),0) FROM swarm_artifact_usage WHERE workspace_id=?1",[&workspace],|r|r.get(0))?;
+            let within=|used:i64,limit:u64|u64::try_from(used).ok().and_then(|used|used.checked_add(entry.size)).is_some_and(|total|total<=limit);
+            if !within(held,self.limits.0) || !within(stored,self.limits.1) {return Ok(false);}
+            tx.execute("INSERT INTO swarm_artifact_entries VALUES(?1,?2,?3)",params![id,index,encoded])?;
+            tx.execute("INSERT INTO swarm_artifact_usage VALUES(?1,?2,?3,?4) ON CONFLICT(transfer_id) DO UPDATE SET bytes=bytes+excluded.bytes",params![id,workspace,assignment,i64::try_from(entry.size)?])?;
+            tx.commit()?;Ok(true)
         })
     }
     fn seal(&self, id: &str, count: u32) -> Result<()> {
@@ -376,7 +432,12 @@ impl Store {
             }
             Command::Entry { index, entry } => {
                 ensure!(intent.transfer.upload, "download manifest is immutable");
-                self.add_entry(id, index, &entry)?;
+                if !self.add_entry(id, index, &entry)? {
+                    return Ok(Outcome::Committed {
+                        operation_id: intent.transfer.operation_id,
+                        value: self.reject(id)?,
+                    });
+                }
             }
             Command::Seal { count } => {
                 ensure!(intent.transfer.upload, "download manifest is immutable");
@@ -479,8 +540,8 @@ pub fn definitions() -> Vec<Value> {
     vec![
         json!({"type":"function","name":LIST,"description":"List durable filesystem artifacts in this workspace, including provenance and evidence references. Bytes are never returned to the model. Use next_cursor to page.","parameters":{"type":"object","properties":{"cursor":{"type":"string"}},"required":["cursor"],"additionalProperties":false}}),
         json!({"type":"function","name":BROWSE,"description":"Browse files and directories in the registered app-server workspace on demand. Empty path selects the workspace root. Runtime and Git metadata, links and special files are excluded.","parameters":{"type":"object","properties":{"path":{"type":"string"},"cursor":{"type":"string"}},"required":["path","cursor"],"additionalProperties":false}}),
-        json!({"type":"function","name":FETCH,"description":"Fetch an immutable artifact or snapshot an explicit app-server workspace file/directory into a new relative guest destination. Resumes large transfers. Does not merge or overwrite existing destinations. Use the returned evidence reference for provenance.","parameters":{"type":"object","properties":{"source":{"type":"string","enum":["artifact","workspace"]},"reference":{"type":"string"},"destination":{"type":"string"}},"required":["source","reference","destination"],"additionalProperties":false}}),
-        json!({"type":"function","name":PUBLISH,"description":"Persist an explicit guest workspace file or directory on the owning app server for other Swarm agents. Path is relative to the guest workspace. Includes empty directories and regular files; excludes runtime/Git metadata and rejects links and special files. Wait for the durable evidence reference before relying on publication. Does not verify a research conclusion.","parameters":{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string","maxLength":160},"description":{"type":"string","maxLength":4096}},"required":["path","name","description"],"additionalProperties":false}}),
+        json!({"type":"function","name":FETCH,"description":"Fetch an immutable artifact or snapshot an explicit app-server workspace file/directory into a new relative destination in the assigned workspace. Resumes large transfers. Does not merge or overwrite existing destinations. Use the returned evidence reference for provenance.","parameters":{"type":"object","properties":{"source":{"type":"string","enum":["artifact","workspace"]},"reference":{"type":"string"},"destination":{"type":"string"}},"required":["source","reference","destination"],"additionalProperties":false}}),
+        json!({"type":"function","name":PUBLISH,"description":"Persist an explicit workspace file or directory on the owning app server for other Swarm agents. Path is relative to the assigned workspace. Includes empty directories and regular files; excludes runtime/Git metadata and rejects links and special files. Wait for the durable evidence reference before relying on publication. Does not verify a research conclusion.","parameters":{"type":"object","properties":{"path":{"type":"string"},"name":{"type":"string","maxLength":160},"description":{"type":"string","maxLength":4096}},"required":["path","name","description"],"additionalProperties":false}}),
     ]
 }
 

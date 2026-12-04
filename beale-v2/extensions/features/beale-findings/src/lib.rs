@@ -15,6 +15,8 @@ use beale_contracts::findings::{
     Validated, Verification, VerificationRun,
 };
 use beale_storage::HostDatabase;
+#[cfg(test)]
+mod rating_tests;
 mod references;
 pub mod research;
 #[cfg(test)]
@@ -26,7 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use store::{
     EVIDENCE_TOOLS, EvidenceBinding, EvidenceSource, FindingStore, MIGRATIONS, migrate, now_ms,
-    transaction_store,
+    session_score, transaction_store,
 };
 
 pub const FEATURE_ID: &str = "beale-findings";
@@ -65,7 +67,7 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
     migrations: MIGRATIONS,
     startup: &[],
 };
-pub const PROMPT_EXTENSION: &str = "## Findings\n\nUse Candidate for a specific hypothesis. A finding may cover multiple surfaces; keep its summary concise. Record root_cause and attack_path as they become supported, and remediation when known. Complete Validated only after evidence establishes the behavior; name and describe the validation method, record its result and limitations, cite the exact Finding evidence reference returned by a successful workspace read, command tool, or verified findings_verify result produced after the Candidate was recorded, and record counter_evidence when present. Evidence gathered before the Candidate existed cannot validate it. When a reproducible proof exists, use findings_verify: the host reruns the command twice in fresh processes and records whether a deterministic oracle (exit code or output text) held each time; the oracle text must come from the target's behavior, not the command itself. Verification is recorded on the finding but is not required for every validation. Complete Screened only after recording root_cause and all attack_path.reachability details, assigning integer impact_score and reachability_score values from 0 to 100 in the screened state, and checking validation quality, accepted risks or known issues, and scope/reportability. Set known_issue_review, scope_review, and validation_review on the screened state, not validated. Higher scores mean greater impact or easier reachability; they are assessments, not probabilities. Prepare a triage-facing, machine-agnostic PoC and report only after Screened. Draft metadata with findings_update_details, hypotheses with findings_update_candidate, validation with findings_update_validation, screening with findings_update_screening, and reporting with findings_update_report; then use findings_complete_state; it reports missing fields. Rejected records a reason without discarding earlier state; use findings_reopen with a reason when new evidence warrants reconsideration. Record target_snapshots to identify tested commits, binaries or deployments independently of Surfaces. related_objects can pin surface, finding, threat_scenario (S1/T1), artifact or runbook: document revisions. Disabled owners leave links unavailable, never verified; missing records from enabled owners are rejected. Read applicability before reusing an assessment. Changes to target context withdraw validation. Verification is current only for its recorded inputs; historical runs are retained. Reporting binds accepted artifacts when their owner is available and records the submitted revision. A state object is not a completed status until its completion passes the predecessor check.";
+pub const PROMPT_EXTENSION: &str = "## Findings\n\nUse Candidate for a specific hypothesis. At creation, assign initial integer impact_score and reachability_score values from 0 to 100. These provisional assessments may be revised during screening. Their sum rates the finding: Critical above 175, High above 140, Medium above 100, otherwise Low. A finding may cover multiple surfaces; keep its summary concise. Record root_cause and attack_path as they become supported, and remediation when known. Complete Validated only after evidence establishes the behavior; name and describe the validation method, record its result and limitations, cite the exact Finding evidence reference returned by a successful workspace read, command tool, or verified findings_verify result produced after the Candidate was recorded, and record counter_evidence when present. Evidence gathered before the Candidate existed cannot validate it. When a reproducible proof exists, use findings_verify: the host reruns the command twice in fresh processes and records whether a deterministic oracle (exit code or output text) held each time; the oracle text must come from the target's behavior, not the command itself. Verification is recorded on the finding but is not required for every validation. Complete Screened only after recording root_cause and all attack_path.reachability details, assigning integer impact_score and reachability_score values from 0 to 100 in the screened state, and checking validation quality, accepted risks or known issues, and scope/reportability. Set known_issue_review, scope_review, and validation_review on the screened state, not validated. Higher scores mean greater impact or easier reachability; they are assessments, not probabilities. Prepare a triage-facing, machine-agnostic PoC and report only after Screened. Draft metadata with findings_update_details, hypotheses with findings_update_candidate, validation with findings_update_validation, screening with findings_update_screening, and reporting with findings_update_report; then use findings_complete_state; it reports missing fields. Rejected records a reason without discarding earlier state; use findings_reopen with a reason when new evidence warrants reconsideration. Record target_snapshots to identify tested commits, binaries or deployments independently of Surfaces. related_objects can pin surface, finding, threat_scenario (S1/T1), artifact or runbook: document revisions. Disabled owners leave links unavailable, never verified; missing records from enabled owners are rejected. Read applicability before reusing an assessment. Changes to target context withdraw validation. Verification is current only for its recorded inputs; historical runs are retained. Reporting binds accepted artifacts when their owner is available and records the submitted revision. A state object is not a completed status until its completion passes the predecessor check.";
 
 const QUERY: &str = "findings_query";
 const READ: &str = "findings_read";
@@ -101,7 +103,7 @@ pub fn definitions() -> Vec<Value> {
     let screening_check_schema = json!({"type":"object","properties":{"passed":{"type":"boolean"},"method":{"type":"string"},"conclusion":{"type":"string"}},"required":["passed","method","conclusion"],"additionalProperties":false});
     let mut patch_schema = json!({
         "type":"object",
-        "description":"Set fields for the selected state: finding has title, summary, surface_ids, root_cause, attack_path, remediation; candidate has hypothesis and evidence_refs; validated has validation fields and evidence_refs; screened has validation_review, known_issue_review, scope_review, scores, and evidence_refs; reported has PoC and report fields. For finding, root_cause, attack_path, and remediation may be null to clear them.",
+        "description":"Set fields for the selected state: finding has title, summary, surface_ids, root_cause, attack_path, remediation; candidate has hypothesis, initial scores, and evidence_refs; validated has validation fields and evidence_refs; screened has validation_review, known_issue_review, scope_review, scores, and evidence_refs; reported has PoC and report fields. For finding, root_cause, attack_path, and remediation may be null to clear them.",
         "properties":{
             "title":{"type":"string"},"summary":{"type":"string"},"surface_ids":{"type":"array","items":{"type":"string"}},
             "root_cause":{"anyOf":[root_cause_schema.clone(),{"type":"null"}]},
@@ -117,8 +119,8 @@ pub fn definitions() -> Vec<Value> {
             "validation_review":screening_check_schema.clone(),
             "known_issue_review":screening_check_schema.clone(),
             "scope_review":screening_check_schema,
-            "impact_score":{"type":["integer","null"],"minimum":0,"maximum":100,"description":"Screened state: assessed impact, from 0 (none) to 100 (highest). Required to complete screening."},
-            "reachability_score":{"type":["integer","null"],"minimum":0,"maximum":100,"description":"Screened state: assessed reachability, from 0 (unreachable) to 100 (most reachable). Required to complete screening; not a probability."},
+            "impact_score":{"type":["integer","null"],"minimum":0,"maximum":100,"description":"Candidate or screened state: assessed impact, from 0 (none) to 100 (highest). Required to complete screening."},
+            "reachability_score":{"type":["integer","null"],"minimum":0,"maximum":100,"description":"Candidate or screened state: assessed reachability, from 0 (unreachable) to 100 (most reachable). Required to complete screening; not a probability."},
             "poc_steps":{"type":"string"},"poc_result":{"type":"string"},
             "poc_portability_notes":{"type":"string"},
             "poc_artifact_refs":{"type":"array","items":{"type":"string"}},
@@ -132,7 +134,7 @@ pub fn definitions() -> Vec<Value> {
     let mut definitions = vec![
         json!({"type":"function","name":QUERY,"description":"Page through workspace findings by text, surfaces (all listed IDs), or derived status. Use next_offset for the next page.","parameters":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string","enum":["candidate","validated","screened","reported","rejected"]},"surface_ids":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer","minimum":1,"maximum":50},"offset":{"type":"integer","minimum":0}},"additionalProperties":false}}),
         json!({"type":"function","name":READ,"description":"Read a finding. Pass history_offset (starting at 0) to include one newest-first revision; omit it for the current record only.","parameters":{"type":"object","properties":{"id":{"type":"string"},"history_offset":{"type":"integer","minimum":0}},"required":["id"],"additionalProperties":false}}),
-        json!({"type":"function","name":CREATE,"description":"Create a Candidate finding with a concise summary, concrete hypothesis, and optional surface IDs, root cause, attack path, and remediation.","parameters":{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"},"surface_ids":{"type":"array","items":{"type":"string"}},"root_cause":{"type":"object","properties":{"summary":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other","finding","threat_scenario"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}}},"required":["summary","evidence_refs"],"additionalProperties":false},"attack_path":attack_path_schema,"remediation":{"type":"string"},"hypothesis":{"type":"string"}},"required":["title","summary","hypothesis"],"additionalProperties":false}}),
+        json!({"type":"function","name":CREATE,"description":"Create a Candidate finding with initial impact/reachability scores (0–100 each), a concise summary, concrete hypothesis, and optional surface IDs, root cause, attack path, and remediation.","parameters":{"type":"object","properties":{"title":{"type":"string"},"summary":{"type":"string"},"surface_ids":{"type":"array","items":{"type":"string"}},"root_cause":{"type":"object","properties":{"summary":{"type":"string"},"evidence_refs":{"type":"array","items":{"type":"object","properties":{"kind":{"type":"string","enum":["tool_call","artifact","surface","document","url","other","finding","threat_scenario"]},"reference":{"type":"string"},"note":{"type":"string"}},"required":["kind","reference"],"additionalProperties":false}}},"required":["summary","evidence_refs"],"additionalProperties":false},"attack_path":attack_path_schema,"remediation":{"type":"string"},"hypothesis":{"type":"string"}},"required":["title","summary","hypothesis"],"additionalProperties":false}}),
         json!({"type":"function","name":UPDATE,"description":"Revise finding metadata or one state object. Set state to finding, candidate, validated, screened, or reported. Supply a complete root_cause or attack_path object when setting it. State-specific fields are listed in patch; only fields belonging to the selected state are accepted. Reported PoC details require completed screening.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"state":{"type":"string","enum":["finding","candidate","validated","screened","reported"]},"patch":patch_schema,"reason":{"type":"string"}},"required":["id","expected_revision","state","patch","reason"],"additionalProperties":false}}),
         json!({"type":"function","name":COMPLETE,"description":"Complete Validated, Screened, or Reported in order. Returns missing state details when incomplete. Validation evidence must cite successful read, host command, or verified findings_verify calls in this workspace made after the Candidate was recorded. Screening requires root_cause, complete attack_path.reachability details, and impact_score and reachability_score integers from 0 to 100.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"state":{"type":"string","enum":["validated","screened","reported"]}},"required":["id","expected_revision","state"],"additionalProperties":false}}),
         json!({"type":"function","name":VERIFY,"description":"Rerun a reproducible proof command for a Candidate or Validated finding twice in fresh workspace processes with the current user's host privileges, and record whether the oracle held on every run. Oracle kinds: exit_code (value integer), exit_nonzero, stdout_contains, stderr_contains, output_contains (value text). Oracle text must not appear in the command. A verified result is citable as validation evidence.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"command":{"type":"string"},"oracle":{"type":"object","properties":{"kind":{"type":"string","enum":["exit_code","exit_nonzero","stdout_contains","stderr_contains","output_contains"]},"value":{"type":["integer","string"]}},"required":["kind"],"additionalProperties":false},"timeout_seconds":{"type":"integer","minimum":1,"maximum":600}},"required":["id","expected_revision","command","oracle"],"additionalProperties":false}}),
@@ -140,6 +142,13 @@ pub fn definitions() -> Vec<Value> {
     ];
     for tool in &mut definitions {
         if tool["name"] == CREATE {
+            for name in ["impact_score", "reachability_score"] {
+                tool["parameters"]["properties"][name] = json!({"type":"integer","minimum":0,"maximum":100,"description":"Initial candidate assessment; provisional until validated and screened."});
+                tool["parameters"]["required"]
+                    .as_array_mut()
+                    .expect("create required fields")
+                    .push(json!(name));
+            }
             tool["parameters"]["properties"]["target_snapshots"] =
                 beale_contracts::evidence::snapshot_schema();
             tool["parameters"]["properties"]["related_objects"] =
@@ -425,6 +434,16 @@ fn revision(args: &Value) -> Result<u64> {
         .filter(|number| *number > 0)
         .context(ToolError::invalid("expected_revision is required"))
 }
+fn required_score(args: &Value, name: &str) -> Result<u8> {
+    args.get(name)
+        .and_then(Value::as_u64)
+        .filter(|score| *score <= 100)
+        .map(|score| score as u8)
+        .context(ToolError::invalid(
+            "impact_score and reachability_score must be integers from 0 to 100",
+        ))
+}
+
 fn state_summary(finding: &Finding) -> Value {
     json!({"record":Summary::from(finding)})
 }
@@ -655,6 +674,8 @@ fn execute_impl(
                 state: FindingState {
                     candidate: Candidate {
                         hypothesis: required(args, "hypothesis")?.to_owned(),
+                        impact_score: Some(required_score(args, "impact_score")?),
+                        reachability_score: Some(required_score(args, "reachability_score")?),
                         evidence_refs: None,
                         revision: 0,
                         completed_at_ms: 0,
@@ -1181,6 +1202,8 @@ async fn create(
         &context,
         CREATE,
         &json!({
+            "impact_score": request.impact_score,
+            "reachability_score": request.reachability_score,
             "title": request.title,
             "summary": request.summary,
             "hypothesis": request.hypothesis,
@@ -1226,11 +1249,11 @@ mod tests {
             directory: "example-directory".into(),
         }])
         .unwrap();
-        let created:Value=serde_json::from_str(&execute(&db,&context(&[]),CREATE,&json!({"title":"Example finding","summary":"Synthetic boundary","hypothesis":"Synthetic hypothesis"})).unwrap()).unwrap();
+        let created:Value=serde_json::from_str(&execute(&db,&context(&[]),CREATE,&json!({"title":"Example finding","summary":"Synthetic boundary","hypothesis":"Synthetic hypothesis","impact_score":50,"reachability_score":50})).unwrap()).unwrap();
         let id = created["record"]["id"].as_str().unwrap();
         let revision = created["record"]["revision"].as_u64().unwrap();
         for (name, patch) in [
-            (tools::CANDIDATE, json!({"impact_score":50})),
+            (tools::CANDIDATE, json!({"scope_review":{}})),
             (tools::VALIDATION, json!({"scope_review":{}})),
             (tools::DETAILS, json!({"hypothesis":"Wrong state"})),
         ] {
@@ -1268,7 +1291,18 @@ mod tests {
         args: &Value,
         pending: &[PendingSource<'_>],
     ) -> Result<String> {
-        execute_impl(db, &context(pending), name, args)
+        let mut args = args.clone();
+        if name == CREATE {
+            args.as_object_mut()
+                .unwrap()
+                .entry("impact_score")
+                .or_insert(json!(50));
+            args.as_object_mut()
+                .unwrap()
+                .entry("reachability_score")
+                .or_insert(json!(50));
+        }
+        execute_impl(db, &context(pending), name, &args)
     }
 
     fn invoke(db: &HostDatabase, name: &str, args: Value) -> Value {
@@ -1302,7 +1336,7 @@ mod tests {
             let patch = &tool["parameters"]["properties"]["patch"]["properties"];
             assert_eq!(
                 patch.get("impact_score").is_some(),
-                name == tools::SCREENING
+                matches!(name, tools::SCREENING | tools::CANDIDATE)
             );
             assert_eq!(patch.get("hypothesis").is_some(), name == tools::CANDIDATE);
             assert_eq!(patch.get("title").is_some(), name == tools::DETAILS);
@@ -2163,6 +2197,8 @@ mod tests {
                     json!({
                         "workspace_id": "workspace-example",
                         "title": title,
+                        "impact_score": 50,
+                        "reachability_score": 50,
                         "summary": "A synthetic boundary observation",
                         "hypothesis": "An example.test input may cross a boundary"
                     })
@@ -2224,6 +2260,8 @@ mod tests {
         assert_eq!(saved.title, "Example candidate");
         assert_eq!(saved.history[0].session_id, "desktop-operator");
         let large_body = serde_json::to_vec(&findings::CreateRequest {
+            impact_score: 50,
+            reachability_score: 50,
             workspace_id: "workspace-example".to_owned(),
             title: "T".repeat(200),
             summary: "S".repeat(4_000),

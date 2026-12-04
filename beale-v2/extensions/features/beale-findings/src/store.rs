@@ -19,7 +19,7 @@ use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Ordered Findings schema versions.
-pub const MIGRATIONS: &[&str] = &[V1, V2, crate::research::MIGRATION, V4];
+pub const MIGRATIONS: &[&str] = &[V1, V2, crate::research::MIGRATION, V4, V5];
 
 const V1: &str = "
 CREATE TABLE finding_counters (
@@ -63,9 +63,52 @@ const V2: &str = "";
 // New JSON record fields and reopening semantics must not be rewritten by older hosts.
 const V4: &str = "";
 
+// Candidate assessments must not be lost to older hosts. Index creation lineage
+// for session heat without changing legacy score values.
+const V5: &str =
+    "CREATE INDEX finding_revisions_session ON finding_revisions(workspace_id,session_id,number);";
+
 /// Creates or upgrades the Findings tables.
 pub fn migrate(db: &HostDatabase) -> Result<()> {
     db.migrate_schema(crate::FEATURE_ID, MIGRATIONS)
+}
+
+/// Highest current rating among findings first created by this session, including
+/// subagents sharing its session identity. Rejected findings do not contribute.
+/// Legacy and non-Security findings have no scores and contribute Low (zero).
+pub fn session_score(db: &HostDatabase, workspace: &str, session: &str) -> Result<Option<u32>> {
+    db.with_connection(|db| {
+        let installed: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='findings')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !installed {
+            return Ok(None);
+        }
+        let mut query = db.prepare(
+            "SELECT f.record_json FROM findings f JOIN finding_revisions r
+            ON r.workspace_id=f.workspace_id AND r.id=f.id AND r.number=1
+            WHERE r.workspace_id=?1 AND r.session_id=?2",
+        )?;
+        let mut highest = None;
+        for document in
+            query.query_map(params![workspace, session], |row| row.get::<_, String>(0))?
+        {
+            let finding: Finding = serde_json::from_str(&document?)?;
+            if finding.status() != Status::Rejected {
+                let score = u32::from(Summary::from(&finding).score().unwrap_or(0));
+                highest = Some(highest.unwrap_or(0).max(score));
+            }
+        }
+        let research: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM research_finding_revisions
+            WHERE workspace_id=?1 AND number=1 AND json_extract(record_json,'$.session_id')=?2)",
+            params![workspace, session],
+            |row| row.get(0),
+        )?;
+        Ok(highest.or(research.then_some(0)))
+    })
 }
 
 /// Tool names whose successful results can support a validation.
@@ -225,6 +268,19 @@ fn validate(finding: &Finding) -> Result<()> {
             ToolError::invalid("invalid or duplicate surface ID")
         );
     }
+    ensure!(
+        finding
+            .state
+            .candidate
+            .impact_score
+            .is_none_or(|score| score <= 100)
+            && finding
+                .state
+                .candidate
+                .reachability_score
+                .is_none_or(|score| score <= 100),
+        ToolError::invalid("candidate scores must be between 0 and 100")
+    );
     ensure!(
         !finding.state.candidate.hypothesis.trim().is_empty()
             && finding.state.candidate.hypothesis.len() <= 4_000,

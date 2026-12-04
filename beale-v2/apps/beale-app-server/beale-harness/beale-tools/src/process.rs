@@ -8,6 +8,7 @@
 //! still runs with the current user's host privileges and file access.
 
 use std::ffi::{OsStr, OsString};
+use std::path::Path;
 use tokio::process::{Child, Command};
 
 /// Operator-supplied, comma-separated environment variable names that tool
@@ -172,6 +173,20 @@ pub fn contained_command(program: impl AsRef<OsStr>) -> Command {
     #[cfg(unix)]
     command.process_group(0);
     command
+}
+
+/// Put a workspace-local executable directory first for every command in this
+/// execution context. Guest workspaces are assignment-specific.
+pub fn add_workspace_tool_path(command: &mut Command, workspace: &Path) -> std::io::Result<()> {
+    let bin = workspace.join(".beale").join("tools").join("bin");
+    std::fs::create_dir_all(&bin)?;
+    let mut paths = vec![bin];
+    if let Some(existing) = std::env::var_os("PATH") {
+        paths.extend(std::env::split_paths(&existing));
+    }
+    let joined = std::env::join_paths(paths).map_err(std::io::Error::other)?;
+    command.env("PATH", joined);
+    Ok(())
 }
 
 /// Explicit Docker worker entry only. The container is the outer managed

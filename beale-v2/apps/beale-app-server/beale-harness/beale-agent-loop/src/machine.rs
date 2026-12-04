@@ -360,6 +360,19 @@ async fn infer_step<P: AgentPorts>(
                     } else {
                         state.finish(Ending::Answer, step.text);
                     }
+                } else if !step.calls.iter().all(call_within_bounds) {
+                    // Reject the round before it is checkpointed. A pending
+                    // call outside these bounds cannot be saved by a runner
+                    // journal, and replaying the same inference would only
+                    // reproduce it.
+                    state.input.truncate(prior_input_len);
+                    if state.executed_calls == 0 {
+                        return Err(LoopError::InvalidCall);
+                    }
+                    state.finish(
+                        Ending::Interrupted,
+                        answers::interrupted(answers::INVALID_CALL_DETAIL),
+                    );
                 } else {
                     state.phase = Phase::Tools {
                         calls: step.calls.into_iter().map(PendingCall::new).collect(),

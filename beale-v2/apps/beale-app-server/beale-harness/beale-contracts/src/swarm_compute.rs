@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 4;
 pub const PATH: &str = "/v1/swarm/compute";
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -43,6 +43,14 @@ pub struct Snapshot {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Instance {
+    pub id: String,
+    pub resource_key: String,
+    pub max_concurrent_agents: u32,
+    pub prepared: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Reservation {
     pub assignment_id: String,
     pub workspace_id: String,
@@ -53,6 +61,7 @@ pub struct Reservation {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Snapshot,
+    Topology,
     Reserve {
         reservation: Reservation,
     },
@@ -80,6 +89,7 @@ pub struct Envelope {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Response {
     Snapshot(Snapshot),
+    Topology { instances: Vec<Instance> },
     Reserved { runtime_id: String },
     Full,
     MemoryPressure,
@@ -87,4 +97,48 @@ pub enum Response {
     Prepared { attempted: bool },
     Launched,
     Released,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::{ContainerEngine, dockerfile_image};
+
+    #[test]
+    fn peer_reservation_carries_dockerfile_source() {
+        let id = uuid::Uuid::nil();
+        let source = "FROM example.test/research:1";
+        let request = Envelope {
+            version: VERSION,
+            request: Request::Reserve {
+                reservation: Reservation {
+                    assignment_id: "assignment-example".into(),
+                    workspace_id: uuid::Uuid::new_v4().to_string(),
+                    purpose: Purpose::Discovery,
+                    resource: Resource::Container {
+                        definition: Container {
+                            id,
+                            name: "Example container".into(),
+                            engine: ContainerEngine::Docker,
+                            host: "local".into(),
+                            image: dockerfile_image(id, source),
+                            dockerfile: Some(source.into()),
+                            allow_auto_scaling: false,
+                            max_concurrent_agents: 1,
+                        },
+                    },
+                },
+            },
+        };
+        let encoded = serde_json::to_vec(&request).unwrap();
+        let decoded: Envelope = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.version, VERSION);
+        let Request::Reserve { reservation } = decoded.request else {
+            panic!("expected reservation")
+        };
+        let Resource::Container { definition } = reservation.resource else {
+            panic!("expected container")
+        };
+        assert_eq!(definition.dockerfile.as_deref(), Some(source));
+    }
 }

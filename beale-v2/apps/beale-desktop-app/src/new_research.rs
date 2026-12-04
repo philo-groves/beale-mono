@@ -25,24 +25,102 @@ pub(crate) struct ModelSelection {
     pub(crate) id: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ComputePurpose {
-    Discovery,
-    Validation,
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum SwarmConfiguration {
+    #[default]
+    None,
+    Subagents,
 }
 
-impl ComputePurpose {
-    const ALL: [Self; 2] = [Self::Discovery, Self::Validation];
+impl SwarmConfiguration {
+    const ALL: [Self; 2] = [Self::None, Self::Subagents];
 
-    fn index(self) -> usize {
+    fn key(self) -> &'static str {
         match self {
-            Self::Discovery => 0,
-            Self::Validation => 1,
+            Self::None => "none",
+            Self::Subagents => "subagents",
         }
     }
 
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::None => "None",
+            Self::Subagents => "Subagents",
+        }
+    }
+}
+
+pub(crate) fn swarm_enabled(state: &State) -> bool {
+    let Some(workspace) = state.selected_research_workspace() else {
+        return false;
+    };
+    state.features.iter().any(|feature| {
+        feature.id == beale_contracts::swarm::FEATURE_ID
+            && feature.enabled
+            && (feature.all_workspaces
+                || feature.workspace_ids.iter().any(|id| id == &workspace.id))
+    })
+}
+
+pub(crate) fn swarm_menu_items(state: &State) -> Vec<in_place_menu::MenuItem> {
+    if !swarm_enabled(state) {
+        return Vec::new();
+    }
+    SwarmConfiguration::ALL
+        .into_iter()
+        .map(|configuration| in_place_menu::MenuItem {
+            value: configuration.key().to_owned(),
+            label: configuration.label().to_owned(),
+            detail: None,
+            selected: state.new_research_swarm == configuration,
+        })
+        .collect()
+}
+
+pub(crate) fn select_swarm_configuration(state: &mut State, value: &str) {
+    if !swarm_enabled(state) {
+        return;
+    }
+    if let Some(configuration) = SwarmConfiguration::ALL
+        .into_iter()
+        .find(|configuration| configuration.key() == value)
+    {
+        state.new_research_swarm = configuration;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComputePurpose {
+    Agent,
+    Lead,
+    Discovery,
+    Validation,
+}
+
+impl ComputePurpose {
+    const ALL: [Self; 4] = [Self::Agent, Self::Lead, Self::Discovery, Self::Validation];
+
+    fn visible(state: &State) -> &'static [Self] {
+        if swarm_enabled(state) && state.new_research_swarm == SwarmConfiguration::Subagents {
+            &[Self::Lead, Self::Discovery, Self::Validation]
+        } else {
+            &[Self::Agent]
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::Agent => 0,
+            Self::Lead => 1,
+            Self::Discovery => 2,
+            Self::Validation => 3,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent Compute",
+            Self::Lead => "Lead Compute",
             Self::Discovery => "Discovery Compute",
             Self::Validation => "Validation Compute",
         }
@@ -50,6 +128,8 @@ impl ComputePurpose {
 
     pub(crate) fn key(self) -> &'static str {
         match self {
+            Self::Agent => "new-research-agent-compute",
+            Self::Lead => "new-research-lead-compute",
             Self::Discovery => "new-research-discovery-compute",
             Self::Validation => "new-research-validation-compute",
         }
@@ -58,7 +138,6 @@ impl ComputePurpose {
 
 fn available_compute_clusters(
     state: &State,
-    purpose: ComputePurpose,
 ) -> impl Iterator<Item = &crate::hive_inventory::Cluster> {
     let workspace = state.selected_research_workspace();
     state
@@ -67,10 +146,6 @@ fn available_compute_clusters(
         .inventory
         .clusters
         .iter()
-        .filter(move |cluster| match purpose {
-            ComputePurpose::Discovery => cluster.used_for.discovery,
-            ComputePurpose::Validation => cluster.used_for.validation,
-        })
         .filter(move |cluster| {
             workspace.is_some_and(|workspace| {
                 cluster.workspace_scope.all_workspaces
@@ -87,7 +162,7 @@ fn selected_compute_cluster(
     purpose: ComputePurpose,
 ) -> Option<&crate::hive_inventory::Cluster> {
     let id = state.new_research_compute[purpose.index()]?;
-    available_compute_clusters(state, purpose).find(|cluster| cluster.id == id)
+    available_compute_clusters(state).find(|cluster| cluster.id == id)
 }
 
 pub(crate) fn reconcile_compute_selections(state: &mut State) {
@@ -109,7 +184,7 @@ pub(crate) fn compute_menu_items(
         selected: selected.is_none(),
     })
     .chain(
-        available_compute_clusters(state, purpose).map(|cluster| in_place_menu::MenuItem {
+        available_compute_clusters(state).map(|cluster| in_place_menu::MenuItem {
             value: cluster.id.to_string(),
             label: cluster.name.clone(),
             detail: None,
@@ -124,7 +199,7 @@ pub(crate) fn select_compute_cluster(state: &mut State, purpose: ComputePurpose,
     if value.is_empty() {
         state.new_research_compute[purpose.index()] = None;
     } else if let Ok(id) = uuid::Uuid::parse_str(value)
-        && available_compute_clusters(state, purpose).any(|cluster| cluster.id == id)
+        && available_compute_clusters(state).any(|cluster| cluster.id == id)
     {
         state.new_research_compute[purpose.index()] = Some(id);
     }
@@ -971,32 +1046,86 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 .color(theme.color("#eeeeee")),
         )
         .child(workspace);
-    let compute_rows = ComputePurpose::ALL.map(|purpose| {
-        let menu = SelectionMenu::ResearchCompute(purpose);
-        let name = selected_compute_cluster(state, purpose)
-            .map_or(crate::hive_inventory::LOCAL_ONLY, |cluster| {
-                cluster.name.as_str()
-            });
-        let selection = crate::selection_button(
-            name,
-            state.selection_menu == Some(menu),
-            move |state| toggle_selection_menu(state, menu),
-            theme,
-        )
-        .key(purpose.key())
-        .role("button")
-        .label(format!("{}: {name}", purpose.label()));
-        crate::workspace_creation::row_with_control(
-            purpose.label(),
-            "Choose a cluster available to the selected workspace.",
-            selection,
-            theme,
-        )
-    });
-    let compute = crate::settings_form_card(compute_rows, theme)
-        .key("new-research-compute")
-        .max_w(640.0)
-        .self_center();
+    let swarm_available = swarm_enabled(state);
+    let swarm_label = if swarm_available {
+        state.new_research_swarm.label()
+    } else {
+        "Feature Disabled"
+    };
+    let swarm_selection = crate::selection_button(
+        swarm_label,
+        state.selection_menu == Some(SelectionMenu::ResearchSwarm),
+        |state| toggle_selection_menu(state, SelectionMenu::ResearchSwarm),
+        theme,
+    )
+    .key("new-research-swarm-control")
+    .role("button")
+    .label(format!("Swarm: {swarm_label}"))
+    .disabled(!swarm_available)
+    .opacity(if swarm_available { 1.0 } else { 0.5 });
+    let swarm_row = crate::workspace_creation::row_with_control(
+        "Swarm",
+        "Choose a configuration for agents in this workspace.",
+        swarm_selection,
+        theme,
+    );
+    let compute_rows = ComputePurpose::visible(state)
+        .iter()
+        .copied()
+        .map(|purpose| {
+            let menu = SelectionMenu::ResearchCompute(purpose);
+            let name = selected_compute_cluster(state, purpose)
+                .map_or(crate::hive_inventory::LOCAL_ONLY, |cluster| {
+                    cluster.name.as_str()
+                });
+            let selection = crate::selection_button(
+                name,
+                state.selection_menu == Some(menu),
+                move |state| toggle_selection_menu(state, menu),
+                theme,
+            )
+            .key(purpose.key())
+            .role("button")
+            .label(format!("{}: {name}", purpose.label()));
+            crate::workspace_creation::row_with_control(
+                purpose.label(),
+                "Choose a cluster available to the selected workspace.",
+                selection,
+                theme,
+            )
+        });
+    let time_limit = crate::workspace_creation::row_with_control(
+        "Time Limit (min)",
+        "Optional session and Swarm limit. Work winds down at the limit, with up to 10 minutes to finish.",
+        text_input(&state.new_research_time_limit_minutes, ui_font(13.0, 400.0))
+            .key("new-research-time-limit")
+            .single_line()
+            .w(106.0)
+            .h(32.0)
+            .padding(7.0)
+            .placeholder("No limit", theme.color("#888888"))
+            .radius(8.0)
+            .continuous_corners()
+            .fill(theme.color("#303030"))
+            .color(theme.color("#eeeeee"))
+            .on_edit(|state: &mut State| &mut state.new_research_time_limit_minutes)
+            .on_input_change(|state: &mut State, _| {
+                normalize_goal_limit(
+                    &mut state.new_research_time_limit_minutes,
+                    beale_contracts::MAX_SESSION_TIME_LIMIT_MINUTES,
+                );
+            }),
+        theme,
+    );
+    let compute = crate::settings_form_card(
+        std::iter::once(swarm_row)
+            .chain(compute_rows)
+            .chain(std::iter::once(time_limit)),
+        theme,
+    )
+    .key("new-research-compute")
+    .max_w(640.0)
+    .self_center();
     let mut content = col()
         .key("new-research-setup")
         .w_full()
@@ -1762,7 +1891,7 @@ pub(crate) fn work_header(
             work_duration(duration_ms)
         )
     };
-    let mut header = row().key(key).w_full().gap(5.0).py(7.0).child(
+    let mut header = row().key(key).w_full().gap(5.0).pt(5.0).child(
         text(label)
             .font(ui_font(14.0, 400.0))
             .color(theme.color("#969696")),
@@ -1786,10 +1915,7 @@ pub(crate) fn work_header(
                 .color(theme.color("#777777")),
             );
     }
-    col()
-        .w_full()
-        .child(header)
-        .child(el().w_full().h(1.0).fill(theme.color("#303030")))
+    header
 }
 
 fn previous_input(state: &mut State) {
@@ -2696,10 +2822,11 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
 #[cfg(test)]
 mod tests {
     use super::{
-        ComputePurpose, MenuSection, choices, combined_tool_series_label, compute_menu_items,
-        has_configured_provider, is_web_link, normalize_goal_limit, options,
-        reconcile_compute_selections, select_compute_cluster, selected_model, series_tool,
-        tool_single_label, work_duration,
+        ComputePurpose, MenuSection, SwarmConfiguration, choices, combined_tool_series_label,
+        compute_menu_items, has_configured_provider, is_web_link, normalize_goal_limit, options,
+        reconcile_compute_selections, select_compute_cluster, select_swarm_configuration,
+        selected_model, series_tool, swarm_enabled, swarm_menu_items, tool_single_label,
+        work_duration,
     };
     use crate::{AuthStatus, Provider, State, view, visual_preview};
     use beale_contracts::v1::{CustomProvider, ModelEntry, SessionToolSummary};
@@ -2707,7 +2834,8 @@ mod tests {
 
     fn compute_fixture() -> State {
         use crate::hive_inventory::{Cluster, Member, MemberId, WorkspaceScope};
-        let mut state = visual_preview::fixture("research");
+        let mut state = swarm_fixture(true, true);
+        state.new_research_swarm = SwarmConfiguration::Subagents;
         let workspace = state.workspaces[0].id.clone();
         let other = state.workspaces[1].id.clone();
         state.fleet.inventory_view.inventory.clusters = [
@@ -2719,7 +2847,6 @@ mod tests {
         .into_iter()
         .enumerate()
         .map(|(index, (name, all_workspaces, workspace_ids))| Cluster {
-            used_for: crate::hive_inventory::ClusterUsage::default(),
             id: uuid::Uuid::from_u128(index as u128 + 1),
             name: name.into(),
             members: vec![Member {
@@ -2733,6 +2860,98 @@ mod tests {
         })
         .collect();
         state
+    }
+
+    fn swarm_fixture(enabled: bool, all_workspaces: bool) -> State {
+        let mut state = visual_preview::fixture("research");
+        state.features.push(crate::extensions_view::FeatureEntry {
+            id: beale_contracts::swarm::FEATURE_ID.into(),
+            name: "Swarm".into(),
+            description: String::new(),
+            enabled,
+            has_prompt_extension: true,
+            tool_count: 0,
+            workspace_ids: Vec::new(),
+            all_workspaces,
+        });
+        state
+    }
+
+    #[test]
+    fn swarm_selector_respects_feature_enablement_and_workspace_scope() {
+        let mut state = swarm_fixture(false, true);
+        assert!(!swarm_enabled(&state));
+        assert!(swarm_menu_items(&state).is_empty());
+        select_swarm_configuration(&mut state, "subagents");
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("new-research-swarm-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.state.selection_menu.is_none());
+
+        let mut state = swarm_fixture(true, false);
+        assert!(!swarm_enabled(&state));
+        state.features.last_mut().unwrap().workspace_ids = vec![state.workspaces[1].id.clone()];
+        assert!(!swarm_enabled(&state));
+        state.features.last_mut().unwrap().workspace_ids = vec![state.workspaces[0].id.clone()];
+        assert!(swarm_enabled(&state));
+        assert_eq!(swarm_menu_items(&state).len(), 2);
+        assert_eq!(swarm_menu_items(&state)[0].label, "None");
+        assert!(swarm_menu_items(&state)[0].selected);
+        assert_eq!(swarm_menu_items(&state)[1].label, "Subagents");
+        select_swarm_configuration(&mut state, "future-configuration");
+        assert_eq!(state.new_research_swarm, SwarmConfiguration::None);
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("new-research-swarm-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.find("selection-menu-item-0").is_some());
+        assert!(runtime.find("selection-menu-item-1").is_some());
+        assert!(runtime.find("selection-menu-item-2").is_none());
+        let (x, y) = runtime.find("selection-menu-item-1").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0);
+        assert!(runtime.state.selection_menu.is_none());
+        assert_eq!(
+            runtime.state.new_research_swarm,
+            SwarmConfiguration::Subagents
+        );
+    }
+
+    #[test]
+    fn compute_fields_follow_swarm_configuration() {
+        let mut state = compute_fixture();
+        state.new_research_swarm = SwarmConfiguration::None;
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
+        assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
+        assert!(runtime.find(ComputePurpose::Discovery.key()).is_none());
+        assert!(runtime.find(ComputePurpose::Validation.key()).is_none());
+
+        let state = compute_fixture();
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find(ComputePurpose::Agent.key()).is_none());
+        for purpose in [
+            ComputePurpose::Lead,
+            ComputePurpose::Discovery,
+            ComputePurpose::Validation,
+        ] {
+            assert!(runtime.find(purpose.key()).is_some());
+        }
+
+        let mut state = compute_fixture();
+        state.features.last_mut().unwrap().enabled = false;
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
+        assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
     }
 
     #[test]
@@ -2760,10 +2979,13 @@ mod tests {
             &unavailable.to_string(),
         );
         select_compute_cluster(&mut state, ComputePurpose::Discovery, "invalid");
-        assert_eq!(state.new_research_compute, [Some(shared), Some(scoped)]);
+        assert_eq!(
+            state.new_research_compute,
+            [None, None, Some(shared), Some(scoped)]
+        );
         let other = state.workspaces[1].id.clone();
         state.start_new_research_in_workspace(other);
-        assert_eq!(state.new_research_compute, [Some(shared), None]);
+        assert_eq!(state.new_research_compute, [None, None, Some(shared), None]);
         let items = compute_menu_items(&state, ComputePurpose::Validation);
         assert_eq!(
             items
@@ -2779,7 +3001,7 @@ mod tests {
         );
         state.fleet.inventory_view.inventory.clusters.remove(0);
         reconcile_compute_selections(&mut state);
-        assert_eq!(state.new_research_compute, [None; 2]);
+        assert_eq!(state.new_research_compute, [None; 4]);
         select_compute_cluster(
             &mut state,
             ComputePurpose::Discovery,
@@ -2790,7 +3012,7 @@ mod tests {
             .workspace_ids
             .clear();
         reconcile_compute_selections(&mut state);
-        assert_eq!(state.new_research_compute, [None; 2]);
+        assert_eq!(state.new_research_compute, [None; 4]);
         state.workspaces.clear();
         for purpose in ComputePurpose::ALL {
             let items = compute_menu_items(&state, purpose);
@@ -2801,51 +3023,24 @@ mod tests {
     }
 
     #[test]
-    fn compute_choices_combine_cluster_usage_with_workspace_scope() {
-        for discovery in [false, true] {
-            for validation in [false, true] {
-                let mut state = compute_fixture();
-                let cluster = &mut state.fleet.inventory_view.inventory.clusters[1];
-                let id = cluster.id;
-                cluster.used_for = crate::hive_inventory::ClusterUsage {
-                    discovery,
-                    validation,
-                };
-                for (purpose, enabled) in [
-                    (ComputePurpose::Discovery, discovery),
-                    (ComputePurpose::Validation, validation),
-                ] {
-                    let choices = compute_menu_items(&state, purpose);
-                    assert_eq!(
-                        choices.iter().any(|item| item.value == id.to_string()),
-                        enabled
-                    );
-                    assert_eq!(choices[0].label, "Local Only");
-                    select_compute_cluster(&mut state, purpose, &id.to_string());
-                    assert_eq!(
-                        state.new_research_compute[purpose.index()],
-                        enabled.then_some(id)
-                    );
-                }
-                state.fleet.inventory_view.inventory.clusters[1].used_for =
-                    crate::hive_inventory::ClusterUsage {
-                        discovery: false,
-                        validation: false,
-                    };
-                reconcile_compute_selections(&mut state);
-                assert_eq!(state.new_research_compute, [None; 2]);
-                state.fleet.inventory_view.inventory.clusters[1].used_for =
-                    crate::hive_inventory::ClusterUsage::default();
-                let other = state.workspaces[1].id.clone();
-                state.start_new_research_in_workspace(other);
-                for purpose in ComputePurpose::ALL {
-                    assert!(
-                        !compute_menu_items(&state, purpose)
-                            .iter()
-                            .any(|item| item.value == id.to_string())
-                    );
-                }
-            }
+    fn compute_choices_filter_by_workspace_for_every_purpose() {
+        let mut state = compute_fixture();
+        let id = state.fleet.inventory_view.inventory.clusters[1].id;
+        for purpose in ComputePurpose::ALL {
+            let choices = compute_menu_items(&state, purpose);
+            assert_eq!(choices[0].label, "Local Only");
+            assert!(choices.iter().any(|item| item.value == id.to_string()));
+            select_compute_cluster(&mut state, purpose, &id.to_string());
+            assert_eq!(state.new_research_compute[purpose.index()], Some(id));
+        }
+        let other = state.workspaces[1].id.clone();
+        state.start_new_research_in_workspace(other);
+        for purpose in ComputePurpose::ALL {
+            assert!(
+                !compute_menu_items(&state, purpose)
+                    .iter()
+                    .any(|item| item.value == id.to_string())
+            );
         }
     }
 
@@ -2857,9 +3052,22 @@ mod tests {
             let scoped = state.fleet.inventory_view.inventory.clusters[1].id;
             let mut runtime = Runtime::new(state, view, (width, 720.0), Env::new(true, 1.0));
             for (purpose, item, expected) in [
-                (ComputePurpose::Discovery, 1, [Some(shared), None]),
-                (ComputePurpose::Validation, 2, [Some(shared), Some(scoped)]),
-                (ComputePurpose::Discovery, 0, [None, Some(scoped)]),
+                (ComputePurpose::Lead, 1, [None, Some(shared), None, None]),
+                (
+                    ComputePurpose::Discovery,
+                    1,
+                    [None, Some(shared), Some(shared), None],
+                ),
+                (
+                    ComputePurpose::Validation,
+                    2,
+                    [None, Some(shared), Some(shared), Some(scoped)],
+                ),
+                (
+                    ComputePurpose::Discovery,
+                    0,
+                    [None, Some(shared), None, Some(scoped)],
+                ),
             ] {
                 runtime.frame(0.0);
                 let (x, y) = runtime.find(purpose.key()).unwrap();

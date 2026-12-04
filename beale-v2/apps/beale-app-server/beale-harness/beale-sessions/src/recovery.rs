@@ -23,7 +23,7 @@ CREATE TABLE session_recovery_tools(job TEXT NOT NULL REFERENCES session_recover
 ";
 
 pub(super) fn migrate(db: &HostDatabase) -> Result<()> {
-    db.migrate_schema("session-recovery", &[SCHEMA, "CREATE TABLE session_recovery_acknowledgements(job TEXT PRIMARY KEY REFERENCES session_recovery(id), at_ms INTEGER NOT NULL, tool_ids TEXT NOT NULL, after_event INTEGER NOT NULL);"])
+    db.migrate_schema("session-recovery", &[SCHEMA, "CREATE TABLE session_recovery_acknowledgements(job TEXT PRIMARY KEY REFERENCES session_recovery(id), at_ms INTEGER NOT NULL, tool_ids TEXT NOT NULL, after_event INTEGER NOT NULL);", "CREATE TABLE session_recovery_guest_progress(job TEXT NOT NULL REFERENCES session_recovery(id), assignment_id TEXT NOT NULL, last_sequence INTEGER NOT NULL, PRIMARY KEY(job,assignment_id));"])
 }
 
 #[derive(Debug)]
@@ -143,6 +143,29 @@ impl Recovery {
                 |r| r.get(0),
             )?;
             Ok(serde_json::from_str(&encoded)?)
+        })
+    }
+
+    pub fn update_seed_title(&self, session_id: &str, title: &str) -> Result<()> {
+        self.db.with_connection(|db| {
+            let encoded: Option<String> = db
+                .query_row(
+                    "SELECT seed FROM session_recovery WHERE id=?1 AND committed IS NULL",
+                    [&self.id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(encoded) = encoded {
+                let mut seed: StoredSession = serde_json::from_str(&encoded)?;
+                ensure!(seed.id == session_id, "session title seed mismatch");
+                seed.title = title.to_owned();
+                db.execute(
+                    "UPDATE session_recovery SET seed=?2 WHERE id=?1 AND committed IS NULL",
+                    params![self.id, serde_json::to_string(&seed)?],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -282,6 +305,53 @@ impl Recovery {
         self.append_status(event, terminal, 0)
     }
 
+    #[cfg(feature = "swarm")]
+    pub fn guest_progress_cursor(&self, assignment_id: &str) -> Result<i64> {
+        self.db.with_connection(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT last_sequence FROM session_recovery_guest_progress WHERE job=?1 AND assignment_id=?2",
+                    [&self.id, assignment_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(0))
+        })
+    }
+
+    /// Commit the runner cursor and client event together for exact restart replay.
+    #[cfg(feature = "swarm")]
+    pub fn append_guest_progress(
+        &self,
+        assignment_id: &str,
+        sequence: i64,
+        event: Option<&SessionStreamEvent>,
+    ) -> Result<()> {
+        if let Some(event) = event {
+            ensure!(
+                session_stream_frame(event).is_some(),
+                "session event too large"
+            );
+        }
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let old: i64 = tx.query_row(
+                "SELECT last_sequence FROM session_recovery_guest_progress WHERE job=?1 AND assignment_id=?2",
+                [&self.id, assignment_id],
+                |row| row.get(0),
+            ).optional()?.unwrap_or(0);
+            if sequence > old {
+                ensure!(sequence == old + 1, "guest progress sequence gap");
+                if let Some(event) = event {
+                    tx.execute("INSERT INTO session_recovery_events(job,sequence,event) SELECT ?1,COALESCE(MAX(sequence),0)+1,?2 FROM session_recovery_events WHERE job=?1", params![self.id,event.encode_to_vec()])?;
+                }
+                tx.execute("INSERT INTO session_recovery_guest_progress(job,assignment_id,last_sequence) VALUES(?1,?2,?3) ON CONFLICT(job,assignment_id) DO UPDATE SET last_sequence=excluded.last_sequence", params![self.id,assignment_id,sequence])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn append_status(
         &self,
         event: &SessionStreamEvent,
@@ -343,9 +413,39 @@ pub(super) async fn start(state: &SessionState, recovery: Recovery) -> Result<()
         return Ok(());
     }
     let (sender, receiver) = watch::channel(stopped);
-    stops.insert(id, sender);
+    stops.insert(id, sender.clone());
     let state = state.clone();
     tokio::spawn(async move {
+        let deadline_db = state.db.clone();
+        let deadline_recovery = recovery.clone();
+        let deadline_sender = sender.clone();
+        let deadline_monitor = tokio::spawn(async move {
+            let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
+            loop {
+                timer.tick().await;
+                let session_id = deadline_db.with_connection(|db| {
+                    Ok(db.query_row(
+                        "SELECT session_key FROM session_recovery WHERE id=?1",
+                        [&deadline_recovery.id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )?)
+                });
+                if let Ok(Some(session_id)) = session_id
+                    && let Ok(Some(limit)) = crate::time_limit::get(&deadline_db, &session_id)
+                    && limit.hard(crate::time_limit::now_ms())
+                {
+                    let _ = deadline_db.with_connection(|db| {
+                        db.execute(
+                            "UPDATE session_recovery SET stopped=1 WHERE id=?1",
+                            [&deadline_recovery.id],
+                        )?;
+                        Ok(())
+                    });
+                    deadline_sender.send_replace(true);
+                    break;
+                }
+            }
+        });
         // Drain into durable storage independently of every client connection.
         let (tx, mut rx) = mpsc::channel(32);
         let journal = recovery.clone();
@@ -357,6 +457,7 @@ pub(super) async fn start(state: &SessionState, recovery: Recovery) -> Result<()
         });
         let outcome =
             engine::run_recoverable(state.clone(), Some(tx), Some(receiver), &recovery).await;
+        deadline_monitor.abort();
         let written = writer.await;
         let status = outcome
             .as_ref()
@@ -471,6 +572,8 @@ pub(super) fn pending_summaries(
             title: seed.title,
             agent_name: seed.agent_name,
             last_message_at_ms: seed.last_message_at_ms,
+            finding_creations: 0,
+            surface_creations: 0,
         });
     }
     Ok(())

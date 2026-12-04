@@ -1,0 +1,388 @@
+use super::*;
+use crate::runner::{Action, Backend, HostBackend, Profile, Proxy};
+use beale_contracts::runner::{Assignment, Infer, InferenceResult, Response};
+use futures_util::future::BoxFuture;
+use std::collections::HashMap;
+use std::sync::Mutex as StdMutex;
+
+struct NoGuests;
+impl crate::swarm::allocation::Hosts for NoGuests {
+    fn call<'a>(
+        &'a self,
+        _: &'a str,
+        _: beale_contracts::swarm_compute::Request,
+    ) -> BoxFuture<'a, anyhow::Result<beale_contracts::swarm_compute::Response>> {
+        panic!("Local Only contacted guest infrastructure")
+    }
+    fn endpoint(
+        &self,
+        _: &str,
+        _: &beale_contracts::swarm_compute::Resource,
+    ) -> anyhow::Result<String> {
+        panic!("Local Only required a guest proxy URL")
+    }
+}
+
+struct Scripted {
+    host: HostBackend,
+    steps: StdMutex<HashMap<String, usize>>,
+    delegate: bool,
+    hold_command: bool,
+}
+impl Backend for Scripted {
+    fn host_paths(
+        &self,
+        assignment: &Assignment,
+    ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        self.host.host_paths(assignment)
+    }
+
+    fn execution_scope(&self, assignment: &Assignment) -> anyhow::Result<String> {
+        self.host.execution_scope(assignment)
+    }
+    fn infer<'a>(
+        &'a self,
+        assignment: &'a Assignment,
+        _: &'a Profile,
+        _: &'a Infer,
+    ) -> BoxFuture<'a, anyhow::Result<Response>> {
+        Box::pin(async move {
+            assert_eq!(assignment.runner_id, crate::runner::HOST_RUNNER);
+            let step = {
+                let mut steps = self.steps.lock().unwrap();
+                let count = steps
+                    .entry(assignment.lease.assignment_id.clone())
+                    .or_default();
+                let step = *count;
+                *count += 1;
+                step
+            };
+            let child = assignment.parent_agent_id.is_some();
+            let calls = if self.hold_command && step == 0 {
+                vec![InferenceCall { id: "command-example".into(), name: beale_tools::COMMAND_TOOL_NAME.into(),
+                    arguments: json!({"command":if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" }}).to_string() }]
+            } else if step == 0 {
+                vec![InferenceCall { id: "write-example".into(), name: "write".into(),
+                    arguments: json!({"path":if child { "child-example.txt" } else { "main-example.txt" },"content":"Synthetic host output"}).to_string() }]
+            } else if !self.delegate && !self.hold_command && !child && step == 1 {
+                vec![InferenceCall { id: "publish-example".into(), name: beale_contracts::swarm::artifacts::PUBLISH.into(),
+                    arguments: json!({"path":"main-example.txt","name":"Example host artifact","description":"Synthetic fixture"}).to_string() }]
+            } else if !self.delegate && !self.hold_command && !child && step == 2 {
+                vec![InferenceCall { id: "fetch-example".into(), name: beale_contracts::swarm::artifacts::FETCH.into(),
+                    arguments: json!({"source":"workspace","reference":"main-example.txt","destination":"fetched-example.txt"}).to_string() }]
+            } else if self.delegate && !child && step == 1 {
+                vec![InferenceCall { id: "delegate-example".into(), name: beale_swarm::DELEGATE.into(),
+                    arguments: json!({"purpose":"discovery","role":"worker","task":"Write a synthetic fixture on the selected compute."}).to_string() }]
+            } else {
+                if self.delegate && !child {
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        loop {
+                            let run = self
+                                .host
+                                .0
+                                .swarm
+                                .get()
+                                .unwrap()
+                                .get(&assignment.lease.assignment_id)
+                                .unwrap();
+                            if run
+                                .agents
+                                .iter()
+                                .any(|agent| agent.parent_id.is_some() && agent.status.terminal())
+                            {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                }
+                vec![]
+            };
+            Ok(Response::Inference(InferenceResult::Completed {
+                text: if calls.is_empty() {
+                    "Synthetic task complete.".into()
+                } else {
+                    String::new()
+                },
+                calls,
+                continuation: vec![],
+                reasoning_summaries: vec![],
+                usage: None,
+            }))
+        })
+    }
+    fn tool<'a>(
+        &'a self,
+        assignment: &'a Assignment,
+        profile: &'a Profile,
+        call: &'a PendingCall,
+    ) -> BoxFuture<'a, anyhow::Result<Action>> {
+        self.host.tool(assignment, profile, call)
+    }
+    fn output(&self, report: &beale_contracts::runner::ExecutionReport) -> Response {
+        self.host.output(report)
+    }
+}
+
+#[tokio::test]
+async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests() {
+    for delegate in [false, true] {
+        let (root, state, recovery) = registered_fixture().await;
+        let (mut request, _) = recovery.current().unwrap();
+        request.compute = Some(
+            beale_contracts::compute::Selection {
+                swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
+                ..Default::default()
+            }
+            .into(),
+        );
+        for rule in beale_safety::rules(&state.db).unwrap() {
+            state
+                .db
+                .save_permission_rule(&rule.id, &rule.title, &rule.instruction, false)
+                .unwrap();
+        }
+        // Even configured local containers must not attract Local Only work.
+        state
+            .db
+            .edit_compute_inventory(beale_contracts::compute::Mutation {
+                expected_revision: state.db.compute_inventory().unwrap().revision,
+                edit: beale_contracts::compute::Edit::SaveContainer(
+                    beale_contracts::compute::Container {
+                        id: Uuid::new_v4(),
+                        name: "Example unused container".into(),
+                        host: "local".into(),
+                        engine: beale_contracts::compute::ContainerEngine::Docker,
+                        image: "example/image:latest".into(),
+                        dockerfile: None,
+                        max_concurrent_agents: 1,
+                        allow_auto_scaling: false,
+                    },
+                ),
+            })
+            .unwrap();
+        let proxy = Proxy::new(
+            state.db.clone(),
+            Arc::new(Scripted {
+                host: HostBackend(state.clone()),
+                steps: StdMutex::new(HashMap::new()),
+                delegate,
+                hold_command: false,
+            }),
+        )
+        .unwrap();
+        let service = crate::swarm::Service::new(
+            state.db.clone(),
+            proxy.journal().clone(),
+            beale_swarm::flow::Registry::default(),
+            Arc::new(NoGuests),
+        )
+        .unwrap();
+        service.attach_host_executor(proxy.clone()).unwrap();
+        state
+            .swarm
+            .set(service)
+            .unwrap_or_else(|_| panic!("already attached"));
+        let id = Uuid::new_v4();
+        let detail = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            engine::run_turn_named(state.clone(), request.clone(), None, None, id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            detail.messages.last().unwrap().text,
+            "Synthetic task complete."
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("workspace/main-example.txt")).unwrap(),
+            "Synthetic host output"
+        );
+        assert_eq!(root.join("workspace/child-example.txt").exists(), delegate);
+        if !delegate {
+            assert_eq!(
+                std::fs::read_to_string(root.join("workspace/fetched-example.txt")).unwrap(),
+                "Synthetic host output"
+            );
+        }
+        let run = state.swarm.get().unwrap().get(&format!("{id}.1")).unwrap();
+        assert_eq!(run.agents.len(), if delegate { 2 } else { 1 });
+        for agent in &run.agents {
+            let observed = state
+                .swarm
+                .get()
+                .unwrap()
+                .session_journal()
+                .observation(&agent.assignment_id, crate::runner::now())
+                .unwrap()
+                .unwrap();
+            assert_eq!(observed.assignment.runner_id, crate::runner::HOST_RUNNER);
+            assert!(observed.completed);
+            assert!(
+                observed
+                    .assignment
+                    .tools
+                    .iter()
+                    .filter(|tool| tool.owner == beale_contracts::runner::ToolOwner::Base)
+                    .all(|tool| tool.location == beale_contracts::runner::ToolLocation::AppServer)
+            );
+        }
+        // Reattaching to the same receipt must not repeat inference or tools.
+        let replay = engine::run_turn_named(state.clone(), request, None, None, id)
+            .await
+            .unwrap();
+        assert_eq!(detail, replay);
+        let snapshot_request = beale_contracts::swarm::execution::Request {
+            version: beale_contracts::swarm::execution::VERSION,
+            workspace_id: run.workspace_id.clone(),
+            session_id: detail.summary.as_ref().unwrap().id.clone(),
+        };
+        let response = session_router(state.clone())
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(beale_contracts::swarm::execution::PATH)
+                    .header("authorization", "Bearer example-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&snapshot_request).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let topology: beale_contracts::swarm::execution::Response = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        topology.validate(&snapshot_request).unwrap();
+        assert_eq!(topology.servers[0].resources[0].key, "Host machine");
+        // Recover a crash after Done was checkpointed but before completion was acknowledged.
+        let assignment_id = format!("{id}.1");
+        let mut saved = proxy
+            .journal()
+            .observation(&assignment_id, crate::runner::now())
+            .unwrap()
+            .unwrap()
+            .assignment;
+        let epoch = saved.lease.epoch;
+        saved.lease_expires_at_ms = 0;
+        state
+            .db
+            .with_connection(|db| {
+                db.execute(
+                    "UPDATE runner_assignments SET completed=0,document=?2 WHERE id=?1",
+                    beale_storage::rusqlite::params![assignment_id, serde_json::to_string(&saved)?],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        state
+            .swarm
+            .get()
+            .unwrap()
+            .resume_host_assignment(&assignment_id)
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let observed = proxy
+                    .journal()
+                    .observation(&assignment_id, crate::runner::now())
+                    .unwrap()
+                    .unwrap();
+                if observed.completed {
+                    assert_eq!(observed.assignment.lease.epoch, epoch + 1);
+                    assert_eq!(observed.assignment.checkpoint, saved.checkpoint);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(recovery);
+        drop(proxy);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn local_swarm_stop_interrupts_host_command_and_commits_a_stopped_turn() {
+    let (root, state, recovery) = registered_fixture().await;
+    let (mut request, _) = recovery.current().unwrap();
+    request.compute = Some(
+        beale_contracts::compute::Selection {
+            swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
+            ..Default::default()
+        }
+        .into(),
+    );
+    for rule in beale_safety::rules(&state.db).unwrap() {
+        state
+            .db
+            .save_permission_rule(&rule.id, &rule.title, &rule.instruction, false)
+            .unwrap();
+    }
+    let proxy = Proxy::new(
+        state.db.clone(),
+        Arc::new(Scripted {
+            host: HostBackend(state.clone()),
+            steps: StdMutex::new(HashMap::new()),
+            delegate: false,
+            hold_command: true,
+        }),
+    )
+    .unwrap();
+    let service = crate::swarm::Service::new(
+        state.db.clone(),
+        proxy.journal().clone(),
+        beale_swarm::flow::Registry::default(),
+        Arc::new(NoGuests),
+    )
+    .unwrap();
+    service.attach_host_executor(proxy.clone()).unwrap();
+    state
+        .swarm
+        .set(service)
+        .unwrap_or_else(|_| panic!("already attached"));
+    let id = Uuid::new_v4();
+    let (sender, receiver) = watch::channel(false);
+    let task = tokio::spawn(engine::run_turn_named(
+        state.clone(),
+        request,
+        None,
+        Some(receiver),
+        id,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let started: bool = state.db.with_connection(|db| Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runner_operations WHERE kind='call_tool' AND state='running')", [], |row| row.get(0)
+            )?)).unwrap();
+            if started { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    sender.send_replace(true);
+    let detail = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.messages.last().unwrap().text, crate::STOPPED_ANSWER);
+    let observed = proxy
+        .journal()
+        .observation(&format!("{id}.1"), crate::runner::now())
+        .unwrap()
+        .unwrap();
+    assert!(observed.completed && !observed.uncertain);
+    drop(recovery);
+    drop(proxy);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}

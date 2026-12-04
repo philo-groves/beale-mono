@@ -250,6 +250,7 @@ mod tests {
             surface_assignment: None,
             workspace_id: &workspace.id,
             session_id: "session-example",
+            current_user_prompt: None,
             agent_id: "main",
             agent_role: "main",
             workspace: std::path::Path::new(&workspace.directory),

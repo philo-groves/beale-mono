@@ -577,6 +577,18 @@ fn error(response: &Response, expected: ErrorCode) {
     );
 }
 
+#[test]
+fn guest_assignment_accepts_bounded_human_readable_swarm_role() {
+    let mut child = assignment("guest-example".into());
+    child.parent_agent_id = Some("parent-example".into());
+    child.role = "Example review helper".into();
+    assert!(child.validate(&hello()).is_ok());
+    child.role = " ".into();
+    assert!(child.validate(&hello()).is_err());
+    child.role = "x".repeat(81);
+    assert!(child.validate(&hello()).is_err());
+}
+
 #[tokio::test]
 async fn reconnect_replays_inference_without_billing_or_dispatching_twice() {
     let mut f = Fixture::new(FakeBackend::default());
@@ -776,7 +788,7 @@ async fn interrupted_guest_result_is_durable_and_uncertain_host_calls_do_not_ret
 #[tokio::test]
 async fn checkpoint_cas_receipts_and_completion_survive_lost_acknowledgements() {
     let f = Fixture::new(FakeBackend::default());
-    f.call(f.infer()).await;
+    let inferred = f.call(f.infer()).await;
     let mut checkpoint = f.assignment.checkpoint.clone();
     checkpoint.revision = 1;
     checkpoint.state.phase = Phase::Done {
@@ -800,6 +812,27 @@ async fn checkpoint_cas_receipts_and_completion_survive_lost_acknowledgements() 
         f.call(request).await,
         Response::CheckpointCommitted { revision: 1 }
     );
+    // The checkpoint supersedes the request bodies it incorporated. Replay
+    // and conflict detection continue from the retained fingerprint.
+    let retained: i64 = f
+        .proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT coalesce(sum(length(request)),0) FROM runner_operations WHERE kind IN ('infer','checkpoint')",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(retained, 0);
+    assert_eq!(f.call(f.infer()).await, inferred);
+    let mut changed = f.infer();
+    if let Request::Infer(op) = &mut changed {
+        op.payload.input = vec![json!({"role":"user","content":"Changed task"})];
+    }
+    error(&f.call(changed).await, ErrorCode::OperationConflict);
     let conflict = Request::Checkpoint(Operation {
         context: f.context("checkpoint-conflict"),
         payload: SaveCheckpoint {
@@ -992,6 +1025,81 @@ async fn websocket_disconnect_keeps_host_inference_alive_and_reconnects_to_recei
         Response::Inference(InferenceResult::Completed { .. })
     ));
     assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    socket.close(None).await.unwrap();
+    drop(socket);
+    server.abort();
+    let _ = server.await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Arc::strong_count(&f.backend) > 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn busy_runner_requests_wait_for_a_slot_without_closing_the_socket() {
+    let f = Fixture::new(FakeBackend {
+        hold: true,
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}{CONNECT_PATH}", listener.local_addr().unwrap());
+    let app = f.proxy.router();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let (mut socket, _) = connect(&endpoint, &f.reconnect).await;
+    let id = send(&mut socket, Request::Hello(hello())).await;
+    receive(&mut socket, &id).await;
+    let total = RUNNER_EFFECTS + 4;
+    let mut pending = Vec::new();
+    for index in 0..total {
+        let mut request = f.infer();
+        if let Request::Infer(op) = &mut request {
+            op.context.operation_id = format!("infer-example-{index}");
+        }
+        pending.push(send(&mut socket, request).await);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while f.backend.inference.load(Ordering::SeqCst) < RUNNER_EFFECTS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // Brief journal work is answered while every effect slot is occupied.
+    let id = send(
+        &mut socket,
+        Request::Heartbeat(Operation {
+            context: f.context("heartbeat-example"),
+            payload: (),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        receive(&mut socket, &id).await,
+        Response::LeaseRenewed { .. }
+    ));
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), RUNNER_EFFECTS);
+    let backend = f.backend.clone();
+    let release = tokio::spawn(async move {
+        loop {
+            backend.release.notify_waiters();
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    });
+    for id in pending {
+        assert!(matches!(
+            receive(&mut socket, &id).await,
+            Response::Inference(InferenceResult::Completed { .. })
+        ));
+    }
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), total);
+    release.abort();
+    let _ = release.await;
     socket.close(None).await.unwrap();
     drop(socket);
     server.abort();
@@ -1306,15 +1414,17 @@ async fn host_adapter_redacts_guest_output_and_rejects_unavailable_tools() {
         review_id: "review-example".into(),
         publish_id: "publish-example".into(),
     };
-    let failure = backend
+    // A name outside the assignment is answered to the model. A protocol
+    // fault here would be journaled as the call's permanent, fatal result.
+    let reply = backend
         .tool(&assignment, &profile(), &pending)
         .await
-        .err()
         .unwrap();
-    assert_eq!(
-        failure.downcast_ref::<Fault>().unwrap().0,
-        ErrorCode::UnsupportedCapability
-    );
+    assert!(matches!(
+        reply,
+        Action::Reply(Response::ToolResult(r))
+            if r.is_error && r.model_output == "Tool error: unavailable to this agent"
+    ));
     #[cfg(feature = "findings")]
     {
         let mut assignment = assignment.clone();

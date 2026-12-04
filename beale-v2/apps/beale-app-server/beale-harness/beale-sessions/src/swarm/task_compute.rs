@@ -26,9 +26,17 @@ pub(super) fn assignments(db: &Connection, id: &str) -> Result<Vec<String>> {
         .collect::<Result<Vec<_>, _>>()?)
 }
 pub(super) fn queued_unstarted(db: &Connection, task: &Task) -> Result<bool> {
-    if task.status != TaskStatus::Queued {
-        return Ok(false);
-    }
+    Ok(task.status == TaskStatus::Queued && unstarted(db, task)?)
+}
+/// Queued work that has not started, including work that is only waiting on
+/// its dependencies, may be cancelled.
+pub(super) fn cancellable(db: &Connection, task: &Task) -> Result<bool> {
+    Ok(
+        (task.status == TaskStatus::Queued || Store::waiting_on_dependencies_on(db, task)?)
+            && unstarted(db, task)?,
+    )
+}
+fn unstarted(db: &Connection, task: &Task) -> Result<bool> {
     let decided: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM swarm_task_decisions WHERE task_id=?1)",
         [&task.id],
@@ -111,6 +119,26 @@ fn compute_on(db: &Connection, task: &Task) -> Result<Compute> {
         editable: queued_unstarted(db, task)?,
     })
 }
+/// A fixed, client-safe description of why the task's queued execution has
+/// not been placed. Host error text never crosses this boundary.
+fn placement_issue(db: &Connection, task: &Task) -> Result<Option<String>> {
+    for id in assignments(db, &task.id)? {
+        if let Some(kind) = super::allocation::placement_issue(db, &id)? {
+            return Ok(Some(
+                match kind.as_str() {
+                    "endpoint" => "The guest runner WebSocket endpoint is unavailable. Retrying.",
+                    "package" => "A compatible guest runner package is missing or invalid on the compute host. Retrying.",
+                    "shell" => "The selected guest image is missing its required command shell. Retrying.",
+                    "image" => "The selected guest image and runner package are incompatible. Retrying.",
+                    "container" => "The selected container is not defined on its app server. Save it again from Hive. Retrying.",
+                    _ => "Compute placement failed and is being retried. See the app-server log.",
+                }
+                .into(),
+            ));
+        }
+    }
+    Ok(None)
+}
 impl Service {
     #[cfg(test)]
     pub(super) fn task_compute(&self, workspace: &str, id: &str) -> Result<Compute> {
@@ -135,11 +163,27 @@ impl Service {
                 TaskObservation::Detail { task, .. } => super::task_requeue::eligible(&tx, task)?,
                 TaskObservation::List { .. } => false,
             };
+            let can_abandon = match &observation {
+                TaskObservation::Detail { task, .. } => {
+                    super::task_abandon::stuck_assignment(&tx, task, crate::runner::now())?
+                        .is_some()
+                }
+                TaskObservation::List { .. } => false,
+            };
+            let placement_issue = match &observation {
+                TaskObservation::Detail { task, .. } => placement_issue(&tx, task)?,
+                TaskObservation::List { .. } => None,
+            };
             Ok(client::Response {
                 version: client::VERSION,
                 workspace_id: request.workspace_id.clone(),
-                can_cancel: compute.as_ref().is_some_and(|c| c.editable),
+                can_cancel: match &observation {
+                    TaskObservation::Detail { task, .. } => cancellable(&tx, task)?,
+                    TaskObservation::List { .. } => false,
+                },
                 can_requeue,
+                can_abandon,
+                placement_issue,
                 observation,
                 compute,
             })

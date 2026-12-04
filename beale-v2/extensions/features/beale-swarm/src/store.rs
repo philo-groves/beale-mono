@@ -12,6 +12,7 @@ mod task_assessments;
 mod task_assessor;
 mod task_continuation;
 pub use operator_tasks::{ManualTask, assignment_cluster};
+pub use task_assessor::{AssessorFeedback, MAX_FEEDBACK_ROUNDS};
 pub use task_continuation::WorkerContinuation;
 mod task_queue;
 mod task_tools;
@@ -43,6 +44,7 @@ pub const MIGRATIONS: &[&str] = &[
     crate::artifacts::cleanup::MIGRATION,
     task_continuation::MIGRATION,
     task_assessor::MIGRATION,
+    crate::artifacts::USAGE_MIGRATION,
 ];
 
 pub fn migrate(db: &HostDatabase) -> Result<()> {

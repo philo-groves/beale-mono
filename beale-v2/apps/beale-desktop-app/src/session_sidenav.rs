@@ -1,4 +1,5 @@
 use crate::design::FadeText;
+use beale_contracts::swarm::execution;
 use beale_contracts::v1::{
     SessionDetail, SessionRunbook, SessionStreamEvent, SessionStreamKind, SessionSubagentSummary,
     SessionTokenUsage, SessionUsageSnapshot,
@@ -11,12 +12,102 @@ use std::time::Duration;
 
 use crate::{
     State, ThemeStyle,
-    icons::{ARROW_LEFT, ARROW_RIGHT, SESSION_CACHE_RATE, SESSION_TOKENS, TRACKING},
+    icons::{ARROW_LEFT, ARROW_RIGHT, FLEET, SESSION_CACHE_RATE, SESSION_TOKENS, TRACKING},
     in_place_menu, ui_font,
 };
 
 pub(crate) const WIDTH: f32 = 292.0;
 pub(crate) const INSET: f32 = 12.0;
+
+fn execution_enabled(state: &State) -> bool {
+    let Some(workspace) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+        .map(|summary| summary.workspace_id.as_str())
+    else {
+        return false;
+    };
+    state.features.iter().any(|feature| {
+        feature.id == beale_contracts::swarm::FEATURE_ID
+            && feature.enabled
+            && (feature.all_workspaces || feature.workspace_ids.iter().any(|id| id == workspace))
+    })
+}
+
+pub(crate) fn start_execution_load(state: &mut State) {
+    if !execution_enabled(state) || !state.session_sidenav_visible {
+        state.session_execution = None;
+        state.session_execution_error = false;
+        state.session_execution_popup = None;
+        return;
+    }
+    if state.session_execution_loading {
+        return;
+    }
+    let Some(summary) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+    else {
+        return;
+    };
+    let request = execution::Request {
+        version: execution::VERSION,
+        workspace_id: summary.workspace_id.clone(),
+        session_id: summary.id.clone(),
+    };
+    let Some(handle) = crate::AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    state.session_execution_loading = true;
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Execution runtime unavailable".to_owned())
+            .and_then(|runtime| runtime.block_on(crate::task_client::execution(&request)));
+        handle.update_if(move |state, _| {
+            state.session_execution_loading = false;
+            let current = state
+                .active_session
+                .as_ref()
+                .and_then(|detail| detail.summary.as_ref())
+                .is_some_and(|summary| {
+                    summary.id == request.session_id && summary.workspace_id == request.workspace_id
+                });
+            if !current || !execution_enabled(state) {
+                return false;
+            }
+            match result {
+                Ok(snapshot) => {
+                    let changed = state.session_execution.as_ref() != Some(&snapshot)
+                        || state.session_execution_error;
+                    state.session_execution_error = false;
+                    if state.session_execution_popup.as_ref().is_some_and(|id| {
+                        !snapshot
+                            .servers
+                            .iter()
+                            .flat_map(|server| &server.resources)
+                            .any(|resource| &resource.id == id)
+                    }) {
+                        state.session_execution_popup = None;
+                    }
+                    state.session_execution = Some(snapshot);
+                    changed
+                }
+                Err(_) => {
+                    let changed =
+                        state.session_execution.is_some() || !state.session_execution_error;
+                    state.session_execution = None;
+                    state.session_execution_error = true;
+                    state.session_execution_popup = None;
+                    changed
+                }
+            }
+        });
+    });
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UsageMenu {
@@ -38,6 +129,7 @@ impl UsageMenu {
 }
 
 fn open_menu(state: &mut State, menu: UsageMenu) {
+    state.session_execution_popup = None;
     if state.session_usage_menu != Some(menu) {
         state.session_usage_menu = Some(menu);
         state.session_usage_snapshot_index = state
@@ -219,14 +311,12 @@ fn usage_row(menu: UsageMenu, active: bool, content: UsageRowContent, theme: The
         )
 }
 
-pub(crate) fn render(
-    detail: Option<&SessionDetail>,
-    live_events: &[SessionStreamEvent],
-    agent_role: &str,
-    live_ms: u64,
-    active_menu: Option<UsageMenu>,
-    theme: ThemeStyle<'_>,
-) -> El {
+pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
+    let detail = state.active_session.as_ref();
+    let live_events = &state.session_live_events;
+    let agent_role = state.session_agent_role.as_str();
+    let live_ms = state.session_role_live_ms();
+    let active_menu = state.session_usage_menu;
     let sidebar_title = "Session".to_owned();
 
     let live_detail = crate::sessions::detail_for_agent(detail, live_events, agent_role, live_ms);
@@ -537,7 +627,236 @@ pub(crate) fn render(
                 ),
         );
     }
+    if execution_enabled(state) {
+        sidebar = sidebar.child(execution_rows(state, theme));
+    }
     sidebar
+}
+
+const RESOURCE_DIAMETER: f32 = 18.0;
+
+fn resource_pie(active: usize, capacity: u32, theme: ThemeStyle<'_>) -> El {
+    let center = RESOURCE_DIAMETER / 2.0;
+    let radius = center - 1.5;
+    let capacity = capacity.max(1) as usize;
+    let mut shape = Shape::new();
+    for index in 0..active.min(capacity) {
+        let from = index as f32 / capacity as f32;
+        let to = (index + 1) as f32 / capacity as f32;
+        let steps = ((to - from) * 64.0).ceil().max(3.0) as usize;
+        let mut points = vec![[center, center]];
+        for step in 0..=steps {
+            let angle = std::f32::consts::TAU * (from + (to - from) * step as f32 / steps as f32)
+                - std::f32::consts::FRAC_PI_2;
+            points.push([center + radius * angle.cos(), center + radius * angle.sin()]);
+        }
+        shape = shape.fill(points, theme.accent());
+    }
+    for index in 1..active.min(capacity) {
+        let angle =
+            std::f32::consts::TAU * index as f32 / capacity as f32 - std::f32::consts::FRAC_PI_2;
+        shape = shape.line(
+            [center, center],
+            [center + radius * angle.cos(), center + radius * angle.sin()],
+            1.0,
+            LineCap::Butt,
+            theme.color("#1b1b1b"),
+        );
+    }
+    let outline: Vec<_> = (0..48)
+        .map(|step| {
+            let angle = std::f32::consts::TAU * step as f32 / 48.0;
+            [center + radius * angle.cos(), center + radius * angle.sin()]
+        })
+        .collect();
+    shape = shape.stroke_with(outline, true, 1.3, LineCap::Round, theme.color("#aaaaaa"));
+    canvas(shape.view_box(RESOURCE_DIAMETER, RESOURCE_DIAMETER))
+        .size(RESOURCE_DIAMETER, RESOURCE_DIAMETER)
+}
+
+fn execution_rows(state: &State, theme: ThemeStyle<'_>) -> El {
+    let servers = state
+        .session_execution
+        .as_ref()
+        .map_or(&[][..], |snapshot| snapshot.servers.as_slice());
+    if servers.is_empty() && state.session_execution.is_some() {
+        return col().w_full();
+    }
+    let mut section = col().w_full().gap(4.0).child(
+        el().key("session-execution-divider")
+            .role("separator")
+            .w_full()
+            .h(1.0)
+            .my(5.0)
+            .fill(theme.color("#303030")),
+    );
+    if servers.is_empty() {
+        let status = if state.session_execution_error {
+            "Swarm execution unavailable"
+        } else {
+            "Loading Swarm resources…"
+        };
+        return section.child(
+            text(status)
+                .font(ui_font(11.0, 400.0))
+                .color(theme.color("#929292")),
+        );
+    }
+    for server in servers {
+        let mut circles = row().center_y().gap(5.0);
+        for resource in &server.resources {
+            let id = resource.id.clone();
+            let key = format!("session-execution-resource-{id}");
+            let active = resource.agents.len();
+            let label = format!(
+                "{}: {active} of {} agents{}",
+                resource.key,
+                resource.max_concurrent_agents,
+                if resource.prepared { "" } else { ", starting" }
+            );
+            circles = circles.child(
+                el().key(key)
+                    .role("button")
+                    .label(label)
+                    .size(22.0, 26.0)
+                    .center()
+                    .on_press({
+                        let id = id.clone();
+                        move |state: &mut State| {
+                            state.session_execution_popup = Some(id.clone());
+                            state.session_usage_menu = None;
+                        }
+                    })
+                    .on_hover({
+                        let id = id.clone();
+                        move |state: &mut State| {
+                            state.session_execution_hovered = Some(id.clone());
+                            state.session_execution_popup = Some(id.clone());
+                            state.session_usage_menu = None;
+                        }
+                    })
+                    .on_hover_change(move |state: &mut State, inside, _| {
+                        if inside {
+                            state.session_execution_hovered = Some(id.clone());
+                            state.session_execution_popup = Some(id.clone());
+                            state.session_usage_menu = None;
+                        } else if state.session_execution_hovered.as_deref() == Some(&id) {
+                            state.session_execution_hovered = None;
+                            if !state.session_execution_popup_hovered {
+                                state.session_execution_popup = None;
+                            }
+                        }
+                    })
+                    .hover_delays(Duration::ZERO, Duration::from_millis(250))
+                    .child(resource_pie(active, resource.max_concurrent_agents, theme)),
+            );
+        }
+        section = section.child(
+            row()
+                .w_full()
+                .h(30.0)
+                .center_y()
+                .gap(7.0)
+                .child(icon(&FLEET, 14.0).color(theme.color("#aaaaaa")))
+                .child(
+                    text(state.fleet.execution_server_name(&server.id))
+                        .font(ui_font(12.0, 400.0))
+                        .color(theme.color("#e7e7e7"))
+                        .max_w(96.0)
+                        .fade_truncate(),
+                )
+                .child(el().grow(1.0))
+                .child(circles.max_w(122.0).scroll_x()),
+        );
+    }
+    section
+}
+
+pub(crate) fn execution_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    let id = state.session_execution_popup.as_ref()?;
+    let resource = state
+        .session_execution
+        .as_ref()?
+        .servers
+        .iter()
+        .flat_map(|server| &server.resources)
+        .find(|resource| &resource.id == id)?;
+    let mut content = col()
+        .w_full()
+        .gap(9.0)
+        .child(
+            text(&resource.key)
+                .font(ui_font(14.0, 550.0))
+                .color(theme.color("#eeeeee")),
+        )
+        .child(
+            text(format!(
+                "{} / {} agents",
+                resource.agents.len(),
+                resource.max_concurrent_agents
+            ))
+            .font(ui_font(11.0, 400.0))
+            .color(theme.color("#929292")),
+        );
+    if resource.agents.is_empty() {
+        content = content.child(
+            text(if resource.prepared {
+                "No agents running"
+            } else {
+                "Starting resource"
+            })
+            .font(ui_font(12.0, 400.0))
+            .color(theme.color("#aaaaaa")),
+        );
+    }
+    for agent in &resource.agents {
+        content = content.child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(
+                    text(agent.role.clone())
+                        .font(ui_font(12.0, 500.0))
+                        .color(theme.color("#eeeeee")),
+                )
+                .child(
+                    text(if agent.last_message.is_empty() {
+                        "Working…".to_owned()
+                    } else {
+                        agent.last_message.clone()
+                    })
+                    .w_full()
+                    .wrap()
+                    .font(ui_font(11.0, 400.0))
+                    .color(theme.color("#aaaaaa")),
+                ),
+        );
+    }
+    let panel = col()
+        .key("session-execution-popup")
+        .role("dialog")
+        .label("Resource agents")
+        .w(350.0)
+        .padding(14.0)
+        .child(content.max_h(480.0).scroll(ScrollSpec {
+            stick_bottom: false,
+        }));
+    Some(
+        in_place_menu::popup_surface(panel, theme.color("#242424"))
+            .anchored_fit(
+                format!("session-execution-resource-{id}"),
+                Side::Left,
+                Align::Start,
+                24.0,
+            )
+            .on_hover_change(|state: &mut State, inside, _| {
+                state.session_execution_popup_hovered = inside;
+                if !inside && state.session_execution_hovered.is_none() {
+                    state.session_execution_popup = None;
+                }
+            })
+            .hover_delays(Duration::ZERO, Duration::from_millis(250)),
+    )
 }
 
 const CHART_WIDTH: f32 = 322.0;
@@ -1248,4 +1567,129 @@ fn chart_legend(label: &'static str, color: &'static str, theme: ThemeStyle<'_>)
                 .font(ui_font(10.5, 400.0))
                 .color(theme.color("#999999")),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use beale_contracts::v1::SessionModelUsage;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn sidenav_and_insights_include_saved_and_live_subagent_tokens() {
+        let mut state = crate::visual_preview::fixture("session-insights");
+        state.session_agent_role = "reviewer".into();
+        state.session_sidenav_visible = true;
+        let mut runtime = Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let has_text = |runtime: &Runtime<State>, key: &str, expected: &str| {
+            runtime.elements().iter().any(|item| {
+                item.key.as_deref() == Some(key) && item.text.as_deref() == Some(expected)
+            })
+        };
+        assert!(has_text(&runtime, "session-sidenav-tokens", "35k Tokens"));
+        assert!(has_text(&runtime, "tracking-metric-value-0", "35.0K"));
+        runtime.state.session_live_events.push(SessionStreamEvent {
+            kind: SessionStreamKind::UsageUpdated as i32,
+            usage_delta: Some(SessionModelUsage {
+                role: "reviewer".into(),
+                model: "Example Analyst".into(),
+                provider: beale_contracts::v1::ProviderId::Anthropic as i32,
+                method: beale_contracts::v1::AuthMethod::ApiKey as i32,
+                usage: Some(SessionTokenUsage {
+                    input_tokens: 500,
+                    output_tokens: 100,
+                    measured_calls: 1,
+                    total_calls: 1,
+                    ..Default::default()
+                }),
+            }),
+            ..Default::default()
+        });
+        runtime.frame(1.0);
+        assert!(has_text(&runtime, "session-sidenav-tokens", "35.6k Tokens"));
+        assert!(has_text(&runtime, "tracking-metric-value-0", "35.6K"));
+    }
+
+    #[test]
+    fn empty_execution_snapshot_hides_its_section() {
+        let mut state = crate::visual_preview::fixture("session");
+        let summary = state
+            .active_session
+            .as_ref()
+            .unwrap()
+            .summary
+            .as_ref()
+            .unwrap();
+        state.features.push(crate::extensions_view::FeatureEntry {
+            id: beale_contracts::swarm::FEATURE_ID.into(),
+            name: "Swarm".into(),
+            description: String::new(),
+            enabled: true,
+            has_prompt_extension: true,
+            tool_count: 0,
+            workspace_ids: vec![],
+            all_workspaces: true,
+        });
+        state.session_execution = Some(execution::Response {
+            version: execution::VERSION,
+            workspace_id: summary.workspace_id.clone(),
+            session_id: summary.id.clone(),
+            servers: vec![],
+        });
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("session-execution-divider").is_none());
+        runtime
+            .state
+            .session_execution
+            .as_mut()
+            .unwrap()
+            .servers
+            .push(execution::Server {
+                id: "local".into(),
+                resources: vec![],
+            });
+        runtime.frame(1.0);
+        assert!(runtime.find("session-execution-divider").is_some());
+    }
+
+    #[test]
+    fn execution_section_respects_swarm_toggle_and_workspace_scope() {
+        let mut state = crate::visual_preview::fixture("session");
+        let workspace = state
+            .active_session
+            .as_ref()
+            .unwrap()
+            .summary
+            .as_ref()
+            .unwrap()
+            .workspace_id
+            .clone();
+        state.features.push(crate::extensions_view::FeatureEntry {
+            id: beale_contracts::swarm::FEATURE_ID.into(),
+            name: "Swarm".into(),
+            description: String::new(),
+            enabled: true,
+            has_prompt_extension: true,
+            tool_count: 0,
+            workspace_ids: vec![],
+            all_workspaces: true,
+        });
+        assert!(execution_enabled(&state));
+        state.features.last_mut().unwrap().all_workspaces = false;
+        assert!(!execution_enabled(&state));
+        state
+            .features
+            .last_mut()
+            .unwrap()
+            .workspace_ids
+            .push(workspace);
+        assert!(execution_enabled(&state));
+        state.features.last_mut().unwrap().enabled = false;
+        assert!(!execution_enabled(&state));
+        state.session_execution_popup = Some("resource-example".into());
+        start_execution_load(&mut state);
+        assert!(state.session_execution_popup.is_none());
+    }
 }

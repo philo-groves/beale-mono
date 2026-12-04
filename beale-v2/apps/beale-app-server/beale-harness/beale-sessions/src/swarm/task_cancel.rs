@@ -31,7 +31,7 @@ impl Service {
                 return Ok(response);
             }
             let task=task_compute::task(&tx,&request.workspace_id,&request.task_id)?;
-            ensure!(task.revision==request.expected_revision && task_compute::queued_unstarted(&tx,&task)?,"task changed or execution already started");
+            ensure!(task.revision==request.expected_revision && task_compute::cancellable(&tx,&task)?,"task changed or execution already started");
             for id in task_compute::assignments(&tx,&task.id)? {
                 tx.execute("INSERT OR IGNORE INTO swarm_compute_cancellations VALUES(?1)",[id])?;
             }

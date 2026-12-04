@@ -61,6 +61,8 @@ async fn serve(proxy: Proxy, principal: Principal, socket: axum::extract::ws::We
     let mut announced = HashSet::new();
     let mut controls = std::collections::HashMap::new();
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    let effects = Arc::new(tokio::sync::Semaphore::new(RUNNER_EFFECTS));
+    let backlog = Arc::new(tokio::sync::Semaphore::new(RUNNER_BACKLOG));
     loop {
         tokio::select! {
             input = stream.next() => {
@@ -90,12 +92,25 @@ async fn serve(proxy: Proxy, principal: Principal, socket: axum::extract::ws::We
                         if send(&mut sink,&frame).await.is_err() {return;}
                     }
                 } else {
-                    let Ok(permit) = proxy.slots.clone().try_acquire_owned() else { break; };
+                    // Only a runner far beyond any real workload is disconnected.
+                    // Busy slots make a request wait; they never drop the socket,
+                    // which would leave every operation in flight indeterminate.
+                    let Ok(accepted) = backlog.clone().try_acquire_owned() else { break; };
                     let worker = proxy.clone(); let principal = principal.clone(); let sender = sender.clone();
+                    let effects = effects.clone();
                     // Host effects outlive the socket. Reconnection observes their
                     // durable status instead of dropping and repeating the effect.
                     tokio::spawn(async move {
-                        let _permit = permit;
+                        let _accepted = accepted;
+                        // Heartbeats, checkpoints and other brief journal work
+                        // are never queued behind slow provider or tool calls.
+                        let _slots = if matches!(frame.body, Request::Infer(_) | Request::CallTool(_)) {
+                            let Ok(own) = effects.acquire_owned().await else { return; };
+                            let Ok(shared) = worker.slots.clone().acquire_owned().await else { return; };
+                            Some((own, shared))
+                        } else {
+                            None
+                        };
                         let result = worker.handle(&principal,frame).await;
                         let _ = sender.send(result).await;
                     });

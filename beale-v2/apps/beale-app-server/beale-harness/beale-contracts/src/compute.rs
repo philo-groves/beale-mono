@@ -1,5 +1,6 @@
 //! Shared Hive inventory and compute selection contracts.
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io;
 use uuid::Uuid;
 
@@ -56,41 +57,20 @@ impl WorkspaceScope {
 pub struct Cluster {
     pub id: Uuid,
     pub name: String,
-    #[serde(default)]
-    pub used_for: ClusterUsage,
     pub members: Vec<Member>,
     #[serde(default)]
     pub workspace_scope: WorkspaceScope,
 }
 
 impl Cluster {
-    pub fn available_for(&self, workspace: &str, purpose: crate::runner::Purpose) -> bool {
+    pub fn available_for(&self, workspace: &str) -> bool {
         !self.members.is_empty()
-            && match purpose {
-                crate::runner::Purpose::Discovery => self.used_for.discovery,
-                crate::runner::Purpose::Validation => self.used_for.validation,
-            }
             && (self.workspace_scope.all_workspaces
                 || self
                     .workspace_scope
                     .workspace_ids
                     .iter()
                     .any(|id| id == workspace))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ClusterUsage {
-    pub discovery: bool,
-    pub validation: bool,
-}
-
-impl Default for ClusterUsage {
-    fn default() -> Self {
-        Self {
-            discovery: true,
-            validation: true,
-        }
     }
 }
 
@@ -119,10 +99,36 @@ pub struct Container {
     pub engine: ContainerEngine,
     pub host: String,
     pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<String>,
     #[serde(default)]
     pub allow_auto_scaling: bool,
     #[serde(default = "default_max_concurrent_agents")]
     pub max_concurrent_agents: u32,
+}
+
+pub const MAX_DOCKERFILE_BYTES: usize = 32 * 1024;
+
+pub fn dockerfile_image(id: Uuid, source: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(source.as_bytes()));
+    format!("beale-local-{id}:{}", &digest[..32])
+}
+
+pub fn validate_dockerfile(source: &str) -> io::Result<()> {
+    if source.trim().is_empty()
+        || source.len() > MAX_DOCKERFILE_BYTES
+        || source.contains('\0')
+        || !source.lines().any(|line| {
+            line.split_ascii_whitespace()
+                .next()
+                .is_some_and(|instruction| instruction.eq_ignore_ascii_case("FROM"))
+        })
+    {
+        return Err(invalid(
+            "Enter a Dockerfile of up to 32 KiB with a FROM instruction.",
+        ));
+    }
+    Ok(())
 }
 
 fn default_max_concurrent_agents() -> u32 {
@@ -135,7 +141,7 @@ pub struct Inventory {
     pub containers: Vec<Container>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
     content = "payload",
@@ -234,6 +240,14 @@ impl Inventory {
             Edit::RemoveCluster(id) => self.clusters.retain(|item| item.id != id),
             Edit::SaveContainer(container) => {
                 validate_name(&container.name)?;
+                if let Some(source) = &container.dockerfile {
+                    validate_dockerfile(source)?;
+                    if container.image != dockerfile_image(container.id, source) {
+                        return Err(invalid(
+                            "Dockerfile image reference does not match its source.",
+                        ));
+                    }
+                }
                 if container.max_concurrent_agents == 0 {
                     return Err(invalid("Max Concurrent Agents must be positive."));
                 }
@@ -283,6 +297,42 @@ fn validate_name(name: &str) -> io::Result<()> {
 
 pub const INVENTORY_PATH: &str = "/v1/hive/inventory";
 pub const INVENTORY_EDIT_PATH: &str = "/v1/hive/inventory/edit";
+pub const DOCKERFILE_DRAFT_PATH: &str = "/v1/hive/containers/dockerfile/draft";
+pub const DOCKERFILE_DRAFT_STREAM_PATH: &str = "/v1/hive/containers/dockerfile/draft/stream";
+pub const DOCKERFILE_DRAFT_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
+pub const MAX_DOCKERFILE_DRAFT_EVENT_BYTES: usize = MAX_DOCKERFILE_BYTES * 6 + 8 * 1024;
+pub const MAX_DOCKERFILE_INSTRUCTIONS_BYTES: usize = 8 * 1024;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerfileDraftRequest {
+    pub instructions: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerfileDraftResponse {
+    pub dockerfile: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DockerfileDraftEvent {
+    Progress {
+        text: String,
+    },
+    ReasoningDelta {
+        text: String,
+        output_index: u64,
+        summary_index: u64,
+    },
+    DraftDelta {
+        text: String,
+    },
+    Completed {
+        dockerfile: String,
+    },
+    Failed {
+        message: String,
+    },
+}
 pub const MAX_INVENTORY_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -299,46 +349,67 @@ pub struct Mutation {
 }
 
 /// None selects Local Only, which is always available for both purposes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmConfiguration {
+    None,
+    Subagents,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
+    #[serde(default)]
+    pub agent: Option<Uuid>,
+    #[serde(default)]
+    pub lead: Option<Uuid>,
     pub discovery: Option<Uuid>,
     pub validation: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swarm_configuration: Option<SwarmConfiguration>,
 }
 impl Selection {
     pub fn for_purpose(cluster_id: Option<Uuid>, purpose: crate::runner::Purpose) -> Self {
         match purpose {
             crate::runner::Purpose::Discovery => Self {
                 discovery: cluster_id,
-                validation: None,
+                ..Self::default()
             },
             crate::runner::Purpose::Validation => Self {
-                discovery: None,
                 validation: cluster_id,
+                ..Self::default()
             },
         }
     }
 
     pub fn validate(&self, inventory: &Inventory, workspace: &str) -> io::Result<()> {
-        for (id, discovery) in [(self.discovery, true), (self.validation, false)] {
-            if let Some(id) = id {
-                let cluster = inventory
-                    .clusters
-                    .iter()
-                    .find(|c| c.id == id)
-                    .ok_or_else(|| invalid("Selected cluster is unavailable."))?;
-                if !cluster.available_for(
-                    workspace,
-                    if discovery {
-                        crate::runner::Purpose::Discovery
-                    } else {
-                        crate::runner::Purpose::Validation
-                    },
-                ) {
-                    return Err(invalid(
-                        "Selected cluster is unavailable for this workspace or purpose.",
-                    ));
-                }
+        match self.swarm_configuration {
+            Some(SwarmConfiguration::None)
+                if self.lead.is_some() || self.discovery.is_some() || self.validation.is_some() =>
+            {
+                return Err(invalid("Standalone sessions cannot select Swarm compute."));
+            }
+            Some(SwarmConfiguration::Subagents) if self.agent.is_some() => {
+                return Err(invalid("Subagents sessions cannot select Agent Compute."));
+            }
+            None if self.agent.is_some() || self.lead.is_some() => {
+                return Err(invalid("Legacy sessions cannot select agent compute."));
+            }
+            _ => {}
+        }
+        for id in [self.agent, self.lead, self.discovery, self.validation]
+            .into_iter()
+            .flatten()
+        {
+            let cluster = inventory
+                .clusters
+                .iter()
+                .find(|c| c.id == id)
+                .ok_or_else(|| invalid("Selected cluster is unavailable."))?;
+            if !cluster.available_for(workspace) {
+                return Err(invalid(
+                    "Selected cluster is unavailable for this workspace.",
+                ));
             }
         }
         Ok(())
@@ -357,36 +428,140 @@ impl TryFrom<crate::v1::ComputeSelection> for Selection {
             }
         }
         Ok(Self {
+            agent: id(&value.agent_cluster_id)?,
+            lead: id(&value.lead_cluster_id)?,
             discovery: id(&value.discovery_cluster_id)?,
             validation: id(&value.validation_cluster_id)?,
+            swarm_configuration: match value.swarm_configuration.as_str() {
+                "" => None,
+                "none" => Some(SwarmConfiguration::None),
+                "subagents" => Some(SwarmConfiguration::Subagents),
+                _ => return Err(invalid("Invalid Swarm configuration.")),
+            },
         })
     }
 }
 impl From<Selection> for crate::v1::ComputeSelection {
     fn from(value: Selection) -> Self {
         Self {
+            agent_cluster_id: value.agent.map(|id| id.to_string()).unwrap_or_default(),
+            lead_cluster_id: value.lead.map(|id| id.to_string()).unwrap_or_default(),
             discovery_cluster_id: value.discovery.map(|id| id.to_string()).unwrap_or_default(),
             validation_cluster_id: value
                 .validation
                 .map(|id| id.to_string())
                 .unwrap_or_default(),
+            swarm_configuration: match value.swarm_configuration {
+                None => String::new(),
+                Some(SwarmConfiguration::None) => "none".into(),
+                Some(SwarmConfiguration::Subagents) => "subagents".into(),
+            },
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dockerfile_draft_stream_events_round_trip_with_explicit_kinds() {
+        use super::DockerfileDraftEvent;
+        let events = [
+            DockerfileDraftEvent::Progress {
+                text: "Preparing example draft".into(),
+            },
+            DockerfileDraftEvent::ReasoningDelta {
+                text: "Selecting example packages".into(),
+                output_index: 2,
+                summary_index: 3,
+            },
+            DockerfileDraftEvent::DraftDelta {
+                text: "FROM example.test/base:1".into(),
+            },
+            DockerfileDraftEvent::Completed {
+                dockerfile: "FROM example.test/base:1".into(),
+            },
+            DockerfileDraftEvent::Failed {
+                message: "Example failure".into(),
+            },
+        ];
+        for event in events {
+            let encoded = serde_json::to_vec(&event).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<DockerfileDraftEvent>(&encoded).unwrap(),
+                event
+            );
+        }
+        assert!(
+            serde_json::from_str::<DockerfileDraftEvent>(r#"{"kind":"unknown","text":"example"}"#)
+                .is_err()
+        );
+    }
+
     use super::*;
     #[test]
-    fn selections_require_workspace_and_purpose_but_local_is_always_available() {
+    fn old_cluster_usage_is_ignored_when_loading_inventory() {
+        let id = Uuid::new_v4();
+        let old = serde_json::json!({
+            "id": id,
+            "name": "Example cluster",
+            "used_for": {"discovery": false, "validation": false},
+            "members": [{
+                "id": {"kind": "server", "id": LOCAL_HOST},
+                "label": "Local app server"
+            }]
+        });
+        let cluster: Cluster = serde_json::from_value(old).unwrap();
+        assert!(cluster.available_for("workspace-example"));
+        assert!(
+            serde_json::to_value(cluster)
+                .unwrap()
+                .get("used_for")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn dockerfile_source_is_bound_to_its_local_image_and_old_records_remain_valid() {
+        let id = Uuid::new_v4();
+        let source = "FROM example.test/research:1\nRUN echo example";
+        let mut container = Container {
+            id,
+            name: "Example container".into(),
+            engine: ContainerEngine::Docker,
+            host: LOCAL_HOST.into(),
+            image: dockerfile_image(id, source),
+            dockerfile: Some(source.into()),
+            allow_auto_scaling: false,
+            max_concurrent_agents: 1,
+        };
+        let mut inventory = Inventory::default();
+        inventory
+            .apply(Edit::SaveContainer(container.clone()))
+            .unwrap();
+        container.image = "example:wrong".into();
+        assert!(
+            Inventory::default()
+                .apply(Edit::SaveContainer(container))
+                .is_err()
+        );
+        assert!(validate_dockerfile("# FROM example:1\nRUN echo example").is_err());
+        assert!(
+            validate_dockerfile("FROM\texample:1\nCOPY --from=0 /bin/example /bin/example").is_ok()
+        );
+        let old: Container = serde_json::from_value(serde_json::json!({
+            "id": id, "name": "Example old container", "engine": "Docker",
+            "host": LOCAL_HOST, "image": "example:stable", "max_concurrent_agents": 1
+        }))
+        .unwrap();
+        assert!(old.dockerfile.is_none());
+        inventory.apply(Edit::SaveContainer(old)).unwrap();
+    }
+    #[test]
+    fn selections_require_workspace_but_local_is_always_available() {
         let workspace = Uuid::new_v4().to_string();
         let cluster = Cluster {
             id: Uuid::new_v4(),
             name: "Example cluster".into(),
-            used_for: ClusterUsage {
-                discovery: false,
-                validation: true,
-            },
             workspace_scope: WorkspaceScope {
                 all_workspaces: false,
                 workspace_ids: vec![workspace.clone()],
@@ -406,17 +581,15 @@ mod tests {
         Selection::default()
             .validate(&inventory, "another-workspace")
             .unwrap();
-        assert!(
-            Selection {
-                discovery: Some(cluster.id),
-                validation: None
-            }
-            .validate(&inventory, &workspace)
-            .is_err()
-        );
+        Selection {
+            discovery: Some(cluster.id),
+            ..Default::default()
+        }
+        .validate(&inventory, &workspace)
+        .unwrap();
         let selection = Selection {
-            discovery: None,
             validation: Some(cluster.id),
+            ..Default::default()
         };
         selection.validate(&inventory, &workspace).unwrap();
         assert!(selection.validate(&inventory, "another-workspace").is_err());
@@ -425,9 +598,77 @@ mod tests {
         assert!(
             Selection::try_from(crate::v1::ComputeSelection {
                 discovery_cluster_id: "not-an-id".into(),
-                validation_cluster_id: String::new()
+                ..Default::default()
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn session_compute_modes_validate_and_round_trip() {
+        use prost::Message;
+        let workspace = "workspace-example";
+        let id = Uuid::new_v4();
+        let inventory = Inventory {
+            clusters: vec![Cluster {
+                id,
+                name: "Example compute".into(),
+                members: vec![Member {
+                    id: MemberId::Server {
+                        id: LOCAL_HOST.into(),
+                    },
+                    label: "Example server".into(),
+                }],
+                workspace_scope: WorkspaceScope {
+                    all_workspaces: false,
+                    workspace_ids: vec![workspace.into()],
+                },
+            }],
+            containers: Vec::new(),
+        };
+        let standalone = Selection {
+            agent: Some(id),
+            swarm_configuration: Some(SwarmConfiguration::None),
+            ..Default::default()
+        };
+        standalone.validate(&inventory, workspace).unwrap();
+        assert!(standalone.validate(&inventory, "other-workspace").is_err());
+        let wire: crate::v1::ComputeSelection = standalone.clone().into();
+        let decoded = crate::v1::ComputeSelection::decode(wire.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(Selection::try_from(decoded).unwrap(), standalone);
+        assert!(
+            Selection {
+                lead: Some(id),
+                ..standalone.clone()
+            }
+            .validate(&inventory, workspace)
+            .is_err()
+        );
+        let swarm = Selection {
+            lead: Some(id),
+            swarm_configuration: Some(SwarmConfiguration::Subagents),
+            ..Default::default()
+        };
+        swarm.validate(&inventory, workspace).unwrap();
+        assert!(
+            Selection {
+                agent: Some(id),
+                ..swarm.clone()
+            }
+            .validate(&inventory, workspace)
+            .is_err()
+        );
+        assert_eq!(
+            Selection::try_from(crate::v1::ComputeSelection {
+                swarm_configuration: "unknown".into(),
+                ..Default::default()
+            })
+            .err()
+            .map(|error| error.kind()),
+            Some(io::ErrorKind::InvalidInput)
+        );
+        let old: Selection =
+            serde_json::from_str(r#"{"discovery":null,"validation":null}"#).unwrap();
+        assert_eq!(old, Selection::default());
     }
 }

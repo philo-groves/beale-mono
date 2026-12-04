@@ -178,6 +178,10 @@ async fn requeue_task_from_saved_plan_preserves_inherited_compute_and_creation_r
     f.service
         .db
         .with_connection(|db| {
+            db.execute(
+                "DELETE FROM session_compute WHERE session_id=?1",
+                [&f.root.session_id],
+            )?;
             beale_storage::compute::insert_session_selection(
                 db,
                 &f.root.session_id,
@@ -364,7 +368,7 @@ async fn requeue_task_schema_nine_preserves_original_creation_attempt_on_upgrade
     let reopened = restart_manual(&f);
     assert_eq!(
         reopened.db.schema_version(beale_swarm::FEATURE_ID).unwrap(),
-        14
+        15
     );
     reopened
         .requeue_task(&request(&current(&f, &saved.task.id)))

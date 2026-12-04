@@ -25,16 +25,54 @@ pub struct Candidate {
     pub resource: Resource,
 }
 
+fn selected_cluster(selection: &Selection, purpose: Purpose) -> (Option<uuid::Uuid>, bool) {
+    if let Some(id) = selection.agent {
+        (Some(id), false)
+    } else {
+        (
+            match purpose {
+                Purpose::Discovery => selection.discovery,
+                Purpose::Validation => selection.validation,
+            },
+            true,
+        )
+    }
+}
+
+/// Local Only selects the current host, never its virtualization inventory.
+/// A server member names host execution; VM/container members name guest execution.
+pub fn runs_on_host(
+    inventory: &Inventory,
+    selection: &Selection,
+    workspace: &str,
+    purpose: Purpose,
+) -> Result<bool> {
+    let (cluster, _) = selected_cluster(selection, purpose);
+    let Some(id) = cluster else {
+        return Ok(true);
+    };
+    let cluster = inventory
+        .clusters
+        .iter()
+        .find(|cluster| cluster.id == id)
+        .context("selected compute cluster no longer exists")?;
+    ensure!(
+        cluster.available_for(workspace),
+        "cluster is unavailable for workspace"
+    );
+    Ok(cluster
+        .members
+        .iter()
+        .any(|member| matches!(&member.id, MemberId::Server { id } if id == LOCAL_HOST)))
+}
+
 pub fn eligible_hosts(
     inventory: &Inventory,
     selection: &Selection,
     workspace: &str,
     purpose: Purpose,
 ) -> Result<Vec<String>> {
-    let cluster = match purpose {
-        Purpose::Discovery => selection.discovery,
-        Purpose::Validation => selection.validation,
-    };
+    let (cluster, _) = selected_cluster(selection, purpose);
     let Some(id) = cluster else {
         return Ok(vec![LOCAL_HOST.into()]);
     };
@@ -43,13 +81,6 @@ pub fn eligible_hosts(
         .iter()
         .find(|c| c.id == id)
         .context("selected compute cluster no longer exists")?;
-    ensure!(
-        match purpose {
-            Purpose::Discovery => cluster.used_for.discovery,
-            Purpose::Validation => cluster.used_for.validation,
-        },
-        "cluster is unavailable for requested purpose"
-    );
     ensure!(
         cluster.workspace_scope.all_workspaces
             || cluster
@@ -79,8 +110,8 @@ pub fn eligible_hosts(
     Ok(hosts)
 }
 
-/// Server membership includes its resources; explicit VM/container membership
-/// includes only those resources. Local Only includes local infrastructure.
+/// Only explicitly selected VM/container members are guest candidates.
+/// Server membership and Local Only never expand into virtualization resources.
 pub fn candidates(
     inventory: &Inventory,
     selection: &Selection,
@@ -88,6 +119,9 @@ pub fn candidates(
     purpose: Purpose,
     mut snapshots: Vec<(String, Snapshot)>,
 ) -> Result<Vec<Candidate>> {
+    if runs_on_host(inventory, selection, workspace, purpose)? {
+        return Ok(Vec::new());
+    }
     let hosts = eligible_hosts(inventory, selection, workspace, purpose)?;
     snapshots.retain(|(host, _)| hosts.contains(host));
     snapshots.sort_by(|(a, x), (b, y)| {
@@ -96,18 +130,10 @@ pub fn candidates(
             .then(y.disk_available.cmp(&x.disk_available))
             .then(a.cmp(b))
     });
-    let cluster = match purpose {
-        Purpose::Discovery => selection.discovery,
-        Purpose::Validation => selection.validation,
-    }
-    .and_then(|id| inventory.clusters.iter().find(|c| c.id == id));
+    let (selected, check_purpose) = selected_cluster(selection, purpose);
+    let cluster = selected.and_then(|id| inventory.clusters.iter().find(|c| c.id == id));
     let mut result = Vec::new();
     for (host, snapshot) in snapshots {
-        let all = cluster.is_none_or(|c| {
-            c.members
-                .iter()
-                .any(|m| matches!(&m.id, MemberId::Server { id } if id == &host))
-        });
         let mut machines = snapshot.machines;
         machines.sort_by_key(|a| {
             (
@@ -118,20 +144,19 @@ pub fn candidates(
         for vm in machines {
             if vm.max_concurrent_agents == 0
                 || !(vm.all_workspaces || vm.workspace_ids.iter().any(|id| id == workspace))
-                || !match purpose {
-                    Purpose::Discovery => vm.discovery,
-                    Purpose::Validation => vm.validation,
-                }
+                || (check_purpose
+                    && !match purpose {
+                        Purpose::Discovery => vm.discovery,
+                        Purpose::Validation => vm.validation,
+                    })
             {
                 continue;
             }
-            if all
-                || cluster.is_some_and(|c| {
-                    c.members.iter().any(
+            if cluster.is_some_and(|c| {
+                c.members.iter().any(
                     |m| matches!(&m.id, MemberId::Vm { host: h, id } if h == &host && id == &vm.id),
                 )
-                })
-            {
+            }) {
                 result.push(Candidate {
                     host: host.clone(),
                     resource: Resource::Vm { id: vm.id },
@@ -152,13 +177,11 @@ pub fn candidates(
             )
         });
         for container in containers {
-            if all
-                || cluster.is_some_and(|c| {
-                    c.members
-                        .iter()
-                        .any(|m| matches!(&m.id, MemberId::Container { id } if *id == container.id))
-                })
-            {
+            if cluster.is_some_and(|c| {
+                c.members
+                    .iter()
+                    .any(|m| matches!(&m.id, MemberId::Container { id } if *id == container.id))
+            }) {
                 result.push(Candidate {
                     host: host.clone(),
                     resource: Resource::Container {
@@ -179,6 +202,25 @@ CREATE TABLE swarm_compute_instances(id TEXT PRIMARY KEY,owner TEXT NOT NULL,res
 CREATE TABLE swarm_compute_slots(owner TEXT NOT NULL,assignment_id TEXT NOT NULL,runtime_id TEXT NOT NULL,request TEXT NOT NULL,released INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(owner,assignment_id));
 ";
 
+const PLACEMENT_BACKOFF_MS: u64 = 30_000;
+
+/// The recorded kind of placement failure for an assignment, if any.
+pub(super) fn placement_issue(
+    db: &beale_storage::rusqlite::Connection,
+    id: &str,
+) -> Result<Option<String>> {
+    Ok(db
+        .query_row(
+            "SELECT kind FROM swarm_dispatch_retries WHERE assignment_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// How often the origin renews the owner's reservation for dispatched work.
+const RENEW_INTERVAL_MS: u64 = 60_000;
+
 #[derive(Clone)]
 pub struct Allocator {
     pub db: HostDatabase,
@@ -194,7 +236,7 @@ impl Allocator {
         super::memory::migrate(&db)?;
         Ok(Self { db, journal, hosts })
     }
-    pub async fn allocate(&self, assignment: &Assignment) -> Result<Option<String>> {
+    pub fn selection(&self, assignment: &Assignment) -> Result<Selection> {
         let override_cluster = self.db.with_connection(|db| {
             beale_swarm::store::assignment_cluster(db, &assignment.lease.assignment_id)
         })?;
@@ -202,7 +244,11 @@ impl Allocator {
             Some(cluster) => Selection::for_purpose(cluster, assignment.purpose),
             None => self.db.session_compute(&assignment.session_id)?,
         };
-        self.allocate_with_selection(assignment, &selection).await
+        Ok(selection)
+    }
+    pub async fn allocate(&self, assignment: &Assignment) -> Result<Option<String>> {
+        self.allocate_with_selection(assignment, &self.selection(assignment)?)
+            .await
     }
     pub async fn allocate_with_selection(
         &self,
@@ -219,7 +265,22 @@ impl Allocator {
             "task allocation was cancelled"
         );
         self.reconcile_replacement(id).await?;
+        // Record that this placement is still wanted, whatever this pass
+        // achieves. Placements nobody asks for any more are released by reap.
+        self.touch(id)?;
         let saved: Option<(String, Option<String>, bool)> = self.db.with_connection(|db| Ok(db.query_row("SELECT candidate,runtime_id,released FROM swarm_compute_placements WHERE assignment_id=?1", [id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?))?;
+        if runs_on_host(
+            &self.db.compute_inventory()?.inventory,
+            selection,
+            &assignment.workspace_id,
+            assignment.purpose,
+        )? {
+            ensure!(
+                saved.is_none(),
+                "existing guest placement must be reconciled before host execution"
+            );
+            return Ok(Some(crate::runner::HOST_RUNNER.into()));
+        }
         let mut choices = if let Some((candidate, _, released)) = &saved {
             ensure!(!released, "placement was released");
             let candidate: Candidate = serde_json::from_str(candidate)?;
@@ -268,7 +329,7 @@ impl Allocator {
         for candidate in choices.drain(..) {
             // Validate the host-wide return route before provisioning anything.
             let endpoint = self.hosts.endpoint(&candidate.host, &candidate.resource)?;
-            let candidate:Candidate=self.db.with_connection(|db| { db.execute("INSERT OR IGNORE INTO swarm_compute_placements(assignment_id,candidate) VALUES(?1,?2)", params![id,serde_json::to_string(&candidate)?])?;
+            let candidate:Candidate=self.db.with_connection(|db| { db.execute("INSERT OR IGNORE INTO swarm_compute_placements(assignment_id,candidate,renewed_at) VALUES(?1,?2,?3)", params![id,serde_json::to_string(&candidate)?,i64::try_from(crate::runner::now())?])?;
                 let saved:String=db.query_row("SELECT candidate FROM swarm_compute_placements WHERE assignment_id=?1 AND released=0",[id],|r|r.get(0))?;Ok(serde_json::from_str(&saved)?) })?;
             let response = self
                 .hosts
@@ -294,8 +355,8 @@ impl Allocator {
             };
             self.db.with_connection(|db| {
                 db.execute(
-                    "UPDATE swarm_compute_placements SET runtime_id=?2 WHERE assignment_id=?1",
-                    params![id, runtime_id],
+                    "UPDATE swarm_compute_placements SET runtime_id=?2,renewed_at=?3 WHERE assignment_id=?1",
+                    params![id, runtime_id, i64::try_from(crate::runner::now())?],
                 )?;
                 Ok(())
             })?;
@@ -501,6 +562,147 @@ impl Allocator {
             Ok(())
         })
     }
+    fn touch(&self, id: &str) -> Result<()> {
+        self.db.with_connection(|db| {
+            db.execute(
+                "UPDATE swarm_compute_placements SET renewed_at=?2 WHERE assignment_id=?1",
+                params![id, i64::try_from(crate::runner::now())?],
+            )?;
+            Ok(())
+        })
+    }
+    /// Whether dispatch of this assignment is waiting out a placement failure.
+    pub fn deferred(&self, id: &str) -> Result<bool> {
+        self.db.with_connection(|db| {
+            Ok(db
+                .query_row(
+                    "SELECT retry_after_ms FROM swarm_dispatch_retries WHERE assignment_id=?1",
+                    [id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_some_and(|after| {
+                    after > i64::try_from(crate::runner::now()).unwrap_or(i64::MAX)
+                }))
+        })
+    }
+    /// Records a placement failure. Repeated failures back off up to 30
+    /// seconds, so a missing package or unreachable host is not retried and
+    /// logged every second.
+    pub fn failed(&self, id: &str, error: &anyhow::Error) -> Result<()> {
+        let kind = match error.downcast_ref::<super::SetupError>() {
+            Some(super::SetupError::Endpoint) => "endpoint",
+            Some(super::SetupError::Package) => "package",
+            Some(super::SetupError::Shell) => "shell",
+            Some(super::SetupError::Image) => "image",
+            None if error
+                .downcast_ref::<super::host::UndefinedContainer>()
+                .is_some() =>
+            {
+                "container"
+            }
+            None => "other",
+        };
+        self.db.with_connection(|db| {
+            let failures: i64 = db
+                .query_row(
+                    "SELECT failures FROM swarm_dispatch_retries WHERE assignment_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            // A single lost reply is replayed on the next pass. Only repeated
+            // failures wait: 1, 2, 4 ... up to 30 seconds.
+            let delay = if failures == 0 {
+                0
+            } else {
+                1_000_u64
+                    .saturating_mul(1 << (failures - 1).clamp(0, 5))
+                    .min(PLACEMENT_BACKOFF_MS)
+            };
+            db.execute(
+                "INSERT INTO swarm_dispatch_retries VALUES(?1,?2,?3,?4) ON CONFLICT(assignment_id)
+                 DO UPDATE SET failures=excluded.failures,retry_after_ms=excluded.retry_after_ms,kind=excluded.kind",
+                params![
+                    id,
+                    failures.saturating_add(1),
+                    i64::try_from(crate::runner::now().saturating_add(delay))?,
+                    kind
+                ],
+            )?;
+            Ok(())
+        })
+    }
+    /// Clears a recorded placement failure once placement proceeds or ends.
+    pub fn recovered(&self, id: &str) -> Result<()> {
+        self.db.with_connection(|db| {
+            db.execute(
+                "DELETE FROM swarm_dispatch_retries WHERE assignment_id=?1",
+                [id],
+            )?;
+            Ok(())
+        })
+    }
+    /// The setup problem currently preventing this assignment's placement.
+    pub(crate) fn setup_failure(&self, id: &str) -> Result<Option<super::SetupError>> {
+        Ok(self
+            .db
+            .with_connection(|db| placement_issue(db, id))?
+            .and_then(|kind| match kind.as_str() {
+                "endpoint" => Some(super::SetupError::Endpoint),
+                "package" => Some(super::SetupError::Package),
+                "shell" => Some(super::SetupError::Shell),
+                "image" => Some(super::SetupError::Image),
+                _ => None,
+            }))
+    }
+    /// Renews the owner's reservation for dispatched, unfinished work about
+    /// once a minute by repeating its original request. Undispatched
+    /// placements renew themselves on every allocation pass. A renewal that
+    /// cannot be delivered is retried on the next interval, not sooner, so an
+    /// unreachable owner does not slow every pass.
+    async fn renew_dispatched(&self) -> Result<()> {
+        let now = crate::runner::now();
+        let due: Vec<(String, String)> = self.db.with_connection(|db| {
+            let mut q = db.prepare(
+                "SELECT assignment_id,candidate FROM swarm_compute_placements
+                 WHERE released=0 AND runtime_id IS NOT NULL AND renewed_at<?1",
+            )?;
+            Ok(q.query_map(
+                [i64::try_from(now.saturating_sub(RENEW_INTERVAL_MS))?],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?)
+        })?;
+        for (id, candidate) in due {
+            let Some(observed) = self.journal.observation(&id, now)? else {
+                continue;
+            };
+            if observed.completed {
+                continue;
+            }
+            self.db.with_connection(|db| {
+                db.execute(
+                    "UPDATE swarm_compute_placements SET renewed_at=?2 WHERE assignment_id=?1",
+                    params![id, i64::try_from(now)?],
+                )?;
+                Ok(())
+            })?;
+            let candidate: Candidate = serde_json::from_str(&candidate)?;
+            let reservation = Reservation {
+                assignment_id: self.reservation_id(&id)?,
+                workspace_id: observed.assignment.workspace_id,
+                purpose: observed.assignment.purpose,
+                resource: candidate.resource,
+            };
+            let _ = self
+                .hosts
+                .call(&candidate.host, Request::Reserve { reservation })
+                .await;
+        }
+        Ok(())
+    }
     pub async fn reap(&self) -> Result<()> {
         let cancellations = self.db.with_connection(|db| {
             let mut q = db.prepare("SELECT assignment_id FROM swarm_compute_cancellations")?;
@@ -525,6 +727,33 @@ impl Allocator {
             }
         }
 
+        self.renew_dispatched().await?;
+        // A reserved placement that was never dispatched and that no pass has
+        // asked for within the owner's pending window is abandoned: its turn
+        // ended or its agent was cancelled. Release it here as well; the
+        // owner has already reclaimed, or is about to reclaim, the capacity.
+        let stale = i64::try_from(
+            crate::runner::now().saturating_sub(super::host::PENDING_RESERVATION_MS),
+        )?;
+        let orphans: Vec<String> = self.db.with_connection(|db| {
+            let mut q = db.prepare(
+                "SELECT assignment_id FROM swarm_compute_placements
+                 WHERE released=0 AND renewed_at>0 AND renewed_at<?1",
+            )?;
+            Ok(q.query_map([stale], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?)
+        })?;
+        for id in orphans {
+            if self
+                .journal
+                .observation(&id, crate::runner::now())?
+                .is_none()
+            {
+                self.recovered(&id)?;
+                // Retried on the next pass if the owner is unreachable.
+                let _ = self.release(&id).await;
+            }
+        }
         let ids = self.db.with_connection(|db| {
             let mut q =
                 db.prepare("SELECT assignment_id FROM swarm_compute_placements WHERE released=0")?;

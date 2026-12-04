@@ -1,9 +1,10 @@
-//! Resource-owner reservations and launch receipts. Reservations have no timer:
-//! only the canonical execution owner can release a reconciled worker.
-use super::{allocation::Hosts, launch::NativeLauncher};
+//! Resource-owner reservations and launch receipts. The canonical execution
+//! owner releases a reconciled worker and renews its reservations while it
+//! still wants them; a reservation that stops being renewed is reclaimed.
+use super::{SetupError, allocation::Hosts, launch::NativeLauncher};
 use anyhow::{Context, Result, ensure};
 use beale_contracts::{
-    compute::Inventory,
+    compute::{ContainerEngine, LOCAL_HOST},
     runner::{Bootstrap, Purpose},
     swarm_compute::*,
 };
@@ -13,7 +14,68 @@ use beale_storage::{
     rusqlite::{OptionalExtension, params},
 };
 use futures_util::future::BoxFuture;
-use std::{path::PathBuf, sync::Arc};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+// Reservation lifecycle. Reserving again with the same identity renews a
+// reservation; the origin does so while it is placing work and periodically
+// while dispatched work runs. A reservation that stops being renewed belongs
+// to an origin that gave up, crashed or was removed, and is reclaimed here.
+pub const LIFECYCLE_MIGRATION: &str = "
+ALTER TABLE swarm_compute_slots ADD COLUMN renewed_at INTEGER NOT NULL DEFAULT 0;
+UPDATE swarm_compute_slots SET renewed_at=CAST(strftime('%s','now') AS INTEGER)*1000;
+ALTER TABLE swarm_compute_instances ADD COLUMN ready INTEGER NOT NULL DEFAULT 0;
+UPDATE swarm_compute_instances SET ready=1 WHERE EXISTS(SELECT 1 FROM swarm_compute_slots s
+ WHERE s.runtime_id=swarm_compute_instances.id AND s.dispatched_at IS NOT NULL);
+ALTER TABLE swarm_compute_placements ADD COLUMN renewed_at INTEGER NOT NULL DEFAULT 0;
+UPDATE swarm_compute_placements SET renewed_at=CAST(strftime('%s','now') AS INTEGER)*1000;
+CREATE TABLE swarm_dispatch_retries(assignment_id TEXT PRIMARY KEY,failures INTEGER NOT NULL,retry_after_ms INTEGER NOT NULL,kind TEXT NOT NULL);
+";
+/// An undispatched reservation is renewed on every placement pass.
+pub(super) const PENDING_RESERVATION_MS: u64 = 10 * 60 * 1000;
+/// Dispatched work is renewed about once a minute by a reachable origin. Its
+/// guest cannot make progress without that origin, so an hour of silence means
+/// the work is lost there and its capacity can be reused here.
+pub(super) const DISPATCHED_RESERVATION_MS: u64 = 60 * 60 * 1000;
+const RELEASE_RECORD_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// Reclaims reservations that are no longer renewed and runtime records that
+/// nothing can use. Runs inside the reservation transaction.
+fn sweep(db: &beale_storage::rusqlite::Connection, now: u64) -> Result<()> {
+    let before = |age: u64| i64::try_from(now.saturating_sub(age));
+    db.execute(
+        "DELETE FROM swarm_compute_slots WHERE released=0 AND dispatched_at IS NULL AND renewed_at<?1",
+        [before(PENDING_RESERVATION_MS)?],
+    )?;
+    db.execute(
+        "DELETE FROM swarm_compute_slots WHERE released=0 AND dispatched_at IS NOT NULL AND renewed_at<?1",
+        [before(DISPATCHED_RESERVATION_MS)?],
+    )?;
+    db.execute(
+        "DELETE FROM swarm_compute_slots WHERE released=1 AND renewed_at<?1",
+        [before(RELEASE_RECORD_MS)?],
+    )?;
+    const UNUSED: &str = "NOT EXISTS(SELECT 1 FROM swarm_compute_slots s WHERE s.runtime_id=swarm_compute_instances.id AND s.released=0)";
+    // A launched runner may be connected but still have no activity when its
+    // first assignment is released. Only a launch explicitly reported as
+    // NotStarted may be retried; lack of a slot is not proof it exited.
+    db.execute(
+        &format!("DELETE FROM swarm_compute_instances WHERE prepared=0 AND attempted=0 AND ready=0 AND {UNUSED}"),
+        [],
+    )?;
+    Ok(())
+}
+
+/// Marks a launch failure that happened before any guest process could have
+/// been spawned. Only these failures may be launched again; every other
+/// failure stays an ambiguous startup that is never repeated automatically.
+#[derive(Clone, Copy, Debug)]
+pub struct NotStarted;
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("guest process was not started")
+    }
+}
+impl std::error::Error for NotStarted {}
 
 pub trait Launcher: Send + Sync {
     fn host_memory(&self, root: &std::path::Path) -> (u64, u64) {
@@ -36,12 +98,42 @@ pub trait Launcher: Send + Sync {
         bootstrap: Bootstrap,
     ) -> BoxFuture<'a, Result<()>>;
 }
+/// Serializes guest setup per runtime. Different runtimes prepare and launch
+/// concurrently, so one slow image build does not delay every other guest.
+#[derive(Clone, Default)]
+pub struct Effects(
+    Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+);
+impl Effects {
+    async fn lock(&self, runtime_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Entries no one else holds are dropped as the map is visited.
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(runtime_id.to_owned()).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+}
+/// A peer or this host asked for a container this app server does not define.
+#[derive(Debug)]
+pub struct UndefinedContainer;
+impl std::fmt::Display for UndefinedContainer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("container is not defined on its app server")
+    }
+}
+impl std::error::Error for UndefinedContainer {}
+
 #[derive(Clone)]
 pub struct Host {
     pub db: HostDatabase,
     pub root: PathBuf,
     pub launcher: Arc<dyn Launcher>,
-    pub effects: Arc<tokio::sync::Mutex<()>>,
+    pub effects: Effects,
     pub memory_poll: Arc<tokio::sync::Mutex<()>>,
 }
 impl Host {
@@ -51,7 +143,7 @@ impl Host {
             launcher: Arc::new(NativeLauncher::new(root.clone())),
             db,
             root,
-            effects: Arc::new(tokio::sync::Mutex::new(())),
+            effects: Default::default(),
             memory_poll: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
@@ -82,13 +174,27 @@ impl Host {
         })
     }
     pub async fn call(&self, owner: &str, request: Request) -> Result<Response> {
+        self.call_owning(owner, request, &|container| container.host == LOCAL_HOST)
+            .await
+    }
+    /// `owned` selects the inventory containers this app server defines. It is
+    /// a parameter only so one test database can stand in for several hosts.
+    pub(super) async fn call_owning(
+        &self,
+        owner: &str,
+        request: Request,
+        owned: &(dyn Fn(&beale_contracts::compute::Container) -> bool + Sync),
+    ) -> Result<Response> {
         ensure!(
             beale_contracts::swarm::identifier(owner),
             "invalid compute owner"
         );
         match request {
             Request::Snapshot => Ok(Response::Snapshot(self.snapshot(owner).await?)),
-            Request::Reserve { reservation } => {
+            Request::Topology => Ok(Response::Topology {
+                instances: self.instances(owner)?,
+            }),
+            Request::Reserve { mut reservation } => {
                 ensure!(
                     beale_contracts::swarm::identifier(&reservation.assignment_id)
                         && beale_contracts::swarm::identifier(&reservation.workspace_id),
@@ -98,7 +204,7 @@ impl Host {
                 if let Some(response) = self.replay(owner, &reservation)? {
                     return Ok(response);
                 }
-                let (limit, scale) = match &reservation.resource {
+                let (limit, scale) = match &mut reservation.resource {
                     Resource::Vm { id } => {
                         ensure!(
                             beale_fleet::virtual_machine_inventory()
@@ -122,22 +228,63 @@ impl Host {
                         (s.max_concurrent_agents, false)
                     }
                     Resource::Container { definition } => {
-                        Inventory {
-                            clusters: vec![],
-                            containers: vec![definition.clone()],
-                        }
-                        .validate()?;
-                        (
-                            definition.max_concurrent_agents,
-                            definition.allow_auto_scaling,
-                        )
+                        // The owner decides what it builds and runs. Only the
+                        // requested identity is taken from the caller; the
+                        // image, Dockerfile and limits are this app server's.
+                        let own = self
+                            .db
+                            .compute_inventory()?
+                            .inventory
+                            .containers
+                            .into_iter()
+                            .find(|own| own.id == definition.id && owned(own))
+                            .context(UndefinedContainer)?;
+                        let limits = (own.max_concurrent_agents, own.allow_auto_scaling);
+                        *definition = own;
+                        limits
                     }
                 };
                 let budget = self.memory_budget(&reservation.resource).await?;
                 self.reserve_budget(owner, &reservation, limit, scale, budget)
             }
+            request @ (Request::Prepare { .. } | Request::Launch { .. }) => {
+                // Guest setup runs to completion even when the caller stops
+                // waiting: a peer's request timeout must not kill an image
+                // build or cut a process launch short. A repeated request
+                // waits on the same runtime and then observes its result.
+                let host = self.clone();
+                let owner = owner.to_owned();
+                tokio::spawn(async move { host.effect(&owner, request).await })
+                    .await
+                    .context("guest startup task failed")?
+            }
+            Request::Dispatched { assignment_id } => {
+                self.db.with_connection(|db| {
+                    let now = i64::try_from(crate::runner::now())?;
+                    db.execute("UPDATE swarm_compute_slots SET dispatched_at=coalesce(dispatched_at,?3),renewed_at=?3 WHERE owner=?1 AND assignment_id=?2",params![owner,assignment_id,now])?;
+                    // Guest activity proves this runtime's runner started.
+                    db.execute("UPDATE swarm_compute_instances SET ready=1 WHERE id=(SELECT runtime_id FROM swarm_compute_slots WHERE owner=?1 AND assignment_id=?2 AND released=0)",params![owner,assignment_id])?;
+                    Ok(())
+                })?;
+                Ok(Response::Recorded)
+            }
+            Request::Release { assignment_id } => {
+                ensure!(
+                    beale_contracts::swarm::identifier(&assignment_id),
+                    "invalid assignment identity"
+                );
+                self.db.with_connection(|db| {
+                    // Tombstone also fences a delayed first reservation request.
+                    db.execute("INSERT INTO swarm_compute_slots(owner,assignment_id,runtime_id,request,released,renewed_at) VALUES(?1,?2,'','',1,?3) ON CONFLICT(owner,assignment_id) DO UPDATE SET released=1,renewed_at=?3",params![owner,assignment_id,i64::try_from(crate::runner::now())?])?;Ok(())
+                })?;
+                Ok(Response::Released)
+            }
+        }
+    }
+    async fn effect(&self, owner: &str, request: Request) -> Result<Response> {
+        match request {
             Request::Prepare { runtime_id } => {
-                let _guard = self.effects.lock().await;
+                let _guard = self.effects.lock(&runtime_id).await;
                 let (resource, prepared, attempted) = self.instance(owner, &runtime_id)?;
                 if !prepared {
                     ensure!(!attempted, "unresolved guest startup");
@@ -156,7 +303,7 @@ impl Host {
                 runtime_id,
                 bootstrap,
             } => {
-                let _guard = self.effects.lock().await;
+                let _guard = self.effects.lock(&runtime_id).await;
                 let (resource, prepared, attempted) = self.instance(owner, &runtime_id)?;
                 ensure!(prepared, "guest is not prepared");
                 if !attempted {
@@ -172,27 +319,28 @@ impl Host {
                         )?;
                         Ok(())
                     })?;
-                    self.launcher
+                    if let Err(error) = self
+                        .launcher
                         .launch(&runtime_id, &resource, bootstrap)
-                        .await?;
+                        .await
+                    {
+                        if error.downcast_ref::<NotStarted>().is_some() {
+                            // Nothing was spawned, so the next request may
+                            // launch this runtime again.
+                            self.db.with_connection(|db| {
+                                db.execute(
+                                    "UPDATE swarm_compute_instances SET attempted=0 WHERE id=?1",
+                                    [&runtime_id],
+                                )?;
+                                Ok(())
+                            })?;
+                        }
+                        return Err(error);
+                    }
                 }
                 Ok(Response::Launched)
             }
-            Request::Dispatched { assignment_id } => {
-                self.db.with_connection(|db|{db.execute("UPDATE swarm_compute_slots SET dispatched_at=coalesce(dispatched_at,?3) WHERE owner=?1 AND assignment_id=?2",params![owner,assignment_id,i64::try_from(crate::runner::now())?])?;Ok(())})?;
-                Ok(Response::Recorded)
-            }
-            Request::Release { assignment_id } => {
-                ensure!(
-                    beale_contracts::swarm::identifier(&assignment_id),
-                    "invalid assignment identity"
-                );
-                self.db.with_connection(|db| {
-                    // Tombstone also fences a delayed first reservation request.
-                    db.execute("INSERT INTO swarm_compute_slots(owner,assignment_id,runtime_id,request,released) VALUES(?1,?2,'','',1) ON CONFLICT(owner,assignment_id) DO UPDATE SET released=1",params![owner,assignment_id])?;Ok(())
-                })?;
-                Ok(Response::Released)
-            }
+            _ => anyhow::bail!("not a guest startup request"),
         }
     }
     fn instance(&self, owner: &str, id: &str) -> Result<(Resource, bool, bool)> {
@@ -200,6 +348,34 @@ impl Host {
             let (resource,prepared,attempted):(String,bool,bool)=db.query_row("SELECT resource,prepared,attempted FROM swarm_compute_instances WHERE id=?1 AND owner=?2",params![id,owner],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
             Ok((serde_json::from_str(&resource)?,prepared,attempted))
         })
+    }
+    fn instances(&self, owner: &str) -> Result<Vec<Instance>> {
+        let rows = self.db.with_connection(|db| {
+            let mut query = db.prepare(
+                "SELECT id,resource,prepared FROM swarm_compute_instances WHERE owner=?1 ORDER BY rowid",
+            )?;
+            let rows = query.query_map([owner], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, bool>(2)?))
+            })?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        rows.into_iter()
+            .map(|(id, encoded, prepared)| {
+                let resource: Resource = serde_json::from_str(&encoded)?;
+                let max_concurrent_agents = match &resource {
+                    Resource::Vm { id } => {
+                        self.db.virtual_machine_settings(id)?.max_concurrent_agents
+                    }
+                    Resource::Container { definition } => definition.max_concurrent_agents,
+                };
+                Ok(Instance {
+                    id,
+                    resource_key: resource.key(),
+                    max_concurrent_agents,
+                    prepared,
+                })
+            })
+            .collect()
     }
     fn replay(&self, owner: &str, request: &Reservation) -> Result<Option<Response>> {
         self.db.with_connection(|db| replay(db, owner, request))
@@ -236,7 +412,8 @@ impl Host {
         let scale = scale && matches!(request.resource, Resource::Container { .. });
         self.db.with_connection(|db| {
             let tx=db.transaction_with_behavior(beale_storage::rusqlite::TransactionBehavior::Immediate)?;
-            if let Some(response)=replay(&tx,owner,request)? {return Ok(response);}
+            if let Some(response)=replay(&tx,owner,request)? {tx.commit()?;return Ok(response);}
+            sweep(&tx,crate::runner::now())?;
             if !budget.fits(super::memory::pending(&tx)?) {return Ok(Response::MemoryPressure);}
             let key=request.resource.key();
             let mut query=tx.prepare("SELECT i.id,i.owner,(SELECT count(*) FROM swarm_compute_slots s WHERE s.runtime_id=i.id AND released=0),i.resource FROM swarm_compute_instances i WHERE resource_key=?1 ORDER BY i.rowid")?;
@@ -251,15 +428,22 @@ impl Host {
                 let old:Resource=serde_json::from_str(encoded)?;
                 if origin==owner && *count<limit && reusable(&old,&request.resource) {runtime=Some(id.clone());break;}
             }
-            if runtime.is_none() && !scale && matches!(request.resource,Resource::Container {..}) && instances.iter().any(|(_,_,_,encoded)|serde_json::from_str::<Resource>(encoded).is_ok_and(|old|!reusable(&old,&request.resource))) {
-                anyhow::bail!("container configuration changed; reconcile its existing runtime before reuse");
+            if runtime.is_none() && !scale && matches!(request.resource,Resource::Container {..}) {
+                // A superseded definition blocks reuse only while its work is
+                // still running. Unused records of it are dropped; their warm
+                // container stays operator-managed like any other idle guest.
+                for (id,_,count,encoded) in &instances {
+                    if serde_json::from_str::<Resource>(encoded).is_ok_and(|old|reusable(&old,&request.resource)) {continue;}
+                    ensure!(*count==0,"container configuration changed; its running work must finish before the new definition is used");
+                    tx.execute("DELETE FROM swarm_compute_instances WHERE id=?1",[id])?;
+                }
             }
             let runtime=if let Some(id)=runtime {id} else {
                 let id=uuid::Uuid::new_v4().to_string();
                 tx.execute("INSERT INTO swarm_compute_instances(id,owner,resource_key,resource) VALUES(?1,?2,?3,?4)",params![id,owner,key,serde_json::to_string(&request.resource)?])?;
                 id
             };
-            tx.execute("INSERT INTO swarm_compute_slots(owner,assignment_id,runtime_id,request,memory_bytes) VALUES(?1,?2,?3,?4,?5)",params![owner,request.assignment_id,runtime,serde_json::to_string(request)?,i64::try_from(budget.worker)?])?;
+            tx.execute("INSERT INTO swarm_compute_slots(owner,assignment_id,runtime_id,request,memory_bytes,renewed_at) VALUES(?1,?2,?3,?4,?5,?6)",params![owner,request.assignment_id,runtime,serde_json::to_string(request)?,i64::try_from(budget.worker)?,i64::try_from(crate::runner::now())?])?;
             tx.commit()?;Ok(Response::Reserved {runtime_id:runtime})
         })
     }
@@ -285,10 +469,25 @@ fn replay(
     let prior:Option<(String,String,bool)>=db.query_row("SELECT runtime_id,request,released FROM swarm_compute_slots WHERE owner=?1 AND assignment_id=?2",params![owner,request.assignment_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
     if let Some((runtime_id, old, released)) = prior {
         ensure!(!released, "reservation is released");
+        // A container is identified by its ID alone: the owner's definition
+        // is recorded here, and the caller's copy of it may differ or change.
+        let old: Reservation = serde_json::from_str(&old)?;
         ensure!(
-            serde_json::from_str::<Reservation>(&old)? == *request,
+            old.assignment_id == request.assignment_id
+                && old.workspace_id == request.workspace_id
+                && old.purpose == request.purpose
+                && old.resource.key() == request.resource.key(),
             "reservation identity conflict"
         );
+        // Repeating a reservation renews it.
+        db.execute(
+            "UPDATE swarm_compute_slots SET renewed_at=?3 WHERE owner=?1 AND assignment_id=?2",
+            params![
+                owner,
+                request.assignment_id,
+                i64::try_from(crate::runner::now())?
+            ],
+        )?;
         Ok(Some(Response::Reserved { runtime_id }))
     } else {
         Ok(None)
@@ -318,6 +517,23 @@ impl NetworkHosts {
         })
     }
 }
+fn local_docker_endpoint(host: &str, resource: &Resource, listen: &str) -> Option<String> {
+    if !cfg!(windows)
+        || host != LOCAL_HOST
+        || !matches!(resource, Resource::Container { definition } if definition.engine == ContainerEngine::Docker)
+    {
+        return None;
+    }
+    let address: SocketAddr = listen.parse().ok()?;
+    if address.ip().to_string() != "127.0.0.1" || address.port() == 0 {
+        return None;
+    }
+    Some(format!(
+        "ws://host.docker.internal:{}{}",
+        address.port(),
+        beale_contracts::runner::CONNECT_PATH
+    ))
+}
 impl Hosts for NetworkHosts {
     fn call<'a>(&'a self, host: &'a str, request: Request) -> BoxFuture<'a, Result<Response>> {
         Box::pin(async move {
@@ -328,12 +544,22 @@ impl Hosts for NetworkHosts {
                 .peer(host)?
                 .filter(|p| p.enabled)
                 .context("compute app server is unavailable")?;
+            // The owner uses its own definition; Dockerfile source stays here.
+            let request = match request {
+                Request::Reserve { mut reservation } => {
+                    if let Resource::Container { definition } = &mut reservation.resource {
+                        definition.dockerfile = None;
+                    }
+                    Request::Reserve { reservation }
+                }
+                request => request,
+            };
             let seconds = if matches!(request, Request::Prepare { .. } | Request::Launch { .. }) {
                 120
             } else {
                 5
             };
-            let mut response = self
+            let response = self
                 .client
                 .post(format!("{}{}", peer.endpoint.trim_end_matches('/'), PATH))
                 .bearer_auth(&peer.control_token)
@@ -343,8 +569,11 @@ impl Hosts for NetworkHosts {
                     request,
                 })
                 .send()
-                .await?
-                .error_for_status()?;
+                .await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Err(UndefinedContainer.into());
+            }
+            let mut response = response.error_for_status()?;
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await? {
                 ensure!(
@@ -356,12 +585,15 @@ impl Hosts for NetworkHosts {
             Ok(serde_json::from_slice(&bytes)?)
         })
     }
-    fn endpoint(&self, _host: &str, _resource: &Resource) -> Result<String> {
-        ensure!(
-            !self.endpoint.is_empty(),
-            "set BEALE_GUEST_PROXY_URL to the guest-reachable runner WebSocket URL"
-        );
-        let url = reqwest::Url::parse(&self.endpoint).context("invalid guest proxy URL")?;
+    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
+        let endpoint = if self.endpoint.is_empty() {
+            let listen = std::env::var("BEALE_V2_APP_SERVER_ADDR")
+                .unwrap_or_else(|_| beale_contracts::DEFAULT_LOCAL_ADDR.to_owned());
+            local_docker_endpoint(host, resource, &listen).ok_or(SetupError::Endpoint)?
+        } else {
+            self.endpoint.clone()
+        };
+        let url = reqwest::Url::parse(&endpoint).map_err(|_| SetupError::Endpoint)?;
         ensure!(
             matches!(url.scheme(), "ws" | "wss")
                 && url.host_str().is_some()
@@ -370,7 +602,7 @@ impl Hosts for NetworkHosts {
                 && url.password().is_none()
                 && url.query().is_none()
                 && url.fragment().is_none(),
-            "guest proxy URL must address the runner WebSocket route"
+            SetupError::Endpoint
         );
         Ok(url.to_string())
     }
@@ -422,9 +654,61 @@ async fn handle(
     host.call(&owner, envelope.request)
         .await
         .map(axum::Json)
-        .map_err(|_| StatusCode::CONFLICT)
+        .map_err(|error| {
+            if error.downcast_ref::<UndefinedContainer>().is_some() {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::CONFLICT
+            }
+        })
 }
 fn ensure_peer(peers: &FleetCoordinationStore, id: &str) -> Result<()> {
     ensure!(peers.peer(id)?.is_some_and(|p| p.enabled), "peer disabled");
     Ok(())
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use beale_contracts::compute::Container;
+
+    fn container(engine: ContainerEngine) -> Resource {
+        Resource::Container {
+            definition: Container {
+                id: uuid::Uuid::nil(),
+                name: "example-container".into(),
+                engine,
+                host: LOCAL_HOST.into(),
+                image: "example:stable".into(),
+                dockerfile: None,
+                allow_auto_scaling: false,
+                max_concurrent_agents: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn only_local_docker_uses_desktop_host_alias() {
+        let docker = container(ContainerEngine::Docker);
+        let endpoint = local_docker_endpoint(LOCAL_HOST, &docker, "127.0.0.1:43831");
+        if cfg!(windows) {
+            assert_eq!(
+                endpoint.as_deref(),
+                Some("ws://host.docker.internal:43831/v1/runners/connect")
+            );
+        } else {
+            assert!(endpoint.is_none());
+        }
+        assert!(local_docker_endpoint("peer", &docker, "127.0.0.1:43831").is_none());
+        assert!(
+            local_docker_endpoint(
+                LOCAL_HOST,
+                &container(ContainerEngine::Podman),
+                "127.0.0.1:43831"
+            )
+            .is_none()
+        );
+        assert!(local_docker_endpoint(LOCAL_HOST, &docker, "0.0.0.0:43831").is_none());
+        assert!(local_docker_endpoint(LOCAL_HOST, &docker, "127.0.0.1:0").is_none());
+    }
 }

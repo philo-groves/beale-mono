@@ -9,7 +9,6 @@ fn cluster() -> Cluster {
     Cluster {
         id: Uuid::new_v4(),
         name: "Example cluster".into(),
-        used_for: ClusterUsage::default(),
         workspace_scope: WorkspaceScope::default(),
         members: vec![Member {
             id: MemberId::Server {
@@ -29,6 +28,7 @@ fn imports_once_preserving_existing_settings_and_rejects_stale_edits() {
         engine: ContainerEngine::Podman,
         host: LOCAL_HOST.into(),
         image: "registry.example.test/os:stable".into(),
+        dockerfile: None,
         allow_auto_scaling: true,
         max_concurrent_agents: 3,
     };
@@ -95,8 +95,7 @@ fn invalid_import_never_commits_partial_configuration() {
 fn session_and_automation_selections_commit_atomically_and_survive_restart() {
     let root = root();
     let db = HostDatabase::open(&root).unwrap();
-    let mut cluster = cluster();
-    cluster.used_for.validation = false;
+    let cluster = cluster();
     let saved = db.compute_inventory().unwrap();
     db.edit_compute_inventory(Mutation {
         expected_revision: saved.revision,
@@ -126,8 +125,8 @@ fn session_and_automation_selections_commit_atomically_and_survive_restart() {
             &db,
             &session.workspace_id,
             Selection {
-                discovery: None,
-                validation: Some(cluster.id)
+                validation: Some(Uuid::new_v4()),
+                ..Default::default()
             }
         )
         .is_err()
@@ -152,7 +151,7 @@ fn session_and_automation_selections_commit_atomically_and_survive_restart() {
     assert!(db.automation_jobs().unwrap().is_empty());
     let choice = Selection {
         discovery: Some(cluster.id),
-        validation: None,
+        ..Default::default()
     };
     let commit = SelectionCommit::admit(&db, &session.workspace_id, choice.clone()).unwrap();
     let revision = db.compute_inventory().unwrap().revision;

@@ -13,7 +13,10 @@ use reqwest::{Client, StatusCode};
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text, text_input};
 use std::net::SocketAddr;
 
-use crate::{State, ThemeStyle, form_button, ui_font};
+use crate::{
+    State, ThemeStyle, form_button, settings_form_card, ui_font,
+    workspace_creation::{field, row_with_control},
+};
 
 static FINDING_DIAMOND: rune::Icon = rune::Icon {
     name: "finding-diamond",
@@ -61,6 +64,8 @@ pub(crate) struct FindingsBoard {
     create_title: TextEdit,
     create_summary: TextEdit,
     create_hypothesis: TextEdit,
+    create_impact: TextEdit,
+    create_reachability: TextEdit,
     create_error: String,
 }
 
@@ -313,6 +318,8 @@ pub(crate) fn open_create(state: &mut State) {
     board.create_title = TextEdit::new("");
     board.create_summary = TextEdit::new("");
     board.create_hypothesis = TextEdit::new("");
+    board.create_impact = TextEdit::new("");
+    board.create_reachability = TextEdit::new("");
     board.create_error.clear();
 }
 
@@ -387,7 +394,24 @@ fn start_create(state: &mut State) {
                 .to_owned();
         return;
     }
+    let parse_score = |edit: &TextEdit| {
+        edit.text
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|score| *score <= 100)
+    };
+    let (Some(impact_score), Some(reachability_score)) = (
+        parse_score(&board.create_impact),
+        parse_score(&board.create_reachability),
+    ) else {
+        board.create_error =
+            "Enter impact and reachability as whole numbers from 0 to 100.".to_owned();
+        return;
+    };
     let request = CreateRequest {
+        impact_score,
+        reachability_score,
         workspace_id: workspace_id.to_string(),
         title,
         summary,
@@ -448,26 +472,29 @@ fn date_label(ms: u64) -> String {
         .unwrap_or_else(|| "Unknown date".to_owned())
 }
 
-/// Impact bands for the recorded screening score. Colour follows the score the record holds;
-/// unscored records stay neutral rather than implying a severity.
-fn impact_color(score: Option<u8>, theme: ThemeStyle<'_>) -> Color {
-    match score {
-        Some(score) if score >= HIGH_IMPACT => theme.color("#e07676"),
-        Some(score) if score >= MEDIUM_IMPACT => theme.color("#dca15f"),
-        _ => theme.color("#a4a4a4"),
-    }
-}
-
-const HIGH_IMPACT: u8 = 70;
-const MEDIUM_IMPACT: u8 = 40;
-
-fn impact_chip(record: &Summary, theme: ThemeStyle<'_>) -> El {
-    let color = impact_color(record.impact_score, theme);
+fn rating_chip(record: &Summary, theme: ThemeStyle<'_>) -> El {
+    use findings::Rating;
+    let color = theme.color(match record.rating() {
+        Some(Rating::Critical) => "#cf80cc",
+        Some(Rating::High) => "#e07676",
+        Some(Rating::Medium) => "#dca15f",
+        Some(Rating::Low) => "#b4a164",
+        None => "#a4a4a4",
+    });
     let label = record
-        .impact_score
-        .map_or("Unscored".to_owned(), |score| format!("Impact {score}"));
+        .rating()
+        .map_or("Unscored".to_owned(), |rating| rating.name().to_owned());
     row()
         .key(format!("finding-row-{}-impact", record.id))
+        .help(format!(
+            "Impact {} + reachability {}",
+            record
+                .impact_score
+                .map_or("unrated".into(), |v| v.to_string()),
+            record
+                .reachability_score
+                .map_or("unrated".into(), |v| v.to_string())
+        ))
         .h(20.0)
         .px(7.0)
         .gap(5.0)
@@ -506,10 +533,10 @@ fn finding_row(record: &Summary, theme: ThemeStyle<'_>) -> El {
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(impact_chip(record, theme));
-    if let Some(reachability) = record.reachability_score {
+        .child(rating_chip(record, theme));
+    if let (Some(impact), Some(reachability)) = (record.impact_score, record.reachability_score) {
         header = header.child(
-            text(format!("Reach {reachability}"))
+            text(format!("{impact} + {reachability}"))
                 .font(ui_font(11.0, 500.0))
                 .color(theme.color("#999999")),
         );
@@ -533,9 +560,7 @@ fn finding_row(record: &Summary, theme: ThemeStyle<'_>) -> El {
             "Open {}: {}, {}, {}",
             record.id,
             record.title,
-            record
-                .impact_score
-                .map_or("unscored".to_owned(), |score| format!("impact {score}")),
+            record.rating().map_or("unscored", findings::Rating::name),
             evidence_label.to_lowercase()
         ))
         .w_full()
@@ -933,84 +958,137 @@ fn detail_line(label: &str, value: &str, theme: ThemeStyle<'_>) -> El {
         )
 }
 
-fn create_field(
-    edit: &TextEdit,
+struct CreateFieldSpec {
     label: &'static str,
+    description: &'static str,
     key: &'static str,
     placeholder: &'static str,
     single_line: bool,
+}
+
+fn create_field(
+    edit: &TextEdit,
+    spec: CreateFieldSpec,
     theme: ThemeStyle<'_>,
     update: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + 'static,
 ) -> El {
-    let mut input = text_input(edit, ui_font(14.0, 400.0))
-        .key(key)
-        .role("textbox")
-        .label(label)
-        .clip_rounded(8.0)
-        .w_full()
-        .h(if single_line { 36.0 } else { 84.0 })
-        .px(10.0)
-        .py(8.0)
-        .radius(8.0)
-        .continuous_corners()
-        .fill(theme.color("#282828"))
-        .color(theme.color("#e2e2e2"))
-        .placeholder(placeholder, theme.color("#888888"))
-        .on_edit(update);
-    if single_line {
-        input = input.single_line();
-    }
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            text(label)
-                .font(ui_font(13.0, 550.0))
-                .color(theme.color("#bdbdbd")),
-        )
-        .child(input)
+    let CreateFieldSpec {
+        label,
+        description,
+        key,
+        placeholder,
+        single_line,
+    } = spec;
+    let control = if single_line {
+        field(edit, key, placeholder, theme, update)
+            .w(220.0)
+            .label(label)
+    } else {
+        col()
+            .w(220.0)
+            .h(70.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .fill(theme.color("#282828"))
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(
+                text_input(edit, ui_font(14.0, 400.0))
+                    .key(key)
+                    .role("textbox")
+                    .label(label)
+                    .w_full()
+                    .padding(10.0)
+                    .color(theme.color("#e2e2e2"))
+                    .placeholder(placeholder, theme.color("#888888"))
+                    .on_edit(update),
+            )
+    };
+    row_with_control(label, description, control, theme)
 }
 
 fn create_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let board = &state.workspace_findings;
+    let mut rows = vec![
+        create_field(
+            &board.create_title,
+            CreateFieldSpec {
+                label: "Title",
+                description: "Short name shown in the findings list.",
+                key: "finding-create-title",
+                placeholder: "Short finding title",
+                single_line: true,
+            },
+            theme,
+            |state| &mut state.workspace_findings.create_title,
+        ),
+        create_field(
+            &board.create_summary,
+            CreateFieldSpec {
+                label: "Summary",
+                description: "Describe the observation or proposed issue.",
+                key: "finding-create-summary",
+                placeholder: "What has been observed or proposed?",
+                single_line: false,
+            },
+            theme,
+            |state| &mut state.workspace_findings.create_summary,
+        ),
+        create_field(
+            &board.create_hypothesis,
+            CreateFieldSpec {
+                label: if research::mode(state)
+                    == beale_contracts::workspace_mode::WorkspaceMode::Security
+                {
+                    "Candidate hypothesis"
+                } else {
+                    "Research question or claim"
+                },
+                description: "What should the research test?",
+                key: "finding-create-hypothesis",
+                placeholder: "What should research test?",
+                single_line: false,
+            },
+            theme,
+            |state| &mut state.workspace_findings.create_hypothesis,
+        ),
+    ];
+    if research::mode(state) == beale_contracts::workspace_mode::WorkspaceMode::Security {
+        rows.push(create_field(
+            &board.create_impact,
+            CreateFieldSpec {
+                label: "Impact",
+                description: "Initial impact score from 0 to 100.",
+                key: "finding-create-impact",
+                placeholder: "0–100",
+                single_line: true,
+            },
+            theme,
+            |state| &mut state.workspace_findings.create_impact,
+        ));
+        rows.push(create_field(
+            &board.create_reachability,
+            CreateFieldSpec {
+                label: "Reachability",
+                description: "Initial reachability score from 0 to 100.",
+                key: "finding-create-reachability",
+                placeholder: "0–100",
+                single_line: true,
+            },
+            theme,
+            |state| &mut state.workspace_findings.create_reachability,
+        ));
+    }
     let mut body = col()
         .w_full()
         .max_h(560.0)
-        .gap(14.0)
+        .min_h(0.0)
+        .gap(10.0)
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(create_field(
-            &board.create_title,
-            "Title",
-            "finding-create-title",
-            "Short finding title",
-            true,
-            theme,
-            |state| &mut state.workspace_findings.create_title,
-        ))
-        .child(create_field(
-            &board.create_summary,
-            "Summary",
-            "finding-create-summary",
-            "What has been observed or proposed?",
-            false,
-            theme,
-            |state| &mut state.workspace_findings.create_summary,
-        ))
-        .child(create_field(
-            &board.create_hypothesis,
-            if research::mode(state) == beale_contracts::workspace_mode::WorkspaceMode::Security {
-                "Candidate hypothesis"
-            } else {
-                "Research question or claim"
-            },
-            "finding-create-hypothesis",
-            "What should research test?",
-            false,
-            theme,
-            |state| &mut state.workspace_findings.create_hypothesis,
-        ));
+        .child(settings_form_card(rows, theme));
     if !board.create_error.is_empty() {
         body = body.child(
             text(board.create_error.clone())
@@ -1143,22 +1221,28 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
                 theme,
             ));
         }
+        let ratings = Summary::from(record);
+        body = body
+            .child(detail_line(
+                "Rating",
+                ratings.rating().map_or("Unrated", findings::Rating::name),
+                theme,
+            ))
+            .child(detail_line(
+                "Impact score",
+                &ratings
+                    .impact_score
+                    .map_or("Unrated".to_owned(), |v| format!("{v} / 100")),
+                theme,
+            ))
+            .child(detail_line(
+                "Reachability score",
+                &ratings
+                    .reachability_score
+                    .map_or("Unrated".to_owned(), |v| format!("{v} / 100")),
+                theme,
+            ));
         if let Some(screening) = &record.state.screened {
-            body = body
-                .child(detail_line(
-                    "Impact score",
-                    &screening
-                        .impact_score
-                        .map_or("Unrated".to_owned(), |score| format!("{score} / 100")),
-                    theme,
-                ))
-                .child(detail_line(
-                    "Reachability score",
-                    &screening
-                        .reachability_score
-                        .map_or("Unrated".to_owned(), |score| format!("{score} / 100")),
-                    theme,
-                ));
             body = body.child(detail_line(
                 "Screening",
                 &screening.scope_review.conclusion,
@@ -1430,8 +1514,27 @@ mod tests {
         };
         click(&mut runtime, "workspace-add-finding");
         assert!(runtime.find("finding-create-dialog").is_some());
+        assert!(runtime.find("finding-create-impact").is_some());
+        assert!(runtime.find("finding-create-reachability").is_some());
         click(&mut runtime, "finding-create-submit");
         assert!(runtime.find("finding-create-error").is_some());
+        assert!(!runtime.state.workspace_findings.create_busy);
+        {
+            let board = &mut runtime.state.workspace_findings;
+            board.create_title.text = "Example candidate".into();
+            board.create_summary.text = "Synthetic observation".into();
+            board.create_hypothesis.text = "Synthetic hypothesis".into();
+            board.create_impact.text = "101".into();
+            board.create_reachability.text = "50".into();
+        }
+        start_create(&mut runtime.state);
+        assert!(
+            runtime
+                .state
+                .workspace_findings
+                .create_error
+                .contains("0 to 100")
+        );
         assert!(!runtime.state.workspace_findings.create_busy);
         click(&mut runtime, "finding-create-cancel");
         assert!(runtime.find("finding-create-dialog").is_none());

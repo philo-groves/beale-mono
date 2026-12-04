@@ -1,5 +1,6 @@
 //! Portable Swarm views and model tool inputs. Execution configuration is host-only.
 pub mod artifacts;
+pub mod execution;
 use crate::{agent_state::Ending, runner::Purpose};
 use serde::{Deserialize, Serialize};
 

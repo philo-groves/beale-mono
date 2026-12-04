@@ -211,6 +211,7 @@ async fn replayed_stop_preserves_completion_and_retries_without_dropping_stream(
                 workspace_id: uuid::Uuid::new_v4().to_string(),
                 title: "Synthetic research".into(),
                 last_message_at_ms: 1,
+                ..Default::default()
             }),
             provider: 1,
             method: 1,

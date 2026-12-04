@@ -1,11 +1,11 @@
 //! Native deployment adapters. Only runner packages and scoped enrollment
 //! material cross into guests; provider configuration stays at the origin.
-use super::host::Launcher;
+use super::{SetupError, host::Launcher};
 use anyhow::{Context, Result, ensure};
 use beale_contracts::{
     compute::{Container, ContainerEngine},
     runner::{Bootstrap, Environment, GuestOs},
-    runner_package::{InspectedImage, Package, TARGETS},
+    runner_package::{InspectedImage, Package, RuntimeProbe, TARGETS},
     swarm_compute::Resource,
 };
 use futures_util::future::BoxFuture;
@@ -41,34 +41,70 @@ impl NativeLauncher {
         Ok(dir)
     }
     fn package(&self, target: &str) -> Result<(Package, PathBuf)> {
-        ensure!(TARGETS.contains(&target), "unsupported guest platform");
-        let directory = self.packages.join(target);
-        let manifest = directory.join("manifest.json");
-        ensure!(
-            std::fs::metadata(&manifest)?.len() <= 65_536,
-            "package manifest exceeds limit"
-        );
-        let package: Package = serde_json::from_slice(&std::fs::read(manifest)?)?;
-        package.validate().map_err(anyhow::Error::msg)?;
-        ensure!(package.target == target, "guest package target mismatch");
-        let binary = directory.join(&package.filename);
-        ensure!(
-            std::fs::metadata(&binary)?.len() == package.size,
-            "guest binary size mismatch"
-        );
-        ensure!(
-            format!("{:x}", Sha256::digest(std::fs::read(&binary)?)) == package.sha256,
-            "guest binary digest mismatch"
-        );
-        Ok((package, binary))
+        let load = || -> Result<(Package, PathBuf)> {
+            ensure!(TARGETS.contains(&target), "unsupported guest platform");
+            let directory = self.packages.join(target);
+            let manifest = directory.join("manifest.json");
+            ensure!(
+                std::fs::metadata(&manifest)?.len() <= 65_536,
+                "package manifest exceeds limit"
+            );
+            let package: Package = serde_json::from_slice(&std::fs::read(manifest)?)?;
+            package.validate().map_err(anyhow::Error::msg)?;
+            ensure!(package.target == target, "guest package target mismatch");
+            let binary = directory.join(&package.filename);
+            ensure!(
+                std::fs::metadata(&binary)?.len() == package.size,
+                "guest binary size mismatch"
+            );
+            ensure!(
+                format!("{:x}", Sha256::digest(std::fs::read(&binary)?)) == package.sha256,
+                "guest binary digest mismatch"
+            );
+            Ok((package, binary))
+        };
+        load().map_err(|error| {
+            beale_host_log::error!("guest runner package failed validation: {error:#}");
+            SetupError::Package.into()
+        })
     }
     async fn container_prepare(&self, id: &str, definition: &Container) -> Result<()> {
         let engine = engine(definition.engine);
+        if let Some(source) = &definition.dockerfile {
+            beale_contracts::compute::validate_dockerfile(source)?;
+            ensure!(
+                definition.image
+                    == beale_contracts::compute::dockerfile_image(definition.id, source),
+                "Dockerfile image reference mismatch"
+            );
+            let mut existing = command(engine);
+            existing.args(["image", "inspect", "--", &definition.image]);
+            if output(existing, None).await.is_err() {
+                let context = self.directory(id)?.join("build-context");
+                std::fs::create_dir_all(&context)?;
+                std::fs::write(context.join("Dockerfile"), source)?;
+                std::fs::write(context.join(".dockerignore"), "*\n!Dockerfile\n")?;
+                let mut build = command(engine);
+                build.current_dir(&context);
+                build.args([
+                    "build",
+                    "--quiet",
+                    "--file",
+                    "Dockerfile",
+                    "--tag",
+                    &definition.image,
+                    ".",
+                ]);
+                output_with_timeout(build, None, Duration::from_secs(600))
+                    .await
+                    .context("Dockerfile build failed on the owning app server")?;
+            }
+        }
         let mut inspect = command(engine);
         inspect.args(["image", "inspect", "--", &definition.image]);
         let inspection = match output(inspect, None).await {
             Ok(bytes) => bytes,
-            Err(_) => {
+            Err(_) if definition.dockerfile.is_none() => {
                 let mut pull = command(engine);
                 pull.args(["pull", "--", &definition.image]);
                 output(pull, None).await?;
@@ -76,6 +112,7 @@ impl NativeLauncher {
                 inspect.args(["image", "inspect", "--", &definition.image]);
                 output(inspect, None).await?
             }
+            Err(error) => return Err(error),
         };
         let image = InspectedImage::decode(&inspection).map_err(anyhow::Error::msg)?;
         let target = TARGETS
@@ -83,7 +120,7 @@ impl NativeLauncher {
             .find(|t| {
                 beale_contracts::runner_package::platform(t).ok().as_ref() == Some(&image.platform)
             })
-            .context("no guest package for selected image")?;
+            .ok_or(SetupError::Package)?;
         let (package, binary) = self.package(target)?;
         let dir = self.directory(id)?;
         let stage = dir.join("stage");
@@ -97,15 +134,37 @@ impl NativeLauncher {
         std::fs::write(stage.join("image.json"), inspection)?;
         let sep = if windows { "\\" } else { "/" };
         let guest_binary = format!("{guest_root}{sep}{filename}");
+        let mount = format!(
+            "type=bind,src={},dst={guest_root},readonly",
+            stage.display()
+        );
+        let mut runtime_probe = command(engine);
+        runtime_probe.args([
+            "run",
+            "--rm",
+            "--mount",
+            &mount,
+            "--entrypoint",
+            &guest_binary,
+            &image.image_id,
+            "--probe",
+        ]);
+        let probe: RuntimeProbe = serde_json::from_slice(&output(runtime_probe, None).await?)
+            .map_err(|_| SetupError::Image)?;
+        if (image.platform.os == GuestOs::Linux && !probe.bash)
+            || (image.platform.os == GuestOs::Windows && !probe.powershell)
+        {
+            return Err(SetupError::Shell.into());
+        }
+        package
+            .check_image(&image.platform, &probe)
+            .map_err(|_| SetupError::Image)?;
         let mut probe = command(engine);
         probe.args([
             "run",
             "--rm",
             "--mount",
-            &format!(
-                "type=bind,src={},dst={guest_root},readonly",
-                stage.display()
-            ),
+            &mount,
             "--entrypoint",
             &guest_binary,
             &image.image_id,
@@ -113,7 +172,7 @@ impl NativeLauncher {
             &format!("{guest_root}{sep}manifest.json"),
             &format!("{guest_root}{sep}image.json"),
         ]);
-        output(probe, None).await?;
+        output(probe, None).await.map_err(|_| SetupError::Image)?;
         let name = container_name(id, definition);
         let mut inspect = command(engine);
         inspect.args(["container", "inspect", &name]);
@@ -177,24 +236,35 @@ impl NativeLauncher {
         definition: &Container,
         bootstrap: Bootstrap,
     ) -> Result<()> {
-        let dir = self.directory(id)?;
-        let platform: beale_contracts::runner_package::ImagePlatform =
-            serde_json::from_slice(&std::fs::read(dir.join("platform.json"))?)?;
-        let file = dir.join("launch.json");
-        write_launch(&file, bootstrap, Environment::Container)?;
         let name = container_name(id, definition);
-        let windows = platform.os == GuestOs::Windows;
-        let guest_root = guest_directory(id, windows);
-        let sep = if windows { "\\" } else { "/" };
-        let destination = format!("{guest_root}{sep}launch.json");
-        let mut copy = command(engine(definition.engine));
-        copy.args([
-            "cp",
-            &file.to_string_lossy(),
-            &format!("{name}:{destination}"),
-        ]);
-        output(copy, None).await?;
-        std::fs::remove_file(&file)?;
+        // Everything up to copying the launch file runs before the guest
+        // process exists, so a failure here is safe to launch again.
+        let staged = async {
+            let dir = self.directory(id)?;
+            let platform: beale_contracts::runner_package::ImagePlatform =
+                serde_json::from_slice(&std::fs::read(dir.join("platform.json"))?)?;
+            let file = dir.join("launch.json");
+            write_launch(&file, bootstrap, Environment::Container)?;
+            let windows = platform.os == GuestOs::Windows;
+            let guest_root = guest_directory(id, windows);
+            let sep = if windows { "\\" } else { "/" };
+            let destination = format!("{guest_root}{sep}launch.json");
+            let mut copy = command(engine(definition.engine));
+            copy.args([
+                "cp",
+                &file.to_string_lossy(),
+                &format!("{name}:{destination}"),
+            ]);
+            let copied = output(copy, None).await;
+            // The file holds the enrollment token; never leave it behind.
+            let removed = std::fs::remove_file(&file);
+            copied?;
+            removed?;
+            Ok::<_, anyhow::Error>((windows, guest_root, sep, destination))
+        };
+        let (windows, guest_root, sep, destination) = staged
+            .await
+            .map_err(|error| error.context(super::host::NotStarted))?;
         let mut start = command(engine(definition.engine));
         start.args([
             "exec",
@@ -216,6 +286,9 @@ impl NativeLauncher {
 fn container_name(id: &str, definition: &Container) -> String {
     if definition.allow_auto_scaling {
         format!("beale-swarm-{id}")
+    } else if definition.dockerfile.is_some() {
+        let revision = definition.image.rsplit(':').next().unwrap_or_default();
+        format!("beale-swarm-container-{}-{revision}", definition.id)
     } else {
         format!("beale-swarm-container-{}", definition.id)
     }
@@ -367,7 +440,14 @@ fn engine(engine: ContainerEngine) -> &'static str {
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     beale_tools::process::contained_command(program)
 }
-async fn output(mut command: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+async fn output(command: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    output_with_timeout(command, input, Duration::from_secs(110)).await
+}
+async fn output_with_timeout(
+    mut command: Command,
+    input: Option<Vec<u8>>,
+    limit: Duration,
+) -> Result<Vec<u8>> {
     command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -386,7 +466,7 @@ async fn output(mut command: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>>
         .context("missing infrastructure stdout")?
         .take(4 * 1024 * 1024 + 1);
     let stdin = child.stdin.take();
-    let result = tokio::time::timeout(Duration::from_secs(110), async {
+    let result = tokio::time::timeout(limit, async {
         let writer = async {
             if let (Some(mut stdin), Some(input)) = (stdin, input) {
                 stdin.write_all(&input).await?;
@@ -499,11 +579,25 @@ impl NativeLauncher {
         Ok(())
     }
     async fn vm_launch(&self, id: &str, vm: &str, bootstrap: Bootstrap) -> Result<()> {
-        let file = self.directory(id)?.join("launch.json");
-        write_launch(&file, bootstrap, Environment::VirtualMachine)?;
-        let mut process = self.vm_command(id, vm, WINDOWS_LAUNCH)?;
-        process.env("BEALE_GUEST_LAUNCH", &file);
-        let result = output(process, None).await;
+        // Opening a guest session spawns nothing. Checking it first lets an
+        // unreachable guest be launched again instead of leaving an
+        // ambiguous startup that is never repeated.
+        let file = async {
+            output(self.vm_command(id, vm, "")?, None).await?;
+            let file = self.directory(id)?.join("launch.json");
+            write_launch(&file, bootstrap, Environment::VirtualMachine)?;
+            Ok::<_, anyhow::Error>(file)
+        }
+        .await
+        .map_err(|error| error.context(super::host::NotStarted))?;
+        let process = self.vm_command(id, vm, WINDOWS_LAUNCH).map(|mut process| {
+            process.env("BEALE_GUEST_LAUNCH", &file);
+            process
+        });
+        let result = match process {
+            Ok(process) => output(process, None).await,
+            Err(error) => Err(error.context(super::host::NotStarted)),
+        };
         let _ = std::fs::remove_file(file);
         result?;
         Ok(())
@@ -620,11 +714,14 @@ impl NativeLauncher {
         Ok(())
     }
     async fn vm_launch(&self, id: &str, vm: &str, bootstrap: Bootstrap) -> Result<()> {
-        let name = self.tart_name(vm)?;
+        let name = self
+            .tart_name(vm)
+            .map_err(|error| error.context(super::host::NotStarted))?;
         let root = format!("\"$HOME/.beale/swarm/{id}\"");
         let mut data = serde_json::to_vec(
             &serde_json::json!({"bootstrap":bootstrap,"environment":Environment::VirtualMachine}),
-        )?;
+        )
+        .map_err(|error| anyhow::Error::from(error).context(super::host::NotStarted))?;
         data.push(b'\n');
         self.tart(name,&format!("umask 077; cat > {root}/launch.json; nohup {root}/runner --state-dir {root}/state --launch-file {root}/launch.json >/dev/null 2>&1 </dev/null &"),Some(data)).await?;
         Ok(())
@@ -637,5 +734,38 @@ impl NativeLauncher {
     }
     async fn vm_launch(&self, _id: &str, _vm: &str, _bootstrap: Bootstrap) -> Result<()> {
         anyhow::bail!("VM provider unavailable on this host")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dockerfile_revision_gets_a_distinct_container_name() {
+        let id = uuid::Uuid::nil();
+        let mut definition = Container {
+            id,
+            name: "Example container".into(),
+            engine: beale_contracts::compute::ContainerEngine::Docker,
+            host: "local".into(),
+            image: "example.test/research:1".into(),
+            dockerfile: None,
+            allow_auto_scaling: false,
+            max_concurrent_agents: 1,
+        };
+        let legacy = container_name("worker-example", &definition);
+        assert_eq!(legacy, format!("beale-swarm-container-{id}"));
+        let first = "FROM example.test/research:1";
+        definition.image = beale_contracts::compute::dockerfile_image(id, first);
+        definition.dockerfile = Some(first.into());
+        let first_name = container_name("worker-example", &definition);
+        assert_ne!(first_name, legacy);
+        definition.dockerfile = Some("FROM example.test/research:2".into());
+        definition.image = beale_contracts::compute::dockerfile_image(
+            id,
+            definition.dockerfile.as_deref().unwrap(),
+        );
+        assert_ne!(container_name("worker-example", &definition), first_name);
     }
 }

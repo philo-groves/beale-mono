@@ -104,7 +104,25 @@ pub async fn run(client: Client, journal: Journal, assignment: Assignment) -> Re
         if matches!(state.phase, Phase::Done { .. }) {
             break;
         }
-        beale_agent_loop::step(&mut state, &config, &mut ports).await?;
+        match beale_agent_loop::step(&mut state, &config, &mut ports).await {
+            Ok(_) => {}
+            // A port failure may leave an operation unresolved; the host
+            // reconciles it. Every other loop failure is final for this turn,
+            // so finish as interrupted like the in-process runner does instead
+            // of leaving a live lease that nothing will ever complete.
+            Err(beale_agent_loop::LoopError::Port(error)) => return Err(error),
+            Err(_) => {
+                state.finish(
+                    Ending::Interrupted,
+                    beale_agent_loop::answers::interrupted(
+                        "The provider could not finish this agent turn.",
+                    ),
+                );
+                ports
+                    .checkpoint(&state, beale_agent_loop::Checkpoint::Transition)
+                    .await?;
+            }
+        }
     }
     let id = format!("complete-{}", ports.revision);
     let response = ports

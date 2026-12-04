@@ -36,6 +36,216 @@ fn query(f: &Fixture, id: &str) -> client::Request {
         },
     }
 }
+
+#[tokio::test]
+async fn execution_snapshot_tracks_agents_messages_and_empty_started_resources() {
+    use beale_contracts::{
+        runner::{Progress, ProgressUpdate},
+        swarm::execution,
+    };
+    let f = Fixture::with_limit(2).await;
+    let app = router(&f);
+    let request = execution::Request {
+        version: execution::VERSION,
+        workspace_id: f.root.workspace_id.clone(),
+        session_id: f.root.session_id.clone(),
+    };
+    let encoded = serde_json::to_string(&ProgressUpdate {
+        sequence: 1,
+        event: Progress::Commentary {
+            text: "Inspecting synthetic evidence".into(),
+        },
+    })
+    .unwrap();
+    f.service.db.with_connection(|db| {
+        db.execute("INSERT INTO runner_progress(assignment_id,operation_id,document,sequence) VALUES(?1,'progress-example',?2,1)",
+            params![f.root.lease.assignment_id, encoded])?;
+        Ok(())
+    }).unwrap();
+    let response = send_to(
+        &app,
+        execution::PATH,
+        serde_json::to_value(&request).unwrap(),
+        "example-control-token",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let snapshot: execution::Response = serde_json::from_slice(
+        &to_bytes(response.into_body(), execution::MAX_BYTES)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    snapshot.validate(&request).unwrap();
+    assert_eq!(snapshot.servers.len(), 1);
+    assert_eq!(snapshot.servers[0].resources.len(), 1);
+    let resource = &snapshot.servers[0].resources[0];
+    assert_eq!(resource.max_concurrent_agents, 2);
+    assert!(resource.prepared);
+    assert_eq!(resource.agents.len(), 1);
+    assert_eq!(
+        resource.agents[0].last_message,
+        "Inspecting synthetic evidence"
+    );
+
+    let other = execution::Request {
+        session_id: "session-other".into(),
+        ..request.clone()
+    };
+    let response = send_to(
+        &app,
+        execution::PATH,
+        serde_json::to_value(&other).unwrap(),
+        "example-control-token",
+    )
+    .await;
+    let isolated: execution::Response = serde_json::from_slice(
+        &to_bytes(response.into_body(), execution::MAX_BYTES)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(isolated.servers.is_empty());
+
+    let update = serde_json::to_string(&ProgressUpdate {
+        sequence: 2,
+        event: Progress::Commentary {
+            text: "Verifying synthetic behavior".into(),
+        },
+    })
+    .unwrap();
+    f.service.db.with_connection(|db| {
+        db.execute("INSERT INTO runner_progress(assignment_id,operation_id,document,sequence) VALUES(?1,'progress-second',?2,2)",
+            params![f.root.lease.assignment_id, update])?;
+        Ok(())
+    }).unwrap();
+    let response = send_to(
+        &app,
+        execution::PATH,
+        serde_json::to_value(&request).unwrap(),
+        "example-control-token",
+    )
+    .await;
+    let refreshed: execution::Response = serde_json::from_slice(
+        &to_bytes(response.into_body(), execution::MAX_BYTES)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        refreshed.servers[0].resources[0].agents[0].last_message,
+        "Verifying synthetic behavior"
+    );
+
+    let long_update = serde_json::to_string(&ProgressUpdate {
+        sequence: 3,
+        event: Progress::Commentary {
+            text: "é".repeat(1500),
+        },
+    })
+    .unwrap();
+    f.service.db.with_connection(|db| {
+        db.execute("INSERT INTO runner_progress(assignment_id,operation_id,document,sequence) VALUES(?1,'progress-third',?2,3)",
+            params![f.root.lease.assignment_id, long_update])?;
+        Ok(())
+    }).unwrap();
+    let response = send_to(
+        &app,
+        execution::PATH,
+        serde_json::to_value(&request).unwrap(),
+        "example-control-token",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bounded: execution::Response = serde_json::from_slice(
+        &to_bytes(response.into_body(), execution::MAX_BYTES)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        bounded.servers[0].resources[0].agents[0].last_message.len(),
+        2048
+    );
+
+    let child = f.child(&f.root, "parallel-example");
+    f.service.tick().await.unwrap();
+    let response = send_to(
+        &app,
+        execution::PATH,
+        serde_json::to_value(&request).unwrap(),
+        "example-control-token",
+    )
+    .await;
+    let occupied: execution::Response = serde_json::from_slice(
+        &to_bytes(response.into_body(), execution::MAX_BYTES)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(occupied.servers[0].resources[0].max_concurrent_agents, 2);
+    assert_eq!(occupied.servers[0].resources[0].agents.len(), 2);
+    assert!(
+        occupied.servers[0].resources[0]
+            .agents
+            .iter()
+            .any(|agent| agent.id == child.id)
+    );
+
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE swarm_compute_placements SET released=1 WHERE runtime_id=?1",
+                [&occupied.servers[0].resources[0].id],
+            )?;
+            db.execute("UPDATE swarm_compute_instances SET prepared=0", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let response = send_to(
+        &app,
+        execution::PATH,
+        serde_json::to_value(&request).unwrap(),
+        "example-control-token",
+    )
+    .await;
+    let empty: execution::Response = serde_json::from_slice(
+        &to_bytes(response.into_body(), execution::MAX_BYTES)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(empty.servers[0].resources[0].agents.len(), 0);
+    assert!(!empty.servers[0].resources[0].prepared);
+
+    assert_eq!(
+        send_to(
+            &app,
+            execution::PATH,
+            serde_json::to_value(&request).unwrap(),
+            "example-runner-token"
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    f.service
+        .db
+        .set_feature_enabled(beale_swarm::FEATURE_ID, false)
+        .unwrap();
+    assert_eq!(
+        send_to(
+            &app,
+            execution::PATH,
+            serde_json::to_value(&request).unwrap(),
+            "example-control-token"
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+}
 #[tokio::test]
 async fn sidebar_counts_and_pages_cover_all_registered_scoped_workspaces() {
     use client::sidebar as feed;
@@ -472,7 +682,7 @@ fn operator_request(f: &Fixture, operation: &str, priority: Priority) -> client:
         workspace_id: f.root.workspace_id.clone(),
         operation_id: operation.into(),
         queue: true,
-        cluster_id: None,
+        cluster_id: Some(uuid::Uuid::from_u128(2)),
         spec: TaskSpec {
             description: "Inspect example fixture".into(),
             instructions: "Inspect synthetic input.".into(),
@@ -883,14 +1093,10 @@ fn remote_cluster(f: &Fixture) -> beale_contracts::compute::Cluster {
     let cluster = Cluster {
         id: uuid::Uuid::from_u128(3),
         name: "Example validation".into(),
-        used_for: ClusterUsage {
-            discovery: false,
-            validation: true,
-        },
         workspace_scope: WorkspaceScope::default(),
         members: vec![Member {
-            id: MemberId::Server {
-                id: "remote-example".into(),
+            id: MemberId::Container {
+                id: uuid::Uuid::from_u128(2),
             },
             label: "Example remote host".into(),
         }],
@@ -956,22 +1162,30 @@ async fn manual_cluster_capacity_and_selection_survive_restart_without_local_fal
 }
 
 #[tokio::test]
-async fn manual_cluster_admission_rejects_wrong_purpose_scope_and_missing_cluster() {
+async fn manual_cluster_admission_rejects_wrong_scope_and_missing_cluster() {
     use beale_contracts::compute::*;
     let f = Fixture::new().await;
     let app = router(&f);
     let mut cluster = remote_cluster(&f);
     let mut request = operator_request(&f, "manual-cluster-invalid", Priority::Normal);
     request.cluster_id = Some(cluster.id);
-    for case in 0..3 {
-        if case == 1 {
-            request.spec.purpose = Purpose::Validation;
+    let valid = send_to(
+        &app,
+        client::operator::SUBMIT_PATH,
+        serde_json::to_value(&request).unwrap(),
+        "example-control-token",
+    )
+    .await;
+    assert_eq!(valid.status(), StatusCode::OK);
+    request.operation_id = "manual-cluster-rejected".into();
+    for case in 0..2 {
+        if case == 0 {
             cluster.workspace_scope = WorkspaceScope {
                 all_workspaces: false,
                 workspace_ids: vec![uuid::Uuid::from_u128(99).to_string()],
             };
             save_compute(&f, Edit::SaveCluster(cluster.clone()));
-        } else if case == 2 {
+        } else {
             save_compute(&f, Edit::RemoveCluster(cluster.id));
         }
         let response = send_to(
@@ -1058,7 +1272,8 @@ async fn manual_planned_task_keeps_cluster_when_queued_into_existing_run() {
 async fn manual_schema_seven_upgrade_preserves_local_selection_and_receipts() {
     let f = Fixture::new().await;
     let _app = router(&f);
-    let request = operator_request(&f, "manual-schema-seven", Priority::Normal);
+    let mut request = operator_request(&f, "manual-schema-seven", Priority::Normal);
+    request.cluster_id = None;
     let saved = f.service.store.submit_task(&request).unwrap();
     let job = prepare_manual(&f, &saved.task);
     f.service.db.with_connection(|db| {
@@ -1068,14 +1283,21 @@ async fn manual_schema_seven_upgrade_preserves_local_selection_and_receipts() {
     let reopened = restart_manual(&f);
     assert_eq!(
         reopened.db.schema_version(beale_swarm::FEATURE_ID).unwrap(),
-        14
+        15
     );
     let replay = reopened.store.submit_task(&request).unwrap();
     assert_eq!(replay.task.id, saved.task.id);
     assert_eq!(replay.cluster_id, None);
-    reopened.tick().await.unwrap();
-    reopened.tick().await.unwrap();
-    assert_eq!(placed_host(&f, &job.run_id), "local");
+    let mut assignment = f.root.clone();
+    assignment.lease.assignment_id = job.run_id;
+    assert_eq!(
+        reopened
+            .allocator
+            .allocate_with_selection(&assignment, &beale_contracts::compute::Selection::default())
+            .await
+            .unwrap(),
+        Some(crate::runner::HOST_RUNNER.into())
+    );
 }
 
 #[path = "task_compute.rs"]
@@ -1083,6 +1305,9 @@ mod compute_edits;
 
 #[path = "task_cancel.rs"]
 mod cancellation;
+
+#[path = "task_abandon.rs"]
+mod abandonment;
 
 #[path = "task_requeue.rs"]
 mod requeues;
