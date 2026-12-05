@@ -24,7 +24,7 @@ pub(crate) enum TurnError {
     Provider,
     /// Host storage or another internal operation failed.
     Internal,
-    /// An interrupted tool has no trustworthy result yet.
+    /// An assignment or interrupted tool has no trustworthy outcome yet.
     Uncertain,
     /// This build does not include the selected compute or Subagents runtime.
     ComputeUnavailable,
@@ -76,7 +76,7 @@ impl TurnError {
             TurnError::Provider => "The provider could not complete this turn.",
             TurnError::Internal => "Session request failed.",
             TurnError::Uncertain => {
-                "Work is retained, but an interrupted tool has an unknown outcome. Reconcile it before continuing."
+                "Work is retained, but execution has an unknown outcome. Reconcile it before continuing."
             }
             TurnError::ComputeUnavailable => {
                 "The selected compute or Subagents runtime is not available in this app-server build."
@@ -85,10 +85,10 @@ impl TurnError {
                 "The selected guest cannot reach the app server. Set BEALE_GUEST_PROXY_URL to a guest-reachable runner WebSocket URL."
             }
             TurnError::ComputePackage => {
-                "A compatible guest-runner package is required for the selected image platform."
+                "The selected guest needs a runner package built for this app-server version and image platform. Rebuild and install the matching package."
             }
             TurnError::ComputeShell => {
-                "The selected container image needs Bash on Linux or PowerShell on Windows. Install Bash in the Alpine image."
+                "The selected container needs Bash, sh, or zsh on Linux, or PowerShell on Windows."
             }
             TurnError::ComputeImage => {
                 "The selected image is incompatible with its guest-runner package."

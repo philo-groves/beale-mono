@@ -1225,7 +1225,13 @@ async fn host_identity(
         .bearer_auth(token)
         .send()
         .await
-        .map_err(|_| "Could not identify Hive host.".to_owned())?;
+        .map_err(|error| {
+            if error.is_timeout() {
+                "Hive host did not respond.".to_owned()
+            } else {
+                "Could not reach Hive host.".to_owned()
+            }
+        })?;
     if response.status() != reqwest::StatusCode::OK {
         return Err("Hive host identity is unavailable.".to_owned());
     }
@@ -1507,7 +1513,15 @@ async fn sync_hive_now() -> Result<(), String> {
         }
         .await;
         if let Err(error) = outcome {
-            first_error.get_or_insert(error);
+            let server = &saved.servers[index];
+            let name = if server.display_name.is_empty() {
+                &server.host_name
+            } else {
+                &server.display_name
+            };
+            first_error.get_or_insert(format!(
+                "Hive sync unavailable on saved app server {name}: {error}"
+            ));
         }
     }
     if saved_changed {
@@ -1770,7 +1784,7 @@ pub(crate) async fn load_virtual_machines() -> VirtualMachineSnapshot {
                         errors.push(if error == NEEDS_PAIRING {
                             format!("{name}: {NEEDS_PAIRING}")
                         } else {
-                            format!("VM inventory unavailable on {name}.")
+                            format!("VM inventory unavailable from saved Hive app server {name}.")
                         });
                     }
                 }

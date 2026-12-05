@@ -1836,7 +1836,6 @@ fn validate_surface_update_with_counter(
     if inputs.len() > 256 {
         return Err(WorkspaceError::Invalid);
     }
-    let mut seen = HashSet::new();
     let mut ids = HashSet::new();
     let mut remap = std::collections::HashMap::new();
     let mut result = Vec::with_capacity(inputs.len());
@@ -1851,9 +1850,6 @@ fn validate_surface_update_with_counter(
             _ => "other",
         };
         let value = definition.locator.value.clone();
-        if !seen.insert((definition.type_id.clone(), locator_identity(&definition))) {
-            return Err(WorkspaceError::Invalid);
-        }
         let previous = existing
             .iter()
             .find(|item| item.id == input.id || item.legacy_ids.contains(&input.id));
@@ -1957,6 +1953,46 @@ fn validate_surface_update_with_counter(
     }
     if !valid_surface_hierarchy(&result) {
         return Err(WorkspaceError::Invalid);
+    }
+    let parents = result
+        .iter()
+        .flat_map(|surface| {
+            surface
+                .relationships
+                .iter()
+                .filter(|link| link.type_id == "contains")
+                .map(|link| (link.target_id.as_str(), surface.id.as_str()))
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+    let mut seen = HashSet::new();
+    for surface in &result {
+        let definition = surface.definition.as_ref().ok_or(WorkspaceError::Invalid)?;
+        let code_path = matches!(
+            definition.type_id.as_str(),
+            "code.module" | "code.package" | "code.file"
+        ) && definition.locator.kind == "repository_path";
+        let mut root = surface.id.as_str();
+        let mut has_parent = false;
+        if code_path {
+            while let Some(parent) = parents.get(root) {
+                root = parent;
+                has_parent = true;
+            }
+        }
+        let scope = if code_path && has_parent { root } else { "" };
+        if !seen.insert((
+            definition.type_id.clone(),
+            locator_identity(definition),
+            scope,
+        )) {
+            return Err(WorkspaceError::Tool(
+                beale_contracts::tool_error::ToolError::invalid(if code_path {
+                    "a code surface with this repository path already exists under the same top-level surface"
+                } else {
+                    "a surface with this type and locator already exists"
+                }),
+            ));
+        }
     }
     Ok((result, next_surface_number))
 }
@@ -2520,6 +2556,67 @@ mod tests {
             }),
             relationships: Vec::new(),
         }
+    }
+
+    #[test]
+    fn repository_paths_are_unique_within_a_top_level_surface() {
+        fn input(
+            id: &str,
+            type_id: &str,
+            locator: &str,
+            children: &[&str],
+        ) -> WorkspaceSurfaceInput {
+            WorkspaceSurfaceInput {
+                id: id.to_owned(),
+                definition: Some(SurfaceDefinition {
+                    type_id: type_id.to_owned(),
+                    name: id.to_owned(),
+                    locator: Some(SurfaceLocator {
+                        kind: if type_id == "repository" {
+                            "freeform"
+                        } else {
+                            "repository_path"
+                        }
+                        .to_owned(),
+                        value: locator.to_owned(),
+                    }),
+                    scope: SurfaceScope::InScope as i32,
+                    scope_state: SurfaceScopeState::Candidate as i32,
+                    ..Default::default()
+                }),
+                relationships: children
+                    .iter()
+                    .map(|child| SurfaceRelationship {
+                        target_id: (*child).to_owned(),
+                        label: "contains".to_owned(),
+                        type_id: "contains".to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+            }
+        }
+        let inputs = vec![
+            input("repo-a", "repository", "example-repository-a", &["file-a"]),
+            input("repo-b", "repository", "example-repository-b", &["file-b"]),
+            input("file-a", "code.file", "src/index.ts", &[]),
+            input("file-b", "code.file", "src/index.ts", &[]),
+        ];
+        assert!(validate_surface_update_with_counter(inputs.clone(), &[], 1).is_ok());
+        let mut duplicate = inputs;
+        duplicate[0].relationships.push(SurfaceRelationship {
+            target_id: "file-c".to_owned(),
+            label: "contains".to_owned(),
+            type_id: "contains".to_owned(),
+            ..Default::default()
+        });
+        duplicate.push(input("file-c", "code.file", "src/index.ts", &[]));
+        let error = match validate_surface_update_with_counter(duplicate, &[], 1) {
+            Ok(_) => panic!("duplicate repository path should be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(error, WorkspaceError::Tool(error) if error.message.contains("same top-level surface"))
+        );
     }
 
     fn example_request(directory: &Path) -> CreateWorkspaceRequest {

@@ -122,15 +122,23 @@ impl Package {
                 ""
             }
         );
-        if self.launch_protocol != LAUNCH_PROTOCOL
-            || self.protocol != VERSION
-            || self.runner_version != RUNNER_VERSION
-            || self.filename != filename
-            || !crate::plugins::digest(&self.sha256)
-            || self.size == 0
-            || self.size > 256 * 1024 * 1024
-        {
-            return Err("incompatible guest package manifest");
+        if self.launch_protocol != LAUNCH_PROTOCOL {
+            return Err("guest package launch protocol mismatch");
+        }
+        if self.protocol != VERSION {
+            return Err("guest package runner protocol mismatch");
+        }
+        if self.runner_version != RUNNER_VERSION {
+            return Err("guest package runner version mismatch");
+        }
+        if self.filename != filename {
+            return Err("guest package binary filename mismatch");
+        }
+        if !crate::plugins::digest(&self.sha256) {
+            return Err("guest package digest is invalid");
+        }
+        if self.size == 0 || self.size > 256 * 1024 * 1024 {
+            return Err("guest package binary size is invalid");
         }
         Ok(())
     }
@@ -233,6 +241,18 @@ mod tests {
         probe.bash = false;
         probe.sh = true;
         package.check_image(&image, &probe).unwrap();
+        let mut stale = package.clone();
+        stale.protocol.minor += 1;
+        assert_eq!(
+            stale.validate(),
+            Err("guest package runner protocol mismatch")
+        );
+        stale = package.clone();
+        stale.launch_protocol += 1;
+        assert_eq!(
+            stale.validate(),
+            Err("guest package launch protocol mismatch")
+        );
         probe.sh = false;
         probe.zsh = true;
         probe.default_shell = Some("/usr/bin/zsh".into());

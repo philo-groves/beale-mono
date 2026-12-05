@@ -581,6 +581,18 @@ fn error(response: &Response, expected: ErrorCode) {
 }
 
 #[test]
+fn stale_lease_fault_is_identified_without_matching_unrelated_errors() {
+    assert!(is_stale_lease(&fault(ErrorCode::StaleLease)));
+    assert!(is_stale_lease(
+        &fault(ErrorCode::StaleLease).context("host recovery fence")
+    ));
+    assert!(!is_stale_lease(&fault(ErrorCode::ConfigChanged)));
+    assert!(!is_stale_lease(&anyhow::anyhow!(
+        "runner operation: StaleLease"
+    )));
+}
+
+#[test]
 fn guest_assignment_accepts_bounded_human_readable_swarm_role() {
     let mut child = assignment("guest-example".into());
     child.parent_agent_id = Some("parent-example".into());
@@ -1540,7 +1552,11 @@ async fn checkpoint_accepts_recorded_tool_result_and_preserves_it_on_resume() {
         host_reply: true,
         ..Default::default()
     });
-    let request = f.tool();
+    let mut request = f.tool();
+    let Request::CallTool(source) = &mut request else {
+        unreachable!()
+    };
+    source.payload.call.arguments = "{ \"command\" : \"echo example\" }".into();
     let Request::CallTool(call) = &request else {
         unreachable!()
     };
@@ -1554,7 +1570,7 @@ async fn checkpoint_accepts_recorded_tool_result_and_preserves_it_on_resume() {
         call.payload.call.id.clone(),
         beale_contracts::agent_state::CompletedCall {
             name: call.payload.call.name.clone(),
-            arguments: call.payload.call.arguments.clone(),
+            arguments: beale_agent_loop::canonical_arguments(&call.payload.call.arguments).1,
             output: result.model_output,
         },
     );

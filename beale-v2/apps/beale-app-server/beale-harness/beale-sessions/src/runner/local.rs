@@ -133,9 +133,14 @@ impl Executor {
                 .into_iter()
                 .find(|(lease, _)| lease == &assignment.lease)
                 .map(|(_, command)| command);
-            assignment = self.journal.fence(&assignment.lease, now())?;
+            assignment = self
+                .journal
+                .fence(&assignment.lease, now())
+                .context("host recovery fence")?;
             if let Some(command) = control {
-                self.journal.control(&assignment.lease, command)?;
+                self.journal
+                    .control(&assignment.lease, command)
+                    .context("host recovery control")?;
             }
         }
         let proxy = Proxy {
@@ -384,6 +389,9 @@ impl AgentPorts for Ports {
                 },
             }))
             .await?;
+        if let Response::Error { code, .. } = &response {
+            anyhow::bail!("host checkpoint not committed: {code:?}");
+        }
         ensure!(
             matches!(response, Response::CheckpointCommitted { revision: saved } if saved == revision),
             "host checkpoint not committed"

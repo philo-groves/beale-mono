@@ -17,6 +17,16 @@ fn internal(error: impl std::fmt::Display) -> TurnError {
     beale_host_log::error!("guest session failed: {error}");
     TurnError::Internal
 }
+fn runner_assignment_error(error: anyhow::Error) -> TurnError {
+    if crate::runner::is_stale_lease(&error) {
+        beale_host_log::error!(
+            "runner assignment lease is stale; execution requires reconciliation: {error:#}"
+        );
+        TurnError::Uncertain
+    } else {
+        internal(error)
+    }
+}
 fn compute_error(error: anyhow::Error) -> TurnError {
     if let Some(setup) = error.downcast_ref::<crate::swarm::SetupError>() {
         beale_host_log::error!("guest compute setup failed: {setup}");
@@ -83,6 +93,7 @@ fn activity(
     assignment_id: &str,
     request: &SubmitSessionTurnRequest,
     turn_number: i64,
+    summarize: &impl Fn(&str, &Value) -> String,
 ) -> Result<Activity, TurnError> {
     let operations: Vec<(String, Option<String>, String, i64)> = db
         .with_connection(|db| {
@@ -115,7 +126,7 @@ fn activity(
             (Some(RunnerRequest::CallTool(call)), RunnerResponse::ToolResult(output)) => {
                 let arguments: Value =
                     serde_json::from_str(&call.payload.call.arguments).unwrap_or(Value::Null);
-                let summary = base_tool_summary(&call.payload.call.name, &arguments);
+                let summary = summarize(&call.payload.call.name, &arguments);
                 result.tools.push(ToolCallRow {
                     id,
                     turn_number,
@@ -483,11 +494,11 @@ pub(super) async fn run(
                     FlowId::lineage(),
                     request.prompt.clone(),
                 )
-                .map_err(internal)?;
+                .map_err(runner_assignment_error)?;
         }
     } else if journal
         .observation(assignment_id, crate::runner::now())
-        .map_err(internal)?
+        .map_err(runner_assignment_error)?
         .is_none()
     {
         let (mut assignment, profile) = prepare(
@@ -528,7 +539,7 @@ pub(super) async fn run(
                     if assignment.runner_id == crate::runner::HOST_RUNNER {
                         service
                             .start_host_assignment(&mut assignment, &profile)
-                            .map_err(internal)?;
+                            .map_err(runner_assignment_error)?;
                     } else {
                         let guest = journal
                             .descriptor(&assignment.runner_id)
@@ -542,7 +553,7 @@ pub(super) async fn run(
                         .map_err(internal)?;
                         journal
                             .assign_once(&assignment, &profile)
-                            .map_err(internal)?;
+                            .map_err(runner_assignment_error)?;
                     }
                     service
                         .session_dispatched(assignment_id)
@@ -562,7 +573,7 @@ pub(super) async fn run(
     let (mut answer, ending) = loop {
         service
             .resume_host_assignment(assignment_id)
-            .map_err(internal)?;
+            .map_err(runner_assignment_error)?;
         if is_swarm {
             // The pass is host-wide. A failure in another run, workspace or
             // peer must not end this turn; the scheduler reports it and the
@@ -572,23 +583,28 @@ pub(super) async fn run(
             // guest setup. End the run and report that specific problem.
             if let Some(setup) = service
                 .placement_setup_failure(assignment_id)
-                .map_err(internal)?
+                .map_err(runner_assignment_error)?
             {
-                service.cancel(assignment_id).map_err(internal)?;
+                service
+                    .cancel(assignment_id)
+                    .map_err(runner_assignment_error)?;
                 return Err(compute_error(anyhow::Error::new(setup)));
             }
         }
         if stop_requested(&stop) && !stop_sent {
             if is_swarm {
-                service.cancel(assignment_id).map_err(internal)?;
+                service
+                    .cancel(assignment_id)
+                    .map_err(runner_assignment_error)?;
             }
             if let Some(observation) = journal
                 .observation(assignment_id, crate::runner::now())
-                .map_err(internal)?
+                .map_err(runner_assignment_error)?
+                && !observation.completed
             {
                 journal
                     .control(&observation.assignment.lease, Control::Stop)
-                    .map_err(internal)?;
+                    .map_err(runner_assignment_error)?;
             }
             stop_sent = true;
         }
@@ -613,7 +629,7 @@ pub(super) async fn run(
         }
         if let Some(observation) = journal
             .observation(assignment_id, crate::runner::now())
-            .map_err(internal)?
+            .map_err(runner_assignment_error)?
         {
             if observation.uncertain {
                 return Err(TurnError::Uncertain);
@@ -668,7 +684,10 @@ pub(super) async fn run(
     });
     let row = session_row(&session)?;
     let latest = turns.last().ok_or(TurnError::Internal)?;
-    let mut activity = activity(&state.db, assignment_id, &request, turn_number)?;
+    let summarize = |name: &str, arguments: &Value| {
+        tool_summary(state, &session.workspace_id, &session.id, name, arguments)
+    };
+    let mut activity = activity(&state.db, assignment_id, &request, turn_number, &summarize)?;
     let mut child_turns = Vec::new();
     if is_swarm {
         let run = service.get(assignment_id).map_err(internal)?;
@@ -676,8 +695,13 @@ pub(super) async fn run(
             let Some(outcome) = &child.outcome else {
                 continue;
             };
-            let mut child_activity =
-                self::activity(&state.db, &child.assignment_id, &request, turn_number)?;
+            let mut child_activity = self::activity(
+                &state.db,
+                &child.assignment_id,
+                &request,
+                turn_number,
+                &summarize,
+            )?;
             let profile: Option<Profile> = state
                 .db
                 .with_connection(|db| {
@@ -829,6 +853,33 @@ mod tests {
     };
 
     #[test]
+    fn stale_runner_control_ends_recovery_instead_of_retrying() {
+        let path = std::env::temp_dir().join(format!(
+            "beale-stale-control-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&path).unwrap();
+        let journal = crate::runner::Journal::open(db.clone()).unwrap();
+        let stale = journal
+            .control(
+                &Lease {
+                    assignment_id: "assignment-example".into(),
+                    epoch: 1,
+                },
+                Control::Stop,
+            )
+            .unwrap_err();
+        assert_eq!(runner_assignment_error(stale), TurnError::Uncertain);
+        assert_eq!(
+            runner_assignment_error(anyhow::anyhow!("synthetic storage failure")),
+            TurnError::Internal
+        );
+        drop(journal);
+        drop(db);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
     fn guest_progress_cursor_and_stream_event_commit_once_across_restart() {
         let path = std::env::temp_dir().join(format!(
             "beale-guest-progress-example-{}",
@@ -950,8 +1001,12 @@ mod tests {
             model: "model-example".into(),
             ..Default::default()
         };
-        let rows = activity(&db, "assignment-example", &request, 1).unwrap();
+        let rows = activity(&db, "assignment-example", &request, 1, &|name, args| {
+            format!("Guest {}", base_tool_summary(name, args))
+        })
+        .unwrap();
         assert_eq!(rows.tools.len(), 1);
+        assert_eq!(rows.tools[0].summary, "Guest Read example.txt");
         assert_eq!(rows.tools[0].output, "Synthetic contents");
         assert_eq!(rows.reasoning.len(), 1);
         assert_eq!(rows.commentary.len(), 1);

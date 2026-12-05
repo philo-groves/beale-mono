@@ -1,4 +1,7 @@
-//! Bounded, text-only web retrieval. HTML is converted to text; scripts are never executed.
+//! Bounded web retrieval. JavaScript pages can be rendered in a fresh browser profile.
+
+mod browser;
+mod hackerone;
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Url, header, redirect::Policy};
@@ -37,7 +40,7 @@ pub fn is_tool(name: &str) -> bool {
 fn feature_tools() -> Vec<Value> {
     vec![
         json!({"type":"function","name":SEARCH,"description":"Search the web and return readable search results and source links. Does not execute JavaScript.","parameters":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":500}},"required":["query"],"additionalProperties":false}}),
-        json!({"type":"function","name":FETCH,"description":"Retrieve readable text and links from one HTTP(S) page without executing JavaScript.","parameters":{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":4096}},"required":["url"],"additionalProperties":false}}),
+        json!({"type":"function","name":FETCH,"description":"Retrieve readable text and links from one HTTP(S) page. Public HackerOne program pages include policy and structured scope; other JavaScript shells render in a fresh browser profile when available. Set mode to browser for dynamic content that is not detected automatically, or static to read only the HTTP response.","parameters":{"type":"object","properties":{"url":{"type":"string","minLength":1,"maxLength":4096},"mode":{"type":"string","enum":["auto","static","browser"]}},"required":["url"],"additionalProperties":false}}),
     ]
 }
 pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<()> {
@@ -47,8 +50,9 @@ pub fn validate_tool_arguments(name: &str, args: &Value) -> Result<()> {
         FETCH => "url",
         _ => bail!("unknown web tool"),
     };
+    ensure!(fields.contains_key(field), "invalid arguments for {name}");
     ensure!(
-        fields.len() == 1 && fields.contains_key(field),
+        fields.len() == 1 || (name == FETCH && fields.len() == 2 && fields.contains_key("mode")),
         "invalid arguments for {name}"
     );
     validate_arguments(args)
@@ -81,11 +85,21 @@ const SEARCH_URL: &str = "https://html.duckduckgo.com/html/";
 struct WebFetchArgs {
     query: Option<String>,
     url: Option<String>,
+    mode: Option<RenderMode>,
 }
 
 enum Request {
     Search(String),
-    Page(Url),
+    Page(Url, RenderMode),
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum RenderMode {
+    #[default]
+    Auto,
+    Static,
+    Browser,
 }
 
 fn request(args: Value) -> Result<Request> {
@@ -93,7 +107,7 @@ fn request(args: Value) -> Result<Request> {
     let query = args.query.filter(|value| !value.is_empty());
     let url = args.url.filter(|value| !value.is_empty());
     match (query, url) {
-        (Some(query), None) => {
+        (Some(query), None) if args.mode.is_none() => {
             let query = query.trim();
             ensure!(
                 !query.is_empty() && query.len() <= 500,
@@ -108,7 +122,7 @@ fn request(args: Value) -> Result<Request> {
             );
             let url = Url::parse(&url).context("invalid URL")?;
             validate_url(&url)?;
-            Ok(Request::Page(url))
+            Ok(Request::Page(url, args.mode.unwrap_or_default()))
         }
         _ => bail!("supply exactly one of query or url"),
     }
@@ -134,13 +148,13 @@ pub fn validate_arguments(args: &Value) -> Result<()> {
 
 pub async fn execute(args: &Value) -> Result<String> {
     let request = request(args.clone())?;
-    let (url, label) = match request {
+    let (url, label, mode) = match request {
         Request::Search(query) => {
             let mut url = Url::parse(SEARCH_URL)?;
             url.query_pairs_mut().append_pair("q", &query);
-            (url, format!("Search: {query}"))
+            (url, format!("Search: {query}"), RenderMode::Static)
         }
-        Request::Page(url) => (url, "Page".to_owned()),
+        Request::Page(url, mode) => (url, "Page".to_owned(), mode),
     };
     let client = Client::builder()
         .redirect(Policy::limited(5))
@@ -156,6 +170,7 @@ pub async fn execute(args: &Value) -> Result<String> {
     );
     validate_url(response.url())?;
     let final_url = response.url().clone();
+    let response_headers = response.headers().clone();
     let content_type = response
         .headers()
         .get(header::CONTENT_TYPE)
@@ -177,13 +192,87 @@ pub async fn execute(args: &Value) -> Result<String> {
         bytes.extend_from_slice(&chunk);
     }
     let source = String::from_utf8_lossy(&bytes);
-    let text = if html || (content_type.is_empty() && source.trim_start().starts_with('<')) {
+    let is_html = html || (content_type.is_empty() && source.trim_start().starts_with('<'));
+    let static_text = if is_html {
         html_to_text(&source, &final_url)
     } else {
         bounded(&source, MAX_TEXT_BYTES)
     };
+    let public_program = if is_html && mode != RenderMode::Static {
+        if let Some(program) = hackerone::program_handle(&final_url) {
+            Some(hackerone::fetch(&client, &final_url, &source, &response_headers, &program).await)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some(Ok(program_text)) = &public_program {
+        return Ok(format!("{label}\nURL: {final_url}\n\n{program_text}"));
+    }
+    let public_lookup_failed = matches!(public_program, Some(Err(_)));
+    let render = is_html
+        && (mode == RenderMode::Browser
+            || public_lookup_failed
+            || (mode == RenderMode::Auto && javascript_shell(&source, &static_text)));
+    let text = if render {
+        let rendered = browser::render(&final_url).await.map_err(|error| {
+            if public_lookup_failed {
+                anyhow::anyhow!(
+                    "HackerOne public policy and scope could not be retrieved, and browser rendering failed: {error}"
+                )
+            } else {
+                error
+            }
+        })?;
+        let text = html_to_text(&rendered, &final_url);
+        ensure!(
+            !text.trim().is_empty()
+                && !javascript_shell(&rendered, &text)
+                && !browser_error_text(&text),
+            if public_lookup_failed {
+                "HackerOne public policy and scope could not be retrieved, and the browser did not render readable content"
+            } else {
+                "browser did not render readable page content"
+            }
+        );
+        text
+    } else {
+        static_text
+    };
     ensure!(!text.trim().is_empty(), "web page has no readable text");
     Ok(format!("{label}\nURL: {final_url}\n\n{text}"))
+}
+
+fn browser_error_text(text: &str) -> bool {
+    text.len() < 500
+        && text
+            .to_ascii_lowercase()
+            .contains("sorry, something went wrong")
+}
+
+fn javascript_shell(source: &str, text: &str) -> bool {
+    if text.len() > 1_000 {
+        return false;
+    }
+    let source_lower = source.to_ascii_lowercase();
+    if !source_lower.contains("<script") {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "enable javascript",
+        "requires javascript",
+        "javascript is required",
+        "javascript is disabled",
+        "you need to enable javascript",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+        || (text.len() < 160
+            && ["id=\"root\"", "id=\"app\"", "id='root'", "id='app'"]
+                .iter()
+                .any(|marker| source_lower.contains(marker)))
 }
 
 fn bounded(value: &str, limit: usize) -> String {
@@ -461,14 +550,32 @@ mod tests {
         assert_eq!(tools.len(), TOOL_COUNT as usize);
         assert_eq!(tools[0]["parameters"]["required"], json!(["query"]));
         assert_eq!(tools[1]["parameters"]["required"], json!(["url"]));
+        assert_eq!(
+            tools[1]["parameters"]["properties"]["mode"]["enum"],
+            json!(["auto", "static", "browser"])
+        );
         assert!(validate_tool_arguments(SEARCH, &json!({"query":"example documentation"})).is_ok());
         assert!(validate_tool_arguments(FETCH, &json!({"url":"https://example.test"})).is_ok());
+        assert!(
+            validate_tool_arguments(
+                FETCH,
+                &json!({"url":"https://example.test","mode":"browser"})
+            )
+            .is_ok()
+        );
         assert!(validate_tool_arguments(SEARCH, &json!({"url":"https://example.test"})).is_err());
         assert!(validate_tool_arguments(FETCH, &json!({"query":"example"})).is_err());
         assert!(
             validate_tool_arguments(
                 FETCH,
                 &json!({"url":"https://example.test","query":"example"})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_tool_arguments(
+                FETCH,
+                &json!({"url":"https://example.test","mode":"invalid"})
             )
             .is_err()
         );
@@ -486,11 +593,15 @@ mod tests {
         ));
         assert!(matches!(
             request(json!({"url":"https://example.test/a"})).unwrap(),
-            Request::Page(_)
+            Request::Page(_, RenderMode::Auto)
         ));
         assert!(matches!(
             request(json!({"query":"","url":"https://example.test/a"})).unwrap(),
-            Request::Page(_)
+            Request::Page(_, RenderMode::Auto)
+        ));
+        assert!(matches!(
+            request(json!({"url":"https://example.test/a","mode":"browser"})).unwrap(),
+            Request::Page(_, RenderMode::Browser)
         ));
         for args in [
             json!({}),
@@ -500,6 +611,7 @@ mod tests {
             json!({"url":"file:///private"}),
             json!({"url":"https://user:pass@example.test"}),
             json!({"query":"a","extra":true}),
+            json!({"query":"a","mode":"browser"}),
         ] {
             assert!(request(args).is_err());
         }
@@ -547,6 +659,20 @@ mod tests {
             &base,
         );
         assert_eq!(text, "Example paper (https://example.test/paper)");
+    }
+
+    #[test]
+    fn detects_javascript_shells_without_treating_full_pages_as_shells() {
+        let shell = "<html><div id='root'></div><script src='/app.js'></script><noscript>Enable JavaScript to view this page.</noscript></html>";
+        let base = Url::parse("https://example.test/").unwrap();
+        let text = html_to_text(shell, &base);
+        assert!(javascript_shell(shell, &text));
+        let full = format!(
+            "<script src='/app.js'></script><main>{}</main>",
+            "Scope and policy text. ".repeat(100)
+        );
+        let text = html_to_text(&full, &base);
+        assert!(!javascript_shell(&full, &text));
     }
 
     #[tokio::test]

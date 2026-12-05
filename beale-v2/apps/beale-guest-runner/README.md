@@ -116,7 +116,7 @@ cargo test -p beale-guest-runner
 Packaging builds a native release binary, validates its build metadata, and
 creates a versioned archive, SHA-256/size manifest and license. Windows x64 uses
 the static CRT. Linux x64/ARM64 use static musl builds compatible with musl or
-glibc images that provide Bash. macOS x64/ARM64 packages use their native targets.
+glibc images that provide Bash, `sh`, or zsh. macOS x64/ARM64 packages use their native targets.
 Unsupported targets and version/platform/shell mismatches are explicit failures.
 The `Guest runner` CI workflow tests and packages all five native targets; no
 package is automatically deployed or published as a release. The

@@ -63,7 +63,7 @@ impl Backend for Scripted {
                     arguments: json!({"command":if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" }}).to_string() }]
             } else if step == 0 {
                 vec![InferenceCall { id: "write-example".into(), name: "write".into(),
-                    arguments: json!({"path":if child { "child-example.txt" } else { "main-example.txt" },"content":"Synthetic host output"}).to_string() }]
+                    arguments: serde_json::to_string_pretty(&json!({"path":if child { "child-example.txt" } else { "main-example.txt" },"content":"Synthetic host output"})).unwrap() }]
             } else if !self.delegate && !self.hold_command && !child && step == 1 {
                 vec![InferenceCall { id: "publish-example".into(), name: beale_contracts::swarm::artifacts::PUBLISH.into(),
                     arguments: json!({"path":"main-example.txt","name":"Example host artifact","description":"Synthetic fixture"}).to_string() }]

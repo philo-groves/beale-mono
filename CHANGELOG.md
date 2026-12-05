@@ -14,6 +14,12 @@
 
 #### Changed
 
+- V2 Webfetch retrieves published policy and complete structured assets from public HackerOne program pages without JavaScript. Other JavaScript-backed HTML can render in a fresh headless browser profile; Chrome, Chromium, or Edge must be available on the app server.
+
+- V2 Desktop shows the session title in the Main Agent header tab, with a trailing fade when space is limited.
+
+- V2 guest runner package validation identifies protocol and manifest mismatches in app-server logs. Session recovery skips Stop for completed assignments and ends on stale runner leases with the retained-work reconciliation state instead of repeated reconnects. Linux guest setup accepts Alpine's `sh` without Bash.
+
 - V2 Hive app-server names are stored by the host and refreshed on each connected Desktop. Container definitions can target multiple Hive app servers; custom Dockerfiles sync to each selected host through a container-only peer route, and Swarm allocation considers available capacity across those hosts. Fleet coordination migration 4, compute migration 2, and protocol 3.37 require updating Desktop and participating app servers together.
 
 - V2 Swarm app-server cards are shorter and omit resource labels. Hovering a capacity pie opens the same agent detail menu used by the session sidenav.
@@ -203,6 +209,14 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Virtualization warnings identify the saved Hive app server whose sync or VM inventory refresh failed, without implying that local resources failed.
+
+- V2 assigned sessions retain feature-specific tool summaries, and Desktop labels Swarm delegation, status, task, and artifact calls by action instead of showing “Run tool.” Repository-relative code surfaces may reuse a path under different top-level surfaces; duplicate paths within one top-level surface receive a specific error.
+
+- V2 provider streams accept output item counts beyond the former 32-item cap while bounding retained output by the runner frame budget. Tool-call counts now follow the shared runner contract instead of a provider-local 16-call cap.
+
+- V2 host Swarm checkpoints accept tool arguments with equivalent JSON formatting, preventing a completed tool call from repeatedly interrupting its worker before the checkpoint is saved.
 
 - V2 Desktop lists Tart VMs alongside Hyper-V VMs instead of rejecting the host's whole VM inventory, and saves a paired remote app server under its Hive host ID so clusters, VMs, and containers on that host can be placed. Cluster members saved under an earlier Desktop-local ID must be re-added.
 

@@ -1,5 +1,6 @@
 use super::{
-    MAX_EVENT_BYTES, ProviderProgress, ProviderStep, TokenUsage, ToolCall, append, frame_end,
+    MAX_EVENT_BYTES, MAX_RESPONSE_OUTPUT_BYTES, MAX_TOOL_CALLS, ProviderProgress, ProviderStep,
+    TokenUsage, ToolCall, append, frame_end,
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
@@ -27,6 +28,7 @@ pub(super) async fn read_stream(
     let mut stream = response.bytes_stream();
     let mut pending = Vec::new();
     let mut blocks = BTreeMap::<usize, Block>::new();
+    let mut block_bytes = 0usize;
     let mut text = String::new();
     let mut completed = false;
     let mut stop_reason = None;
@@ -80,10 +82,10 @@ pub(super) async fn read_stream(
                 "content_block_start" => {
                     let index = event["index"]
                         .as_u64()
-                        .context("missing content block index")?
-                        as usize;
+                        .context("missing content block index")?;
+                    let index = usize::try_from(index).context("invalid content block index")?;
                     ensure!(
-                        index < 32 && !blocks.contains_key(&index),
+                        !blocks.contains_key(&index),
                         "invalid Anthropic content block"
                     );
                     let content = &event["content_block"];
@@ -99,6 +101,11 @@ pub(super) async fn read_stream(
                         signature: content["signature"].as_str().unwrap_or("").to_owned(),
                         data: content["data"].as_str().unwrap_or("").to_owned(),
                     };
+                    block_bytes = block_bytes.saturating_add(block_size(&block)?);
+                    ensure!(
+                        block_bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+                        "provider output is too large"
+                    );
                     if block.kind == "text" && !block.text.is_empty() {
                         append(&mut text, &block.text)?;
                         if let Some(tx) = progress {
@@ -112,8 +119,8 @@ pub(super) async fn read_stream(
                 "content_block_delta" => {
                     let index = event["index"]
                         .as_u64()
-                        .context("missing content block index")?
-                        as usize;
+                        .context("missing content block index")?;
+                    let index = usize::try_from(index).context("invalid content block index")?;
                     let block = blocks
                         .get_mut(&index)
                         .context("unknown Anthropic content block")?;
@@ -121,6 +128,11 @@ pub(super) async fn read_stream(
                     match delta["type"].as_str().unwrap_or("") {
                         "text_delta" if block.kind == "text" => {
                             let value = delta["text"].as_str().context("missing text delta")?;
+                            block_bytes = block_bytes.saturating_add(value.len());
+                            ensure!(
+                                block_bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+                                "provider output is too large"
+                            );
                             append(&mut text, value)?;
                             append(&mut block.text, value)?;
                             if !value.is_empty()
@@ -139,23 +151,34 @@ pub(super) async fn read_stream(
                                 block.input_parts.len().saturating_add(value.len()) <= 65_536,
                                 "tool arguments are too large"
                             );
+                            block_bytes = block_bytes.saturating_add(value.len());
+                            ensure!(
+                                block_bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+                                "provider output is too large"
+                            );
                             block.input_parts.push_str(value);
                         }
                         "thinking_delta" if block.kind == "thinking" => {
-                            append(
-                                &mut block.thinking,
-                                delta["thinking"]
-                                    .as_str()
-                                    .context("missing thinking delta")?,
-                            )?;
+                            let value = delta["thinking"]
+                                .as_str()
+                                .context("missing thinking delta")?;
+                            block_bytes = block_bytes.saturating_add(value.len());
+                            ensure!(
+                                block_bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+                                "provider output is too large"
+                            );
+                            append(&mut block.thinking, value)?;
                         }
                         "signature_delta" if block.kind == "thinking" => {
-                            append(
-                                &mut block.signature,
-                                delta["signature"]
-                                    .as_str()
-                                    .context("missing signature delta")?,
-                            )?;
+                            let value = delta["signature"]
+                                .as_str()
+                                .context("missing signature delta")?;
+                            block_bytes = block_bytes.saturating_add(value.len());
+                            ensure!(
+                                block_bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+                                "provider output is too large"
+                            );
+                            append(&mut block.signature, value)?;
                         }
                         _ => {}
                     }
@@ -233,7 +256,10 @@ pub(super) async fn read_stream(
             _ => {}
         }
     }
-    ensure!(calls.len() <= 16, "too many provider tool calls");
+    ensure!(
+        calls.len() <= MAX_TOOL_CALLS,
+        "too many provider tool calls"
+    );
     ensure!(
         stop_reason.as_deref() != Some("tool_use") || !calls.is_empty(),
         "Anthropic returned no tool calls"
@@ -256,6 +282,25 @@ pub(super) async fn read_stream(
             vec![json!({"role":"assistant","content":continuation})]
         },
     })
+}
+
+fn block_size(block: &Block) -> Result<usize> {
+    let input = block
+        .input
+        .as_ref()
+        .map(serde_json::to_vec)
+        .transpose()?
+        .map_or(0, |value| value.len());
+    Ok(std::mem::size_of::<(usize, Block)>()
+        .saturating_add(block.kind.len())
+        .saturating_add(block.id.len())
+        .saturating_add(block.name.len())
+        .saturating_add(block.text.len())
+        .saturating_add(input)
+        .saturating_add(block.input_parts.len())
+        .saturating_add(block.thinking.len())
+        .saturating_add(block.signature.len())
+        .saturating_add(block.data.len()))
 }
 
 #[cfg(test)]
@@ -281,6 +326,28 @@ mod tests {
                 output_tokens: 7,
                 cache_read_tokens: Some(20),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn accepts_more_than_thirty_two_content_blocks() {
+        let mut body = String::new();
+        for index in 0..40 {
+            body.push_str(&format!(
+                "data: {}\n\n",
+                json!({"type":"content_block_start","index":index,"content_block":{"type":"text","text":"x"}})
+            ));
+        }
+        body.push_str(
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        );
+        body.push_str("data: {\"type\":\"message_stop\"}\n\n");
+        let response: reqwest::Response = Response::new(reqwest::Body::from(body)).into();
+        let step = read_stream(response, None).await.unwrap();
+        assert_eq!(step.text.len(), 40);
+        assert_eq!(
+            step.continuation[0]["content"].as_array().unwrap().len(),
+            40
         );
     }
 

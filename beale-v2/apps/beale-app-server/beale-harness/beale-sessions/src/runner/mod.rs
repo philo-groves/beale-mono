@@ -128,6 +128,12 @@ impl std::error::Error for Fault {}
 fn fault(code: ErrorCode) -> anyhow::Error {
     Fault(code).into()
 }
+pub(crate) fn is_stale_lease(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<Fault>(),
+        Some(Fault(ErrorCode::StaleLease))
+    )
+}
 fn ensure_code(value: bool, code: ErrorCode) -> anyhow::Result<()> {
     if value { Ok(()) } else { Err(fault(code)) }
 }

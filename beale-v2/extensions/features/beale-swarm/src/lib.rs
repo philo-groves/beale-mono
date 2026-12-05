@@ -61,3 +61,37 @@ pub fn definitions() -> Vec<Value> {
     definitions.extend(artifacts::definitions());
     definitions
 }
+
+pub fn summary(name: &str) -> Option<&'static str> {
+    Some(match name {
+        DELEGATE => "Delegate agent",
+        STATUS => "Check Swarm status",
+        CANCEL => "Cancel agent",
+        TASK_CREATE => "Create Swarm task",
+        TASK_QUEUE => "Queue Swarm task",
+        TASK_STATUS => "Inspect Swarm task",
+        TASK_LIST => "List Swarm tasks",
+        TASK_COMPLETE => "Complete Swarm task",
+        TASK_INVALIDATE => "Invalidate Swarm task",
+        TASK_DECIDE => "Decide Swarm task",
+        beale_contracts::swarm::artifacts::LIST => "List shared artifacts",
+        beale_contracts::swarm::artifacts::BROWSE => "Browse workspace files",
+        beale_contracts::swarm::artifacts::FETCH => "Fetch shared artifact",
+        beale_contracts::swarm::artifacts::PUBLISH => "Publish shared artifact",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod summary_tests {
+    use super::*;
+
+    #[test]
+    fn every_swarm_tool_has_a_specific_summary() {
+        for definition in definitions() {
+            let name = definition["name"].as_str().unwrap();
+            assert!(summary(name).is_some(), "missing summary for {name}");
+        }
+        assert_eq!(summary(TASK_DECIDE), Some("Decide Swarm task"));
+    }
+}

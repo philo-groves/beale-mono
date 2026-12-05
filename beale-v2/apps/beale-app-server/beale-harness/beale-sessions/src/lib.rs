@@ -193,7 +193,40 @@ async fn execute_webfetch(
     })
 }
 
-fn tool_summary(name: &str, arguments: &Value) -> String {
+fn tool_summary(
+    _state: &SessionState,
+    _workspace_id: &str,
+    _session_id: &str,
+    name: &str,
+    arguments: &Value,
+) -> String {
+    if name == "goal_status" {
+        return goal_status_summary(arguments);
+    }
+    #[cfg(feature = "agent-feedback")]
+    if name == beale_agent_feedback::TOOL_NAME {
+        return "Record agent feedback".to_owned();
+    }
+    #[cfg(feature = "swarm")]
+    if let Some(summary) = beale_swarm::summary(name) {
+        return summary.to_owned();
+    }
+    #[cfg(feature = "surfaces")]
+    if name.starts_with("surface_") {
+        return beale_surfaces::summary(&_state.workspaces, _workspace_id, name, arguments);
+    }
+    #[cfg(feature = "findings")]
+    if name.starts_with("findings_") {
+        return beale_findings::summary(&_state.db, _workspace_id, name, arguments);
+    }
+    #[cfg(feature = "memories")]
+    if name.starts_with("memory_") {
+        return beale_memories::summary(_state.workspaces.root(), _workspace_id, name, arguments);
+    }
+    #[cfg(feature = "runbooks")]
+    if name.starts_with("runbook_") {
+        return beale_runbooks::summary(&_state.db, _workspace_id, _session_id, name, arguments);
+    }
     #[cfg(feature = "webfetch")]
     if beale_webfetch::is_tool(name) {
         return beale_webfetch::summary(arguments);

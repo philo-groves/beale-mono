@@ -136,26 +136,6 @@ fn tab(
     item
 }
 
-fn agent_activity_label(state: &State, role: &str, working: bool) -> String {
-    let active_subagents = crate::session_sidenav::subagent_entries(
-        state.active_session.as_ref(),
-        &state.session_live_events,
-        role,
-    )
-    .iter()
-    .filter(|item| item.status == "active")
-    .count();
-    if working || state.session_agent_started_at.contains_key(role) || active_subagents > 0 {
-        if active_subagents == 1 {
-            "1 Subagent".to_owned()
-        } else {
-            format!("{active_subagents} Subagents")
-        }
-    } else {
-        "Inactive".to_owned()
-    }
-}
-
 pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> Option<El> {
     let (id, section) = workspace(state)?;
     let name = state
@@ -265,11 +245,19 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
         .gap(2.0)
         .child(workspace_tab);
     {
-        let activity_label =
-            started.then(|| agent_activity_label(state, "main", state.session_busy));
-        let accessible_label = activity_label.as_ref().map_or_else(
+        let title = started
+            .then(|| {
+                state
+                    .active_session
+                    .as_ref()
+                    .and_then(|detail| detail.summary.as_ref())
+                    .map(|summary| summary.title.as_str())
+            })
+            .flatten()
+            .filter(|title| !title.is_empty());
+        let accessible_label = title.map_or_else(
             || session_label.to_owned(),
-            |activity| format!("{session_label}, {activity}"),
+            |title| format!("{session_label}, {title}"),
         );
         tabs = tabs.child(
             tab(
@@ -295,8 +283,13 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
                     .font(ui_font(13.0, 500.0))
                     .color(theme.color("#e2e2e2")),
             )
-            .children(activity_label.map(|activity| {
-                text(activity)
+            .children(title.map(|title| {
+                text(title)
+                    .key("header-session-title")
+                    .min_w(0.0)
+                    .shrink()
+                    .fade_truncate()
+                    .help_when_truncated(title.to_owned())
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#aaaaaa"))
             }))
@@ -571,6 +564,38 @@ mod tests {
                 assert_eq!(runtime.state.active_session.is_some(), scene == "session");
             }
         }
+    }
+
+    #[test]
+    fn main_agent_tab_shows_fading_session_title() {
+        let mut state = visual_preview::fixture("session");
+        let title = "Synthetic session title that extends well beyond the available tab width";
+        state
+            .active_session
+            .as_mut()
+            .unwrap()
+            .summary
+            .as_mut()
+            .unwrap()
+            .title = title.to_owned();
+        let mut runtime = Runtime::new(state, view, (840.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (tab, _) = runtime.presented("header-session-tab").unwrap();
+        let (text_rect, _) = runtime.presented("header-session-title").unwrap();
+        assert!(text_rect[0] >= tab[0]);
+        assert!(text_rect[0] + text_rect[2] <= tab[0] + tab[2] + 1.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|item| item.text.as_deref() == Some(title))
+        );
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|item| item.text.as_deref() == Some("Inactive"))
+        );
     }
 
     #[test]

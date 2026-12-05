@@ -258,7 +258,8 @@ fn check_checkpoint_receipts(
         ensure_code(receipts.iter().any(|(operation, request, response)| {
             matches!((request,response),(Some(Request::CallTool(op)),Response::ToolResult(result))
                 if op.payload.call.id == *id && op.payload.call.name == completed.name
-                    && op.payload.call.arguments == completed.arguments && result.model_output == completed.output
+                    && beale_agent_loop::canonical_arguments(&op.payload.call.arguments).1 == completed.arguments
+                    && result.model_output == completed.output
                     && save.incorporated_operations.contains(operation))
         }), ErrorCode::OperationConflict)?;
     }

@@ -263,7 +263,7 @@ individual agents receive all configuration from the harness. The launcher
 checks package hashes, platform, versions, launch protocol 1, and required shells
 before dispatch. Rebuild older packages without a `launch_protocol` manifest
 field; they are rejected before startup.
-Minimal images without Bash or Windows PowerShell require an appropriate image. Container definitions can carry a user-approved Dockerfile; the owning app server builds it without local files in the context before probing and launching the local image. Peer compute protocol 3 carries this source and requires participating app servers to update together.
+Linux images require Bash, `sh`, or zsh; Windows images require PowerShell. Plain Alpine provides `sh`. Container definitions can carry a user-approved Dockerfile; the owning app server builds it without local files in the context before probing and launching the local image. Peer compute protocol 3 carries this source and requires participating app servers to update together.
 
 Warm guests remain running after slots are released; automatic idle shutdown is
 not implemented. Concurrent workers share their virtualization resource; this

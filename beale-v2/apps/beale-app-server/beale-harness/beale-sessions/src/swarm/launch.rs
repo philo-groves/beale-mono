@@ -64,7 +64,7 @@ impl NativeLauncher {
             Ok((package, binary))
         };
         load().map_err(|error| {
-            beale_host_log::error!("guest runner package failed validation: {error:#}");
+            beale_host_log::error!("guest runner package for {target} failed validation: {error:#}; rebuild and install a package from this app-server version");
             SetupError::Package.into()
         })
     }

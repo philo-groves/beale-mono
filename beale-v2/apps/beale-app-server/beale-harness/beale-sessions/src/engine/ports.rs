@@ -148,40 +148,7 @@ impl EnginePorts<'_> {
     }
 
     fn summary(&self, name: &str, args: &Value) -> String {
-        if name == "goal_status" {
-            return goal_status_summary(args);
-        }
-        if cfg!(feature = "agent-feedback") && name == "agent_feedback" {
-            return "Record agent feedback".to_owned();
-        }
-        #[cfg(feature = "surfaces")]
-        if name.starts_with("surface_") {
-            return beale_surfaces::summary(&self.state.workspaces, self.workspace_id, name, args);
-        }
-        #[cfg(feature = "findings")]
-        if name.starts_with("findings_") {
-            return beale_findings::summary(&self.state.db, self.workspace_id, name, args);
-        }
-        #[cfg(feature = "memories")]
-        if name.starts_with("memory_") {
-            return beale_memories::summary(
-                self.state.workspaces.root(),
-                self.workspace_id,
-                name,
-                args,
-            );
-        }
-        #[cfg(feature = "runbooks")]
-        if name.starts_with("runbook_") {
-            return beale_runbooks::summary(
-                &self.state.db,
-                self.workspace_id,
-                self.session_id,
-                name,
-                args,
-            );
-        }
-        tool_summary(name, args)
+        tool_summary(self.state, self.workspace_id, self.session_id, name, args)
     }
 }
 

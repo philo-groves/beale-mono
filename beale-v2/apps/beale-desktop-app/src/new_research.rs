@@ -1270,7 +1270,28 @@ fn summary_detail_value<'a>(summary: &'a str, prefix: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
-fn tool_series_kind(tool: &SessionToolSummary) -> Option<&'static str> {
+fn swarm_tool_label(name: &str, active: bool) -> Option<&'static str> {
+    let (present, past) = match name {
+        "swarm_delegate" => ("Delegating agent", "Delegated agent"),
+        "swarm_status" => ("Checking Swarm status", "Checked Swarm status"),
+        "swarm_cancel" => ("Cancelling agent", "Cancelled agent"),
+        "swarm_task_create" => ("Creating Swarm task", "Created Swarm task"),
+        "swarm_task_queue" => ("Queuing Swarm task", "Queued Swarm task"),
+        "swarm_task_status" => ("Inspecting Swarm task", "Inspected Swarm task"),
+        "swarm_task_list" => ("Listing Swarm tasks", "Listed Swarm tasks"),
+        "swarm_task_complete" => ("Completing Swarm task", "Completed Swarm task"),
+        "swarm_task_invalidate" => ("Invalidating Swarm task", "Invalidated Swarm task"),
+        "swarm_task_decide" => ("Deciding Swarm task", "Decided Swarm task"),
+        "swarm_artifact_list" => ("Listing shared artifacts", "Listed shared artifacts"),
+        "swarm_workspace_list" => ("Browsing workspace files", "Browsed workspace files"),
+        "swarm_artifact_fetch" => ("Fetching shared artifact", "Fetched shared artifact"),
+        "swarm_artifact_publish" => ("Publishing shared artifact", "Published shared artifact"),
+        _ => return None,
+    };
+    Some(if active { present } else { past })
+}
+
+fn tool_series_kind(tool: &SessionToolSummary) -> Option<&str> {
     match tool.name.as_str() {
         "read" => Some("read"),
         "write" => Some("write"),
@@ -1306,6 +1327,7 @@ fn tool_series_kind(tool: &SessionToolSummary) -> Option<&'static str> {
         "runbook_status" => Some("runbook_status"),
         "agent_feedback" => Some("agent_feedback"),
         "goal_status" => Some("goal_status"),
+        name if swarm_tool_label(name, true).is_some() => Some(name),
         _ => None,
     }
 }
@@ -1315,6 +1337,9 @@ pub(crate) fn series_tool(tool: &SessionToolSummary) -> bool {
 }
 
 fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
+    if let Some(label) = swarm_tool_label(&tool.name, active) {
+        return label.to_owned();
+    }
     if tool.name == "agent_feedback" {
         return if active {
             "Providing agent feedback"
@@ -1511,6 +1536,18 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
         .into_iter()
         .enumerate()
         .map(|(index, (name, count))| {
+            if let Some(label) = swarm_tool_label(name, active) {
+                let label = if count == 1 {
+                    label.to_owned()
+                } else {
+                    format!("{label} ({count} calls)")
+                };
+                if index == 0 {
+                    return label;
+                }
+                let (first, rest) = label.split_at(1);
+                return format!("{}{rest}", first.to_lowercase());
+            }
             let (present, past, noun, plural) = match name {
                 "read" => ("Reading", "Read", "file", "files"),
                 "write" => ("Writing", "Wrote", "file", "files"),
@@ -3862,6 +3899,30 @@ mod tests {
             ..prefixed
         };
         assert_eq!(tool_single_label(&old, false), "Marked goal status");
+    }
+
+    #[test]
+    fn swarm_tools_have_specific_single_and_grouped_labels() {
+        let delegate = SessionToolSummary {
+            name: "swarm_delegate".to_owned(),
+            summary: "Run tool".to_owned(),
+            ..Default::default()
+        };
+        assert!(series_tool(&delegate));
+        assert_eq!(tool_single_label(&delegate, true), "Delegating agent");
+        assert_eq!(tool_single_label(&delegate, false), "Delegated agent");
+        assert_eq!(
+            combined_tool_series_label(&[&delegate, &delegate], false),
+            "Delegated agent (2 calls)"
+        );
+        let status = SessionToolSummary {
+            name: "swarm_status".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            combined_tool_series_label(&[&delegate, &status], false),
+            "Delegated agent, checked Swarm status"
+        );
     }
 
     #[test]

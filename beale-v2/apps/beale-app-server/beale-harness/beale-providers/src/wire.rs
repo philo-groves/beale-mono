@@ -22,6 +22,11 @@ const MAX_EVENT_BYTES: usize = 1_048_576;
 const MAX_OUTPUT_BYTES: usize = 2_097_152;
 const MAX_REASONING_SUMMARIES: usize = 16;
 const MAX_REASONING_SUMMARY_BYTES: usize = 16_384;
+// Output is retained in the provider step and then sent through runner frames.
+// Keep the serialized items below a quarter of that frame budget so the
+// conversation and receipt have room without imposing an item-count limit.
+const MAX_RESPONSE_OUTPUT_BYTES: usize = beale_contracts::runner::MAX_FRAME_BYTES / 4;
+const MAX_TOOL_CALLS: usize = beale_contracts::runner::MAX_TOOLS;
 
 #[derive(Clone, Copy, Debug)]
 enum FailureKind {
@@ -1346,6 +1351,7 @@ where
     let mut response_output: Option<Vec<Value>> = None;
     let mut response_id = None;
     let mut response_items = BTreeMap::<usize, Value>::new();
+    let mut response_item_bytes = 0usize;
     let mut chat_calls = BTreeMap::<usize, PendingCall>::new();
     let mut reasoning_parts = BTreeMap::<(u64, u64), String>::new();
     let mut sent_reasoning = HashSet::<(u64, u64)>::new();
@@ -1481,11 +1487,17 @@ where
                                     .context("missing provider output index")?;
                                 let index = usize::try_from(index)
                                     .context("invalid provider output index")?;
+                                let prior = response_items
+                                    .get(&index)
+                                    .map(output_item_size)
+                                    .transpose()?
+                                    .unwrap_or(0);
+                                response_item_bytes = response_item_bytes
+                                    .saturating_sub(prior)
+                                    .saturating_add(output_item_size(item)?);
                                 ensure!(
-                                    index < 32
-                                        && (response_items.contains_key(&index)
-                                            || response_items.len() < 32),
-                                    "too many provider output items"
+                                    response_item_bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+                                    "provider output is too large"
                                 );
                                 response_items.insert(index, item.clone());
                             }
@@ -1642,18 +1654,41 @@ fn merge_response_output(
     mut finished: BTreeMap<usize, Value>,
 ) -> Result<Vec<Value>> {
     let completed = completed.unwrap_or_default();
-    let count = completed
-        .len()
-        .max(finished.last_key_value().map_or(0, |(index, _)| index + 1));
-    ensure!(count <= 32, "too many provider output items");
+    let finished_end = finished
+        .last_key_value()
+        .map(|(index, _)| {
+            index
+                .checked_add(1)
+                .context("invalid provider output index")
+        })
+        .transpose()?
+        .unwrap_or(0);
+    let count = completed.len().max(finished_end);
+    ensure!(
+        count <= completed.len().saturating_add(finished.len()),
+        "missing provider output item"
+    );
+    let mut bytes = 0usize;
     (0..count)
         .map(|index| {
-            finished
+            let item = finished
                 .remove(&index)
                 .or_else(|| completed.get(index).cloned())
-                .context("missing provider output item")
+                .context("missing provider output item")?;
+            bytes = bytes.saturating_add(output_item_size(&item)?);
+            ensure!(
+                bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+                "provider output is too large"
+            );
+            Ok(item)
         })
         .collect()
+}
+
+fn output_item_size(item: &Value) -> Result<usize> {
+    Ok(serde_json::to_vec(item)?
+        .len()
+        .saturating_add(std::mem::size_of::<(usize, Value)>()))
 }
 
 fn summary_key(event: &Value) -> Result<(u64, u64)> {
@@ -1725,7 +1760,10 @@ fn calls_from_response(output: &[Value]) -> Result<Vec<ToolCall>> {
             });
         }
     }
-    ensure!(calls.len() <= 16, "too many provider tool calls");
+    ensure!(
+        calls.len() <= MAX_TOOL_CALLS,
+        "too many provider tool calls"
+    );
     Ok(calls)
 }
 
@@ -1763,8 +1801,9 @@ fn apply_chat_event(
             let index = item
                 .get("index")
                 .and_then(Value::as_u64)
-                .context("missing tool call index")? as usize;
-            ensure!(index < 16, "too many provider tool calls");
+                .context("missing tool call index")?;
+            let index = usize::try_from(index).context("invalid tool call index")?;
+            ensure!(index < MAX_TOOL_CALLS, "too many provider tool calls");
             let pending = calls.entry(index).or_default();
             if let Some(id) = item.get("id").and_then(Value::as_str) {
                 pending.id.push_str(id);
@@ -1781,6 +1820,17 @@ fn apply_chat_event(
             );
         }
     }
+    let call_bytes = calls.values().fold(0usize, |bytes, call| {
+        bytes
+            .saturating_add(std::mem::size_of::<(usize, PendingCall)>())
+            .saturating_add(call.id.len())
+            .saturating_add(call.name.len())
+            .saturating_add(call.arguments.len())
+    });
+    ensure!(
+        call_bytes <= MAX_RESPONSE_OUTPUT_BYTES,
+        "provider output is too large"
+    );
     Ok(())
 }
 
@@ -2322,6 +2372,51 @@ mod tests {
             ),
             json!({"role":"tool","tool_call_id":"call-example","content":"example"})
         );
+    }
+
+    #[tokio::test]
+    async fn responses_stream_accepts_many_bounded_output_items() {
+        let mut body = String::new();
+        for index in 0..48 {
+            let item = if index == 47 {
+                json!({"type":"function_call","call_id":"call-example","name":"read","arguments":"{}"})
+            } else {
+                json!({"type":"reasoning","summary":[]})
+            };
+            body.push_str(&format!(
+                "data: {}\n\n",
+                json!({"type":"response.output_item.done","output_index":index,"item":item})
+            ));
+        }
+        body.push_str("data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n");
+        let step = read_tool_events(
+            futures_util::stream::iter([Ok(body.into_bytes())]),
+            WireShape::Responses,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(step.continuation.len(), 48);
+        assert_eq!(step.calls.len(), 1);
+        assert_eq!(step.calls[0].id, "call-example");
+    }
+
+    #[test]
+    fn provider_tool_calls_use_runner_contract_limit() {
+        let output = (0..17)
+            .map(|index| json!({"type":"function_call","call_id":format!("call-{index}"),"name":"read","arguments":"{}"}))
+            .collect::<Vec<_>>();
+        assert_eq!(calls_from_response(&output).unwrap().len(), 17);
+        let mut calls = BTreeMap::new();
+        apply_chat_event(
+            &json!({"choices":[{"delta":{"tool_calls":[{"index":16,"id":"call-example","function":{"name":"read","arguments":"{}"}}]}}]}),
+            &mut String::new(),
+            &mut calls,
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(merge_response_output(None, BTreeMap::from([(1_000, json!(null))])).is_err());
+        assert!(merge_response_output(None, BTreeMap::from([(usize::MAX, json!(null))])).is_err());
     }
 
     #[test]
