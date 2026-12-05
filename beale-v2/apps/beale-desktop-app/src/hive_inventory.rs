@@ -164,8 +164,10 @@ pub(crate) async fn repair_dockerfile(
     Ok(result.dockerfile)
 }
 
-/// A generated draft may be revised twice. A successful revision is returned
+/// A generated draft may be revised four times. A successful revision is returned
 /// to the editor for review; this function never persists the candidate.
+const MAX_AUTOMATIC_DOCKERFILE_REVISIONS: usize = 4;
+
 pub(crate) async fn validate_or_repair<V, VF, R, RF>(
     mut candidate: Container,
     instructions: Option<String>,
@@ -179,16 +181,33 @@ where
     RF: std::future::Future<Output = Result<String, String>>,
 {
     let mut repaired = false;
-    for attempt in 0..=2 {
+    let mut seen = std::collections::HashSet::new();
+    if let Some(source) = candidate.dockerfile.as_deref() {
+        seen.insert(source.to_owned());
+    }
+    for attempt in 0..=MAX_AUTOMATIC_DOCKERFILE_REVISIONS {
         match validate(candidate.clone()).await {
             Ok(()) => return Ok(repaired.then(|| candidate.dockerfile.unwrap_or_default())),
             Err(failure) => {
                 let Some(instructions) = instructions
                     .as_deref()
-                    .filter(|_| failure.repairable && attempt < 2)
+                    .filter(|_| failure.repairable && attempt < MAX_AUTOMATIC_DOCKERFILE_REVISIONS)
                 else {
+                    let message = if repaired {
+                        let unit = if attempt == 1 {
+                            "revision"
+                        } else {
+                            "revisions"
+                        };
+                        format!(
+                            "Automatic Dockerfile repair did not pass after {attempt} {unit}. {}",
+                            failure.message
+                        )
+                    } else {
+                        failure.message
+                    };
                     return Err((
-                        failure.message,
+                        message,
                         repaired.then(|| candidate.dockerfile.unwrap_or_default()),
                     ));
                 };
@@ -211,6 +230,15 @@ where
                         repaired.then(|| source.to_owned()),
                     )
                 })?;
+                if !seen.insert(next.clone()) {
+                    return Err((
+                        format!(
+                            "Automatic Dockerfile repair repeated an earlier draft. {}",
+                            failure.message
+                        ),
+                        Some(source.to_owned()),
+                    ));
+                }
                 candidate.image = beale_contracts::compute::dockerfile_image(candidate.id, &next);
                 candidate.dockerfile = Some(next);
                 repaired = true;
@@ -528,7 +556,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn generated_dockerfile_stops_after_two_failed_repairs() {
+    async fn generated_dockerfile_stops_after_four_failed_repairs() {
         let mut candidate = container(4, LOCAL_HOST);
         candidate.dockerfile = Some("FROM example.test/base:1\nRUN false".into());
         let validations = Arc::new(AtomicUsize::new(0));
@@ -558,9 +586,43 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(validations.load(Ordering::SeqCst), 3);
+        assert_eq!(validations.load(Ordering::SeqCst), 5);
+        assert_eq!(repairs.load(Ordering::SeqCst), 4);
+        let (message, source) = result.unwrap_err();
+        assert!(message.contains("after 4 revisions"));
+        assert!(source.unwrap().contains("attempt-3"));
+    }
+
+    #[tokio::test]
+    async fn generated_dockerfile_stops_when_repair_cycles() {
+        let original = "FROM example.test/base:1\nRUN false";
+        let alternate = "FROM example.test/base:1\nRUN exit 1";
+        let mut candidate = container(5, LOCAL_HOST);
+        candidate.dockerfile = Some(original.into());
+        let repairs = Arc::new(AtomicUsize::new(0));
+        let result = validate_or_repair(
+            candidate,
+            Some("Use a minimal example image".into()),
+            |_candidate| async {
+                Err(DockerfileBuildFailure {
+                    message: "Build failed".into(),
+                    diagnostic: "Dockerfile line 2".into(),
+                    repairable: true,
+                })
+            },
+            {
+                let repairs = repairs.clone();
+                move |_instructions, _source, _diagnostic| {
+                    let attempt = repairs.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(if attempt == 0 { alternate } else { original }.to_owned()) }
+                }
+            },
+        )
+        .await;
         assert_eq!(repairs.load(Ordering::SeqCst), 2);
-        assert!(result.unwrap_err().1.unwrap().contains("attempt-1"));
+        let (message, source) = result.unwrap_err();
+        assert!(message.contains("repeated an earlier draft"));
+        assert_eq!(source.as_deref(), Some(alternate));
     }
     #[test]
     fn remote_container_edits_go_to_the_owning_app_server_first() {

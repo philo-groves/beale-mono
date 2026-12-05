@@ -14,12 +14,119 @@ use beale_providers::{
     ToolStepRequest,
 };
 use futures_util::stream as futures_stream;
+use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
-const SYSTEM: &str = "Write a Dockerfile for a Beale research container from the user's instructions. Return only Dockerfile text, without markdown or explanation. Include a FROM instruction. Linux images need Bash; Windows images need PowerShell. Include Python 3 and the requested research tools when appropriate. Prefer ordinary distribution package repositories. No local files are included in the build context; multi-stage COPY --from is available. Do not include secrets, credentials, target data, or application-specific research content. The operator will review and edit this Dockerfile before it is saved and built.";
-const REPAIR_SYSTEM: &str = "Repair the supplied generated Dockerfile using the sanitized build diagnostic. Return only complete Dockerfile text, without markdown or explanation. Preserve the requested runtime and tools. Change the smallest necessary part. Use package names and commands available for the base image. No local files are included in the build context; multi-stage COPY --from is available. Do not add secrets, credentials, target data, or application-specific research content. The operator will review the repair before saving.";
+const SYSTEM: &str = "Write a Dockerfile for a Beale research container from the user's instructions. Return only Dockerfile text, without markdown or explanation. Include a FROM instruction. Linux images need Bash; Windows images need PowerShell. Include Python 3 and the requested research tools when appropriate. Prefer ordinary distribution package repositories and official release installation methods for requested tools. Do not invent container image references or add a tool-specific FROM stage unless the image is known to be publicly pullable. Do not guess release download asset names or URLs; use a documented installer or an exact verified release asset. No local files are included in the build context; multi-stage COPY --from is available. Do not include secrets, credentials, target data, or application-specific research content. The operator will review and edit this Dockerfile before it is saved and built.";
+const REPAIR_SYSTEM: &str = "Repair the supplied generated Dockerfile using the sanitized build diagnostic. Return only complete Dockerfile text, without markdown or explanation. Preserve the requested runtime and tools. Change the smallest necessary part. Use package names and commands available for the base image. If an added FROM image cannot be pulled anonymously or its tag is missing, replace that stage with a supported package or official release installation method in the reachable base image. If a download returns HTTP 404 or 403, do not retry the same guessed asset URL; use the tool vendor's documented installer or an exact verified release asset. If verified GitHub release metadata is supplied, use its exact tag and asset names for the correct architecture. Do not invent another image reference or add registry credentials. No local files are included in the build context; multi-stage COPY --from is available. Do not add secrets, credentials, target data, or application-specific research content. The operator will review the repair before saving.";
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+}
+
+fn github_release_reference(source: &str) -> Option<(String, String, Option<String>)> {
+    source
+        .split(|character: char| character.is_whitespace() || "\"'\\".contains(character))
+        .filter_map(|token| reqwest::Url::parse(token).ok())
+        .find_map(|url| {
+            if url.scheme() != "https" || url.host_str() != Some("github.com") {
+                return None;
+            }
+            let parts: Vec<_> = url.path_segments()?.collect();
+            if parts.len() < 5 || parts[2] != "releases" {
+                return None;
+            }
+            let valid = |part: &str| {
+                !part.is_empty()
+                    && part.len() <= 64
+                    && part.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || "-_.".contains(character)
+                    })
+            };
+            if !valid(parts[0]) || !valid(parts[1]) {
+                return None;
+            }
+            let tag = if parts[3..5] == ["latest", "download"] {
+                None
+            } else if parts[3] == "download" && parts.len() >= 6 && valid(parts[4]) {
+                Some(parts[4].to_owned())
+            } else {
+                return None;
+            };
+            Some((parts[0].to_owned(), parts[1].to_owned(), tag))
+        })
+}
+
+async fn github_release_hint(source: &str, diagnostic: &str) -> Option<serde_json::Value> {
+    if !diagnostic.contains("HTTP 404") {
+        return None;
+    }
+    let (owner, repo, tag) = github_release_reference(source)?;
+    let release_path = tag
+        .as_ref()
+        .map_or("latest".to_owned(), |tag| format!("tags/{tag}"));
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(6))
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("Beale Dockerfile repair")
+        .build()
+        .ok()?;
+    let mut response = client
+        .get(format!(
+            "https://api.github.com/repos/{owner}/{repo}/releases/{release_path}"
+        ))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.ok()? {
+        if body.len() + chunk.len() > 256 * 1024 {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let release: GithubRelease = serde_json::from_slice(&body).ok()?;
+    let assets: Vec<_> = release
+        .assets
+        .into_iter()
+        .filter_map(|asset| {
+            (asset.name.len() <= 96
+                && ![".sig", ".cert", ".asc", ".sha256", ".sha512"]
+                    .iter()
+                    .any(|suffix| asset.name.ends_with(suffix))
+                && asset.name.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || "-_.".contains(character)
+                }))
+            .then_some(asset.name)
+        })
+        .take(40)
+        .collect();
+    if assets.is_empty()
+        || release.tag_name.len() > 96
+        || !release
+            .tag_name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "-_.".contains(character))
+    {
+        return None;
+    }
+    Some(
+        json!({ "repository": format!("{owner}/{repo}"), "tag": release.tag_name, "assets": assets }),
+    )
+}
 
 fn valid_repair_request(request: &DockerfileRepairRequest) -> bool {
     !request.instructions.trim().is_empty()
@@ -43,10 +150,12 @@ pub(super) async fn repair(
         return Err(StatusCode::BAD_REQUEST);
     }
     let (provider, mode, model) = quick_chat::default_model(&state).await?;
+    let release_assets = github_release_hint(&request.dockerfile, &request.diagnostic).await;
     let user = json!({
         "instructions": request.instructions,
         "dockerfile": request.dockerfile,
         "build_diagnostic": request.diagnostic,
+        "verified_release_assets": release_assets,
     })
     .to_string();
     let result = tokio::time::timeout(
@@ -337,6 +446,28 @@ mod tests {
             strip_fence("FROM example:1\nRUN echo example"),
             "FROM example:1\nRUN echo example"
         );
+    }
+
+    #[test]
+    fn github_release_lookup_accepts_only_public_asset_urls() {
+        let source = "FROM example.test/base:1\nRUN curl -fsSL \"https://github.com/example-org/example-repository/releases/latest/download/tool_${arch}\" -o /usr/local/bin/tool";
+        assert_eq!(
+            github_release_reference(source),
+            Some(("example-org".into(), "example-repository".into(), None))
+        );
+        assert_eq!(
+            github_release_reference(
+                "RUN curl https://github.com/example-org/example-repository/releases/download/v1.2.3/tool"
+            ),
+            Some((
+                "example-org".into(),
+                "example-repository".into(),
+                Some("v1.2.3".into())
+            ))
+        );
+        assert!(github_release_reference("RUN curl https://example.test/tool").is_none());
+        assert!(github_release_reference("RUN curl http://github.com/example-org/example-repository/releases/latest/download/tool").is_none());
+        assert!(github_release_reference("RUN curl https://github.com/invalid%2fowner/example-repository/releases/latest/download/tool").is_none());
     }
 
     #[test]

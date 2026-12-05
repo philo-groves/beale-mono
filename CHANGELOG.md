@@ -14,7 +14,7 @@
 
 #### Changed
 
-- V2 generated Dockerfiles that fail a build check can be revised by the default model and rebuilt twice. The repaired source remains in the editor for review before saving; engine and network failures do not trigger source repair. Build checks return bounded diagnostics without raw build output. Protocol 3.39 requires updating Desktop and participating app servers together.
+- V2 generated Dockerfiles that fail a build check can be revised by the default model and rebuilt up to four times, stopping if a draft repeats. The repaired source remains in the editor for review before saving; engine and network failures do not trigger source repair. Image authorization, missing-tag, and HTTP download errors can trigger repair of a generated source. A failed GitHub release asset download can supply bounded official release asset names to the repair model. Build checks report unavailable packages already named in the Dockerfile and download HTTP status without exposing raw build output. Protocol 3.39 requires updating Desktop and participating app servers together.
 
 - V2 Dockerfile container submissions build the submitted source on every selected Hive app server before changing inventory, and the owner repeats the check at its save route. Failed builds report a bounded reason without exposing build output. The Dockerfile editor scrolls within its form row. Protocol 3.38 requires updating Desktop and participating app servers together.
 

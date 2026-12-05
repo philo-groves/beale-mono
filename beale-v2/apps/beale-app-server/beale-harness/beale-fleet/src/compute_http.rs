@@ -160,18 +160,24 @@ async fn validation_response(
                 valid: false,
                 message: error.diagnostic.clone(),
                 diagnostic: error.diagnostic,
-                repairable: matches!(
-                    error.kind,
-                    crate::DockerfileBuildError::PythonPackage
-                        | crate::DockerfileBuildError::OsPackage
-                        | crate::DockerfileBuildError::MissingContextFile
-                        | crate::DockerfileBuildError::MissingCommand
-                        | crate::DockerfileBuildError::Permission
-                        | crate::DockerfileBuildError::Failed
-                ),
+                repairable: repairable_build_error(error.kind),
             }),
         ),
     }
+}
+
+fn repairable_build_error(error: crate::DockerfileBuildError) -> bool {
+    matches!(
+        error,
+        crate::DockerfileBuildError::PythonPackage
+            | crate::DockerfileBuildError::OsPackage
+            | crate::DockerfileBuildError::ImageAccess
+            | crate::DockerfileBuildError::DownloadHttp
+            | crate::DockerfileBuildError::MissingContextFile
+            | crate::DockerfileBuildError::MissingCommand
+            | crate::DockerfileBuildError::Permission
+            | crate::DockerfileBuildError::Failed
+    )
 }
 
 async fn validate_dockerfile(
@@ -203,6 +209,18 @@ mod tests {
         Cluster, Container, Edit, LOCAL_HOST, Member, MemberId, WorkspaceScope,
     };
     use tower::ServiceExt;
+    #[test]
+    fn inaccessible_generated_image_can_be_repaired() {
+        assert!(repairable_build_error(
+            crate::DockerfileBuildError::ImageAccess
+        ));
+        assert!(repairable_build_error(
+            crate::DockerfileBuildError::DownloadHttp
+        ));
+        assert!(!repairable_build_error(
+            crate::DockerfileBuildError::Network
+        ));
+    }
     #[tokio::test]
     async fn hive_peer_syncs_only_its_containers() {
         use beale_contracts::compute::ContainerEngine;
@@ -543,7 +561,8 @@ mod tests {
                 .unwrap()
         };
         let mut failing = container.clone();
-        let failing_source = "FROM alpine:3.21\nRUN false\n";
+        let failing_source =
+            "FROM alpine:3.21\nRUN apk add --no-cache beale-example-missing-package\n";
         failing.image = compute::dockerfile_image(id, failing_source);
         failing.dockerfile = Some(failing_source.into());
         let failed = app
@@ -560,7 +579,12 @@ mod tests {
         assert!(!failure.valid);
         assert!(failure.repairable);
         assert!(failure.diagnostic.contains("Dockerfile line 2"));
-        assert!(!failure.diagnostic.contains("RUN false"));
+        assert!(
+            failure
+                .diagnostic
+                .contains("Unavailable packages in Dockerfile: beale-example-missing-package.")
+        );
+        assert!(!failure.diagnostic.contains("RUN apk add"));
         let failed = app
             .clone()
             .oneshot(request(
