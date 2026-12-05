@@ -14,6 +14,12 @@
 
 #### Changed
 
+- V2 Dockerfile container submissions build the submitted source on every selected Hive app server before changing inventory, and the owner repeats the check at its save route. Failed builds report a bounded reason without exposing build output. The Dockerfile editor scrolls within its form row. Protocol 3.38 requires updating Desktop and participating app servers together.
+
+- V2 assigned sessions stream committed reasoning summaries, tool activity, and Swarm agent states during a turn. Desktop keeps quiet local session streams open instead of reconnecting after 45 seconds. Session recovery migration 4 deduplicates live assigned-turn events across restarts.
+
+- V2 custom container Dockerfile build failures end affected Swarm dispatches promptly; missing Python distributions receive a specific setup error. Cancelled children retain their own session status and metric instead of being counted as failed or completed. Host migration 8 stores child status separately from error state, and the Swarm migration corrects prior cancelled session children when their saved run status is available.
+
 - V2 Webfetch retrieves published policy and complete structured assets from public HackerOne program pages without JavaScript. Other JavaScript-backed HTML can render in a fresh headless browser profile; Chrome, Chromium, or Edge must be available on the app server.
 
 - V2 Desktop shows the session title in the Main Agent header tab, with a trailing fade when space is limited.

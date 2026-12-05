@@ -23,7 +23,7 @@ CREATE TABLE session_recovery_tools(job TEXT NOT NULL REFERENCES session_recover
 ";
 
 pub(super) fn migrate(db: &HostDatabase) -> Result<()> {
-    db.migrate_schema("session-recovery", &[SCHEMA, "CREATE TABLE session_recovery_acknowledgements(job TEXT PRIMARY KEY REFERENCES session_recovery(id), at_ms INTEGER NOT NULL, tool_ids TEXT NOT NULL, after_event INTEGER NOT NULL);", "CREATE TABLE session_recovery_guest_progress(job TEXT NOT NULL REFERENCES session_recovery(id), assignment_id TEXT NOT NULL, last_sequence INTEGER NOT NULL, PRIMARY KEY(job,assignment_id));"])
+    db.migrate_schema("session-recovery", &[SCHEMA, "CREATE TABLE session_recovery_acknowledgements(job TEXT PRIMARY KEY REFERENCES session_recovery(id), at_ms INTEGER NOT NULL, tool_ids TEXT NOT NULL, after_event INTEGER NOT NULL);", "CREATE TABLE session_recovery_guest_progress(job TEXT NOT NULL REFERENCES session_recovery(id), assignment_id TEXT NOT NULL, last_sequence INTEGER NOT NULL, PRIMARY KEY(job,assignment_id));", "CREATE TABLE session_recovery_guest_events(job TEXT NOT NULL REFERENCES session_recovery(id), event_key TEXT NOT NULL, PRIMARY KEY(job,event_key));"])
 }
 
 #[derive(Debug)]
@@ -348,6 +348,41 @@ impl Recovery {
                 tx.execute("INSERT INTO session_recovery_guest_progress(job,assignment_id,last_sequence) VALUES(?1,?2,?3) ON CONFLICT(job,assignment_id) DO UPDATE SET last_sequence=excluded.last_sequence", params![self.id,assignment_id,sequence])?;
             }
             tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Replay a live assigned-turn event at most once across host restarts.
+    #[cfg(feature = "swarm")]
+    pub fn append_guest_event_once(&self, key: &str, event: &SessionStreamEvent) -> Result<()> {
+        ensure!(
+            session_stream_frame(event).is_some(),
+            "session event too large"
+        );
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO session_recovery_guest_events(job,event_key) VALUES(?1,?2)",
+                params![self.id, key],
+            )?;
+            if inserted != 0 {
+                tx.execute(
+                    "INSERT INTO session_recovery_events(job,sequence,event) SELECT ?1,COALESCE(MAX(sequence),0)+1,?2 FROM session_recovery_events WHERE job=?1",
+                    params![self.id, event.encode_to_vec()],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "swarm")]
+    pub fn mark_guest_event_seen(&self, key: &str) -> Result<()> {
+        self.db.with_connection(|db| {
+            db.execute(
+                "INSERT OR IGNORE INTO session_recovery_guest_events(job,event_key) VALUES(?1,?2)",
+                params![self.id, key],
+            )?;
             Ok(())
         })
     }

@@ -3,6 +3,35 @@ use crate::flow::{Flow, Lineage};
 use std::sync::Arc;
 mod task_queue;
 
+#[test]
+fn migration_restores_cancelled_child_status_from_saved_run() {
+    let path = std::env::temp_dir().join(format!("beale-swarm-example-{}", Uuid::new_v4()));
+    let _cleanup = Cleanup(path.clone());
+    let db = HostDatabase::open(&path).unwrap();
+    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..MIGRATIONS.len() - 1])
+        .unwrap();
+    db.with_connection(|connection| {
+        connection.execute_batch(
+            "INSERT INTO workspaces(id,name,directory,ordinal) VALUES('workspace-example','Example','example-directory',0);
+             INSERT INTO sessions(id,workspace_id,title,created_at_ms) VALUES('session-example','workspace-example','Example',1);
+             INSERT INTO session_turns(session_id,number,provider,method,model,prompt,answer) VALUES('session-example',1,1,1,'model-example','Example','Example');
+             INSERT INTO session_child_turns(session_id,parent_turn,agent_id,role,task,result,is_error,messages_json,reasoning_json,completed_at_ms)
+             VALUES('session-example',1,'child-example','worker','Example task','',1,'[]','[]',2);
+             INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config)
+             VALUES('run-example','workspace-example','session-example',
+               '{\"agents\":[{\"id\":\"child-example\",\"status\":\"cancelled\"}]}','{}','{}');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    migrate(&db).unwrap();
+    migrate(&db).unwrap();
+    let child = db.session_children("session-example").unwrap();
+    assert_eq!(child.len(), 1);
+    assert_eq!(child[0].status, "cancelled");
+    assert!(!child[0].is_error);
+}
+
 struct Fixture {
     path: std::path::PathBuf,
     store: Store,
@@ -426,7 +455,10 @@ fn removed_swarms_receipts_do_not_collide_with_new_lineage_or_change() {
     for _ in 0..2 {
         Store::open(db.clone(), Registry::default()).unwrap();
     }
-    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 16);
+    assert_eq!(
+        db.schema_version(crate::FEATURE_ID).unwrap(),
+        MIGRATIONS.len() as i64
+    );
     assert_eq!(db.schema_version("swarms").unwrap(), 1);
     db.with_connection(|connection| {
         let row: (String, String) = connection.query_row(
@@ -470,7 +502,10 @@ fn schema_one_upgrade_preserves_lineage_and_delegation_replay() {
             )
             .unwrap();
         assert_eq!(replay, child);
-        assert_eq!(store.db.schema_version(crate::FEATURE_ID).unwrap(), 16);
+        assert_eq!(
+            store.db.schema_version(crate::FEATURE_ID).unwrap(),
+            MIGRATIONS.len() as i64
+        );
     }
 }
 

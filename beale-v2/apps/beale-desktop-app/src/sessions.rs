@@ -66,7 +66,8 @@ pub(crate) fn client() -> Result<Client, String> {
 pub(crate) fn stream_client() -> Result<Client, String> {
     Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .read_timeout(Duration::from_secs(45))
+        // Assigned turns can run for minutes without a stream event. The
+        // durable cursor resumes after an actual transport disconnect.
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -501,8 +502,20 @@ fn valid_subagent_summary(item: &SessionSubagentSummary) -> bool {
         && item.role.len() <= beale_contracts::MAX_ID_BYTES
         && !item.task.is_empty()
         && item.task.len() <= 16_384
-        && matches!(item.status.as_str(), "active" | "completed" | "failed")
-        && (item.status == "active") == (item.completed_at_ms == 0)
+        && matches!(
+            item.status.as_str(),
+            "queued"
+                | "dispatching"
+                | "active"
+                | "uncertain"
+                | "completed"
+                | "failed"
+                | "cancelled"
+        )
+        && matches!(
+            item.status.as_str(),
+            "queued" | "dispatching" | "active" | "uncertain"
+        ) == (item.completed_at_ms == 0)
 }
 
 fn valid_stream_event(event: &SessionStreamEvent) -> bool {
@@ -585,7 +598,10 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
                         && item.id == event.subagent_id
                         && item.parent_role == event.agent_role
                         && (event.kind == SessionStreamKind::SubagentStarted as i32)
-                            == (item.status == "active")
+                            == matches!(
+                                item.status.as_str(),
+                                "queued" | "dispatching" | "active" | "uncertain"
+                            )
                 })
         }
         Ok(SessionStreamKind::RunbookProgress) => {
@@ -694,7 +710,12 @@ pub(crate) async fn load_subagent(
     )
     .await?;
     if !reply.summary.as_ref().is_some_and(|summary| {
-        valid_subagent_summary(summary) && summary.id == agent_id && summary.status != "active"
+        valid_subagent_summary(summary)
+            && summary.id == agent_id
+            && matches!(
+                summary.status.as_str(),
+                "completed" | "failed" | "cancelled"
+            )
     }) || reply.items.len() > 64
         || reply.offset != offset
         || reply.next_offset != offset.saturating_add(reply.items.len() as u64)
@@ -1180,6 +1201,58 @@ mod finding_rating_tests {
         event.finding_score = Some(100);
         event.kind = SessionStreamKind::SubagentsSpawned as i32;
         assert!(!valid_stream_event(&event));
+    }
+}
+
+#[cfg(test)]
+mod assigned_swarm_tests {
+    use super::*;
+
+    #[test]
+    fn first_turn_session_start_can_identify_live_swarm_before_commit() {
+        let event = SessionStreamEvent {
+            kind: SessionStreamKind::SessionStarted as i32,
+            detail: Some(SessionDetail {
+                summary: Some(SessionSummary {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    workspace_id: uuid::Uuid::new_v4().to_string(),
+                    title: "Synthetic research".into(),
+                    last_message_at_ms: 1,
+                    ..Default::default()
+                }),
+                provider: 1,
+                method: 1,
+                model: "example-model".into(),
+                first_turn_number: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(valid_stream_event(&event));
+    }
+
+    #[test]
+    fn queued_subagent_event_is_valid_and_visible_in_session_sidebar() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let event = SessionStreamEvent {
+            kind: SessionStreamKind::SubagentStarted as i32,
+            agent_role: "main".into(),
+            subagent_id: id.clone(),
+            subagent: Some(SessionSubagentSummary {
+                id,
+                parent_role: "main".into(),
+                role: "Example helper".into(),
+                task: "Inspect the synthetic fixture".into(),
+                status: "queued".into(),
+                completed_at_ms: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(valid_stream_event(&event));
+        assert_eq!(
+            crate::session_sidenav::subagent_entries(None, &[event], "main")[0].status,
+            "queued"
+        );
     }
 }
 

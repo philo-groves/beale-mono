@@ -8,6 +8,8 @@ pub use store::{
     BrowserSettings, FleetStore, MIGRATIONS, ManualBrowserRow, VirtualMachineSettings, migrate,
 };
 mod compute_http;
+mod dockerfile_build;
+pub use dockerfile_build::{DockerfileBuildError, build as build_dockerfile};
 mod hive_http;
 mod http;
 #[cfg(windows)]

@@ -17,6 +17,7 @@ pub struct Totals {
     pub distinct_models: u64,
     pub subagent_reports: u64,
     pub subagent_error_reports: u64,
+    pub subagent_cancelled: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,10 +101,11 @@ pub(super) fn record_turn(
             } else {
                 at
             },
-            if child.is_error {
-                "subagent.error_report"
-            } else {
-                "subagent.report"
+            match child.status.as_str() {
+                "completed" => "subagent.report",
+                "failed" => "subagent.error_report",
+                "cancelled" => "subagent.cancelled",
+                _ => unreachable!("child status is validated before recording metrics"),
             },
             &child.role,
             1,
@@ -133,9 +135,9 @@ impl HostDatabase {
                 "SELECT count(*) FROM (SELECT m.provider,m.method,m.model FROM session_model_usage m JOIN session_turns t ON t.session_id=m.session_id AND t.number=m.turn_number WHERE m.session_id=?1 GROUP BY m.provider,m.method,m.model)",
                 [session_id], |r| r.get(0),
             )?;
-            let (subagent_reports, subagent_error_reports): (i64, i64) = db.query_row(
-                "SELECT count(*),coalesce(sum(is_error),0) FROM session_child_turns WHERE session_id=?1",
-                [session_id], |r| Ok((r.get(0)?,r.get(1)?)),
+            let (subagent_reports, subagent_error_reports, subagent_cancelled): (i64, i64, i64) = db.query_row(
+                "SELECT coalesce(sum(status='completed'),0),coalesce(sum(status='failed'),0),coalesce(sum(status='cancelled'),0) FROM session_child_turns WHERE session_id=?1",
+                [session_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
             )?;
             Ok(Totals {
                 turns: u64::try_from(turns)?,
@@ -150,6 +152,7 @@ impl HostDatabase {
                 distinct_models: u64::try_from(distinct_models)?,
                 subagent_reports: u64::try_from(subagent_reports)?,
                 subagent_error_reports: u64::try_from(subagent_error_reports)?,
+                subagent_cancelled: u64::try_from(subagent_cancelled)?,
             })
         })
     }
@@ -243,16 +246,30 @@ mod tests {
             duration_ms: 120,
             observed_at_ms: 1_400,
         }];
-        let children = [ChildTurnRow {
-            agent_id: "child-example".into(),
-            role: "worker".into(),
-            task: "Inspect synthetic fixture".into(),
-            result: "Example report".into(),
-            is_error: false,
-            messages_json: "[]".into(),
-            reasoning_json: "[]".into(),
-            completed_at_ms: 1_800,
-        }];
+        let children = [
+            ChildTurnRow {
+                agent_id: "child-example".into(),
+                role: "worker".into(),
+                task: "Inspect synthetic fixture".into(),
+                result: "Example report".into(),
+                is_error: false,
+                status: "completed".into(),
+                messages_json: "[]".into(),
+                reasoning_json: "[]".into(),
+                completed_at_ms: 1_800,
+            },
+            ChildTurnRow {
+                agent_id: "child-cancelled-example".into(),
+                role: "worker".into(),
+                task: "Inspect another synthetic fixture".into(),
+                result: String::new(),
+                is_error: false,
+                status: "cancelled".into(),
+                messages_json: "[]".into(),
+                reasoning_json: "[]".into(),
+                completed_at_ms: 1_850,
+            },
+        ];
         db.append_turn_with_metadata(
             &session,
             &turn,
@@ -276,6 +293,8 @@ mod tests {
         assert_eq!(totals.tool_errors, 1);
         assert_eq!(totals.model_duration_ms, 120);
         assert_eq!(totals.subagent_reports, 1);
+        assert_eq!(totals.subagent_error_reports, 0);
+        assert_eq!(totals.subagent_cancelled, 1);
         let first = db.session_metric_events(&session.id, 0, 2).unwrap();
         assert!(first.has_more && first.complete_from_start);
         assert_eq!(
@@ -302,6 +321,12 @@ mod tests {
                 .events
                 .iter()
                 .any(|event| event.kind == "model.output_tokens" && event.value == 4)
+        );
+        assert!(
+            timeline
+                .events
+                .iter()
+                .any(|event| event.kind == "subagent.cancelled" && event.value == 1)
         );
         db.with_connection(|connection| {
             connection.execute(

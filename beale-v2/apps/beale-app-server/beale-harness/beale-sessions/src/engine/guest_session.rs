@@ -8,7 +8,7 @@ use beale_contracts::{
         Assignment, Checkpoint, Control, GuestOs, InferenceResult, Lease, Progress, ProgressUpdate,
         Purpose, Request as RunnerRequest, Response as RunnerResponse,
     },
-    swarm::FlowId,
+    swarm::{AgentStatus, FlowId},
 };
 use beale_storage::rusqlite::{OptionalExtension, params};
 use std::time::Duration;
@@ -35,12 +35,20 @@ fn compute_error(error: anyhow::Error) -> TurnError {
             crate::swarm::SetupError::Package => TurnError::ComputePackage,
             crate::swarm::SetupError::Shell => TurnError::ComputeShell,
             crate::swarm::SetupError::Image => TurnError::ComputeImage,
+            crate::swarm::SetupError::Build => TurnError::ComputeBuild,
+            crate::swarm::SetupError::BuildPythonPackage => TurnError::ComputeBuildPythonPackage,
         };
     }
     internal(error)
 }
 
-fn commentary_event(turn: i64, sequence: i64, text: String) -> Option<SessionStreamEvent> {
+fn commentary_event(
+    turn: i64,
+    sequence: i64,
+    text: String,
+    agent_role: &str,
+    subagent_id: &str,
+) -> Option<SessionStreamEvent> {
     let segment_index = u32::try_from(sequence).ok()?.checked_mul(17)?;
     if segment_index == 0 || text.is_empty() || text.len() > 1_048_576 {
         return None;
@@ -50,9 +58,320 @@ fn commentary_event(turn: i64, sequence: i64, text: String) -> Option<SessionStr
         kind: SessionStreamKind::MessageDelta as i32,
         text,
         segment_index,
-        agent_role: "main".into(),
+        agent_role: agent_role.into(),
+        subagent_id: subagent_id.into(),
         ..Default::default()
     })
+}
+
+fn live_runner_progress(
+    state: &SessionState,
+    recovery: &recovery::Recovery,
+    assignment_id: &str,
+    turn_number: i64,
+    agent_role: &str,
+    subagent_id: &str,
+) -> Result<(), TurnError> {
+    let cursor = recovery
+        .guest_progress_cursor(assignment_id)
+        .map_err(internal)?;
+    let documents: Vec<(i64, String)> = state.db.with_connection(|db| {
+        let mut query = db.prepare("SELECT sequence,document FROM runner_progress WHERE assignment_id=?1 AND sequence>?2 ORDER BY sequence")?;
+        Ok(query.query_map(params![assignment_id,cursor], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<Vec<_>, _>>()?)
+    }).map_err(internal)?;
+    for (sequence, document) in documents {
+        let event = if let Ok(ProgressUpdate {
+            event: Progress::Commentary { text },
+            ..
+        }) = serde_json::from_str(&document)
+        {
+            commentary_event(turn_number, sequence, text, agent_role, subagent_id)
+        } else {
+            None
+        };
+        recovery
+            .append_guest_progress(assignment_id, sequence, event.as_ref())
+            .map_err(internal)?;
+    }
+    Ok(())
+}
+
+fn live_tool_event(
+    state: &SessionState,
+    session: &StoredSession,
+    turn_number: i64,
+    id: String,
+    call: beale_contracts::agent_state::PendingCall,
+    response: Option<RunnerResponse>,
+    agent_role: &str,
+    subagent_id: &str,
+) -> SessionStreamEvent {
+    let name = call.call.name;
+    let arguments = call.call.arguments;
+    let parsed = serde_json::from_str(&arguments).unwrap_or(Value::Null);
+    let raw_summary = tool_summary(state, &session.workspace_id, &session.id, &name, &parsed);
+    let summary = if raw_summary.is_empty() {
+        name.clone()
+    } else {
+        raw_summary
+    };
+    let summary = page(&summary, 0, 512).map_or_else(|_| name.clone(), |(text, _)| text);
+    let mut event = SessionStreamEvent {
+        turn_number: turn_number as u64,
+        kind: SessionStreamKind::ToolStarted as i32,
+        tool: Some(SessionToolSummary {
+            id: id.clone(),
+            name: name.clone(),
+            summary,
+            is_error: false,
+            agent_role: agent_role.into(),
+        }),
+        agent_role: agent_role.into(),
+        subagent_id: subagent_id.into(),
+        ..Default::default()
+    };
+    if let Some(RunnerResponse::ToolResult(output)) = response {
+        event.kind = SessionStreamKind::ToolFinished as i32;
+        if let Some(tool) = event.tool.as_mut() {
+            tool.is_error = output.is_error;
+        }
+        let first_page = page(&output.model_output, 0, TOOL_PAGE_BYTES);
+        event.tool_detail = Some(SessionToolDetailPage {
+            id,
+            name,
+            arguments: if arguments.len() <= 16_384 {
+                arguments
+            } else {
+                "Arguments preview unavailable during this turn.".into()
+            },
+            output: first_page
+                .as_ref()
+                .map_or_else(|_| String::new(), |(text, _)| text.clone()),
+            offset: 0,
+            next_offset: first_page.as_ref().map_or(0, |(_, next)| *next as u64),
+            total_bytes: output.model_output.len() as u64,
+            is_error: output.is_error,
+        });
+    }
+    event
+}
+
+fn live_runner_activity(
+    state: &SessionState,
+    session: &StoredSession,
+    recovery: &recovery::Recovery,
+    assignment_id: &str,
+    turn_number: i64,
+    agent_role: &str,
+    subagent_id: &str,
+) -> Result<(), TurnError> {
+    let operations: Vec<(i64, String, i64, String, String, String, Option<String>)> = state.db.with_connection(|db| {
+        let mut query = db.prepare("SELECT o.rowid,o.id,o.attempt,o.kind,o.state,o.request,o.response
+            FROM runner_operations o WHERE o.assignment_id=?1 AND (
+              (o.kind='infer' AND o.state='committed' AND NOT EXISTS (
+                SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':infer:'||o.id||':'||o.attempt||':done'))
+              OR (o.kind='call_tool' AND (
+                NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':tool:'||o.id||':'||o.attempt||':start')
+                OR (o.state='committed' AND NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':tool:'||o.id||':'||o.attempt||':finish'))
+              ))
+            ) ORDER BY o.rowid LIMIT 64")?;
+        Ok(query.query_map(params![assignment_id,&recovery.id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)))?.collect::<Result<Vec<_>, _>>()?)
+    }).map_err(internal)?;
+    for (rowid, id, attempt, kind, status, request, response) in operations {
+        if kind == "infer" && status == "committed" {
+            if let Some(Ok(RunnerResponse::Inference(InferenceResult::Completed {
+                reasoning_summaries,
+                ..
+            }))) = response.as_deref().map(serde_json::from_str)
+            {
+                for (index, text) in reasoning_summaries.into_iter().enumerate() {
+                    let Some(segment_index) = u32::try_from(rowid)
+                        .ok()
+                        .and_then(|value| value.checked_mul(1024))
+                        .and_then(|value| {
+                            u32::try_from(index)
+                                .ok()
+                                .and_then(|index| value.checked_add(index + 1))
+                        })
+                    else {
+                        continue;
+                    };
+                    if text.trim().is_empty() || text.len() > 16_384 {
+                        continue;
+                    }
+                    let event = SessionStreamEvent {
+                        turn_number: turn_number as u64,
+                        kind: SessionStreamKind::ReasoningDelta as i32,
+                        text,
+                        segment_index,
+                        agent_role: agent_role.into(),
+                        subagent_id: subagent_id.into(),
+                        ..Default::default()
+                    };
+                    recovery
+                        .append_guest_event_once(
+                            &format!("{assignment_id}:infer:{id}:{attempt}:{index}"),
+                            &event,
+                        )
+                        .map_err(internal)?;
+                }
+            }
+            recovery
+                .mark_guest_event_seen(&format!("{assignment_id}:infer:{id}:{attempt}:done"))
+                .map_err(internal)?;
+        } else if kind == "call_tool" {
+            let Ok(RunnerRequest::CallTool(call)) = serde_json::from_str(&request) else {
+                continue;
+            };
+            let start = live_tool_event(
+                state,
+                session,
+                turn_number,
+                id.clone(),
+                call.payload.clone(),
+                None,
+                agent_role,
+                subagent_id,
+            );
+            recovery
+                .append_guest_event_once(
+                    &format!("{assignment_id}:tool:{id}:{attempt}:start"),
+                    &start,
+                )
+                .map_err(internal)?;
+            if status == "committed" {
+                let result = response
+                    .as_deref()
+                    .and_then(|value| serde_json::from_str(value).ok());
+                if matches!(result, Some(RunnerResponse::ToolResult(_))) {
+                    let finish = live_tool_event(
+                        state,
+                        session,
+                        turn_number,
+                        id.clone(),
+                        call.payload,
+                        result,
+                        agent_role,
+                        subagent_id,
+                    );
+                    recovery
+                        .append_guest_event_once(
+                            &format!("{assignment_id}:tool:{id}:{attempt}:finish"),
+                            &finish,
+                        )
+                        .map_err(internal)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn live_swarm_agents(
+    state: &SessionState,
+    session: &StoredSession,
+    service: &crate::swarm::Service,
+    recovery: &recovery::Recovery,
+    assignment_id: &str,
+    turn_number: i64,
+) -> Result<(), TurnError> {
+    let run = service.get(assignment_id).map_err(internal)?;
+    for agent in run.agents.iter().filter(|agent| agent.parent_id.is_some()) {
+        live_runner_progress(
+            state,
+            recovery,
+            &agent.assignment_id,
+            turn_number,
+            &agent.role,
+            &agent.id,
+        )?;
+        live_runner_activity(
+            state,
+            session,
+            recovery,
+            &agent.assignment_id,
+            turn_number,
+            &agent.role,
+            &agent.id,
+        )?;
+        let parent_role = agent
+            .parent_id
+            .as_ref()
+            .and_then(|id| run.agent(id))
+            .map_or("main", |parent| parent.role.as_str());
+        let (status, kind) = match agent.status {
+            AgentStatus::Queued => ("queued", SessionStreamKind::SubagentStarted),
+            AgentStatus::Dispatching => ("dispatching", SessionStreamKind::SubagentStarted),
+            AgentStatus::Running | AgentStatus::Joining => {
+                ("active", SessionStreamKind::SubagentStarted)
+            }
+            AgentStatus::Uncertain => ("uncertain", SessionStreamKind::SubagentStarted),
+            AgentStatus::Completed => ("completed", SessionStreamKind::SubagentCompleted),
+            AgentStatus::Failed => ("failed", SessionStreamKind::SubagentCompleted),
+            AgentStatus::Cancelled => ("cancelled", SessionStreamKind::SubagentCompleted),
+        };
+        let event = SessionStreamEvent {
+            turn_number: turn_number as u64,
+            kind: kind as i32,
+            subagent_id: agent.id.clone(),
+            subagent: Some(SessionSubagentSummary {
+                id: agent.id.clone(),
+                parent_role: parent_role.into(),
+                role: agent.role.clone(),
+                task: agent.task.chars().take(256).collect(),
+                status: status.into(),
+                completed_at_ms: if agent.status.terminal() {
+                    crate::runner::now()
+                } else {
+                    0
+                },
+            }),
+            agent_role: parent_role.into(),
+            ..Default::default()
+        };
+        recovery
+            .append_guest_event_once(
+                &format!("{assignment_id}:agent:{}:{status}", agent.id),
+                &event,
+            )
+            .map_err(internal)?;
+        let pending_setup = service
+            .placement_setup_failure(&agent.assignment_id)
+            .map_err(internal)?;
+        let failed_setup = [
+            crate::swarm::SetupError::Build,
+            crate::swarm::SetupError::BuildPythonPackage,
+        ]
+        .into_iter()
+        .find(|setup| {
+            agent
+                .outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.answer == setup.to_string())
+        });
+        if let Some(setup) = pending_setup.or(failed_setup) {
+            let event = SessionStreamEvent {
+                turn_number: turn_number as u64,
+                kind: SessionStreamKind::MessageDelta as i32,
+                text: if failed_setup.is_some() {
+                    format!("Guest setup failed: {setup}.")
+                } else {
+                    format!("Guest setup is blocked: {setup}.")
+                },
+                segment_index: 1,
+                agent_role: agent.role.clone(),
+                subagent_id: agent.id.clone(),
+                ..Default::default()
+            };
+            recovery
+                .append_guest_event_once(
+                    &format!("{assignment_id}:agent:{}:setup:{setup:?}", agent.id),
+                    &event,
+                )
+                .map_err(internal)?;
+        }
+    }
+    Ok(())
 }
 
 fn session_row(session: &StoredSession) -> Result<SessionRow, TurnError> {
@@ -470,6 +789,28 @@ pub(super) async fn run(
             })
             .map_err(internal)?;
     }
+    if turns.is_empty() {
+        recovery
+            .append_guest_event_once(
+                &format!("{}:session-started", session.id),
+                &SessionStreamEvent {
+                    kind: SessionStreamKind::SessionStarted as i32,
+                    detail: Some(SessionDetail {
+                        summary: Some(summary(&state.db, &session)?),
+                        provider: request.provider,
+                        method: request.method,
+                        model: request.model.clone(),
+                        first_turn_number: 1,
+                        compute: Some(compute.clone().into()),
+                        swarm_max_agents: swarm_limit::get(&state.db, &session.id)
+                            .map_err(internal)?,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .map_err(internal)?;
+    }
     // One recovery job may advance several Goal Mode turns. Give each turn a
     // distinct runner and Swarm identity while retaining the recovery owner.
     let assignment_id = assignment_key.as_str();
@@ -566,9 +907,6 @@ pub(super) async fn run(
         }
     }
     let started = Instant::now();
-    let mut last_progress = recovery
-        .guest_progress_cursor(assignment_id)
-        .map_err(internal)?;
     let mut stop_sent = false;
     let (mut answer, ending) = loop {
         service
@@ -608,25 +946,26 @@ pub(super) async fn run(
             }
             stop_sent = true;
         }
-        let documents: Vec<(i64, String)> = state.db.with_connection(|db| {
-            let mut query = db.prepare("SELECT sequence,document FROM runner_progress WHERE assignment_id=?1 AND sequence>?2 ORDER BY sequence")?;
-            Ok(query.query_map(params![assignment_id,last_progress], |row| Ok((row.get(0)?,row.get(1)?)))?.collect::<Result<Vec<_>, _>>()?)
-        }).map_err(internal)?;
-        for (sequence, document) in documents {
-            let stream_event = if let Ok(ProgressUpdate {
-                event: Progress::Commentary { text },
-                ..
-            }) = serde_json::from_str(&document)
-            {
-                commentary_event(turn_number, sequence, text)
-            } else {
-                None
-            };
-            recovery
-                .append_guest_progress(assignment_id, sequence, stream_event.as_ref())
-                .map_err(internal)?;
-            last_progress = sequence;
+        live_runner_activity(
+            state,
+            &session,
+            recovery,
+            assignment_id,
+            turn_number,
+            "main",
+            "",
+        )?;
+        if is_swarm {
+            live_swarm_agents(
+                state,
+                &session,
+                service,
+                recovery,
+                assignment_id,
+                turn_number,
+            )?;
         }
+        live_runner_progress(state, recovery, assignment_id, turn_number, "main", "")?;
         if let Some(observation) = journal
             .observation(assignment_id, crate::runner::now())
             .map_err(runner_assignment_error)?
@@ -743,7 +1082,13 @@ pub(super) async fn run(
                 role: child.role.clone(),
                 task: child.task.clone(),
                 result: outcome.answer.clone(),
-                is_error: child.status != beale_contracts::swarm::AgentStatus::Completed,
+                is_error: child.status == beale_contracts::swarm::AgentStatus::Failed,
+                status: match child.status {
+                    beale_contracts::swarm::AgentStatus::Completed => "completed",
+                    beale_contracts::swarm::AgentStatus::Cancelled => "cancelled",
+                    _ => "failed",
+                }
+                .to_owned(),
                 messages_json: Value::Array(messages).to_string(),
                 reasoning_json: "[]".into(),
                 completed_at_ms: time_limit::now_ms(),
@@ -890,21 +1235,35 @@ mod tests {
         let id = uuid::Uuid::new_v4().to_string();
         let request = SubmitSessionTurnRequest::default();
         let first = recovery::Recovery::admit(&db, &id, &request).unwrap();
-        let update = commentary_event(1, 1, "Synthetic progress".into()).unwrap();
+        let update = commentary_event(1, 1, "Synthetic progress".into(), "main", "").unwrap();
         assert_eq!(update.segment_index, 17);
         assert_eq!(
-            commentary_event(1, 2, "Next synthetic progress".into())
+            commentary_event(1, 2, "Next synthetic progress".into(), "main", "")
                 .unwrap()
                 .segment_index,
             34
         );
-        assert!(commentary_event(1, 0, "Invalid sequence".into()).is_none());
-        assert!(commentary_event(1, 3, String::new()).is_none());
+        assert!(commentary_event(1, 0, "Invalid sequence".into(), "main", "").is_none());
+        assert!(commentary_event(1, 3, String::new(), "main", "").is_none());
         first
             .append_guest_progress("assignment-example", 1, Some(&update))
             .unwrap();
+        let reasoning = SessionStreamEvent {
+            turn_number: 1,
+            kind: SessionStreamKind::ReasoningDelta as i32,
+            text: "Synthetic reasoning".into(),
+            segment_index: 1025,
+            agent_role: "main".into(),
+            ..Default::default()
+        };
+        first
+            .append_guest_event_once("assignment-example:infer:reasoning", &reasoning)
+            .unwrap();
         let reopened =
             recovery::Recovery::admit(&HostDatabase::open(&path).unwrap(), &id, &request).unwrap();
+        reopened
+            .append_guest_event_once("assignment-example:infer:reasoning", &reasoning)
+            .unwrap();
         reopened
             .append_guest_progress("assignment-example", 1, Some(&update))
             .unwrap();
@@ -914,7 +1273,7 @@ mod tests {
                 .unwrap(),
             1
         );
-        assert_eq!(reopened.events(0).unwrap().0.len(), 1);
+        assert_eq!(reopened.events(0).unwrap().0.len(), 2);
         reopened
             .append_guest_progress("assignment-example", 2, None)
             .unwrap();
@@ -924,7 +1283,7 @@ mod tests {
                 .unwrap(),
             2
         );
-        assert_eq!(reopened.events(0).unwrap().0.len(), 1);
+        assert_eq!(reopened.events(0).unwrap().0.len(), 2);
         drop(reopened);
         drop(first);
         drop(db);

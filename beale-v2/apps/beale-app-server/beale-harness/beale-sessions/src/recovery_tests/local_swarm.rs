@@ -108,7 +108,7 @@ impl Backend for Scripted {
                 },
                 calls,
                 continuation: vec![],
-                reasoning_summaries: vec![],
+                reasoning_summaries: vec!["Synthetic reasoning summary".into()],
                 usage: None,
             }))
         })
@@ -211,6 +211,41 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
         }
         let run = state.swarm.get().unwrap().get(&format!("{id}.1")).unwrap();
         assert_eq!(run.agents.len(), if delegate { 2 } else { 1 });
+        let live = super::Recovery {
+            db: state.db.clone(),
+            id: id.to_string(),
+        };
+        let (events, _) = live.events(0).unwrap();
+        assert!(events.iter().any(|event| {
+            event.kind == SessionStreamKind::SessionStarted as i32
+                && event
+                    .detail
+                    .as_ref()
+                    .and_then(|detail| detail.summary.as_ref())
+                    .is_some()
+        }));
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == SessionStreamKind::ReasoningDelta as i32)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == SessionStreamKind::ToolFinished as i32)
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|event| event.kind == SessionStreamKind::SubagentStarted as i32),
+            delegate
+        );
+        if delegate {
+            assert!(events.iter().any(|event| {
+                event.kind == SessionStreamKind::ToolFinished as i32
+                    && !event.subagent_id.is_empty()
+            }));
+        }
         for agent in &run.agents {
             let observed = state
                 .swarm
@@ -236,6 +271,7 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
             .await
             .unwrap();
         assert_eq!(detail, replay);
+        assert_eq!(events.len(), live.events(0).unwrap().0.len());
         let snapshot_request = beale_contracts::swarm::execution::Request {
             version: beale_contracts::swarm::execution::VERSION,
             workspace_id: run.workspace_id.clone(),
@@ -305,6 +341,7 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
         })
         .await
         .unwrap();
+        drop(live);
         drop(recovery);
         drop(proxy);
         drop(state);

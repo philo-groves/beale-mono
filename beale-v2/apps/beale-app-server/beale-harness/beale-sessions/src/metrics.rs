@@ -147,15 +147,19 @@ pub(super) async fn get(
         value(
             "subagent.report",
             "count",
-            facts
-                .subagent_reports
-                .saturating_sub(facts.subagent_error_reports),
+            facts.subagent_reports,
             "session",
         ),
         value(
             "subagent.error_report",
             "count",
             facts.subagent_error_reports,
+            "session",
+        ),
+        value(
+            "subagent.cancelled",
+            "count",
+            facts.subagent_cancelled,
             "session",
         ),
         value(

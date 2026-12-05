@@ -456,6 +456,11 @@ fn overview(metrics: &SessionMetricsResponse, inner: f32, theme: ThemeStyle<'_>)
             "Subagent error reports",
             exact(metric(metrics, "subagent.error_report")),
             theme,
+        ))
+        .child(measure_row(
+            "Subagents cancelled",
+            exact(metric(metrics, "subagent.cancelled")),
+            theme,
         ));
     body = if inner >= 760.0 {
         body.child(
@@ -857,6 +862,11 @@ fn comparison(state: &State, _inner: f32, theme: ThemeStyle<'_>) -> El {
             "Subagent reports",
             exact(metric(current, "subagent.report")),
             exact(metric(other, "subagent.report")),
+        ),
+        (
+            "Subagents cancelled",
+            exact(metric(current, "subagent.cancelled")),
+            exact(metric(other, "subagent.cancelled")),
         ),
         (
             "Input tokens",

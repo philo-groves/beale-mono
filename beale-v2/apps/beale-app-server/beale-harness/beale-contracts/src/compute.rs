@@ -327,6 +327,8 @@ pub const INVENTORY_PATH: &str = "/v1/hive/inventory";
 pub const INVENTORY_EDIT_PATH: &str = "/v1/hive/inventory/edit";
 /// A container-only edit admitted from an enabled Hive peer.
 pub const PEER_CONTAINER_SYNC_PATH: &str = "/v1/hive/containers/sync";
+pub const DOCKERFILE_VALIDATE_PATH: &str = "/v1/hive/containers/dockerfile/validate";
+pub const PEER_DOCKERFILE_VALIDATE_PATH: &str = "/v1/hive/containers/dockerfile/validate-peer";
 pub const DOCKERFILE_DRAFT_PATH: &str = "/v1/hive/containers/dockerfile/draft";
 pub const DOCKERFILE_DRAFT_STREAM_PATH: &str = "/v1/hive/containers/dockerfile/draft/stream";
 pub const DOCKERFILE_DRAFT_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
@@ -341,6 +343,12 @@ pub struct DockerfileDraftRequest {
 #[serde(deny_unknown_fields)]
 pub struct DockerfileDraftResponse {
     pub dockerfile: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerfileValidationResponse {
+    pub valid: bool,
+    pub message: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

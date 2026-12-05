@@ -48,6 +48,8 @@ pub(crate) enum SetupError {
     Package,
     Shell,
     Image,
+    Build,
+    BuildPythonPackage,
 }
 impl std::fmt::Display for SetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -56,6 +58,10 @@ impl std::fmt::Display for SetupError {
             Self::Package => "compatible guest runner package is missing or invalid",
             Self::Shell => "selected guest image is missing its required command shell",
             Self::Image => "selected guest image and runner package are incompatible",
+            Self::Build => "selected container Dockerfile failed to build",
+            Self::BuildPythonPackage => {
+                "selected container Dockerfile requests a Python package unavailable for this image"
+            }
         })
     }
 }
@@ -930,6 +936,31 @@ impl Service {
                         return Ok(());
                     }
                     Err(error) => {
+                        if matches!(
+                            error.downcast_ref::<SetupError>(),
+                            Some(SetupError::Build | SetupError::BuildPythonPackage)
+                        ) {
+                            // This image revision cannot dispatch any work. A
+                            // new Dockerfile has a new image tag and can be
+                            // selected for later work without retrying this one.
+                            let fresh = self.store.get(id)?;
+                            if fresh.agent(&agent_id).is_some_and(|a| a.cancel_requested) {
+                                self.store.not_dispatched(id, &agent_id)?;
+                            } else {
+                                self.store.observe(
+                                    id,
+                                    &agent_id,
+                                    Some(Outcome {
+                                        ending: Ending::Interrupted,
+                                        answer: error.to_string(),
+                                    }),
+                                    false,
+                                )?;
+                            }
+                            self.allocator.recovered(&agent.assignment_id)?;
+                            self.allocator.release(&agent.assignment_id).await?;
+                            return Ok(());
+                        }
                         self.allocator.failed(&agent.assignment_id, &error)?;
                         return Err(error);
                     }

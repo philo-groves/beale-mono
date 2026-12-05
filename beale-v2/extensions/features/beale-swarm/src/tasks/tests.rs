@@ -256,7 +256,10 @@ fn schema_three_upgrade_adds_tasks_without_rewriting_lineage() {
         .create("workspace-example", "create", Origin::Operator, spec())
         .unwrap();
     crate::migrate(&db).unwrap();
-    assert_eq!(db.schema_version(crate::FEATURE_ID).unwrap(), 16);
+    assert_eq!(
+        db.schema_version(crate::FEATURE_ID).unwrap(),
+        crate::store::MIGRATIONS.len() as i64
+    );
     assert_eq!(store.get(&task.workspace_id, &task.id).unwrap(), task);
     let runs = crate::Store::open(db, Default::default()).unwrap();
     assert!(runs.active().unwrap().is_empty());

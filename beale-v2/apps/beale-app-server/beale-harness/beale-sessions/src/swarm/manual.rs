@@ -467,13 +467,7 @@ mod tests {
             os: GuestOs::Linux,
             architecture: Architecture::X86_64,
             environment: Environment::Container,
-            capabilities: vec![
-                beale_contracts::runner::LOOP_CAPABILITY.into(),
-                beale_contracts::runner::TOOLS_CAPABILITY.into(),
-                beale_contracts::swarm::artifacts::CAPABILITY.into(),
-                beale_contracts::runner::VERIFIER_CAPABILITY.into(),
-                beale_contracts::runner::RUNBOOK_CAPABILITY.into(),
-            ],
+            capabilities: template.root.required_capabilities.clone(),
         };
         // Templates retain host capabilities until the selected destination is known.
         let guest = template.root.clone();

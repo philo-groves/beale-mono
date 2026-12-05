@@ -1551,6 +1551,20 @@ async fn repeated_placement_failures_back_off_and_report_setup_problems() {
     allocator.recovered(id).unwrap();
     assert!(!allocator.deferred(id).unwrap());
     assert!(allocator.setup_failure(id).unwrap().is_none());
+    allocator
+        .failed(id, &anyhow::Error::new(SetupError::Build))
+        .unwrap();
+    assert_eq!(
+        allocator.setup_failure(id).unwrap(),
+        Some(SetupError::Build)
+    );
+    allocator
+        .failed(id, &anyhow::Error::new(SetupError::BuildPythonPackage))
+        .unwrap();
+    assert_eq!(
+        allocator.setup_failure(id).unwrap(),
+        Some(SetupError::BuildPythonPackage)
+    );
 }
 
 /// Delays the first guest preparation, like an image build or VM start.

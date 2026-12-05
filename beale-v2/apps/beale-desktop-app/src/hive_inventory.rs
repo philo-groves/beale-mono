@@ -9,11 +9,22 @@ pub(crate) async fn request(
 ) -> Result<beale_contracts::compute::Snapshot, String> {
     use beale_contracts::compute::*;
     let (client, base, token) = crate::fleet_connection::local_fleet_client().await?;
+    let build = mutation.as_ref().is_some_and(|mutation| {
+        matches!(
+            &mutation.edit,
+            Edit::SaveContainer(container) if container.dockerfile.is_some()
+        )
+    });
     let request = match mutation {
         Some(mutation) => client
             .post(format!("{base}{INVENTORY_EDIT_PATH}"))
             .json(&mutation),
         None => client.get(format!("{base}{INVENTORY_PATH}")),
+    };
+    let request = if build {
+        request.timeout(std::time::Duration::from_secs(620))
+    } else {
+        request
     };
     let response = request
         .bearer_auth(token)
@@ -33,6 +44,62 @@ pub(crate) async fn request(
         &crate::fleet_connection::read_limited(response, MAX_INVENTORY_BYTES + 1024).await?,
     )
     .map_err(|_| "Invalid Hive inventory response.".into())
+}
+
+/// Build the exact submitted Dockerfile on every selected owner before any
+/// inventory copy is changed. Each owner repeats this check at its write route.
+pub(crate) async fn validate_dockerfile_hosts(container: &Container) -> Result<(), String> {
+    use beale_contracts::compute::{
+        DOCKERFILE_VALIDATE_PATH, DockerfileValidationResponse, PEER_DOCKERFILE_VALIDATE_PATH,
+    };
+    if container.dockerfile.is_none() {
+        return Ok(());
+    }
+    for host in container.host_ids() {
+        let (client, base, token, peer) = if host == LOCAL_HOST {
+            let (client, base, token) = crate::fleet_connection::local_fleet_client().await?;
+            (client, base, token, false)
+        } else {
+            crate::fleet_connection::container_sync_client(host).await?
+        };
+        let path = if peer {
+            PEER_DOCKERFILE_VALIDATE_PATH
+        } else {
+            DOCKERFILE_VALIDATE_PATH
+        };
+        let response = client
+            .post(format!("{base}{path}"))
+            .bearer_auth(token)
+            .timeout(std::time::Duration::from_secs(620))
+            .json(container)
+            .send()
+            .await
+            .map_err(|_| {
+                format!("Could not complete the Dockerfile build check on app server {host}.")
+            })?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(format!(
+                "App server {host} needs the current Beale version to test Dockerfiles."
+            ));
+        }
+        let status = response.status();
+        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        {
+            return Err(format!("App server {host} could not test the Dockerfile."));
+        }
+        let result: DockerfileValidationResponse =
+            serde_json::from_slice(&crate::fleet_connection::read_limited(response, 4096).await?)
+                .map_err(|_| {
+                format!("App server {host} returned an invalid Dockerfile build result.")
+            })?;
+        if !result.valid || status != reqwest::StatusCode::OK {
+            return Err(format!(
+                "Dockerfile build failed on app server {host}: {}",
+                result.message
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A step taken on another app server before the local inventory edit.
@@ -107,6 +174,8 @@ pub(crate) fn owner_steps(inventory: &Inventory, edit: &Edit) -> Vec<OwnerStep> 
 pub(crate) async fn apply_on_owner(step: &OwnerStep) -> Result<(), String> {
     use beale_contracts::compute::*;
     const FAILED: &str = "Could not save the container on its app server.";
+    let build =
+        matches!(&step.edit, Edit::SaveContainer(container) if container.dockerfile.is_some());
     let (mut client, mut base, mut token, peer_sync) =
         crate::fleet_connection::container_sync_client(&step.host)
             .await
@@ -121,6 +190,11 @@ pub(crate) async fn apply_on_owner(step: &OwnerStep) -> Result<(), String> {
         let response = client
             .post(format!("{base}{PEER_CONTAINER_SYNC_PATH}"))
             .bearer_auth(&token)
+            .timeout(if build {
+                std::time::Duration::from_secs(620)
+            } else {
+                std::time::Duration::from_secs(5)
+            })
             .json(&step.edit)
             .send()
             .await
@@ -156,6 +230,11 @@ pub(crate) async fn apply_on_owner(step: &OwnerStep) -> Result<(), String> {
         let response = client
             .post(format!("{base}{INVENTORY_EDIT_PATH}"))
             .bearer_auth(&token)
+            .timeout(if build {
+                std::time::Duration::from_secs(620)
+            } else {
+                std::time::Duration::from_secs(5)
+            })
             .json(&Mutation {
                 expected_revision: current.revision,
                 edit: step.edit.clone(),

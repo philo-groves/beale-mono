@@ -1283,7 +1283,7 @@ async fn manual_schema_seven_upgrade_preserves_local_selection_and_receipts() {
     let reopened = restart_manual(&f);
     assert_eq!(
         reopened.db.schema_version(beale_swarm::FEATURE_ID).unwrap(),
-        15
+        beale_swarm::store::MIGRATIONS.len() as i64
     );
     let replay = reopened.store.submit_task(&request).unwrap();
     assert_eq!(replay.task.id, saved.task.id);

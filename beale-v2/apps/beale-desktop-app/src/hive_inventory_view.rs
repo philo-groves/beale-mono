@@ -1,4 +1,6 @@
-use rune::{Cx, El, FileDialogOptions, Icon, TextEdit, col, el, icon, row, text, text_input};
+use rune::{
+    Cx, El, FileDialogOptions, Icon, ScrollSpec, TextEdit, col, el, icon, row, text, text_input,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -220,6 +222,13 @@ impl InventoryView {
                 .map_err(|_| "Could not initialize Hive connection.".to_owned())
                 .and_then(|runtime| {
                     runtime.block_on(async {
+                        if let Some(beale_contracts::compute::Mutation {
+                            edit: Edit::SaveContainer(container),
+                            ..
+                        }) = &mutation
+                        {
+                            crate::hive_inventory::validate_dockerfile_hosts(container).await?;
+                        }
                         // The owning app server accepts the definition before
                         // this inventory refers to it.
                         for step in &owner_steps {
@@ -1324,14 +1333,16 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 rows.insert(3, row_with_control(
                     "Instructions",
                     "Describe the software to include. The default model drafts a Dockerfile for your review.",
-                    text_input(dockerfile_instructions, ui_font(14.0, 400.0))
-                        .key("hive-container-dockerfile-instructions")
-                        .w_full().h(90.0).padding(10.0)
+                    el().w_full().h(90.0).clip_rounded(8.0)
                         .fill(theme.color("#282828"))
-                        .on_edit(|state: &mut State| {
-                            let Draft::Container { dockerfile_instructions, .. } = &mut editor(state).value else { unreachable!() };
-                            dockerfile_instructions
-                        }),
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(text_input(dockerfile_instructions, ui_font(14.0, 400.0))
+                            .key("hive-container-dockerfile-instructions")
+                            .w_full().padding(10.0)
+                            .on_edit(|state: &mut State| {
+                                let Draft::Container { dockerfile_instructions, .. } = &mut editor(state).value else { unreachable!() };
+                                dockerfile_instructions
+                            })),
                     theme,
                 ));
                 rows.insert(
@@ -1355,15 +1366,17 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 );
                 rows.insert(5, row_with_control(
                     "Dockerfile",
-                    "Builds on the selected app server when this container starts. No local files are included in the build context; multi-stage COPY --from works.",
-                    text_input(dockerfile, ui_font(13.0, 400.0))
-                        .key("hive-container-dockerfile")
-                        .w_full().h(220.0).padding(10.0)
+                    "Builds on every selected app server before saving. No local files are included in the build context; multi-stage COPY --from works.",
+                    el().w_full().h(220.0).clip_rounded(8.0)
                         .fill(theme.color("#282828"))
-                        .on_edit(|state: &mut State| {
-                            let Draft::Container { dockerfile, .. } = &mut editor(state).value else { unreachable!() };
-                            dockerfile
-                        }),
+                        .scroll(ScrollSpec { stick_bottom: false })
+                        .child(text_input(dockerfile, ui_font(13.0, 400.0))
+                            .key("hive-container-dockerfile")
+                            .w_full().padding(10.0)
+                            .on_edit(|state: &mut State| {
+                                let Draft::Container { dockerfile, .. } = &mut editor(state).value else { unreachable!() };
+                                dockerfile
+                            })),
                     theme,
                 ));
                 rows.insert(6, row_with_control(
@@ -1439,7 +1452,17 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .child(form_button("Cancel", theme).on_press(close))
         .child(
             form_button(
-                if matches!(
+                if state.fleet.inventory_view.busy
+                    && matches!(
+                        &draft.value,
+                        Draft::Container {
+                            image_preset: ContainerImage::Dockerfile,
+                            ..
+                        }
+                    )
+                {
+                    "Testing Dockerfile..."
+                } else if matches!(
                     &draft.value,
                     Draft::Container {
                         image_preset: ContainerImage::Dockerfile,

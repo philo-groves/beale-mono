@@ -11,8 +11,10 @@ use beale_contracts::{
 use futures_util::future::BoxFuture;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -23,6 +25,11 @@ use tokio::{
 pub struct NativeLauncher {
     root: PathBuf,
     packages: PathBuf,
+    builds: Mutex<HashMap<String, Arc<tokio::sync::Mutex<BuildAttempt>>>>,
+}
+#[derive(Default)]
+struct BuildAttempt {
+    failed: Option<(tokio::time::Instant, SetupError)>,
 }
 impl NativeLauncher {
     pub fn new(root: PathBuf) -> Self {
@@ -32,6 +39,7 @@ impl NativeLauncher {
         Self {
             root: root.join("swarm-guests"),
             packages,
+            builds: Mutex::new(HashMap::new()),
         }
     }
     fn directory(&self, id: &str) -> Result<PathBuf> {
@@ -77,28 +85,40 @@ impl NativeLauncher {
                     == beale_contracts::compute::dockerfile_image(definition.id, source),
                 "Dockerfile image reference mismatch"
             );
+            let build_lock = self
+                .builds
+                .lock()
+                .map_err(|_| anyhow::anyhow!("container build lock failed"))?
+                .entry(format!("{engine}:{}", definition.image))
+                .or_default()
+                .clone();
+            let mut attempt = build_lock.lock().await;
             let mut existing = command(engine);
             existing.args(["image", "inspect", "--", &definition.image]);
             if output(existing, None).await.is_err() {
+                if let Some((at, failure)) = attempt.failed {
+                    if at.elapsed() < Duration::from_secs(60) {
+                        return Err(failure.into());
+                    }
+                    attempt.failed = None;
+                }
                 let context = self.directory(id)?.join("build-context");
-                std::fs::create_dir_all(&context)?;
-                std::fs::write(context.join("Dockerfile"), source)?;
-                std::fs::write(context.join(".dockerignore"), "*\n!Dockerfile\n")?;
-                let mut build = command(engine);
-                build.current_dir(&context);
-                build.args([
-                    "build",
-                    "--quiet",
-                    "--file",
-                    "Dockerfile",
-                    "--tag",
-                    &definition.image,
-                    ".",
-                ]);
-                output_with_timeout(build, None, Duration::from_secs(600))
+                beale_fleet::build_dockerfile(definition, &context)
                     .await
-                    .context("Dockerfile build failed on the owning app server")?;
+                    .map_err(|error| {
+                        beale_host_log::error!(
+                            "Dockerfile build failed on the owning app server: {error:#}"
+                        );
+                        let failure = if error == beale_fleet::DockerfileBuildError::PythonPackage {
+                            SetupError::BuildPythonPackage
+                        } else {
+                            SetupError::Build
+                        };
+                        attempt.failed = Some((tokio::time::Instant::now(), failure));
+                        failure
+                    })?;
             }
+            attempt.failed = None;
         }
         let mut inspect = command(engine);
         inspect.args(["image", "inspect", "--", &definition.image]);
@@ -445,6 +465,30 @@ fn engine(engine: ContainerEngine) -> &'static str {
 fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     beale_tools::process::contained_command(program)
 }
+#[derive(Debug, PartialEq, Eq)]
+enum InfrastructureFailure {
+    PythonDistribution,
+    Other,
+}
+impl std::fmt::Display for InfrastructureFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::PythonDistribution => "Python package unavailable for the selected image",
+            Self::Other => "guest infrastructure command failed",
+        })
+    }
+}
+impl std::error::Error for InfrastructureFailure {}
+fn infrastructure_failure(stderr: &[u8]) -> InfrastructureFailure {
+    let output = String::from_utf8_lossy(stderr);
+    if output.contains("No matching distribution found for")
+        || output.contains("Could not find a version that satisfies the requirement")
+    {
+        InfrastructureFailure::PythonDistribution
+    } else {
+        InfrastructureFailure::Other
+    }
+}
 async fn output(command: Command, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
     output_with_timeout(command, input, Duration::from_secs(110)).await
 }
@@ -460,7 +504,7 @@ async fn output_with_timeout(
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
     let mut child = command
         .spawn()
@@ -470,6 +514,10 @@ async fn output_with_timeout(
         .take()
         .context("missing infrastructure stdout")?
         .take(4 * 1024 * 1024 + 1);
+    let mut stderr = child
+        .stderr
+        .take()
+        .context("missing infrastructure stderr")?;
     let stdin = child.stdin.take();
     let result = tokio::time::timeout(limit, async {
         let writer = async {
@@ -487,11 +535,25 @@ async fn output_with_timeout(
             );
             Ok::<_, anyhow::Error>(bytes)
         };
-        let (_, bytes) = tokio::try_join!(writer, reader)?;
-        ensure!(
-            child.wait().await?.success(),
-            "guest infrastructure command failed"
-        );
+        let stderr_reader = async {
+            let mut tail = Vec::new();
+            let mut chunk = [0u8; 8192];
+            loop {
+                let count = stderr.read(&mut chunk).await?;
+                if count == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..count]);
+                if tail.len() > 32 * 1024 {
+                    tail.drain(..tail.len() - 32 * 1024);
+                }
+            }
+            Ok::<_, anyhow::Error>(tail)
+        };
+        let (_, bytes, stderr) = tokio::try_join!(writer, reader, stderr_reader)?;
+        if !child.wait().await?.success() {
+            return Err(infrastructure_failure(&stderr).into());
+        }
         Ok(bytes)
     })
     .await
@@ -762,6 +824,20 @@ impl NativeLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_build_classifies_unavailable_python_distribution_without_echoing_output() {
+        assert_eq!(
+            infrastructure_failure(
+                b"ERROR: No matching distribution found for example-package==9.9"
+            ),
+            InfrastructureFailure::PythonDistribution
+        );
+        assert_eq!(
+            infrastructure_failure(b"Example private build output"),
+            InfrastructureFailure::Other
+        );
+    }
 
     #[test]
     fn dockerfile_revision_gets_a_distinct_container_name() {

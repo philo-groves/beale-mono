@@ -4,7 +4,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
-use beale_contracts::compute::{self, Edit, Mutation, Snapshot};
+use beale_contracts::compute::{
+    self, Container, DockerfileValidationResponse, Edit, Mutation, Snapshot,
+};
 use beale_storage::{
     HostDatabase, fleet_coordination::FleetCoordinationStore, fleet_pairing::FleetPairingStore,
 };
@@ -18,6 +20,11 @@ pub(super) fn router(token: String, db: HostDatabase) -> Router {
         .route(compute::INVENTORY_PATH, get(read))
         .route(compute::INVENTORY_EDIT_PATH, post(edit))
         .route(compute::PEER_CONTAINER_SYNC_PATH, post(sync_container))
+        .route(compute::DOCKERFILE_VALIDATE_PATH, post(validate_dockerfile))
+        .route(
+            compute::PEER_DOCKERFILE_VALIDATE_PATH,
+            post(validate_peer_dockerfile),
+        )
         .layer(DefaultBodyLimit::max(compute::MAX_INVENTORY_BYTES))
         .with_state(Service { token, db })
 }
@@ -36,6 +43,14 @@ async fn edit(
     Json(request): Json<Mutation>,
 ) -> Result<Json<Snapshot>, StatusCode> {
     authorize(&s, &headers)?;
+    if let Edit::SaveContainer(container) = &request.edit
+        && container.dockerfile.is_some()
+        && container.host_ids().contains(&compute::LOCAL_HOST)
+    {
+        build_dockerfile(container)
+            .await
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    }
     s.db.edit_compute_inventory(request).map(Json).map_err(|e| {
         if e.is::<beale_storage::compute::RevisionConflict>() {
             StatusCode::CONFLICT
@@ -55,6 +70,35 @@ async fn sync_container(
     headers: HeaderMap,
     Json(edit): Json<Edit>,
 ) -> Result<Json<Snapshot>, StatusCode> {
+    let peer_id = authorize_peer(&s, &headers)?;
+    match &edit {
+        Edit::SaveContainer(container)
+            if container.host == compute::LOCAL_HOST && container.hosts.is_empty() =>
+        {
+            if container.dockerfile.is_some() {
+                build_dockerfile(container)
+                    .await
+                    .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+            }
+        }
+        Edit::RemoveContainer(_) => {}
+        _ => return Err(StatusCode::FORBIDDEN),
+    }
+    s.db.sync_peer_container(&peer_id, edit)
+        .map(Json)
+        .map_err(|error| {
+            match error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind)
+            {
+                Some(std::io::ErrorKind::PermissionDenied) => StatusCode::FORBIDDEN,
+                Some(std::io::ErrorKind::InvalidInput) => StatusCode::BAD_REQUEST,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        })
+}
+
+fn authorize_peer(s: &Service, headers: &HeaderMap) -> Result<String, StatusCode> {
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -72,24 +116,56 @@ async fn sync_container(
     if !enabled {
         return Err(StatusCode::FORBIDDEN);
     }
-    match &edit {
-        Edit::SaveContainer(container)
-            if container.host == compute::LOCAL_HOST && container.hosts.is_empty() => {}
-        Edit::RemoveContainer(_) => {}
-        _ => return Err(StatusCode::FORBIDDEN),
+    Ok(peer_id.to_owned())
+}
+
+async fn build_dockerfile(container: &Container) -> Result<(), crate::DockerfileBuildError> {
+    let context = std::env::temp_dir().join(format!(
+        "beale-dockerfile-validation-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let result = crate::build_dockerfile(container, &context).await;
+    let _ = std::fs::remove_dir_all(&context);
+    result
+}
+
+async fn validation_response(
+    container: Container,
+) -> (StatusCode, Json<DockerfileValidationResponse>) {
+    match build_dockerfile(&container).await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(DockerfileValidationResponse {
+                valid: true,
+                message: String::new(),
+            }),
+        ),
+        Err(error) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(DockerfileValidationResponse {
+                valid: false,
+                message: error.to_string(),
+            }),
+        ),
     }
-    s.db.sync_peer_container(peer_id, edit)
-        .map(Json)
-        .map_err(|error| {
-            match error
-                .downcast_ref::<std::io::Error>()
-                .map(std::io::Error::kind)
-            {
-                Some(std::io::ErrorKind::PermissionDenied) => StatusCode::FORBIDDEN,
-                Some(std::io::ErrorKind::InvalidInput) => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
-            }
-        })
+}
+
+async fn validate_dockerfile(
+    State(s): State<Service>,
+    headers: HeaderMap,
+    Json(container): Json<Container>,
+) -> Result<(StatusCode, Json<DockerfileValidationResponse>), StatusCode> {
+    authorize(&s, &headers)?;
+    Ok(validation_response(container).await)
+}
+
+async fn validate_peer_dockerfile(
+    State(s): State<Service>,
+    headers: HeaderMap,
+    Json(container): Json<Container>,
+) -> Result<(StatusCode, Json<DockerfileValidationResponse>), StatusCode> {
+    authorize_peer(&s, &headers)?;
+    Ok(validation_response(container).await)
 }
 
 #[cfg(test)]
@@ -99,11 +175,13 @@ mod tests {
         body::{Body, to_bytes},
         http::Request,
     };
-    use beale_contracts::compute::{Cluster, Edit, LOCAL_HOST, Member, MemberId, WorkspaceScope};
+    use beale_contracts::compute::{
+        Cluster, Container, Edit, LOCAL_HOST, Member, MemberId, WorkspaceScope,
+    };
     use tower::ServiceExt;
     #[tokio::test]
-    async fn hive_peer_syncs_only_its_containers_and_dockerfile() {
-        use beale_contracts::compute::{Container, ContainerEngine};
+    async fn hive_peer_syncs_only_its_containers() {
+        use beale_contracts::compute::ContainerEngine;
         use beale_storage::fleet_coordination::{FleetCoordinationStore, FleetPeer};
         let root = std::env::temp_dir().join(format!(
             "beale-peer-container-example-{}",
@@ -133,7 +211,6 @@ mod tests {
         }
         drop(pairing);
         let app = router("example-control-token".into(), db.clone());
-        let source = "FROM alpine:latest\nRUN echo example\n";
         let id = uuid::Uuid::new_v4();
         let container = Container {
             id,
@@ -141,8 +218,8 @@ mod tests {
             engine: ContainerEngine::Docker,
             host: LOCAL_HOST.into(),
             hosts: Vec::new(),
-            image: compute::dockerfile_image(id, source),
-            dockerfile: Some(source.into()),
+            image: "docker.io/library/alpine:latest".into(),
+            dockerfile: None,
             allow_auto_scaling: true,
             max_concurrent_agents: 2,
         };
@@ -166,6 +243,35 @@ mod tests {
         assert_eq!(
             db.compute_inventory().unwrap().inventory.containers,
             vec![container]
+        );
+        let mut invalid = db.compute_inventory().unwrap().inventory.containers[0].clone();
+        let source = "RUN echo example";
+        invalid.image = compute::dockerfile_image(id, source);
+        invalid.dockerfile = Some(source.into());
+        let validation = Request::builder()
+            .method("POST")
+            .uri(compute::PEER_DOCKERFILE_VALIDATE_PATH)
+            .header("authorization", format!("Bearer {peer_token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&invalid).unwrap()))
+            .unwrap();
+        let response = app.clone().oneshot(validation).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let result: DockerfileValidationResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!result.valid);
+        assert!(!result.message.contains(source));
+        assert_eq!(
+            app.clone()
+                .oneshot(send(&peer_token, Edit::SaveContainer(invalid)))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            db.compute_inventory().unwrap().inventory.containers.len(),
+            1
         );
         assert_eq!(
             app.clone()
@@ -315,6 +421,170 @@ mod tests {
             vec![cluster]
         );
         drop(app);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_dockerfile_is_rejected_before_local_inventory_write() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-dockerfile-validation-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        let app = router("example-control-token".into(), db.clone());
+        let source = "RUN echo example";
+        let id = uuid::Uuid::new_v4();
+        let container = Container {
+            id,
+            name: "Example worker".into(),
+            engine: compute::ContainerEngine::Docker,
+            host: compute::LOCAL_HOST.into(),
+            hosts: Vec::new(),
+            image: compute::dockerfile_image(id, source),
+            dockerfile: Some(source.into()),
+            allow_auto_scaling: false,
+            max_concurrent_agents: 1,
+        };
+        let request = |path: &str, body: Vec<u8>| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer example-control-token")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let validation = app
+            .clone()
+            .oneshot(request(
+                compute::DOCKERFILE_VALIDATE_PATH,
+                serde_json::to_vec(&container).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(validation.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let saved = app
+            .oneshot(request(
+                compute::INVENTORY_EDIT_PATH,
+                serde_json::to_vec(&Mutation {
+                    expected_revision: db.compute_inventory().unwrap().revision,
+                    edit: Edit::SaveContainer(container),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(saved.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            db.compute_inventory()
+                .unwrap()
+                .inventory
+                .containers
+                .is_empty()
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Docker engine"]
+    async fn valid_dockerfile_builds_before_local_inventory_write() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-dockerfile-validation-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&root).unwrap();
+        let app = router("example-control-token".into(), db.clone());
+        let source = "FROM alpine:3.21\nRUN echo example\n";
+        let id = uuid::Uuid::new_v4();
+        let container = Container {
+            id,
+            name: "Example worker".into(),
+            engine: compute::ContainerEngine::Docker,
+            host: compute::LOCAL_HOST.into(),
+            hosts: Vec::new(),
+            image: compute::dockerfile_image(id, source),
+            dockerfile: Some(source.into()),
+            allow_auto_scaling: false,
+            max_concurrent_agents: 1,
+        };
+        let request = |path: &str, body: Vec<u8>| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", "Bearer example-control-token")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let mut failing = container.clone();
+        let failing_source = "FROM alpine:3.21\nRUN false\n";
+        failing.image = compute::dockerfile_image(id, failing_source);
+        failing.dockerfile = Some(failing_source.into());
+        let failed = app
+            .clone()
+            .oneshot(request(
+                compute::DOCKERFILE_VALIDATE_PATH,
+                serde_json::to_vec(&failing).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let failed = app
+            .clone()
+            .oneshot(request(
+                compute::INVENTORY_EDIT_PATH,
+                serde_json::to_vec(&Mutation {
+                    expected_revision: db.compute_inventory().unwrap().revision,
+                    edit: Edit::SaveContainer(failing),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(failed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            db.compute_inventory()
+                .unwrap()
+                .inventory
+                .containers
+                .is_empty()
+        );
+        let response = app
+            .clone()
+            .oneshot(request(
+                compute::DOCKERFILE_VALIDATE_PATH,
+                serde_json::to_vec(&container).unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert!(
+            serde_json::from_slice::<DockerfileValidationResponse>(&body)
+                .unwrap()
+                .valid
+        );
+        let response = app
+            .oneshot(request(
+                compute::INVENTORY_EDIT_PATH,
+                serde_json::to_vec(&Mutation {
+                    expected_revision: db.compute_inventory().unwrap().revision,
+                    edit: Edit::SaveContainer(container.clone()),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            db.compute_inventory().unwrap().inventory.containers,
+            vec![container.clone()]
+        );
+        let mut cleanup = beale_tools::process::contained_command("docker");
+        cleanup.args(["image", "rm", &container.image]);
+        let _ = cleanup.output().await;
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -192,6 +192,7 @@ pub struct ChildTurnRow {
     pub task: String,
     pub result: String,
     pub is_error: bool,
+    pub status: String,
     pub messages_json: String,
     pub reasoning_json: String,
     pub completed_at_ms: i64,
@@ -210,6 +211,7 @@ pub struct SessionChildSummaryRow {
     pub role: String,
     pub task: String,
     pub is_error: bool,
+    pub status: String,
     pub completed_at_ms: i64,
 }
 
@@ -221,6 +223,7 @@ impl From<&SessionChildRow> for SessionChildSummaryRow {
             role: row.turn.role.clone(),
             task: row.turn.task.clone(),
             is_error: row.turn.is_error,
+            status: row.turn.status.clone(),
             completed_at_ms: row.turn.completed_at_ms,
         }
     }
@@ -235,9 +238,10 @@ fn session_child_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionChildRo
             task: row.get(3)?,
             result: row.get(4)?,
             is_error: row.get(5)?,
-            messages_json: row.get(6)?,
-            reasoning_json: row.get(7)?,
-            completed_at_ms: row.get(8)?,
+            status: row.get(6)?,
+            messages_json: row.get(7)?,
+            reasoning_json: row.get(8)?,
+            completed_at_ms: row.get(9)?,
         },
     })
 }
@@ -1823,14 +1827,16 @@ impl HostDatabase {
                 ensure!(
                     !child.agent_id.is_empty() && child.agent_id.len() <= 64
                         && child.role.len() <= beale_contracts::MAX_ID_BYTES && child.task.len() <= 16_384
-                        && child.completed_at_ms >= 0,
+                        && child.completed_at_ms >= 0
+                        && matches!(child.status.as_str(), "completed" | "failed" | "cancelled")
+                        && child.is_error == (child.status == "failed"),
                     "invalid child transcript"
                 );
                 transaction.execute(
-                    "INSERT INTO session_child_turns(session_id,parent_turn,agent_id,role,task,result,is_error,messages_json,reasoning_json,completed_at_ms)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                    "INSERT INTO session_child_turns(session_id,parent_turn,agent_id,role,task,result,is_error,status,messages_json,reasoning_json,completed_at_ms)
+                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
                     params![session.id, turn.number, child.agent_id, child.role, child.task,
-                        child.result, child.is_error, child.messages_json, child.reasoning_json,
+                        child.result, child.is_error, child.status, child.messages_json, child.reasoning_json,
                         child.completed_at_ms],
                 )?;
                 let messages: serde_json::Value = serde_json::from_str(&child.messages_json)?;
@@ -2084,14 +2090,14 @@ impl HostDatabase {
     pub fn session_children(&self, session_id: &str) -> Result<Vec<SessionChildSummaryRow>> {
         self.with_connection(|connection| {
             let mut statement = connection.prepare(
-                "SELECT COALESCE(t.agent_role,'main'),c.agent_id,c.role,c.task,c.is_error,c.completed_at_ms
+                "SELECT COALESCE(t.agent_role,'main'),c.agent_id,c.role,c.task,c.is_error,c.status,c.completed_at_ms
                  FROM session_child_turns c
                  LEFT JOIN session_turns t ON t.session_id=c.session_id AND t.number=c.parent_turn
                  WHERE c.session_id=?1 ORDER BY c.completed_at_ms DESC,c.agent_id LIMIT 1024",
             )?;
             statement.query_map(params![session_id], |row| Ok(SessionChildSummaryRow {
                 parent_role: row.get(0)?, agent_id: row.get(1)?, role: row.get(2)?,
-                task: row.get(3)?, is_error: row.get(4)?, completed_at_ms: row.get(5)?,
+                task: row.get(3)?, is_error: row.get(4)?, status: row.get(5)?, completed_at_ms: row.get(6)?,
             }))?
                 .collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
         })
@@ -2106,7 +2112,7 @@ impl HostDatabase {
             connection
                 .query_row(
                     "SELECT COALESCE(t.agent_role,'main'),c.agent_id,c.role,c.task,c.result,
-                        c.is_error,c.messages_json,c.reasoning_json,c.completed_at_ms
+                        c.is_error,c.status,c.messages_json,c.reasoning_json,c.completed_at_ms
                  FROM session_child_turns c
                  LEFT JOIN session_turns t ON t.session_id=c.session_id AND t.number=c.parent_turn
                  WHERE c.session_id=?1 AND c.agent_id=?2",

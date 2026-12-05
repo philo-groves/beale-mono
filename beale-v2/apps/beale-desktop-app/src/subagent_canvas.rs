@@ -54,15 +54,23 @@ pub(crate) fn refresh(state: &mut State) {
     let Some(view) = state.canvas_subagent.as_mut() else {
         return;
     };
-    if let Some(saved) = state.active_session.as_ref().and_then(|detail| {
+    let saved = state.active_session.as_ref().and_then(|detail| {
         detail
             .subagents
             .iter()
             .find(|item| item.id == view.summary.id)
-    }) {
+    });
+    let has_saved_detail = saved.is_some();
+    if let Some(saved) = saved {
         view.summary = saved.clone();
     }
-    if view.summary.status == "active" || view.loading || view.detail.is_some() {
+    if matches!(
+        view.summary.status.as_str(),
+        "queued" | "dispatching" | "active" | "uncertain"
+    ) || view.loading
+        || view.detail.is_some()
+        || !has_saved_detail
+    {
         return;
     }
     load_page(state, 0);
@@ -217,7 +225,12 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
             true,
             false,
             theme,
-        ));
+        ))
+        .child(
+            text(format!("Status: {}", view.summary.status))
+                .font(crate::ui_font(12.0, 400.0))
+                .color(theme.color("#929292")),
+        );
     let active = view.summary.status == "active";
     transcript = transcript.child(crate::new_research::work_header(
         "subagent-work-header".to_owned(),

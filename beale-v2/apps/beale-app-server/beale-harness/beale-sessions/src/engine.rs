@@ -33,6 +33,8 @@ pub(crate) enum TurnError {
     ComputePackage,
     ComputeShell,
     ComputeImage,
+    ComputeBuild,
+    ComputeBuildPythonPackage,
 }
 
 impl TurnError {
@@ -43,6 +45,8 @@ impl TurnError {
                 Self::ComputePackage,
                 Self::ComputeShell,
                 Self::ComputeImage,
+                Self::ComputeBuild,
+                Self::ComputeBuildPythonPackage,
             ] {
                 if candidate.message() == message {
                     return candidate;
@@ -63,7 +67,9 @@ impl TurnError {
             TurnError::ComputeEndpoint
             | TurnError::ComputePackage
             | TurnError::ComputeShell
-            | TurnError::ComputeImage => StatusCode::UNPROCESSABLE_ENTITY,
+            | TurnError::ComputeImage
+            | TurnError::ComputeBuild
+            | TurnError::ComputeBuildPythonPackage => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -92,6 +98,12 @@ impl TurnError {
             }
             TurnError::ComputeImage => {
                 "The selected image is incompatible with its guest-runner package."
+            }
+            TurnError::ComputeBuild => {
+                "The selected container Dockerfile failed to build on its app server. Run a Docker build of that Dockerfile to inspect the error."
+            }
+            TurnError::ComputeBuildPythonPackage => {
+                "The selected container Dockerfile requests a Python package unavailable for this image. Check the pip install step and image architecture."
             }
         }
     }
@@ -1242,6 +1254,8 @@ mod tests {
             TurnError::ComputePackage,
             TurnError::ComputeShell,
             TurnError::ComputeImage,
+            TurnError::ComputeBuild,
+            TurnError::ComputeBuildPythonPackage,
         ] {
             assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(

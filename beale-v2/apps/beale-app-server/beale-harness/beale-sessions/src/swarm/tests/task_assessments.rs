@@ -407,7 +407,7 @@ async fn interrupted_assessor_scheduling_rolls_back_and_recovers_after_restart()
             .db
             .schema_version(beale_swarm::FEATURE_ID)
             .unwrap(),
-        15
+        beale_swarm::store::MIGRATIONS.len() as i64
     );
     restarted.tick().await.unwrap();
     restarted.tick().await.unwrap();

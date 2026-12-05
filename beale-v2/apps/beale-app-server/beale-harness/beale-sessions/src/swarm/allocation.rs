@@ -598,6 +598,8 @@ impl Allocator {
             Some(super::SetupError::Package) => "package",
             Some(super::SetupError::Shell) => "shell",
             Some(super::SetupError::Image) => "image",
+            Some(super::SetupError::Build) => "build",
+            Some(super::SetupError::BuildPythonPackage) => "build_python_package",
             None if error
                 .downcast_ref::<super::host::UndefinedContainer>()
                 .is_some() =>
@@ -657,6 +659,8 @@ impl Allocator {
                 "package" => Some(super::SetupError::Package),
                 "shell" => Some(super::SetupError::Shell),
                 "image" => Some(super::SetupError::Image),
+                "build" => Some(super::SetupError::Build),
+                "build_python_package" => Some(super::SetupError::BuildPythonPackage),
                 _ => None,
             }))
     }

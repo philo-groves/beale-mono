@@ -1067,7 +1067,14 @@ fn subagent_popup(
     ] {
         let mut members = entries
             .iter()
-            .filter(|item| item.status == status)
+            .filter(|item| match status {
+                "active" => matches!(
+                    item.status.as_str(),
+                    "queued" | "dispatching" | "active" | "uncertain"
+                ),
+                "failed" => matches!(item.status.as_str(), "failed" | "cancelled"),
+                _ => item.status == status,
+            })
             .collect::<Vec<_>>();
         members.sort_by(|left, right| {
             right
@@ -1113,9 +1120,18 @@ fn subagent_popup(
                         crate::subagent_canvas::open(state, selected.clone())
                     })
                     .child(
-                        text(role)
-                            .font(ui_font(12.0, 400.0))
-                            .color(theme.color("#eeeeee")),
+                        text(
+                            if member.status == "active"
+                                || member.status == "completed"
+                                || member.status == "failed"
+                            {
+                                role
+                            } else {
+                                format!("{role} · {}", member.status)
+                            },
+                        )
+                        .font(ui_font(12.0, 400.0))
+                        .color(theme.color("#eeeeee")),
                     )
                     .child(
                         text(member.task.clone())
@@ -1585,6 +1601,31 @@ mod tests {
     use super::*;
     use beale_contracts::v1::SessionModelUsage;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn queued_swarm_agent_appears_in_session_popup() {
+        let mut state = crate::visual_preview::fixture("session");
+        let id = uuid::Uuid::new_v4().to_string();
+        state.session_sidenav_visible = true;
+        state.session_usage_menu = Some(UsageMenu::Subagents);
+        state.session_live_events.push(SessionStreamEvent {
+            kind: SessionStreamKind::SubagentStarted as i32,
+            agent_role: "main".into(),
+            subagent_id: id.clone(),
+            subagent: Some(SessionSubagentSummary {
+                id: id.clone(),
+                parent_role: "main".into(),
+                role: "Example helper".into(),
+                task: "Inspect synthetic code".into(),
+                status: "queued".into(),
+                completed_at_ms: 0,
+            }),
+            ..Default::default()
+        });
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find(&format!("session-subagent-{id}")).is_some());
+    }
 
     #[test]
     fn sidenav_and_insights_include_saved_and_live_subagent_tokens() {

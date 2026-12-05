@@ -1112,7 +1112,7 @@ fn subagent_summary(row: &SessionChildSummaryRow) -> Result<SessionSubagentSumma
         parent_role: row.parent_role.clone(),
         role: row.role.clone(),
         task: row.task.chars().take(256).collect(),
-        status: if row.is_error { "failed" } else { "completed" }.to_owned(),
+        status: row.status.clone(),
         completed_at_ms: u64::try_from(row.completed_at_ms)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     })
@@ -3669,6 +3669,7 @@ mod tests {
             task: "Inspect the example fixture".to_owned(),
             result: "Example observation".to_owned(),
             is_error: false,
+            status: "cancelled".to_owned(),
             messages_json: Value::Array(child_messages).to_string(),
             reasoning_json: "[]".to_owned(),
             completed_at_ms: 2,
@@ -3747,6 +3748,7 @@ mod tests {
         let body = to_bytes(reply.into_body(), 65_536).await.unwrap();
         let detail = SessionSubagentDetail::decode(body).unwrap();
         assert_eq!(detail.summary.as_ref().unwrap().id, child_id);
+        assert_eq!(detail.summary.as_ref().unwrap().status, "cancelled");
         assert_eq!(
             detail
                 .items

@@ -15,8 +15,14 @@ pub const HOST_OWNER: &str = "host";
 
 /// Ordered host migrations; version N is `HOST_MIGRATIONS[N - 1]`.
 pub const HOST_MIGRATIONS: &[&str] = &[
-    HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5, HOST_V6, HOST_V7,
+    HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5, HOST_V6, HOST_V7, HOST_V8,
 ];
+
+const HOST_V8: &str = "
+ALTER TABLE session_child_turns ADD COLUMN status TEXT NOT NULL DEFAULT 'failed'
+ CHECK(status IN ('completed','failed','cancelled'));
+UPDATE session_child_turns SET status='completed' WHERE is_error=0;
+";
 
 const HOST_V7: &str = "
 CREATE TABLE session_metric_events (

@@ -372,7 +372,10 @@ fn schema_eleven_upgrade_preserves_publications_and_resumable_uploads() {
     f.partial(&pending);
     f.store.db.with_connection(|db|{db.execute_batch("DROP TABLE swarm_artifact_cleanup; DROP INDEX swarm_artifact_catalog_transfer; DROP INDEX swarm_artifact_sources; UPDATE schema_versions SET version=11 WHERE owner='beale-swarm';")?;Ok(())}).unwrap();
     let reopened = Store::open(HostDatabase::open(&f.root).unwrap()).unwrap();
-    assert_eq!(reopened.db.schema_version(crate::FEATURE_ID).unwrap(), 16);
+    assert_eq!(
+        reopened.db.schema_version(crate::FEATURE_ID).unwrap(),
+        crate::store::MIGRATIONS.len() as i64
+    );
     assert_eq!(
         reopened
             .cleanup(None, |_, _, _| Ok(false))

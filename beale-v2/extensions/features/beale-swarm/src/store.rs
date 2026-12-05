@@ -48,6 +48,14 @@ pub const MIGRATIONS: &[&str] = &[
     task_assessor::MIGRATION,
     crate::artifacts::USAGE_MIGRATION,
     metrics::MIGRATION,
+    "UPDATE session_child_turns
+     SET status='cancelled',is_error=0
+     WHERE status='failed' AND EXISTS (
+       SELECT 1 FROM swarm_runs r, json_each(r.document,'$.agents') a
+       WHERE r.session_id=session_child_turns.session_id
+         AND json_extract(a.value,'$.id')=session_child_turns.agent_id
+         AND json_extract(a.value,'$.status')='cancelled'
+     );",
 ];
 
 pub fn migrate(db: &HostDatabase) -> Result<()> {
