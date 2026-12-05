@@ -129,22 +129,46 @@ async fn build_dockerfile(container: &Container) -> Result<(), crate::Dockerfile
     result
 }
 
+async fn build_dockerfile_detailed(
+    container: &Container,
+) -> Result<(), crate::DockerfileBuildFailure> {
+    let context = std::env::temp_dir().join(format!(
+        "beale-dockerfile-validation-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let result = crate::build_dockerfile_detailed(container, &context).await;
+    let _ = std::fs::remove_dir_all(&context);
+    result
+}
+
 async fn validation_response(
     container: Container,
 ) -> (StatusCode, Json<DockerfileValidationResponse>) {
-    match build_dockerfile(&container).await {
+    match build_dockerfile_detailed(&container).await {
         Ok(()) => (
             StatusCode::OK,
             Json(DockerfileValidationResponse {
                 valid: true,
                 message: String::new(),
+                diagnostic: String::new(),
+                repairable: false,
             }),
         ),
         Err(error) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(DockerfileValidationResponse {
                 valid: false,
-                message: error.to_string(),
+                message: error.diagnostic.clone(),
+                diagnostic: error.diagnostic,
+                repairable: matches!(
+                    error.kind,
+                    crate::DockerfileBuildError::PythonPackage
+                        | crate::DockerfileBuildError::OsPackage
+                        | crate::DockerfileBuildError::MissingContextFile
+                        | crate::DockerfileBuildError::MissingCommand
+                        | crate::DockerfileBuildError::Permission
+                        | crate::DockerfileBuildError::Failed
+                ),
             }),
         ),
     }
@@ -531,6 +555,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(failed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = to_bytes(failed.into_body(), 4096).await.unwrap();
+        let failure: DockerfileValidationResponse = serde_json::from_slice(&body).unwrap();
+        assert!(!failure.valid);
+        assert!(failure.repairable);
+        assert!(failure.diagnostic.contains("Dockerfile line 2"));
+        assert!(!failure.diagnostic.contains("RUN false"));
         let failed = app
             .clone()
             .oneshot(request(

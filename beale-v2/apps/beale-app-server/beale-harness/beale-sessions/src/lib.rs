@@ -787,6 +787,10 @@ fn session_router(state: SessionState) -> Router {
             beale_contracts::compute::DOCKERFILE_DRAFT_STREAM_PATH,
             post(dockerfile_draft::stream),
         )
+        .route(
+            beale_contracts::compute::DOCKERFILE_REPAIR_PATH,
+            post(dockerfile_draft::repair),
+        )
         .route(QUICK_CHAT_DETAIL_PATH, get(quick_chat::details));
     #[cfg(feature = "surfaces")]
     let router = router.route(

@@ -331,9 +331,11 @@ pub const DOCKERFILE_VALIDATE_PATH: &str = "/v1/hive/containers/dockerfile/valid
 pub const PEER_DOCKERFILE_VALIDATE_PATH: &str = "/v1/hive/containers/dockerfile/validate-peer";
 pub const DOCKERFILE_DRAFT_PATH: &str = "/v1/hive/containers/dockerfile/draft";
 pub const DOCKERFILE_DRAFT_STREAM_PATH: &str = "/v1/hive/containers/dockerfile/draft/stream";
+pub const DOCKERFILE_REPAIR_PATH: &str = "/v1/hive/containers/dockerfile/repair";
 pub const DOCKERFILE_DRAFT_STREAM_CONTENT_TYPE: &str = "application/x-ndjson";
 pub const MAX_DOCKERFILE_DRAFT_EVENT_BYTES: usize = MAX_DOCKERFILE_BYTES * 6 + 8 * 1024;
 pub const MAX_DOCKERFILE_INSTRUCTIONS_BYTES: usize = 8 * 1024;
+pub const MAX_DOCKERFILE_DIAGNOSTIC_BYTES: usize = 512;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DockerfileDraftRequest {
@@ -344,11 +346,27 @@ pub struct DockerfileDraftRequest {
 pub struct DockerfileDraftResponse {
     pub dockerfile: String,
 }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerfileRepairRequest {
+    pub instructions: String,
+    pub dockerfile: String,
+    pub diagnostic: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DockerfileRepairResponse {
+    pub dockerfile: String,
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DockerfileValidationResponse {
     pub valid: bool,
     pub message: String,
+    #[serde(default)]
+    pub diagnostic: String,
+    #[serde(default)]
+    pub repairable: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

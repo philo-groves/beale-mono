@@ -48,7 +48,25 @@ pub(crate) async fn request(
 
 /// Build the exact submitted Dockerfile on every selected owner before any
 /// inventory copy is changed. Each owner repeats this check at its write route.
-pub(crate) async fn validate_dockerfile_hosts(container: &Container) -> Result<(), String> {
+pub(crate) struct DockerfileBuildFailure {
+    pub(crate) message: String,
+    pub(crate) diagnostic: String,
+    pub(crate) repairable: bool,
+}
+
+impl From<String> for DockerfileBuildFailure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            diagnostic: String::new(),
+            repairable: false,
+        }
+    }
+}
+
+pub(crate) async fn validate_dockerfile_hosts(
+    container: &Container,
+) -> Result<(), DockerfileBuildFailure> {
     use beale_contracts::compute::{
         DOCKERFILE_VALIDATE_PATH, DockerfileValidationResponse, PEER_DOCKERFILE_VALIDATE_PATH,
     };
@@ -80,12 +98,13 @@ pub(crate) async fn validate_dockerfile_hosts(container: &Container) -> Result<(
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             return Err(format!(
                 "App server {host} needs the current Beale version to test Dockerfiles."
-            ));
+            )
+            .into());
         }
         let status = response.status();
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::UNPROCESSABLE_ENTITY
         {
-            return Err(format!("App server {host} could not test the Dockerfile."));
+            return Err(format!("App server {host} could not test the Dockerfile.").into());
         }
         let result: DockerfileValidationResponse =
             serde_json::from_slice(&crate::fleet_connection::read_limited(response, 4096).await?)
@@ -93,13 +112,112 @@ pub(crate) async fn validate_dockerfile_hosts(container: &Container) -> Result<(
                 format!("App server {host} returned an invalid Dockerfile build result.")
             })?;
         if !result.valid || status != reqwest::StatusCode::OK {
-            return Err(format!(
-                "Dockerfile build failed on app server {host}: {}",
-                result.message
-            ));
+            return Err(DockerfileBuildFailure {
+                message: format!(
+                    "Dockerfile build failed on app server {host}: {}",
+                    result.message
+                ),
+                diagnostic: result.diagnostic,
+                repairable: result.repairable,
+            });
         }
     }
     Ok(())
+}
+
+pub(crate) async fn repair_dockerfile(
+    instructions: &str,
+    dockerfile: &str,
+    diagnostic: &str,
+) -> Result<String, String> {
+    use beale_contracts::compute::{
+        DOCKERFILE_REPAIR_PATH, DockerfileRepairRequest, DockerfileRepairResponse,
+    };
+    let (client, base, token) = crate::fleet_connection::local_fleet_client().await?;
+    let response = client
+        .post(format!("{base}{DOCKERFILE_REPAIR_PATH}"))
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(100))
+        .json(&DockerfileRepairRequest {
+            instructions: instructions.to_owned(),
+            dockerfile: dockerfile.to_owned(),
+            diagnostic: diagnostic.to_owned(),
+        })
+        .send()
+        .await
+        .map_err(|_| "Could not reach the app server for Dockerfile repair.".to_owned())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(
+            "Could not repair the Dockerfile. Review the generated source manually.".into(),
+        );
+    }
+    let result: DockerfileRepairResponse = serde_json::from_slice(
+        &crate::fleet_connection::read_limited(
+            response,
+            beale_contracts::compute::MAX_DOCKERFILE_BYTES + 1024,
+        )
+        .await?,
+    )
+    .map_err(|_| "Invalid Dockerfile repair response.".to_owned())?;
+    beale_contracts::compute::validate_dockerfile(&result.dockerfile)
+        .map_err(|_| "Invalid repaired Dockerfile.".to_owned())?;
+    Ok(result.dockerfile)
+}
+
+/// A generated draft may be revised twice. A successful revision is returned
+/// to the editor for review; this function never persists the candidate.
+pub(crate) async fn validate_or_repair<V, VF, R, RF>(
+    mut candidate: Container,
+    instructions: Option<String>,
+    mut validate: V,
+    mut repair: R,
+) -> Result<Option<String>, (String, Option<String>)>
+where
+    V: FnMut(Container) -> VF,
+    VF: std::future::Future<Output = Result<(), DockerfileBuildFailure>>,
+    R: FnMut(String, String, String) -> RF,
+    RF: std::future::Future<Output = Result<String, String>>,
+{
+    let mut repaired = false;
+    for attempt in 0..=2 {
+        match validate(candidate.clone()).await {
+            Ok(()) => return Ok(repaired.then(|| candidate.dockerfile.unwrap_or_default())),
+            Err(failure) => {
+                let Some(instructions) = instructions
+                    .as_deref()
+                    .filter(|_| failure.repairable && attempt < 2)
+                else {
+                    return Err((
+                        failure.message,
+                        repaired.then(|| candidate.dockerfile.unwrap_or_default()),
+                    ));
+                };
+                let source = candidate.dockerfile.as_deref().unwrap_or_default();
+                let next = repair(
+                    instructions.to_owned(),
+                    source.to_owned(),
+                    failure.diagnostic,
+                )
+                .await
+                .map_err(|message| {
+                    (
+                        format!("{} {message}", failure.message),
+                        repaired.then(|| source.to_owned()),
+                    )
+                })?;
+                beale_contracts::compute::validate_dockerfile(&next).map_err(|_| {
+                    (
+                        "The repaired Dockerfile is invalid.".to_owned(),
+                        repaired.then(|| source.to_owned()),
+                    )
+                })?;
+                candidate.image = beale_contracts::compute::dockerfile_image(candidate.id, &next);
+                candidate.dockerfile = Some(next);
+                repaired = true;
+            }
+        }
+    }
+    unreachable!("the last validation returns")
 }
 
 /// A step taken on another app server before the local inventory edit.
@@ -335,6 +453,10 @@ pub(crate) async fn draft_dockerfile_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     fn container(id: u128, host: &str) -> Container {
         Container {
             id: uuid::Uuid::from_u128(id),
@@ -347,6 +469,98 @@ mod tests {
             allow_auto_scaling: false,
             max_concurrent_agents: 1,
         }
+    }
+
+    #[tokio::test]
+    async fn generated_dockerfile_is_retested_and_returned_for_review() {
+        let original = "FROM example.test/base:1\nRUN false";
+        let corrected = "FROM example.test/base:1\nRUN true";
+        let mut candidate = container(3, LOCAL_HOST);
+        candidate.dockerfile = Some(original.into());
+        candidate.image = beale_contracts::compute::dockerfile_image(candidate.id, original);
+        let validations = Arc::new(AtomicUsize::new(0));
+        let repairs = Arc::new(AtomicUsize::new(0));
+        let result = validate_or_repair(
+            candidate,
+            Some("Use a minimal example image".into()),
+            {
+                let validations = validations.clone();
+                move |candidate| {
+                    validations.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(
+                            candidate.image,
+                            beale_contracts::compute::dockerfile_image(
+                                candidate.id,
+                                candidate.dockerfile.as_deref().unwrap()
+                            )
+                        );
+                        if candidate.dockerfile.as_deref() == Some(corrected) {
+                            Ok(())
+                        } else {
+                            Err(DockerfileBuildFailure {
+                                message: "Build failed".into(),
+                                diagnostic: "Dockerfile line 2".into(),
+                                repairable: true,
+                            })
+                        }
+                    }
+                }
+            },
+            {
+                let repairs = repairs.clone();
+                move |instructions, source, diagnostic| {
+                    repairs.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        assert_eq!(instructions, "Use a minimal example image");
+                        assert_eq!(source, original);
+                        assert_eq!(diagnostic, "Dockerfile line 2");
+                        Ok(corrected.into())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.as_deref(), Some(corrected));
+        assert_eq!(validations.load(Ordering::SeqCst), 2);
+        assert_eq!(repairs.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn generated_dockerfile_stops_after_two_failed_repairs() {
+        let mut candidate = container(4, LOCAL_HOST);
+        candidate.dockerfile = Some("FROM example.test/base:1\nRUN false".into());
+        let validations = Arc::new(AtomicUsize::new(0));
+        let repairs = Arc::new(AtomicUsize::new(0));
+        let result = validate_or_repair(
+            candidate,
+            Some("Use a minimal example image".into()),
+            {
+                let validations = validations.clone();
+                move |_candidate| {
+                    validations.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        Err(DockerfileBuildFailure {
+                            message: "Build failed".into(),
+                            diagnostic: "Dockerfile line 2".into(),
+                            repairable: true,
+                        })
+                    }
+                }
+            },
+            {
+                let repairs = repairs.clone();
+                move |_instructions, source, _diagnostic| {
+                    let attempt = repairs.fetch_add(1, Ordering::SeqCst);
+                    async move { Ok(format!("{source}\nRUN echo attempt-{attempt}")) }
+                }
+            },
+        )
+        .await;
+        assert_eq!(validations.load(Ordering::SeqCst), 3);
+        assert_eq!(repairs.load(Ordering::SeqCst), 2);
+        assert!(result.unwrap_err().1.unwrap().contains("attempt-1"));
     }
     #[test]
     fn remote_container_edits_go_to_the_owning_app_server_first() {

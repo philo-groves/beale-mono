@@ -39,11 +39,14 @@ struct Editor {
     name: TextEdit,
     value: Draft,
     error: String,
+    notice: String,
     confirm_remove: bool,
     drafting: bool,
     draft_request_id: Option<Uuid>,
     draft_cancel: Option<tokio::sync::oneshot::Sender<()>>,
     draft_transcript: Vec<beale_contracts::compute::DockerfileDraftEvent>,
+    generated_source: Option<String>,
+    generated_prompt: Option<String>,
 }
 
 enum Draft {
@@ -208,18 +211,25 @@ impl InventoryView {
             return;
         };
         self.busy = true;
+        if let Some(editor) = self.editor.as_mut() {
+            editor.notice.clear();
+        }
         let editing = edit.is_some();
         let editor_id = self.editor.as_ref().map(|e| e.id);
         let owner_steps = edit
             .as_ref()
             .map(|edit| crate::hive_inventory::owner_steps(&self.inventory, edit))
             .unwrap_or_default();
+        let generated_instructions = self
+            .editor
+            .as_ref()
+            .and_then(Editor::generated_instructions);
         let mutation = edit.map(|edit| self.mutation(edit));
         std::thread::spawn(move || {
             let result = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
-                .map_err(|_| "Could not initialize Hive connection.".to_owned())
+                .map_err(|_| ("Could not initialize Hive connection.".to_owned(), None))
                 .and_then(|runtime| {
                     runtime.block_on(async {
                         if let Some(beale_contracts::compute::Mutation {
@@ -227,24 +237,46 @@ impl InventoryView {
                             ..
                         }) = &mutation
                         {
-                            crate::hive_inventory::validate_dockerfile_hosts(container).await?;
+                            let repaired = crate::hive_inventory::validate_or_repair(
+                                container.clone(),
+                                generated_instructions,
+                                |candidate| async move {
+                                    crate::hive_inventory::validate_dockerfile_hosts(&candidate)
+                                        .await
+                                },
+                                |instructions, source, diagnostic| async move {
+                                    crate::hive_inventory::repair_dockerfile(
+                                        &instructions,
+                                        &source,
+                                        &diagnostic,
+                                    )
+                                    .await
+                                },
+                            )
+                            .await?;
+                            if let Some(source) = repaired {
+                                return Ok(Err(source));
+                            }
                         }
                         // The owning app server accepts the definition before
                         // this inventory refers to it.
                         for step in &owner_steps {
                             let applied = crate::hive_inventory::apply_on_owner(step).await;
                             if step.required {
-                                applied?;
+                                applied.map_err(|message| (message, None))?;
                             }
                         }
-                        crate::hive_inventory::request(mutation).await
+                        crate::hive_inventory::request(mutation)
+                            .await
+                            .map(Ok)
+                            .map_err(|message| (message, None))
                     })
                 });
             handle.update(move |state, _| {
                 let view = &mut state.fleet.inventory_view;
                 view.busy = false;
                 match result {
-                    Ok(snapshot) => {
+                    Ok(Ok(snapshot)) => {
                         view.inventory = snapshot.inventory;
                         view.revision = snapshot.revision;
                         view.load_error = false;
@@ -254,10 +286,27 @@ impl InventoryView {
                         }
                         crate::new_research::reconcile_compute_selections(state);
                     }
-                    Err(message) => {
+                    Ok(Err(source)) => {
+                        view.scope_error.clear();
+                        if let Some(current) = view.editor.as_mut().filter(|item| Some(item.id) == editor_id)
+                            && let Draft::Container { dockerfile, .. } = &mut current.value
+                        {
+                            dockerfile.text = source.clone();
+                            current.generated_source = Some(source);
+                            current.error.clear();
+                            current.notice = "Dockerfile repaired and built successfully. Review the updated source, then approve and save.".into();
+                        }
+                    }
+                    Err((message, source)) => {
                         view.load_error = !editing;
                         view.scope_error = message.clone();
                         if let Some(editor) = &mut view.editor {
+                            if let Some(source) = source
+                                && let Draft::Container { dockerfile, .. } = &mut editor.value
+                            {
+                                dockerfile.text = source.clone();
+                                editor.generated_source = Some(source);
+                            }
                             editor.error = message;
                         }
                     }
@@ -359,6 +408,21 @@ impl InventoryView {
 }
 
 impl Editor {
+    fn generated_instructions(&self) -> Option<String> {
+        let Draft::Container {
+            dockerfile,
+            dockerfile_instructions,
+            ..
+        } = &self.value
+        else {
+            return None;
+        };
+        (self.generated_source.as_deref() == Some(dockerfile.text.trim())
+            && self.generated_prompt.as_deref() == Some(dockerfile_instructions.text.trim())
+            && !dockerfile_instructions.text.trim().is_empty())
+        .then(|| dockerfile_instructions.text.trim().to_owned())
+    }
+
     fn append_draft_event(&mut self, event: beale_contracts::compute::DockerfileDraftEvent) {
         use beale_contracts::compute::DockerfileDraftEvent;
         match event {
@@ -425,11 +489,14 @@ impl Editor {
             name: TextEdit::new(name),
             value,
             error: String::new(),
+            notice: String::new(),
             confirm_remove: false,
             drafting: false,
             draft_request_id: None,
             draft_cancel: None,
             draft_transcript: Vec::new(),
+            generated_source: None,
+            generated_prompt: None,
         }
     }
 
@@ -668,6 +735,7 @@ fn draft_dockerfile(state: &mut State) {
     current.draft_cancel = Some(cancel_tx);
     current.draft_transcript.clear();
     current.error.clear();
+    current.notice.clear();
     std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -720,7 +788,11 @@ fn draft_dockerfile(state: &mut State) {
                 return;
             }
             match result {
-                Ok(source) => dockerfile.text = source,
+                Ok(source) => {
+                    dockerfile.text = source.clone();
+                    current.generated_source = Some(source);
+                    current.generated_prompt = Some(instructions);
+                }
                 Err(message) => current.error = message,
             }
         });
@@ -1432,6 +1504,13 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 .wrap(),
         );
     }
+    if !draft.notice.is_empty() && draft.generated_instructions().is_some() {
+        body = body.child(
+            text(draft.notice.clone())
+                .color(theme.color("#a0a0a0"))
+                .wrap(),
+        );
+    }
     let mut actions = row().w_full().gap(8.0);
     if draft.existing {
         actions = actions.child(
@@ -1923,6 +2002,44 @@ mod tests {
             unreachable!()
         };
         assert!(image.text.is_empty());
+    }
+
+    #[test]
+    fn only_unchanged_generated_dockerfiles_are_auto_repaired() {
+        let mut state = visual_preview::fixture("containers");
+        state.fleet.inventory_view.start_container(None);
+        select_container_field(&mut state, ContainerField::Image, "Dockerfile".into());
+        let current = editor(&mut state);
+        let Draft::Container {
+            dockerfile,
+            dockerfile_instructions,
+            ..
+        } = &mut current.value
+        else {
+            unreachable!()
+        };
+        dockerfile.text = "FROM example.test/base:1\nRUN echo example".into();
+        dockerfile_instructions.text = "Install example tools".into();
+        current.generated_source = Some(dockerfile.text.clone());
+        current.generated_prompt = Some(dockerfile_instructions.text.clone());
+        assert_eq!(
+            current.generated_instructions().as_deref(),
+            Some("Install example tools")
+        );
+        if let Draft::Container { dockerfile, .. } = &mut current.value {
+            dockerfile.text.push_str("\nRUN echo reviewed");
+        }
+        assert!(current.generated_instructions().is_none());
+        if let Draft::Container {
+            dockerfile,
+            dockerfile_instructions,
+            ..
+        } = &mut current.value
+        {
+            dockerfile.text = current.generated_source.clone().unwrap();
+            dockerfile_instructions.text = "Different tools".into();
+        }
+        assert!(current.generated_instructions().is_none());
     }
 
     #[test]

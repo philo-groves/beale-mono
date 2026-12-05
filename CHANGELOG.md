@@ -14,6 +14,8 @@
 
 #### Changed
 
+- V2 generated Dockerfiles that fail a build check can be revised by the default model and rebuilt twice. The repaired source remains in the editor for review before saving; engine and network failures do not trigger source repair. Build checks return bounded diagnostics without raw build output. Protocol 3.39 requires updating Desktop and participating app servers together.
+
 - V2 Dockerfile container submissions build the submitted source on every selected Hive app server before changing inventory, and the owner repeats the check at its save route. Failed builds report a bounded reason without exposing build output. The Dockerfile editor scrolls within its form row. Protocol 3.38 requires updating Desktop and participating app servers together.
 
 - V2 assigned sessions stream committed reasoning summaries, tool activity, and Swarm agent states during a turn. Desktop keeps quiet local session streams open instead of reconnecting after 45 seconds. Session recovery migration 4 deduplicates live assigned-turn events across restarts.

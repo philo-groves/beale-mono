@@ -7,6 +7,7 @@ use axum::{
 };
 use beale_contracts::compute::{
     self, DockerfileDraftEvent, DockerfileDraftRequest, DockerfileDraftResponse,
+    DockerfileRepairRequest, DockerfileRepairResponse,
 };
 use beale_providers::{
     InferenceRequest, OpenAiConnection, Provider, ProviderProgress, TextMessage, TextRole,
@@ -18,6 +19,70 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const SYSTEM: &str = "Write a Dockerfile for a Beale research container from the user's instructions. Return only Dockerfile text, without markdown or explanation. Include a FROM instruction. Linux images need Bash; Windows images need PowerShell. Include Python 3 and the requested research tools when appropriate. Prefer ordinary distribution package repositories. No local files are included in the build context; multi-stage COPY --from is available. Do not include secrets, credentials, target data, or application-specific research content. The operator will review and edit this Dockerfile before it is saved and built.";
+const REPAIR_SYSTEM: &str = "Repair the supplied generated Dockerfile using the sanitized build diagnostic. Return only complete Dockerfile text, without markdown or explanation. Preserve the requested runtime and tools. Change the smallest necessary part. Use package names and commands available for the base image. No local files are included in the build context; multi-stage COPY --from is available. Do not add secrets, credentials, target data, or application-specific research content. The operator will review the repair before saving.";
+
+fn valid_repair_request(request: &DockerfileRepairRequest) -> bool {
+    !request.instructions.trim().is_empty()
+        && request.instructions.len() <= compute::MAX_DOCKERFILE_INSTRUCTIONS_BYTES
+        && !request.instructions.contains('\0')
+        && compute::validate_dockerfile(&request.dockerfile).is_ok()
+        && !request.diagnostic.trim().is_empty()
+        && request.diagnostic.len() <= compute::MAX_DOCKERFILE_DIAGNOSTIC_BYTES
+        && !request.diagnostic.contains('\0')
+}
+
+pub(super) async fn repair(
+    State(state): State<SessionState>,
+    headers: HeaderMap,
+    Json(request): Json<DockerfileRepairRequest>,
+) -> Result<Json<DockerfileRepairResponse>, StatusCode> {
+    if !super::authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    if !valid_repair_request(&request) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let (provider, mode, model) = quick_chat::default_model(&state).await?;
+    let user = json!({
+        "instructions": request.instructions,
+        "dockerfile": request.dockerfile,
+        "build_diagnostic": request.diagnostic,
+    })
+    .to_string();
+    let result = tokio::time::timeout(
+        Duration::from_secs(90),
+        state.provider.infer(
+            provider,
+            mode,
+            &InferenceRequest {
+                model,
+                messages: vec![
+                    TextMessage {
+                        role: TextRole::System,
+                        text: REPAIR_SYSTEM.into(),
+                    },
+                    TextMessage {
+                        role: TextRole::User,
+                        text: user,
+                    },
+                ],
+            },
+            &state.credentials,
+        ),
+    )
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+    .map_err(|error| {
+        beale_host_log::error!("Dockerfile repair inference failed: {error:#}");
+        StatusCode::BAD_GATEWAY
+    })?;
+    let source = strip_fence(&result);
+    compute::validate_dockerfile(&source).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if source == request.dockerfile {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(Json(DockerfileRepairResponse { dockerfile: source }))
+}
 
 pub(super) async fn draft(
     State(state): State<SessionState>,
@@ -272,5 +337,20 @@ mod tests {
             strip_fence("FROM example:1\nRUN echo example"),
             "FROM example:1\nRUN echo example"
         );
+    }
+
+    #[test]
+    fn repair_request_requires_bounded_source_and_diagnostic() {
+        let mut request = DockerfileRepairRequest {
+            instructions: "Install example tools".into(),
+            dockerfile: "FROM example.test/base:1\nRUN echo example".into(),
+            diagnostic: "Dockerfile line 2. Build step exit code 1.".into(),
+        };
+        assert!(valid_repair_request(&request));
+        request.diagnostic = "x".repeat(compute::MAX_DOCKERFILE_DIAGNOSTIC_BYTES + 1);
+        assert!(!valid_repair_request(&request));
+        request.diagnostic = "Build step failed.".into();
+        request.dockerfile.clear();
+        assert!(!valid_repair_request(&request));
     }
 }

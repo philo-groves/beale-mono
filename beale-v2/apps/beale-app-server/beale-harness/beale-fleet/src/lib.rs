@@ -9,7 +9,10 @@ pub use store::{
 };
 mod compute_http;
 mod dockerfile_build;
-pub use dockerfile_build::{DockerfileBuildError, build as build_dockerfile};
+pub use dockerfile_build::{
+    DockerfileBuildError, DockerfileBuildFailure, build as build_dockerfile,
+    build_detailed as build_dockerfile_detailed,
+};
 mod hive_http;
 mod http;
 #[cfg(windows)]
