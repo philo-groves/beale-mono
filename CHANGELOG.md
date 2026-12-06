@@ -14,6 +14,14 @@
 
 #### Changed
 
+- V2 Swarm app-server cards stack resource circles and grow to contain them. The session sidenav keeps its subagent count and omits app-server resource rows.
+
+- V2 Auto-Review rechecks current workspace scope after concurrent edits and retries a changed review. Repeated scope changes stop only the affected tool with a retry message; unavailable scope or review service still blocks execution.
+
+- V2 Swarm serializes runner enrollment for assignments sharing a container, preventing duplicate runner identities during concurrent dispatch.
+
+- V2 Swarm consumes completed background guest placements so subagents can dispatch even when each allocation pass exceeds the scheduler's short wait.
+
 - V2 generated Dockerfiles that fail a build check can be revised by the default model and rebuilt up to four times, stopping if a draft repeats. The repaired source remains in the editor for review before saving; engine and network failures do not trigger source repair. Image authorization, missing-tag, and HTTP download errors can trigger repair of a generated source. A failed GitHub release asset download can supply bounded official release asset names to the repair model. Build checks report unavailable packages already named in the Dockerfile and download HTTP status without exposing raw build output. Protocol 3.39 requires updating Desktop and participating app servers together.
 
 - V2 Dockerfile container submissions build the submitted source on every selected Hive app server before changing inventory, and the owner repeats the check at its save route. Failed builds report a bounded reason without exposing build output. The Dockerfile editor scrolls within its form row. Protocol 3.38 requires updating Desktop and participating app servers together.
@@ -217,6 +225,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 stopped Swarm turns wait for child agents to reach terminal states before saving the session, so a stopped session no longer retains a working subagent.
 
 - V2 Virtualization warnings identify the saved Hive app server whose sync or VM inventory refresh failed, without implying that local resources failed.
 

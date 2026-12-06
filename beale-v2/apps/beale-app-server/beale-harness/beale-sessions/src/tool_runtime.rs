@@ -134,24 +134,42 @@ fn scope_unavailable() -> ReviewDecision {
         reason: "Review unavailable: workspace scope changed or could not be loaded. Retry with current scope.".into() }
 }
 
-pub(crate) async fn review_current_scope<F: std::future::Future<Output = ReviewDecision>>(
+const SCOPE_CHANGED_REASON: &str =
+    "Workspace scope changed during review. Retry this tool with the current scope.";
+
+fn scope_changed() -> ReviewDecision {
+    ReviewDecision {
+        approved: false,
+        reviewed: true,
+        reason: SCOPE_CHANGED_REASON.into(),
+    }
+}
+
+pub(crate) async fn review_current_scope<F, Future>(
     state: &SessionState,
     workspace: &str,
     session_id: &str,
     current_user_prompt: Option<&str>,
-    review: impl FnOnce(String) -> F,
-) -> ReviewDecision {
-    let Ok(context) = operator_review_context(state, workspace, session_id, current_user_prompt)
-    else {
-        return scope_unavailable();
-    };
-    let decision = review(context.clone()).await;
-    if !operator_review_context(state, workspace, session_id, current_user_prompt)
-        .is_ok_and(|current| current == context)
-    {
-        return scope_unavailable();
+    mut review: F,
+) -> ReviewDecision
+where
+    F: FnMut(String) -> Future,
+    Future: std::future::Future<Output = ReviewDecision>,
+{
+    for _ in 0..3 {
+        let Ok(context) =
+            operator_review_context(state, workspace, session_id, current_user_prompt)
+        else {
+            return scope_unavailable();
+        };
+        let decision = review(context.clone()).await;
+        match operator_review_context(state, workspace, session_id, current_user_prompt) {
+            Ok(current) if current == context => return decision,
+            Ok(_) => continue,
+            Err(_) => return scope_unavailable(),
+        }
     }
-    decision
+    scope_changed()
 }
 
 /// The outcome of the review gate for one call.
@@ -339,15 +357,18 @@ impl ToolRuntime<'_> {
             }
             _ => None,
         };
-        if approval.context.is_some_and(|context| {
-            !live_review_context(self.state, self.workspace_id)
-                .is_ok_and(|current| current == context)
-        }) {
-            return ToolResult {
-                output: scope_unavailable().reason,
-                is_error: true,
-                review_unavailable: true,
-            };
+        if let Some(context) = approval.context {
+            match live_review_context(self.state, self.workspace_id) {
+                Ok(current) if current == context => {}
+                Ok(_) => return ToolResult::error(SCOPE_CHANGED_REASON.into()),
+                Err(_) => {
+                    return ToolResult {
+                        output: scope_unavailable().reason,
+                        is_error: true,
+                        review_unavailable: true,
+                    };
+                }
+            }
         }
         let mut result = self
             .run(call_id, name, arguments, approval.reviewed, pending, stop)
@@ -586,11 +607,13 @@ impl ToolRuntime<'_> {
                 ),
                 None => None,
             };
-            if !live_review_context(self.state, self.workspace_id)
-                .is_ok_and(|current| current == scope)
-            {
-                review_unavailable = true;
-                anyhow::bail!(scope_unavailable().reason);
+            match live_review_context(self.state, self.workspace_id) {
+                Ok(current) if current == scope => {}
+                Ok(_) => anyhow::bail!(SCOPE_CHANGED_REASON),
+                Err(_) => {
+                    review_unavailable = true;
+                    anyhow::bail!(scope_unavailable().reason);
+                }
             }
             let value = self
                 .state
@@ -666,11 +689,13 @@ impl ToolRuntime<'_> {
                 ),
                 None => None,
             };
-            if !live_review_context(self.state, self.workspace_id)
-                .is_ok_and(|current| current == scope)
-            {
-                review_unavailable = true;
-                anyhow::bail!(scope_unavailable().reason);
+            match live_review_context(self.state, self.workspace_id) {
+                Ok(current) if current == scope => {}
+                Ok(_) => anyhow::bail!(SCOPE_CHANGED_REASON),
+                Err(_) => {
+                    review_unavailable = true;
+                    anyhow::bail!(scope_unavailable().reason);
+                }
             }
             let run = self.state.db.runbook_run_start(
                 self.workspace_id,

@@ -79,7 +79,10 @@ pub struct Service {
     /// Placements whose guest setup outlasted one scheduler pass.
     placing: Arc<Mutex<BTreeMap<String, PlacementTask>>>,
 }
-type PlacementTask = tokio::task::JoinHandle<Result<Option<String>>>;
+struct PlacementTask {
+    selection: beale_contracts::compute::Selection,
+    task: tokio::task::JoinHandle<Result<Option<String>>>,
+}
 /// How long a scheduler pass waits for one placement before letting its guest
 /// setup continue in the background.
 const PLACEMENT_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
@@ -179,22 +182,30 @@ impl Service {
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Swarm placement lock failed"))?;
             match placing.get(&id) {
-                Some(task) if !task.is_finished() => return Ok(Placement::Pending),
+                Some(placement) if !placement.task.is_finished() => {
+                    return Ok(Placement::Pending);
+                }
                 Some(_) => placing.remove(&id),
                 None => None,
             }
         };
-        if let Some(task) = finished {
-            // Report a failed setup. A successful one is replayed below under
-            // the scheduler lock, which honours any cancellation or compute
-            // change made while it ran.
-            task.await.context("placement task failed")??;
+        if let Some(finished) = finished {
+            // Consume the completed placement. Starting it again here leaves
+            // an assignment dispatching forever when each placement pass
+            // takes longer than PLACEMENT_WAIT.
+            let placed = finished.task.await.context("placement task failed")??;
+            if finished.selection == selection {
+                return Ok(Placement::Settled(placed));
+            }
+            // Compute selection changed during setup. Reconcile the saved
+            // placement against the current selection before dispatching.
         }
         let allocator = self.allocator.clone();
         let assignment = assignment.clone();
+        let requested = selection.clone();
         let mut task = tokio::spawn(async move {
             allocator
-                .allocate_with_selection(&assignment, &selection)
+                .allocate_with_selection(&assignment, &requested)
                 .await
         });
         match tokio::time::timeout(PLACEMENT_WAIT, &mut task).await {
@@ -205,7 +216,7 @@ impl Service {
                 self.placing
                     .lock()
                     .map_err(|_| anyhow::anyhow!("Swarm placement lock failed"))?
-                    .insert(id, task);
+                    .insert(id, PlacementTask { selection, task });
                 Ok(Placement::Pending)
             }
         }

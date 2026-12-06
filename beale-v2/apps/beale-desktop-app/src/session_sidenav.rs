@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::{
     State, ThemeStyle,
-    icons::{ARROW_LEFT, ARROW_RIGHT, FLEET, SESSION_CACHE_RATE, SESSION_TOKENS, TRACKING},
+    icons::{ARROW_LEFT, ARROW_RIGHT, SESSION_CACHE_RATE, SESSION_TOKENS, TRACKING},
     in_place_menu, ui_font,
 };
 
@@ -36,9 +36,7 @@ fn execution_enabled(state: &State) -> bool {
 }
 
 pub(crate) fn start_execution_load(state: &mut State) {
-    if !execution_enabled(state)
-        || (!state.session_sidenav_visible && !state.session_swarm_graph_open)
-    {
+    if !execution_enabled(state) || !state.session_swarm_graph_open {
         state.session_execution = None;
         state.session_execution_error = false;
         state.session_execution_popup = None;
@@ -630,16 +628,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                 ),
         );
     }
-    if execution_enabled(state) {
-        sidebar = sidebar.child(execution_rows(state, theme));
-    }
     sidebar
-}
-
-const RESOURCE_DIAMETER: f32 = 18.0;
-
-fn resource_pie(active: usize, capacity: u32, theme: ThemeStyle<'_>) -> El {
-    resource_pie_sized(active, capacity, RESOURCE_DIAMETER, theme)
 }
 
 pub(crate) fn resource_pie_sized(
@@ -683,104 +672,6 @@ pub(crate) fn resource_pie_sized(
         .collect();
     shape = shape.stroke_with(outline, true, 1.3, LineCap::Round, theme.color("#aaaaaa"));
     canvas(shape.view_box(diameter, diameter)).size(diameter, diameter)
-}
-
-fn execution_rows(state: &State, theme: ThemeStyle<'_>) -> El {
-    let servers = state
-        .session_execution
-        .as_ref()
-        .map_or(&[][..], |snapshot| snapshot.servers.as_slice());
-    if servers.is_empty() && state.session_execution.is_some() {
-        return col().w_full();
-    }
-    let mut section = col().w_full().gap(4.0).child(
-        el().key("session-execution-divider")
-            .role("separator")
-            .w_full()
-            .h(1.0)
-            .my(5.0)
-            .fill(theme.color("#303030")),
-    );
-    if servers.is_empty() {
-        let status = if state.session_execution_error {
-            "Swarm execution unavailable"
-        } else {
-            "Loading Swarm resources…"
-        };
-        return section.child(
-            text(status)
-                .font(ui_font(11.0, 400.0))
-                .color(theme.color("#929292")),
-        );
-    }
-    for server in servers {
-        let mut circles = row().center_y().gap(5.0);
-        for resource in &server.resources {
-            let id = resource.id.clone();
-            let key = format!("session-execution-resource-{id}");
-            let active = resource.agents.len();
-            let label = format!(
-                "{}: {active} of {} agents{}",
-                resource.key,
-                resource.max_concurrent_agents,
-                if resource.prepared { "" } else { ", starting" }
-            );
-            circles = circles.child(
-                el().key(key)
-                    .role("button")
-                    .label(label)
-                    .size(22.0, 26.0)
-                    .center()
-                    .on_press({
-                        let id = id.clone();
-                        move |state: &mut State| {
-                            state.session_execution_popup = Some(id.clone());
-                            state.session_usage_menu = None;
-                        }
-                    })
-                    .on_hover({
-                        let id = id.clone();
-                        move |state: &mut State| {
-                            state.session_execution_hovered = Some(id.clone());
-                            state.session_execution_popup = Some(id.clone());
-                            state.session_usage_menu = None;
-                        }
-                    })
-                    .on_hover_change(move |state: &mut State, inside, _| {
-                        if inside {
-                            state.session_execution_hovered = Some(id.clone());
-                            state.session_execution_popup = Some(id.clone());
-                            state.session_usage_menu = None;
-                        } else if state.session_execution_hovered.as_deref() == Some(&id) {
-                            state.session_execution_hovered = None;
-                            if !state.session_execution_popup_hovered {
-                                state.session_execution_popup = None;
-                            }
-                        }
-                    })
-                    .hover_delays(Duration::ZERO, Duration::from_millis(250))
-                    .child(resource_pie(active, resource.max_concurrent_agents, theme)),
-            );
-        }
-        section = section.child(
-            row()
-                .w_full()
-                .h(30.0)
-                .center_y()
-                .gap(7.0)
-                .child(icon(&FLEET, 14.0).color(theme.color("#aaaaaa")))
-                .child(
-                    text(state.fleet.execution_server_name(&server.id))
-                        .font(ui_font(12.0, 400.0))
-                        .color(theme.color("#e7e7e7"))
-                        .max_w(96.0)
-                        .fade_truncate(),
-                )
-                .child(el().grow(1.0))
-                .child(circles.max_w(122.0).scroll_x()),
-        );
-    }
-    section
 }
 
 pub(crate) fn execution_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
@@ -1665,50 +1556,34 @@ mod tests {
     }
 
     #[test]
-    fn empty_execution_snapshot_hides_its_section() {
-        let mut state = crate::visual_preview::fixture("session");
-        let summary = state
+    fn swarm_sidenav_keeps_subagent_count_without_execution_rows() {
+        let mut state = crate::visual_preview::fixture("session-swarm");
+        state
             .active_session
-            .as_ref()
-            .unwrap()
-            .summary
-            .as_ref()
-            .unwrap();
-        state.features.push(crate::extensions_view::FeatureEntry {
-            id: beale_contracts::swarm::FEATURE_ID.into(),
-            name: "Swarm".into(),
-            description: String::new(),
-            enabled: true,
-            has_prompt_extension: true,
-            tool_count: 0,
-            workspace_ids: vec![],
-            all_workspaces: true,
-        });
-        state.session_execution = Some(execution::Response {
-            version: execution::VERSION,
-            workspace_id: summary.workspace_id.clone(),
-            session_id: summary.id.clone(),
-            servers: vec![],
-        });
-        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
-        assert!(runtime.find("session-execution-divider").is_none());
-        runtime
-            .state
-            .session_execution
             .as_mut()
             .unwrap()
-            .servers
-            .push(execution::Server {
-                id: "local".into(),
-                resources: vec![],
+            .subagents
+            .push(SessionSubagentSummary {
+                id: "agent-example-1".into(),
+                parent_role: "main".into(),
+                role: "Example helper".into(),
+                task: "Inspect synthetic code".into(),
+                status: "active".into(),
+                completed_at_ms: 0,
             });
-        runtime.frame(1.0);
-        assert!(runtime.find("session-execution-divider").is_some());
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("session-sidenav-subagents").is_some());
+        assert!(runtime.find("session-execution-divider").is_none());
+        assert!(
+            runtime
+                .find("session-execution-resource-resource-example-1")
+                .is_none()
+        );
     }
 
     #[test]
-    fn execution_section_respects_swarm_toggle_and_workspace_scope() {
+    fn execution_load_respects_swarm_toggle_and_workspace_scope() {
         let mut state = crate::visual_preview::fixture("session");
         let workspace = state
             .active_session

@@ -28,6 +28,8 @@ struct Scripted {
     steps: StdMutex<HashMap<String, usize>>,
     delegate: bool,
     hold_command: bool,
+    delay_child_tool: bool,
+    hold_after_delegate: bool,
 }
 impl Backend for Scripted {
     fn host_paths(
@@ -58,7 +60,9 @@ impl Backend for Scripted {
                 step
             };
             let child = assignment.parent_agent_id.is_some();
-            let calls = if self.hold_command && step == 0 {
+            let calls = if (self.hold_command && step == 0)
+                || (self.hold_after_delegate && !child && step >= 2)
+            {
                 vec![InferenceCall { id: "command-example".into(), name: beale_tools::COMMAND_TOOL_NAME.into(),
                     arguments: json!({"command":if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" }}).to_string() }]
             } else if step == 0 {
@@ -119,7 +123,12 @@ impl Backend for Scripted {
         profile: &'a Profile,
         call: &'a PendingCall,
     ) -> BoxFuture<'a, anyhow::Result<Action>> {
-        self.host.tool(assignment, profile, call)
+        Box::pin(async move {
+            if self.delay_child_tool && assignment.parent_agent_id.is_some() {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            self.host.tool(assignment, profile, call).await
+        })
     }
     fn output(&self, report: &beale_contracts::runner::ExecutionReport) -> Response {
         self.host.output(report)
@@ -171,6 +180,8 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
                 steps: StdMutex::new(HashMap::new()),
                 delegate,
                 hold_command: false,
+                delay_child_tool: false,
+                hold_after_delegate: false,
             }),
         )
         .unwrap();
@@ -373,6 +384,8 @@ async fn local_swarm_stop_interrupts_host_command_and_commits_a_stopped_turn() {
             steps: StdMutex::new(HashMap::new()),
             delegate: false,
             hold_command: true,
+            delay_child_tool: false,
+            hold_after_delegate: false,
         }),
     )
     .unwrap();
@@ -419,6 +432,89 @@ async fn local_swarm_stop_interrupts_host_command_and_commits_a_stopped_turn() {
         .unwrap()
         .unwrap();
     assert!(observed.completed && !observed.uncertain);
+    drop(recovery);
+    drop(proxy);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn stopped_swarm_turn_waits_for_child_to_finish_stopping() {
+    let (root, state, recovery) = registered_fixture().await;
+    let (mut request, _) = recovery.current().unwrap();
+    request.compute = Some(
+        beale_contracts::compute::Selection {
+            swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
+            ..Default::default()
+        }
+        .into(),
+    );
+    for rule in beale_safety::rules(&state.db).unwrap() {
+        state
+            .db
+            .save_permission_rule(&rule.id, &rule.title, &rule.instruction, false)
+            .unwrap();
+    }
+    let proxy = Proxy::new(
+        state.db.clone(),
+        Arc::new(Scripted {
+            host: HostBackend(state.clone()),
+            steps: StdMutex::new(HashMap::new()),
+            delegate: true,
+            hold_command: false,
+            delay_child_tool: true,
+            hold_after_delegate: true,
+        }),
+    )
+    .unwrap();
+    let service = crate::swarm::Service::new(
+        state.db.clone(),
+        proxy.journal().clone(),
+        beale_swarm::flow::Registry::default(),
+        Arc::new(NoGuests),
+    )
+    .unwrap();
+    service.attach_host_executor(proxy.clone()).unwrap();
+    state
+        .swarm
+        .set(service)
+        .unwrap_or_else(|_| panic!("already attached"));
+    let id = Uuid::new_v4();
+    let assignment_id = format!("{id}.1");
+    let (sender, receiver) = watch::channel(false);
+    let task = tokio::spawn(engine::run_turn_named(
+        state.clone(),
+        request,
+        None,
+        Some(receiver),
+        id,
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let run = state.swarm.get().unwrap().get(&assignment_id);
+            if let Ok(run) = run
+                && let Some(child) = run.agents.iter().find(|agent| agent.parent_id.is_some())
+            {
+                let running: i64 = state.db.with_connection(|db| Ok(db.query_row(
+                    "SELECT COUNT(DISTINCT assignment_id) FROM runner_operations WHERE assignment_id IN (?1,?2) AND kind='call_tool' AND state='running'",
+                    beale_storage::rusqlite::params![assignment_id, child.assignment_id], |row| row.get(0)
+                )?)).unwrap();
+                if running == 2 { break; }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    sender.send_replace(true);
+    let detail = tokio::time::timeout(std::time::Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.messages.last().unwrap().text, crate::STOPPED_ANSWER);
+    let run = state.swarm.get().unwrap().get(&assignment_id).unwrap();
+    assert!(run.finished());
+    assert_eq!(detail.subagents.len(), 1);
+    assert_eq!(detail.subagents[0].status, "cancelled");
     drop(recovery);
     drop(proxy);
     drop(state);

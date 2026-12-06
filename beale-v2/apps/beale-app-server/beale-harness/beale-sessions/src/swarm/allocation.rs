@@ -229,6 +229,7 @@ pub struct Allocator {
     pub db: HostDatabase,
     pub journal: crate::runner::Journal,
     pub hosts: Arc<dyn Hosts>,
+    enrollment: Arc<tokio::sync::Mutex<()>>,
 }
 impl Allocator {
     pub fn new(
@@ -237,7 +238,12 @@ impl Allocator {
         hosts: Arc<dyn Hosts>,
     ) -> Result<Self> {
         super::memory::migrate(&db)?;
-        Ok(Self { db, journal, hosts })
+        Ok(Self {
+            db,
+            journal,
+            hosts,
+            enrollment: Arc::new(tokio::sync::Mutex::new(())),
+        })
     }
     pub fn selection(&self, assignment: &Assignment) -> Result<Selection> {
         let override_cluster = self.db.with_connection(|db| {
@@ -375,28 +381,33 @@ impl Allocator {
             else {
                 anyhow::bail!("guest preparation incomplete");
             };
-            let runner: Option<String> = self.db.with_connection(|db| Ok(db.query_row("SELECT runner_id FROM swarm_compute_runners WHERE host=?1 AND runtime_id=?2",params![candidate.host,runtime_id],|r|r.get(0)).optional()?))?;
-            let runner = if let Some(runner) = runner {
-                runner
-            } else {
-                let (runner, bootstrap) =
-                    self.journal
-                        .enroll(&runtime_id, &endpoint, crate::runner::now())?;
-                // Save bootstrap and runner atomically before any launch effect.
-                self.db.with_connection(|db| {
-                    let tx = db.transaction()?;
-                    tx.execute(
-                        "INSERT INTO swarm_compute_runners VALUES(?1,?2,?3)",
-                        params![candidate.host, runtime_id, runner],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO swarm_compute_bootstraps VALUES(?1,?2)",
-                        params![runner, serde_json::to_string(&bootstrap)?],
-                    )?;
-                    tx.commit()?;
-                    Ok(())
-                })?;
-                runner
+            let runner = {
+                // Several assignments may reserve the same warm runtime at
+                // once. Only one may create its runner identity and bootstrap.
+                let _enrollment = self.enrollment.lock().await;
+                let existing: Option<String> = self.db.with_connection(|db| Ok(db.query_row("SELECT runner_id FROM swarm_compute_runners WHERE host=?1 AND runtime_id=?2",params![candidate.host,runtime_id],|r|r.get(0)).optional()?))?;
+                if let Some(runner) = existing {
+                    runner
+                } else {
+                    let (runner, bootstrap) =
+                        self.journal
+                            .enroll(&runtime_id, &endpoint, crate::runner::now())?;
+                    // Save bootstrap and runner atomically before any launch effect.
+                    self.db.with_connection(|db| {
+                        let tx = db.transaction()?;
+                        tx.execute(
+                            "INSERT INTO swarm_compute_runners VALUES(?1,?2,?3)",
+                            params![candidate.host, runtime_id, runner],
+                        )?;
+                        tx.execute(
+                            "INSERT INTO swarm_compute_bootstraps VALUES(?1,?2)",
+                            params![runner, serde_json::to_string(&bootstrap)?],
+                        )?;
+                        tx.commit()?;
+                        Ok(())
+                    })?;
+                    runner
+                }
             };
             if !attempted && !self.journal.ready(&runner)? {
                 let mut bootstrap: beale_contracts::runner::Bootstrap =

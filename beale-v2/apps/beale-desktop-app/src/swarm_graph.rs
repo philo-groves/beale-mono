@@ -12,6 +12,8 @@ const SERVER_WIDTH: f32 = 260.0;
 const COMPACT_SERVER_WIDTH: f32 = 230.0;
 const SERVER_HEIGHT: f32 = 112.0;
 const SERVER_STEP: f32 = 190.0;
+const CIRCLE_SLOT: f32 = 34.0;
+const CIRCLE_GAP: f32 = 8.0;
 const SECONDARY_WIDTH: f32 = 190.0;
 const COMPACT_SECONDARY_WIDTH: f32 = 160.0;
 const STORAGE_HEIGHT: f32 = 88.0;
@@ -31,6 +33,30 @@ impl ServerNode {
             .iter()
             .map(|resource| resource.agents.len())
             .sum()
+    }
+
+    fn height(&self, width: f32) -> f32 {
+        let circles = self
+            .resources
+            .iter()
+            .filter(|resource| resource.key != "Host machine")
+            .count()
+            + 1;
+        let rows = circles.div_ceil(circles_per_row(width));
+        SERVER_HEIGHT + (rows - 1) as f32 * (CIRCLE_SLOT + CIRCLE_GAP)
+    }
+}
+
+fn circles_per_row(width: f32) -> usize {
+    (((width - 30.0 + CIRCLE_GAP) / (CIRCLE_SLOT + CIRCLE_GAP)).floor() as usize).max(1)
+}
+
+fn position_servers(servers: &mut [ServerNode], width: f32) {
+    let mut bottom = 258.0 - SERVER_HEIGHT / 2.0;
+    for server in servers {
+        let height = server.height(width);
+        server.center_y = bottom + height / 2.0;
+        bottom += height + SERVER_STEP - SERVER_HEIGHT;
     }
 }
 
@@ -228,9 +254,6 @@ fn servers(state: &State) -> Vec<ServerNode> {
             },
         );
     }
-    for (index, server) in result.iter_mut().enumerate() {
-        server.center_y = 258.0 + index as f32 * SERVER_STEP;
-    }
     result
 }
 
@@ -417,25 +440,33 @@ fn server_card(
     } else {
         format!("{active} agent{}", if active == 1 { "" } else { "s" })
     };
-    let mut circles = row().h(34.0).center_y().gap(8.0);
+    let mut circles = col().gap(CIRCLE_GAP);
     let local = server
         .resources
         .iter()
         .find(|resource| resource.key == "Host machine");
-    circles = circles.child(resource_circle(local, &server.id, theme));
-    for resource in server
-        .resources
-        .iter()
-        .filter(|resource| resource.key != "Host machine")
-    {
-        circles = circles.child(resource_circle(Some(resource), &server.id, theme));
+    let resources = std::iter::once(local)
+        .chain(
+            server
+                .resources
+                .iter()
+                .filter(|resource| resource.key != "Host machine")
+                .map(Some),
+        )
+        .collect::<Vec<_>>();
+    for chunk in resources.chunks(circles_per_row(width)) {
+        let mut circle_row = row().h(CIRCLE_SLOT).center_y().gap(CIRCLE_GAP);
+        for resource in chunk {
+            circle_row = circle_row.child(resource_circle(*resource, &server.id, theme));
+        }
+        circles = circles.child(circle_row);
     }
     col()
         .key(format!("swarm-graph-server-{}", server.id))
         .role("group")
         .label(format!("{}: {count}", server.name))
-        .absolute(x, server.center_y - SERVER_HEIGHT / 2.0)
-        .size(width, SERVER_HEIGHT)
+        .absolute(x, server.center_y - server.height(width) / 2.0)
+        .size(width, server.height(width))
         .padding(15.0)
         .gap(9.0)
         .radius(11.0)
@@ -455,7 +486,7 @@ fn server_card(
                 .font(ui_font(11.0, 400.0))
                 .color(p.muted),
         )
-        .child(circles.max_w(width - 30.0).scroll_x())
+        .child(circles)
 }
 
 pub(crate) fn local_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
@@ -537,12 +568,13 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
     let left_x = origin + 24.0;
     let server_x = origin + (world - server_width) / 2.0;
     let right_x = origin + world - 24.0 - secondary_width;
-    let servers = servers(state);
+    let mut servers = servers(state);
+    position_servers(&mut servers, server_width);
     let storage = storage_cards(state);
     let (active, max) = active_fraction(state);
-    let server_bottom = servers
-        .last()
-        .map_or(0.0, |server| server.center_y + SERVER_HEIGHT / 2.0);
+    let server_bottom = servers.last().map_or(0.0, |server| {
+        server.center_y + server.height(server_width) / 2.0
+    });
     let storage_bottom = storage
         .iter()
         .enumerate()
@@ -577,11 +609,11 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
         lines = lines.line(
             [
                 server_x + server_width / 2.0,
-                pair[0].center_y + SERVER_HEIGHT / 2.0,
+                pair[0].center_y + pair[0].height(server_width) / 2.0,
             ],
             [
                 server_x + server_width / 2.0,
-                pair[1].center_y - SERVER_HEIGHT / 2.0,
+                pair[1].center_y - pair[1].height(server_width) / 2.0,
             ],
             1.1,
             LineCap::Round,
@@ -669,6 +701,33 @@ mod tests {
         let pending = servers(&state);
         assert_eq!(pending.len(), 1);
         assert!(!pending[0].reported);
+    }
+
+    #[test]
+    fn server_cards_grow_for_stacked_resources_and_keep_vertical_spacing() {
+        let state = visual_preview::fixture("session-swarm-graph");
+        let mut nodes = servers(&state);
+        let resource = nodes[0].resources[0].clone();
+        nodes[0]
+            .resources
+            .extend((0..7).map(|index| execution::Resource {
+                id: format!("resource-example-{index}"),
+                ..resource.clone()
+            }));
+        nodes.push(nodes[0].clone());
+        assert_eq!(circles_per_row(SERVER_WIDTH), 5);
+        assert_eq!(circles_per_row(COMPACT_SERVER_WIDTH), 4);
+        position_servers(&mut nodes, COMPACT_SERVER_WIDTH);
+        assert_eq!(
+            nodes[0].height(COMPACT_SERVER_WIDTH),
+            SERVER_HEIGHT + 2.0 * (CIRCLE_SLOT + CIRCLE_GAP)
+        );
+        assert_eq!(
+            nodes[1].center_y
+                - nodes[1].height(COMPACT_SERVER_WIDTH) / 2.0
+                - (nodes[0].center_y + nodes[0].height(COMPACT_SERVER_WIDTH) / 2.0),
+            SERVER_STEP - SERVER_HEIGHT
+        );
     }
 
     #[test]

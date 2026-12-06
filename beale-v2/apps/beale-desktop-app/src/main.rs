@@ -7532,7 +7532,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         window = window.child(session_sidenav::popup(state, menu, theme));
     }
     if in_session(state)
-        && (state.session_sidenav_visible || state.session_swarm_graph_open)
+        && state.session_swarm_graph_open
         && !state.canvas_open
         && !state.session_insights_open
         && let Some(menu) = session_sidenav::execution_popup(state, theme)

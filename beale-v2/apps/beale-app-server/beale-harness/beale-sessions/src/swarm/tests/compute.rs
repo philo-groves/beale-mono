@@ -1058,6 +1058,9 @@ async fn peer_route_derives_owner_and_rejects_client_tokens_and_wrong_versions()
     assert!(!instances[0].prepared);
 }
 impl host::Launcher for CountingLauncher {
+    fn host_memory(&self, _root: &std::path::Path) -> (u64, u64) {
+        (128 * memory::GIB, 128 * memory::GIB)
+    }
     fn prepare<'a>(
         &'a self,
         _id: &'a str,
@@ -1571,6 +1574,96 @@ async fn repeated_placement_failures_back_off_and_report_setup_problems() {
 struct SlowPrepareHosts {
     inner: Arc<dyn allocation::Hosts>,
     slow: std::sync::atomic::AtomicBool,
+}
+
+/// Every placement remains slower than the scheduler's bounded wait.
+struct AlwaysSlowPrepareHosts {
+    inner: Arc<dyn allocation::Hosts>,
+}
+impl allocation::Hosts for AlwaysSlowPrepareHosts {
+    fn call<'a>(
+        &'a self,
+        host: &'a str,
+        request: Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            if matches!(request, Request::Prepare { .. }) {
+                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+            }
+            self.inner.call(host, request).await
+        })
+    }
+    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
+        self.inner.endpoint(host, resource)
+    }
+}
+
+#[tokio::test]
+async fn completed_slow_placement_is_consumed_without_restarting_setup() {
+    let mut f = Fixture::new().await;
+    f.service.allocator.hosts = Arc::new(AlwaysSlowPrepareHosts {
+        inner: f.service.allocator.hosts.clone(),
+    });
+    let child = f.child(&f.root, "slow-repeat-example");
+    f.service.tick().await.unwrap();
+    assert_eq!(
+        f.service
+            .get("assignment-example")
+            .unwrap()
+            .agent(&child.id)
+            .unwrap()
+            .status,
+        AgentStatus::Dispatching
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    f.service.tick().await.unwrap();
+    assert!(
+        f.service
+            .journal
+            .observation(&child.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_assignments_enroll_one_runner_for_a_shared_container() {
+    let f = Fixture::new().await;
+    let first = f.child(&f.root, "first-enrollment-example");
+    let second = f.child(&f.root, "second-enrollment-example");
+    let first = assignment(&f.root, &first, None);
+    let second = assignment(&f.root, &second, None);
+    let selection = f.service.allocator.selection(&first).unwrap();
+    let barrier = Arc::new(tokio::sync::Barrier::new(3));
+    let spawn = |assignment: Assignment| {
+        let allocator = f.service.allocator.clone();
+        let selection = selection.clone();
+        let barrier = barrier.clone();
+        tokio::spawn(async move {
+            barrier.wait().await;
+            allocator
+                .allocate_with_selection(&assignment, &selection)
+                .await
+        })
+    };
+    let first = spawn(first);
+    let second = spawn(second);
+    barrier.wait().await;
+    let first = first.await.unwrap().unwrap().unwrap();
+    let second = second.await.unwrap().unwrap().unwrap();
+    assert_eq!(first, second);
+    let count: i64 = f
+        .service
+        .db
+        .with_connection(|db| {
+            Ok(
+                db.query_row("SELECT count(*) FROM swarm_compute_runners", [], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(count, 1);
 }
 impl allocation::Hosts for SlowPrepareHosts {
     fn call<'a>(

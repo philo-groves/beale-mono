@@ -45,7 +45,6 @@ pub(crate) fn fixture(variant: &str) -> State {
         | "session-swarm"
         | "session-swarm-graph"
         | "session-swarm-graph-popup"
-        | "session-swarm-popup"
         | "session-insights-empty"
         | "session-insights-missing"
         | "session-insights-compact"
@@ -648,10 +647,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                 s.session_sidenav_visible = name == "session";
                 if matches!(
                     variant,
-                    "session-swarm"
-                        | "session-swarm-popup"
-                        | "session-swarm-graph"
-                        | "session-swarm-graph-popup"
+                    "session-swarm" | "session-swarm-graph" | "session-swarm-graph-popup"
                 ) {
                     use beale_contracts::swarm::execution;
                     s.features.push(extensions_view::FeatureEntry {
@@ -739,9 +735,6 @@ pub(crate) fn fixture(variant: &str) -> State {
                         if variant == "session-swarm-graph-popup" {
                             s.session_execution_popup = Some("resource-example-1".into());
                         }
-                    }
-                    if variant == "session-swarm-popup" {
-                        s.session_execution_popup = Some("resource-example-1".into());
                     }
                 }
                 if variant == "session-activity" {

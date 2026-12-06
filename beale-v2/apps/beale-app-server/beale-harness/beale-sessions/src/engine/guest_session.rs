@@ -974,6 +974,15 @@ pub(super) async fn run(
                 return Err(TurnError::Uncertain);
             }
             if observation.completed {
+                if is_swarm
+                    && !service
+                        .get(assignment_id)
+                        .map_err(runner_assignment_error)?
+                        .finished()
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
                 if let Phase::Done { answer, ending, .. } =
                     observation.assignment.checkpoint.state.phase
                 {

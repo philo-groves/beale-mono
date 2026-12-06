@@ -159,7 +159,7 @@ async fn operator_acknowledgement_closes_unknown_effect_without_replaying_and_su
 }
 
 #[tokio::test]
-async fn tool_reviews_reload_scope_and_reject_scope_changes_during_review() {
+async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
     let (root, state, recovery) = registered_fixture().await;
     let workspace = recovery.current().unwrap().0.workspace_id;
     let before = tool_runtime::live_review_context(&state, &workspace).unwrap();
@@ -171,39 +171,51 @@ async fn tool_reviews_reload_scope_and_reject_scope_changes_during_review() {
         &workspace,
         "session-example",
         None,
-        |context| async move {
-            assert!(context.contains("Only inspect synthetic fixtures"));
-            let reply = app
-                .oneshot(
-                    axum::http::Request::builder()
-                        .method("PUT")
-                        .uri(path)
-                        .header("authorization", "Bearer example-token")
-                        .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
-                        .body(Body::from(
-                            beale_contracts::v1::UpdateWorkspaceRulesRequest {
-                                expected_revision: 1,
-                                rules: vec![
-                                    "All example.test target operations are now out of scope."
-                                        .into(),
-                                ],
-                            }
-                            .encode_to_vec(),
-                        ))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(reply.status(), StatusCode::OK);
-            beale_safety::ReviewDecision {
-                approved: true,
-                reviewed: true,
-                reason: "Synthetic initial approval".into(),
+        |context| {
+            let app = app.clone();
+            let path = path.clone();
+            async move {
+                if !context.contains("Only inspect synthetic fixtures") {
+                    assert!(context.contains("now out of scope"));
+                    return beale_safety::ReviewDecision {
+                        approved: false,
+                        reviewed: true,
+                        reason: "Synthetic current-scope denial".into(),
+                    };
+                }
+                let reply = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("PUT")
+                            .uri(path)
+                            .header("authorization", "Bearer example-token")
+                            .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
+                            .body(Body::from(
+                                beale_contracts::v1::UpdateWorkspaceRulesRequest {
+                                    expected_revision: 1,
+                                    rules: vec![
+                                        "All example.test target operations are now out of scope."
+                                            .into(),
+                                    ],
+                                }
+                                .encode_to_vec(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status(), StatusCode::OK);
+                beale_safety::ReviewDecision {
+                    approved: true,
+                    reviewed: true,
+                    reason: "Synthetic initial approval".into(),
+                }
             }
         },
     )
     .await;
-    assert!(!decision.approved && !decision.reviewed);
+    assert!(!decision.approved && decision.reviewed);
+    assert_eq!(decision.reason, "Synthetic current-scope denial");
     let decision = tool_runtime::review_current_scope(
         &state,
         &workspace,
@@ -260,9 +272,66 @@ async fn tool_reviews_reload_scope_and_reject_scope_changes_during_review() {
             &mut None,
         )
         .await;
-    assert!(result.is_error && result.review_unavailable);
+    assert!(result.is_error && !result.review_unavailable);
+    assert!(result.output.contains("Retry this tool"));
     assert!(!directory.join("example-output.txt").exists());
     assert!(tool_runtime::live_review_context(&state, &Uuid::new_v4().to_string()).is_err());
+    drop(app);
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn repeated_scope_edits_stop_only_the_reviewed_tool() {
+    let (root, state, recovery) = registered_fixture().await;
+    let workspace = recovery.current().unwrap().0.workspace_id;
+    let app = beale_workspaces::router("example-token".into(), state.workspaces.clone());
+    let path = beale_contracts::WORKSPACE_RULES_PATH.replace("{id}", &workspace);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let decision = tool_runtime::review_current_scope(
+        &state,
+        &workspace,
+        "session-example",
+        None,
+        |context| {
+            let app = app.clone();
+            let path = path.clone();
+            let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            async move {
+                assert!(context.contains("Guidance:"));
+                let reply = app
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("PUT")
+                            .uri(path)
+                            .header("authorization", "Bearer example-token")
+                            .header("content-type", beale_contracts::PROTOBUF_CONTENT_TYPE)
+                            .body(Body::from(
+                                beale_contracts::v1::UpdateWorkspaceRulesRequest {
+                                    expected_revision: attempt as u64,
+                                    rules: vec![format!("Synthetic scope revision {attempt}.")],
+                                }
+                                .encode_to_vec(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reply.status(), StatusCode::OK);
+                beale_safety::ReviewDecision {
+                    approved: true,
+                    reviewed: true,
+                    reason: "Synthetic approval".into(),
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(!decision.approved && decision.reviewed);
+    assert!(decision.reason.contains("Retry this tool"));
+    drop(app);
     drop(recovery);
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
