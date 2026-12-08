@@ -954,6 +954,8 @@ pub mod v1 {
         pub unresolved_tools: Vec<SessionToolDetailPage>,
         #[prost(uint64, tag = "4")]
         pub after_event: u64,
+        #[prost(bool, tag = "5")]
+        pub stop_requested: bool,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1913,7 +1915,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 39;
+pub const PROTOCOL_MINOR: u32 = 41;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;
@@ -1959,6 +1961,7 @@ pub const SESSION_TURNS_PATH: &str = "/v1/sessions/turns";
 pub const QUICK_CHAT_TURNS_PATH: &str = "/v1/quick-chats/turns";
 pub const SESSION_TURN_STREAM_PATH: &str = "/v1/sessions/turns/stream";
 pub const SESSION_TURN_STOP_PATH: &str = "/v1/sessions/turns/{id}/stop";
+pub const SESSION_TURN_SETTLE_PATH: &str = "/v1/sessions/turns/{id}/settle-stop";
 pub const SESSION_RECOVERY_PATH: &str = "/v1/sessions/{id}/recovery";
 pub const SESSION_TURN_RECOVERY_PATH: &str = "/v1/sessions/turns/{id}/recovery";
 pub const SESSION_RECOVERY_ACKNOWLEDGE_PATH: &str = "/v1/sessions/turns/{id}/recovery/acknowledge";
@@ -2023,6 +2026,27 @@ pub fn control_proof(token: &str, nonce: &[u8]) -> [u8; 32] {
 mod tracking_tests {
     use super::v1::TrackingModelDay;
     use prost::Message;
+
+    #[test]
+    fn recovery_stop_flag_round_trips_and_defaults_false_for_older_replies() {
+        use super::v1::SessionRecovery;
+        assert!(
+            !SessionRecovery::decode([].as_slice())
+                .unwrap()
+                .stop_requested
+        );
+        let recovery = SessionRecovery {
+            turn_id: "turn-example".into(),
+            stop_requested: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            SessionRecovery::decode(recovery.encode_to_vec().as_slice())
+                .unwrap()
+                .stop_requested,
+            true
+        );
+    }
 
     #[test]
     fn session_creation_counts_round_trip_and_default_for_older_summaries() {

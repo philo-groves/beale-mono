@@ -4,12 +4,15 @@ use beale_contracts::swarm::tasks::client::{self, Request, Response};
 
 pub(crate) async fn execution(request: &execution::Request) -> Result<execution::Response, String> {
     request.validate().map_err(str::to_owned)?;
-    let (http, base, token) = crate::fleet_connection::local_fleet_client().await?;
+    let (http, base, token) = crate::fleet_connection::local_fleet_client_with_timeout(
+        std::time::Duration::from_secs(45),
+    )
+    .await?;
     let response = http
         .post(format!("{base}{}", execution::PATH))
         .bearer_auth(token)
         .json(request)
-        .timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(45))
         .send()
         .await
         .map_err(|_| "Could not refresh Swarm execution".to_owned())?;

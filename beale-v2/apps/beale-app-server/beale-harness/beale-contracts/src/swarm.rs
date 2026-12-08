@@ -62,6 +62,8 @@ pub struct Agent {
     pub role: String,
     pub task: String,
     pub purpose: Purpose,
+    #[serde(default)]
+    pub allow_subdelegation: bool,
     pub status: AgentStatus,
     pub cancel_requested: bool,
     pub outcome: Option<Outcome>,
@@ -107,6 +109,8 @@ pub struct Delegate {
     pub role: String,
     pub task: String,
     pub purpose: Purpose,
+    #[serde(default)]
+    pub allow_subdelegation: bool,
 }
 impl Delegate {
     pub fn validate(&self) -> Result<(), &'static str> {
@@ -148,11 +152,29 @@ mod tests {
             Delegate {
                 purpose: Purpose::Discovery,
                 role: "worker".into(),
-                task: "x".repeat(MAX_TASK_BYTES + 1)
+                task: "x".repeat(MAX_TASK_BYTES + 1),
+                allow_subdelegation: false,
             }
             .validate()
             .is_err()
         );
         assert!(!identifier("../other"));
+    }
+
+    #[test]
+    fn older_agent_records_default_to_no_subdelegation() {
+        let agent: Agent = serde_json::from_value(serde_json::json!({
+            "id": "agent-example",
+            "assignment_id": "assignment-example",
+            "parent_id": "root-example",
+            "role": "reviewer",
+            "task": "Review synthetic evidence",
+            "purpose": "discovery",
+            "status": "running",
+            "cancel_requested": false,
+            "outcome": null
+        }))
+        .unwrap();
+        assert!(!agent.allow_subdelegation);
     }
 }

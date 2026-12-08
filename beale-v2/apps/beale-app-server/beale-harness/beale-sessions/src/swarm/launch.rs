@@ -48,31 +48,185 @@ impl NativeLauncher {
         std::fs::create_dir_all(&dir)?;
         Ok(dir)
     }
-    fn package(&self, target: &str) -> Result<(Package, PathBuf)> {
-        let load = || -> Result<(Package, PathBuf)> {
-            ensure!(TARGETS.contains(&target), "unsupported guest platform");
-            let directory = self.packages.join(target);
-            let manifest = directory.join("manifest.json");
+    fn load_package(directory: &Path, target: &str) -> Result<(Package, PathBuf)> {
+        ensure!(TARGETS.contains(&target), "unsupported guest platform");
+        let manifest = directory.join("manifest.json");
+        let metadata = std::fs::symlink_metadata(&manifest)?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= 65_536,
+            "invalid guest manifest"
+        );
+        let package: Package = serde_json::from_slice(&std::fs::read(manifest)?)?;
+        package.validate().map_err(anyhow::Error::msg)?;
+        ensure!(package.target == target, "guest package target mismatch");
+        let binary = directory.join(&package.filename);
+        let metadata = std::fs::symlink_metadata(&binary)?;
+        ensure!(
+            metadata.is_file() && metadata.len() == package.size,
+            "guest binary size mismatch"
+        );
+        ensure!(
+            format!("{:x}", Sha256::digest(std::fs::read(&binary)?)) == package.sha256,
+            "guest binary digest mismatch"
+        );
+        Ok((package, binary))
+    }
+    fn source_workspace() -> Option<PathBuf> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(4)?;
+        (root.join("scripts/package-guest-runner.py").is_file()
+            && root.join("apps/beale-guest-runner/Cargo.toml").is_file())
+        .then(|| root.to_path_buf())
+    }
+    fn bundled_packages(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        if let Ok(executable) = std::env::current_exe()
+            && let Some(parent) = executable.parent()
+        {
+            roots.push(parent.join("guest-packages"));
+            roots.push(parent.join("resources/guest-packages"));
+        }
+        if let Some(root) = Self::source_workspace() {
+            roots.push(root.join("target/guest-packages"));
+        }
+        roots
+    }
+    fn install_package(&self, source: &Path, target: &str) -> Result<()> {
+        let (package, binary) = Self::load_package(source, target)?;
+        std::fs::create_dir_all(&self.packages)?;
+        let nonce = uuid::Uuid::new_v4();
+        let staging = self.packages.join(format!(".{target}-{nonce}.stage"));
+        let destination = self.packages.join(target);
+        let backup = self.packages.join(format!(".{target}-{nonce}.backup"));
+        let replaced = destination.exists();
+        if replaced {
             ensure!(
-                std::fs::metadata(&manifest)?.len() <= 65_536,
-                "package manifest exceeds limit"
+                std::fs::symlink_metadata(&destination)?.is_dir(),
+                "guest package destination is not a directory"
             );
-            let package: Package = serde_json::from_slice(&std::fs::read(manifest)?)?;
-            package.validate().map_err(anyhow::Error::msg)?;
-            ensure!(package.target == target, "guest package target mismatch");
-            let binary = directory.join(&package.filename);
-            ensure!(
-                std::fs::metadata(&binary)?.len() == package.size,
-                "guest binary size mismatch"
-            );
-            ensure!(
-                format!("{:x}", Sha256::digest(std::fs::read(&binary)?)) == package.sha256,
-                "guest binary digest mismatch"
-            );
-            Ok((package, binary))
+        }
+        std::fs::create_dir(&staging)?;
+        let stage_result = (|| -> Result<()> {
+            std::fs::copy(binary, staging.join(&package.filename))?;
+            std::fs::copy(source.join("manifest.json"), staging.join("manifest.json"))?;
+            Self::load_package(&staging, target)?;
+            Ok(())
+        })();
+        if let Err(error) = stage_result {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error);
+        }
+        if replaced && let Err(error) = std::fs::rename(&destination, &backup) {
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error.into());
+        }
+        if let Err(error) = std::fs::rename(&staging, &destination) {
+            if replaced {
+                let _ = std::fs::rename(&backup, &destination);
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+            return Err(error.into());
+        }
+        if replaced {
+            let _ = std::fs::remove_dir_all(backup);
+        }
+        Ok(())
+    }
+    fn install_available_bundle(
+        &self,
+        roots: impl IntoIterator<Item = PathBuf>,
+        target: &str,
+    ) -> Result<bool> {
+        for root in roots {
+            let source = root.join(target);
+            if Self::load_package(&source, target).is_ok() {
+                self.install_package(&source, target)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    async fn build_package(&self, root: &Path, target: &str) -> Result<()> {
+        ensure!(TARGETS.contains(&target), "unsupported guest platform");
+        let mut build = if cfg!(windows) && target.contains("linux") {
+            let mut build = command("wsl.exe");
+            build.args([
+                "--cd",
+                &root.to_string_lossy(),
+                "--exec",
+                "sh",
+                "-lc",
+                &format!("python3 scripts/package-guest-runner.py --target {target}"),
+            ]);
+            build
+        } else {
+            let mut build = command(if cfg!(windows) { "python" } else { "python3" });
+            build.args(["scripts/package-guest-runner.py", "--target", target]);
+            build.current_dir(root);
+            build
         };
-        load().map_err(|error| {
-            beale_host_log::error!("guest runner package for {target} failed validation: {error:#}; rebuild and install a package from this app-server version");
+        // The compiled Beale source tree is trusted host code. Research
+        // workspaces and target-controlled build files are never package input.
+        build.env("BEALE_GUEST_PACKAGE_BUILD", "1");
+        output_with_timeout(build, None, Duration::from_secs(15 * 60)).await?;
+        Ok(())
+    }
+    async fn package(&self, target: &str) -> Result<(Package, PathBuf)> {
+        let active = self.packages.join(target);
+        if let Ok(package) = Self::load_package(&active, target) {
+            return Ok(package);
+        }
+        let lock = self
+            .builds
+            .lock()
+            .map_err(|_| anyhow::anyhow!("package build lock failed"))?
+            .entry(format!("runner-package:{target}"))
+            .or_default()
+            .clone();
+        let mut attempt = lock.lock().await;
+        if let Ok(package) = Self::load_package(&active, target) {
+            return Ok(package);
+        }
+        if self
+            .install_available_bundle(self.bundled_packages(), target)
+            .map_err(|error| {
+                beale_host_log::error!(
+                    "Guest runner package installation failed for {target}: {error:#}"
+                );
+                SetupError::Package
+            })?
+        {
+            beale_host_log::info!("Installed compatible guest runner package for {target}");
+            return Self::load_package(&active, target).map_err(|error| {
+                beale_host_log::error!(
+                    "Installed guest runner package failed validation for {target}: {error:#}"
+                );
+                SetupError::Package.into()
+            });
+        }
+        if let Some((at, error)) = attempt.failed
+            && at.elapsed() < Duration::from_secs(60)
+        {
+            return Err(error.into());
+        }
+        let root = Self::source_workspace().ok_or_else(|| {
+            beale_host_log::error!("Guest runner package for {target} is unavailable and no trusted source tree is present");
+            SetupError::Package
+        })?;
+        beale_host_log::info!("Building compatible guest runner package for {target}");
+        let result = self.build_package(&root, target).await.and_then(|_| {
+            self.install_package(&root.join("target/guest-packages").join(target), target)
+        });
+        if let Err(error) = result {
+            beale_host_log::error!("Guest runner package repair failed for {target}: {error:#}");
+            attempt.failed = Some((tokio::time::Instant::now(), SetupError::Package));
+            return Err(SetupError::Package.into());
+        }
+        attempt.failed = None;
+        beale_host_log::info!("Installed rebuilt guest runner package for {target}");
+        Self::load_package(&active, target).map_err(|error| {
+            beale_host_log::error!(
+                "Rebuilt guest runner package validation failed for {target}: {error:#}"
+            );
             SetupError::Package.into()
         })
     }
@@ -141,7 +295,7 @@ impl NativeLauncher {
                 beale_contracts::runner_package::platform(t).ok().as_ref() == Some(&image.platform)
             })
             .ok_or(SetupError::Package)?;
-        let (package, binary) = self.package(target)?;
+        let (package, binary) = self.package(target).await?;
         let dir = self.directory(id)?;
         let stage = dir.join("stage");
         std::fs::create_dir_all(&stage)?;
@@ -326,6 +480,27 @@ fn guest_directory(id: &str, windows: bool) -> String {
     }
 }
 impl Launcher for NativeLauncher {
+    fn stopped<'a>(&'a self, id: &'a str, resource: &'a Resource) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let Resource::Container { definition } = resource else {
+                return Ok(false);
+            };
+            let mut inspect = command(engine(definition.engine));
+            inspect.args(["container", "inspect", &container_name(id, definition)]);
+            let data = output_with_timeout(inspect, None, Duration::from_secs(8)).await?;
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&data)?;
+            ensure!(
+                rows.len() == 1
+                    && rows[0]["Config"]["Labels"]["beale.swarm.container"]
+                        == definition.id.to_string(),
+                "container runtime identity conflict"
+            );
+            let running = rows[0]["State"]["Running"]
+                .as_bool()
+                .context("container process state unavailable")?;
+            Ok(!running)
+        })
+    }
     fn memory<'a>(
         &'a self,
         id: &'a str,
@@ -627,7 +802,7 @@ impl NativeLauncher {
         Ok(process)
     }
     async fn vm_prepare(&self, id: &str, vm: &str) -> Result<()> {
-        let (package, binary) = self.package("x86_64-pc-windows-msvc")?;
+        let (package, binary) = self.package("x86_64-pc-windows-msvc").await?;
         let mut process = self.vm_command(id, vm, WINDOWS_PREPARE)?;
         process
             .env("BEALE_GUEST_BINARY", binary)
@@ -771,7 +946,7 @@ impl NativeLauncher {
             "Linux x86_64" => "x86_64-unknown-linux-musl",
             _ => anyhow::bail!("unsupported Tart guest"),
         };
-        let (package, binary) = self.package(target)?;
+        let (package, binary) = self.package(target).await?;
         let root = format!("\"$HOME/.beale/swarm/{id}\"");
         self.tart(
             name,
@@ -824,6 +999,78 @@ impl NativeLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempPackageRoot(PathBuf);
+    impl TempPackageRoot {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "beale-runner-package-example-{}",
+                uuid::Uuid::new_v4()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+    }
+    impl Drop for TempPackageRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn invalid_active_package_is_replaced_from_verified_bundle() {
+        let temp = TempPackageRoot::new();
+        let target = "x86_64-unknown-linux-musl";
+        let bundle = temp.0.join("bundled").join(target);
+        std::fs::create_dir_all(&bundle).unwrap();
+        let bytes = b"synthetic guest runner";
+        let filename = format!(
+            "beale-guest-runner-{}-{target}",
+            beale_contracts::runner_package::RUNNER_VERSION
+        );
+        let package = Package {
+            launch_protocol: beale_contracts::runner_package::LAUNCH_PROTOCOL,
+            runner_version: beale_contracts::runner_package::RUNNER_VERSION.into(),
+            protocol: beale_contracts::runner::VERSION,
+            target: target.into(),
+            filename: filename.clone(),
+            sha256: format!("{:x}", Sha256::digest(bytes)),
+            size: bytes.len() as u64,
+        };
+        std::fs::write(bundle.join(&filename), bytes).unwrap();
+        std::fs::write(
+            bundle.join("manifest.json"),
+            serde_json::to_vec(&package).unwrap(),
+        )
+        .unwrap();
+        let active = temp.0.join("host/guest-packages").join(target);
+        std::fs::create_dir_all(&active).unwrap();
+        std::fs::write(active.join("manifest.json"), b"{}").unwrap();
+        let launcher = NativeLauncher {
+            root: temp.0.join("host/swarm-guests"),
+            packages: temp.0.join("host/guest-packages"),
+            builds: Mutex::new(HashMap::new()),
+        };
+        assert!(
+            launcher
+                .install_available_bundle(vec![temp.0.join("bundled")], target)
+                .unwrap()
+        );
+        assert_eq!(
+            NativeLauncher::load_package(&active, target).unwrap().0,
+            package
+        );
+        std::fs::write(bundle.join(&filename), b"tampered").unwrap();
+        assert!(
+            !launcher
+                .install_available_bundle(vec![temp.0.join("bundled")], target)
+                .unwrap()
+        );
+        assert_eq!(
+            NativeLauncher::load_package(&active, target).unwrap().0,
+            package
+        );
+    }
 
     #[test]
     fn docker_build_classifies_unavailable_python_distribution_without_echoing_output() {

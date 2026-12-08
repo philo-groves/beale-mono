@@ -89,6 +89,10 @@ pub trait Launcher: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<super::memory::Usage>>> {
         Box::pin(async { Ok(None) })
     }
+    /// True only when the owning infrastructure proves the old process cannot run.
+    fn stopped<'a>(&'a self, _id: &'a str, _resource: &'a Resource) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(false) })
+    }
 
     fn prepare<'a>(&'a self, id: &'a str, resource: &'a Resource) -> BoxFuture<'a, Result<()>>;
     fn launch<'a>(
@@ -249,7 +253,15 @@ impl Host {
                 let budget = self.memory_budget(&reservation.resource).await?;
                 self.reserve_budget(owner, &reservation, limit, scale, budget)
             }
-            request @ (Request::Prepare { .. } | Request::Launch { .. }) => {
+            Request::Stopped { runtime_id } => {
+                let (resource, _, attempted) = self.instance(owner, &runtime_id)?;
+                Ok(Response::Stopped {
+                    stopped: attempted && self.launcher.stopped(&runtime_id, &resource).await?,
+                })
+            }
+            request @ (Request::Prepare { .. }
+            | Request::Launch { .. }
+            | Request::RecoverStopped { .. }) => {
                 // Guest setup runs to completion even when the caller stops
                 // waiting: a peer's request timeout must not kill an image
                 // build or cut a process launch short. A repeated request
@@ -341,6 +353,23 @@ impl Host {
                     }
                 }
                 Ok(Response::Launched)
+            }
+            Request::RecoverStopped { runtime_id } => {
+                let _guard = self.effects.lock(&runtime_id).await;
+                let (resource, _, attempted) = self.instance(owner, &runtime_id)?;
+                ensure!(attempted, "guest has not been launched");
+                ensure!(
+                    self.launcher.stopped(&runtime_id, &resource).await?,
+                    "guest termination is unconfirmed"
+                );
+                self.db.with_connection(|db| {
+                    db.execute(
+                        "UPDATE swarm_compute_instances SET prepared=0,attempted=0,ready=0 WHERE id=?1 AND owner=?2",
+                        params![runtime_id, owner],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(Response::Recovered)
             }
             _ => anyhow::bail!("not a guest startup request"),
         }
@@ -514,7 +543,7 @@ impl NetworkHosts {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(std::time::Duration::from_secs(3))
-                .timeout(std::time::Duration::from_secs(120))
+                .timeout(std::time::Duration::from_secs(30 * 60))
                 .build()?,
         })
     }
@@ -556,10 +585,12 @@ impl Hosts for NetworkHosts {
                 }
                 request => request,
             };
-            let seconds = if matches!(request, Request::Prepare { .. } | Request::Launch { .. }) {
-                120
-            } else {
-                5
+            let seconds = match &request {
+                // Cold source builds and image preparation can run on a peer.
+                Request::Prepare { .. } => 30 * 60,
+                Request::Launch { .. } | Request::RecoverStopped { .. } => 120,
+                Request::Stopped { .. } => 15,
+                _ => 5,
             };
             let response = self
                 .client

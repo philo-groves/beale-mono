@@ -16,7 +16,7 @@ pub use oauth::{OAuthRefreshError, login_xai, login_xai_with_prompt};
 pub use wire::{
     AuthMode, InferenceRequest, OpenAiConnection, Provider, ProviderClient, ProviderProgress,
     ProviderStep, TextMessage, TextRole, TokenUsage, ToolCall, ToolStepRequest, input_messages,
-    message_format, provider_error_message, provider_error_retryable, provider_error_safeguard,
-    tool_output,
+    message_format, provider_error_message, provider_error_rate_limited, provider_error_retryable,
+    provider_error_safeguard, tool_output,
 };
 pub mod custom;

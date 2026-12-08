@@ -255,6 +255,161 @@ impl Allocator {
         };
         Ok(selection)
     }
+    /// A stopped container is definitive process-loss evidence. Reissue its
+    /// process-bound enrollment before restarting it; the journal fences every
+    /// unfinished assignment on that runner in the same transaction.
+    pub async fn recover_stopped(&self, id: &str) -> Result<bool> {
+        let placement: Option<(String, String, String)> = self.db.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT candidate,runtime_id,runner_id FROM swarm_compute_placements WHERE assignment_id=?1 AND released=0 AND runtime_id IS NOT NULL AND runner_id IS NOT NULL",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            ).optional()?)
+        })?;
+        let Some((candidate, runtime_id, runner)) = placement else {
+            return Ok(false);
+        };
+        let candidate: Candidate = serde_json::from_str(&candidate)?;
+        if !matches!(candidate.resource, Resource::Container { .. }) {
+            return Ok(false);
+        }
+        let _enrollment = self.enrollment.lock().await;
+        let Response::Stopped { stopped } = self
+            .hosts
+            .call(
+                &candidate.host,
+                Request::Stopped {
+                    runtime_id: runtime_id.clone(),
+                },
+            )
+            .await?
+        else {
+            anyhow::bail!("guest termination observation unavailable");
+        };
+        let pending = self.journal.pending_instance(&runner)?;
+        let endpoint = self.hosts.endpoint(&candidate.host, &candidate.resource)?;
+        if stopped {
+            let bootstrap = if let Some(instance) = pending.as_deref() {
+                self.journal.renew_enrollment(
+                    &runner,
+                    &runtime_id,
+                    instance,
+                    &endpoint,
+                    crate::runner::now(),
+                )?
+            } else if let Some(previous) = self.journal.descriptor(&runner)? {
+                let next = uuid::Uuid::new_v4().to_string();
+                self.journal.replace_process(
+                    crate::runner::ProcessReplacement {
+                        runner_id: &runner,
+                        resource_id: &runtime_id,
+                        previous_instance: &previous.instance_id,
+                        replacement_instance: &next,
+                        endpoint: &endpoint,
+                    },
+                    crate::runner::now(),
+                )?
+            } else {
+                self.journal.renew_initial_enrollment(
+                    &runner,
+                    &runtime_id,
+                    &endpoint,
+                    crate::runner::now(),
+                )?
+            };
+            self.db.with_connection(|db| {
+                db.execute(
+                    "UPDATE swarm_compute_bootstraps SET document=?2 WHERE runner_id=?1",
+                    params![runner, serde_json::to_string(&bootstrap)?],
+                )?;
+                Ok(())
+            })?;
+            ensure!(
+                matches!(
+                    self.hosts
+                        .call(
+                            &candidate.host,
+                            Request::RecoverStopped {
+                                runtime_id: runtime_id.clone()
+                            },
+                        )
+                        .await?,
+                    Response::Recovered
+                ),
+                "stopped guest recovery was not acknowledged"
+            );
+        }
+        if stopped || pending.is_some() {
+            let Response::Prepared { attempted } = self
+                .hosts
+                .call(
+                    &candidate.host,
+                    Request::Prepare {
+                        runtime_id: runtime_id.clone(),
+                    },
+                )
+                .await?
+            else {
+                anyhow::bail!("guest preparation incomplete");
+            };
+            if !attempted {
+                let mut bootstrap: beale_contracts::runner::Bootstrap =
+                    self.db.with_connection(|db| {
+                        let value: String = db.query_row(
+                            "SELECT document FROM swarm_compute_bootstraps WHERE runner_id=?1",
+                            [&runner],
+                            |row| row.get(0),
+                        )?;
+                        Ok(serde_json::from_str(&value)?)
+                    })?;
+                if !stopped || bootstrap.expires_at_ms <= crate::runner::now() + 10_000 {
+                    let replacement = pending
+                        .clone()
+                        .or_else(|| bootstrap.replacement_instance.clone());
+                    bootstrap = if let Some(instance) = replacement {
+                        self.journal.renew_enrollment(
+                            &runner,
+                            &runtime_id,
+                            &instance,
+                            &endpoint,
+                            crate::runner::now(),
+                        )?
+                    } else {
+                        self.journal.renew_initial_enrollment(
+                            &runner,
+                            &runtime_id,
+                            &endpoint,
+                            crate::runner::now(),
+                        )?
+                    };
+                    self.db.with_connection(|db| {
+                        db.execute(
+                            "UPDATE swarm_compute_bootstraps SET document=?2 WHERE runner_id=?1",
+                            params![runner, serde_json::to_string(&bootstrap)?],
+                        )?;
+                        Ok(())
+                    })?;
+                }
+                ensure!(
+                    matches!(
+                        self.hosts
+                            .call(
+                                &candidate.host,
+                                Request::Launch {
+                                    runtime_id,
+                                    bootstrap
+                                },
+                            )
+                            .await?,
+                        Response::Launched
+                    ),
+                    "guest relaunch incomplete"
+                );
+                return Ok(true);
+            }
+        }
+        Ok(stopped)
+    }
     pub async fn allocate(&self, assignment: &Assignment) -> Result<Option<String>> {
         self.allocate_with_selection(assignment, &self.selection(assignment)?)
             .await
@@ -409,6 +564,18 @@ impl Allocator {
                     runner
                 }
             };
+            self.db.with_connection(|db| {
+                db.execute(
+                    "UPDATE swarm_compute_placements SET runner_id=?2 WHERE assignment_id=?1",
+                    params![id, runner],
+                )?;
+                Ok(())
+            })?;
+            if (attempted || self.journal.pending_instance(&runner)?.is_some())
+                && self.recover_stopped(id).await?
+            {
+                return Ok(None);
+            }
             if !attempted && !self.journal.ready(&runner)? {
                 let mut bootstrap: beale_contracts::runner::Bootstrap =
                     self.db.with_connection(|db| {
@@ -450,13 +617,6 @@ impl Allocator {
                     "guest launch incomplete"
                 );
             }
-            self.db.with_connection(|db| {
-                db.execute(
-                    "UPDATE swarm_compute_placements SET runner_id=?2 WHERE assignment_id=?1",
-                    params![id, runner],
-                )?;
-                Ok(())
-            })?;
             return Ok(self.journal.ready(&runner)?.then_some(runner));
         }
         Ok(None)

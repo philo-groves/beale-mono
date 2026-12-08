@@ -127,7 +127,7 @@ fn placement_issue(db: &Connection, task: &Task) -> Result<Option<String>> {
             return Ok(Some(
                 match kind.as_str() {
                     "endpoint" => "The guest runner WebSocket endpoint is unavailable. Retrying.",
-                    "package" => "A compatible guest runner package is missing or invalid on the compute host. Retrying.",
+                    "package" => "The compute host could not install or rebuild its guest runner package. Retrying.",
                     "shell" => "The selected guest image is missing its required command shell. Retrying.",
                     "image" => "The selected guest image and runner package are incompatible. Retrying.",
                     "container" => "The selected container is not defined on its app server. Save it again from Hive. Retrying.",

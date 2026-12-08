@@ -32,6 +32,10 @@ impl Flow for Lineage {
                 && !parent.cancel_requested,
             "parent cannot delegate in its current state"
         );
+        ensure!(
+            parent.parent_id.is_none() || parent.allow_subdelegation,
+            "this agent cannot delegate further; complete its assigned work directly"
+        );
         Ok(())
     }
     fn plan(&self, run: &Run) -> Result<Vec<Directive>> {

@@ -30,6 +30,13 @@ pub fn hash(bytes: &[u8]) -> String {
 
 impl Journal {
     pub fn open(root: &Path) -> Result<Self> {
+        Self::open_with_instance(root, None)
+    }
+    pub fn open_with_instance(root: &Path, replacement: Option<&str>) -> Result<Self> {
+        ensure!(
+            replacement.is_none_or(valid_id),
+            "invalid replacement process identity"
+        );
         std::fs::create_dir_all(root)?;
         crate::files::regular_directory(root)?;
         let root = root.canonicalize()?;
@@ -77,7 +84,9 @@ impl Journal {
                 r.get::<_, String>(0)
             })
             .optional()?;
-        let instance = uuid::Uuid::new_v4().to_string();
+        let instance = replacement
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         tx.execute("INSERT INTO metadata VALUES('instance',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[&instance])?;
         tx.execute(
             "UPDATE executions SET state='uncertain' WHERE state='started'",

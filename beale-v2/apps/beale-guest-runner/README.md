@@ -27,8 +27,8 @@ and runs this preflight before starting workers.
 Start `beale-guest-runner --state-dir <guest-local-directory>`. The first stdout
 line is a JSON `ready` record with fresh `instance_id`, `previous_instance_id`,
 protocol and binary versions. The host journal's `replace_process` accepts these
-identities for a restarted process, but the Swarm launcher does not call it yet,
-so a restarted guest is not re-enrolled automatically. A launcher writes one
+identities for a restarted process. The Swarm launcher re-enrolls a container
+guest after its owning host confirms the old container stopped. A launcher writes one
 bounded JSON line to stdin:
 
 ```json
@@ -36,7 +36,7 @@ bounded JSON line to stdin:
 ```
 
 Detached harness launches can supply the same bounded line through
-`--launch-file <guest-local-file>` (launch protocol 1 in manifests and probes). The runner deletes that one-time file after
+`--launch-file <guest-local-file>` (launch protocol 2 in manifests and probes). The runner deletes that one-time file after
 reading it; the recovery journal still contains no enrollment credentials.
 
 The example expiry is a placeholder; the launcher supplies a live host bootstrap.
@@ -114,7 +114,7 @@ cargo test -p beale-guest-runner
 ```
 
 Packaging builds a native release binary, validates its build metadata, and
-creates a versioned archive, SHA-256/size manifest and license. Windows x64 uses
+creates a versioned archive, an unpacked harness bundle, SHA-256/size manifest and license. Windows x64 uses
 the static CRT. Linux x64/ARM64 use static musl builds compatible with musl or
 glibc images that provide Bash, `sh`, or zsh. macOS x64/ARM64 packages use their native targets.
 Unsupported targets and version/platform/shell mismatches are explicit failures.

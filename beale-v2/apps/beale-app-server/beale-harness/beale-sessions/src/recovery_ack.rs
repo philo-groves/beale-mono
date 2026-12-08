@@ -4,7 +4,7 @@ use beale_contracts::v1::{AcknowledgeSessionRecoveryRequest, SessionRecovery};
 
 const UNKNOWN: &str = "Outcome unknown: the host was interrupted before recording this tool's result. The operator acknowledged checking its effects. This is not evidence of success or failure. Do not repeat the operation without inspecting its effects.";
 
-pub(super) fn view(
+pub(crate) fn view(
     state: &SessionState,
     id: &str,
 ) -> std::result::Result<SessionRecovery, StatusCode> {
@@ -13,13 +13,14 @@ pub(super) fn view(
         .with_connection(|db| {
             Ok(db
                 .query_row(
-                    "SELECT request,done,error_status FROM session_recovery WHERE id=?1",
+                    "SELECT request,done,error_status,stopped FROM session_recovery WHERE id=?1",
                     [id],
                     |r| {
                         Ok((
                             r.get::<_, Vec<u8>>(0)?,
                             r.get::<_, bool>(1)?,
                             r.get::<_, u16>(2)?,
+                            r.get::<_, bool>(3)?,
                         ))
                     },
                 )
@@ -55,6 +56,7 @@ pub(super) fn view(
         ),
         unresolved_tools,
         after_event,
+        stop_requested: saved.3 && !saved.1,
     })
 }
 

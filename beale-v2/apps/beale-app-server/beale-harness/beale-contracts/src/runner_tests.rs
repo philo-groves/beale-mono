@@ -309,6 +309,7 @@ fn bootstrap_debug_never_exposes_endpoint_or_enrollment_secret() {
         endpoint: "wss://runner.example.test/v1/runners/connect".into(),
         enrollment_token: "synthetic-enrollment-secret".into(),
         expires_at_ms: 60_000,
+        replacement_instance: None,
     };
     let debug = format!("{bootstrap:?}");
     assert!(!debug.contains(&bootstrap.endpoint));

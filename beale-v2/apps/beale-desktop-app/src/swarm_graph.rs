@@ -126,6 +126,13 @@ fn workspace_id(state: &State) -> Option<&str> {
         })
 }
 
+pub(crate) fn current_execution(state: &State) -> Option<&execution::Response> {
+    let summary = state.active_session.as_ref()?.summary.as_ref()?;
+    state.session_execution.as_ref().filter(|snapshot| {
+        snapshot.session_id == summary.id && snapshot.workspace_id == summary.workspace_id
+    })
+}
+
 fn feature_enabled(state: &State, id: &str, workspace_id: &str) -> bool {
     state.features.iter().any(|feature| {
         feature.id == id
@@ -166,8 +173,12 @@ pub(crate) fn start_object_counts_load(state: &mut State) {
         return;
     };
     if state
-        .swarm_object_counts_requested_at
-        .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        .swarm_object_counts
+        .as_ref()
+        .is_some_and(|counts| counts.workspace_id == workspace_id)
+        && state
+            .swarm_object_counts_requested_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
     {
         return;
     }
@@ -197,12 +208,21 @@ pub(crate) fn start_object_counts_load(state: &mut State) {
             if !current {
                 return false;
             }
-            let counts = result.ok();
-            let changed = state.swarm_object_counts != counts;
-            state.swarm_object_counts = counts;
-            changed
+            apply_object_counts_result(state, result)
         });
     });
+}
+
+fn apply_object_counts_result(
+    state: &mut State,
+    result: Result<objects::Response, String>,
+) -> bool {
+    let Ok(counts) = result else {
+        return false;
+    };
+    let changed = state.swarm_object_counts.as_ref() != Some(&counts);
+    state.swarm_object_counts = Some(counts);
+    changed
 }
 
 fn storage_total(state: &State, spec: StorageSpec) -> Option<u64> {
@@ -221,22 +241,19 @@ fn storage_total(state: &State, spec: StorageSpec) -> Option<u64> {
 }
 
 fn servers(state: &State) -> Vec<ServerNode> {
-    let mut result = state
-        .session_execution
-        .as_ref()
-        .map_or_else(Vec::new, |snapshot| {
-            snapshot
-                .servers
-                .iter()
-                .map(|server| ServerNode {
-                    id: server.id.clone(),
-                    name: state.fleet.execution_server_name(&server.id),
-                    resources: server.resources.clone(),
-                    reported: true,
-                    center_y: 258.0,
-                })
-                .collect::<Vec<_>>()
-        });
+    let mut result = current_execution(state).map_or_else(Vec::new, |snapshot| {
+        snapshot
+            .servers
+            .iter()
+            .map(|server| ServerNode {
+                id: server.id.clone(),
+                name: state.fleet.execution_server_name(&server.id),
+                resources: server.resources.clone(),
+                reported: true,
+                center_y: 258.0,
+            })
+            .collect::<Vec<_>>()
+    });
     if !result
         .iter()
         .any(|server| server.id == beale_contracts::compute::LOCAL_HOST)
@@ -435,8 +452,13 @@ fn server_card(
     p: Palette,
 ) -> El {
     let active = server.agent_count();
-    let count = if !server.reported && state.session_execution.is_none() {
-        "Agent placement pending".to_owned()
+    let count = if !server.reported && current_execution(state).is_none() {
+        if state.session_execution_error {
+            "Agent placement unavailable"
+        } else {
+            "Agent placement pending"
+        }
+        .to_owned()
     } else {
         format!("{active} agent{}", if active == 1 { "" } else { "s" })
     };
@@ -627,7 +649,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
             canvas(crate::grid_background::dots(
                 width,
                 content_height,
-                p.border.alpha(0.55),
+                theme.color("#303030"),
             ))
             .absolute(0.0, 0.0)
             .size(width, content_height),
@@ -701,6 +723,55 @@ mod tests {
         let pending = servers(&state);
         assert_eq!(pending.len(), 1);
         assert!(!pending[0].reported);
+    }
+
+    #[test]
+    fn cached_execution_is_only_shown_for_its_session() {
+        let mut state = visual_preview::fixture("session-swarm-graph");
+        let original_id = state
+            .active_session
+            .as_ref()
+            .unwrap()
+            .summary
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(servers(&state)[0].agent_count(), 1);
+
+        state
+            .active_session
+            .as_mut()
+            .unwrap()
+            .summary
+            .as_mut()
+            .unwrap()
+            .id = "session-other-example".into();
+        assert!(current_execution(&state).is_none());
+        assert!(!servers(&state)[0].reported);
+
+        state
+            .active_session
+            .as_mut()
+            .unwrap()
+            .summary
+            .as_mut()
+            .unwrap()
+            .id = original_id;
+        assert_eq!(servers(&state)[0].agent_count(), 1);
+    }
+
+    #[test]
+    fn failed_object_count_refresh_keeps_last_totals() {
+        let mut state = visual_preview::fixture("session-swarm-graph");
+        let original = state.swarm_object_counts.clone();
+        assert!(original.is_some());
+
+        assert!(!apply_object_counts_result(
+            &mut state,
+            Err("offline".into())
+        ));
+        assert_eq!(state.swarm_object_counts, original);
     }
 
     #[test]

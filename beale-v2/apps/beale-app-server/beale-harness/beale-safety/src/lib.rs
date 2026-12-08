@@ -18,13 +18,19 @@ use beale_contracts::{
 };
 use beale_providers::{
     AuthMode, CredentialStore, InferenceRequest, Provider, ProviderClient, TextMessage, TextRole,
-    mode_name, provider_error_message, provider_error_retryable, provider_name,
+    mode_name, provider_error_message, provider_error_rate_limited, provider_error_retryable,
+    provider_name,
 };
 use beale_storage::{CustomPermissionRuleRow, HostDatabase};
 use prost::Message;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{future::Future, time::Duration};
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Arc, LazyLock, Mutex},
+    time::Duration,
+};
 use uuid::Uuid;
 
 struct RuleSpec {
@@ -32,6 +38,20 @@ struct RuleSpec {
     stage: ReviewStage,
     title: &'static str,
     instruction: &'static str,
+}
+
+type ReviewQueue = Arc<tokio::sync::Mutex<()>>;
+static REVIEW_QUEUES: LazyLock<Mutex<HashMap<(&'static str, &'static str), ReviewQueue>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn review_queue(provider: Provider, mode: AuthMode) -> Result<ReviewQueue> {
+    let mut queues = REVIEW_QUEUES
+        .lock()
+        .map_err(|_| anyhow::anyhow!("review queue unavailable"))?;
+    Ok(queues
+        .entry((provider_name(provider), mode_name(mode)))
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone())
 }
 
 const RULES: [RuleSpec; 5] = [
@@ -556,16 +576,40 @@ async fn ask(
             },
         ],
     };
+    let queue = review_queue(request.provider, request.mode)?;
+    let _guard = queue.lock().await;
     retry_review_inference(|| client.infer(request.provider, request.mode, &inference, credentials))
         .await
 }
 
-async fn retry_review_inference<F, Fut>(mut infer: F) -> Result<ReviewDecision>
+async fn retry_review_inference<F, Fut>(infer: F) -> Result<ReviewDecision>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<String>>,
 {
-    for attempt in 0..2 {
+    retry_review_inference_with_backoff(
+        infer,
+        provider_error_rate_limited,
+        [
+            Duration::from_secs(5),
+            Duration::from_secs(15),
+            Duration::from_secs(30),
+        ],
+    )
+    .await
+}
+
+async fn retry_review_inference_with_backoff<F, Fut, IsRateLimited>(
+    mut infer: F,
+    is_rate_limited: IsRateLimited,
+    rate_limit_backoff: [Duration; 3],
+) -> Result<ReviewDecision>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<String>>,
+    IsRateLimited: Fn(&anyhow::Error) -> bool,
+{
+    for attempt in 0..=rate_limit_backoff.len() {
         let outcome = tokio::time::timeout(Duration::from_secs(45), infer()).await;
         match outcome {
             Ok(Ok(result)) => match parse_review(&result) {
@@ -577,6 +621,11 @@ where
                 }
                 Err(error) => return Err(error),
             },
+            Ok(Err(error)) if is_rate_limited(&error) && attempt < rate_limit_backoff.len() => {
+                beale_host_log::error!("reviewer provider rate limit; waiting before retry");
+                tokio::time::sleep(rate_limit_backoff[attempt]).await;
+                continue;
+            }
             Ok(Err(error)) if attempt == 0 && provider_error_retryable(&error) => {
                 beale_host_log::error!(
                     "transient reviewer provider failure; retrying once: {error:#}"
@@ -590,7 +639,7 @@ where
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    unreachable!("review loop returns on its second attempt")
+    unreachable!("review loop returns after its final attempt")
 }
 
 #[cfg(test)]
@@ -686,6 +735,43 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn reviewer_calls_share_a_provider_queue() {
+        let first = review_queue(Provider::OpenAi, AuthMode::ApiKey).unwrap();
+        let same = review_queue(Provider::OpenAi, AuthMode::ApiKey).unwrap();
+        let other = review_queue(Provider::Anthropic, AuthMode::ApiKey).unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        assert!(!Arc::ptr_eq(&first, &other));
+        let guard = first.lock().await;
+        assert!(same.try_lock().is_err());
+        assert!(other.try_lock().is_ok());
+        drop(guard);
+        assert!(same.try_lock().is_ok());
+    }
+
+    #[tokio::test]
+    async fn rate_limited_review_waits_and_retries() {
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+        let decision = retry_review_inference_with_backoff(
+            || {
+                let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if attempt < 2 {
+                        Err(anyhow::anyhow!("synthetic rate limit"))
+                    } else {
+                        Ok(r#"{"decision":"approved","reason":"synthetic scoped request"}"#.into())
+                    }
+                }
+            },
+            |error| error.to_string() == "synthetic rate limit",
+            [Duration::from_millis(1); 3],
+        )
+        .await
+        .unwrap();
+        assert!(decision.approved);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
     #[test]

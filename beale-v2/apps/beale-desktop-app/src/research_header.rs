@@ -336,6 +336,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
             .on_press(|state: &mut State| {
                 state.navigate_to(ViewLocation::Swarm);
                 crate::session_sidenav::start_execution_load(state);
+                crate::swarm_graph::start_object_counts_load(state);
             }),
         );
     }

@@ -112,6 +112,7 @@ impl Store {
                     role: "task-assessor".into(),
                     task: format!("Independently assess task {} after attempt {}. First inspect the plan, criteria, evidence and worker report through swarm_task_status. Complete or invalidate the task only if the recorded evidence supports that decision. If more work is needed, answer with specific missing evidence and next checks. Do not create a task or delegate work.", task.id, attempt.id),
                     purpose: task.spec.purpose,
+                    allow_subdelegation: false,
                     status: AgentStatus::Queued,
                     cancel_requested: false,
                     outcome: None,

@@ -87,6 +87,7 @@ impl Store {
             role: request.role.clone(),
             purpose: task.spec.purpose,
             task: task.spec.instructions.clone(),
+            allow_subdelegation: true,
         };
         self.flows.get(&run.flow)?.admit(&run, parent, &delegate)?;
         // Structured plan context stays within the existing assignment input
@@ -106,6 +107,7 @@ impl Store {
             role: request.role.clone(),
             task: prompt,
             purpose: task.spec.purpose,
+            allow_subdelegation: true,
             status: AgentStatus::Queued,
             cancel_requested: false,
             outcome: None,

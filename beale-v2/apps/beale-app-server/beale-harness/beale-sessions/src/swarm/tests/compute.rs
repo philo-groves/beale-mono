@@ -3,7 +3,7 @@ use beale_contracts::{
     compute::*,
     swarm_compute::{Machine, Request, Reservation, Resource, Response, Snapshot},
 };
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 fn snapshot(ram: u64, disk: u64) -> Snapshot {
     Snapshot {
@@ -777,6 +777,192 @@ struct CountingLauncher {
     fail: bool,
 }
 
+struct RestartableLauncher {
+    db: HostDatabase,
+    stopped: AtomicBool,
+    launches: AtomicUsize,
+    expire_bootstrap_on_prepare: bool,
+}
+impl host::Launcher for RestartableLauncher {
+    fn stopped<'a>(
+        &'a self,
+        _id: &'a str,
+        _resource: &'a Resource,
+    ) -> futures_util::future::BoxFuture<'a, Result<bool>> {
+        Box::pin(async move { Ok(self.stopped.load(Ordering::SeqCst)) })
+    }
+    fn prepare<'a>(
+        &'a self,
+        id: &'a str,
+        _resource: &'a Resource,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.stopped.store(false, Ordering::SeqCst);
+            if self.expire_bootstrap_on_prepare {
+                self.db.with_connection(|db| {
+                    db.execute(
+                        "UPDATE swarm_compute_bootstraps SET document=json_set(document,'$.expires_at_ms',0) WHERE runner_id=(SELECT runner_id FROM swarm_compute_runners WHERE runtime_id=?1)",
+                        [id],
+                    )?;
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+    }
+    fn launch<'a>(
+        &'a self,
+        id: &'a str,
+        _resource: &'a Resource,
+        bootstrap: Bootstrap,
+    ) -> futures_util::future::BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            ensure!(bootstrap.expires_at_ms > crate::runner::now());
+            self.launches.fetch_add(1, Ordering::SeqCst);
+            let hello = Hello {
+                instance_id: bootstrap
+                    .replacement_instance
+                    .unwrap_or_else(|| "initial-process-example".into()),
+                os: GuestOs::Linux,
+                architecture: Architecture::X86_64,
+                environment: Environment::Container,
+                capabilities: vec![
+                    LOOP_CAPABILITY.into(),
+                    TOOLS_CAPABILITY.into(),
+                    beale_contracts::swarm::artifacts::CAPABILITY.into(),
+                ],
+            };
+            self.db.with_connection(|db| {
+                db.execute(
+                    "UPDATE runner_hosts SET hello=?2 WHERE resource_id=?1",
+                    params![id, serde_json::to_string(&hello)?],
+                )?;
+                Ok(())
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn stopped_container_restarts_with_fenced_assignment() {
+    let mut f = Fixture::new().await;
+    let launcher = Arc::new(RestartableLauncher {
+        db: f.service.db.clone(),
+        stopped: AtomicBool::new(false),
+        launches: AtomicUsize::new(0),
+        expire_bootstrap_on_prepare: true,
+    });
+    f.service.allocator.hosts = Arc::new(FakeHosts(host_fixture(&f, launcher.clone())));
+    let first = f.root.clone();
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
+    let mut stale = first.clone();
+    stale.lease_expires_at_ms = crate::runner::now() - 1;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE runner_assignments SET document=?2 WHERE id=?1",
+                params![first.lease.assignment_id, serde_json::to_string(&stale)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    f.service.tick().await.unwrap();
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        f.assignment(&first.lease.assignment_id).lease.epoch,
+        first.lease.epoch
+    );
+    launcher.stopped.store(true, Ordering::SeqCst);
+    f.service.tick().await.unwrap();
+    let recovered = f.assignment(&first.lease.assignment_id);
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(recovered.lease.epoch, first.lease.epoch + 1);
+    assert!(recovered.lease_expires_at_ms > crate::runner::now());
+    assert_ne!(
+        f.service
+            .get("assignment-example")
+            .unwrap()
+            .agent(&first.agent_id)
+            .unwrap()
+            .status,
+        AgentStatus::Uncertain,
+    );
+}
+
+#[tokio::test]
+async fn interrupted_container_replacement_reuses_its_fenced_identity() {
+    let mut f = Fixture::new().await;
+    let launcher = Arc::new(RestartableLauncher {
+        db: f.service.db.clone(),
+        stopped: AtomicBool::new(false),
+        launches: AtomicUsize::new(0),
+        expire_bootstrap_on_prepare: false,
+    });
+    f.service.allocator.hosts = Arc::new(FakeHosts(host_fixture(&f, launcher.clone())));
+    let assignment = f.root.clone();
+    launcher.stopped.store(true, Ordering::SeqCst);
+    let runtime_id: String = f
+        .service
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT runtime_id FROM swarm_compute_placements WHERE assignment_id=?1",
+                [&assignment.lease.assignment_id],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    let previous = f
+        .service
+        .journal
+        .descriptor(&assignment.runner_id)
+        .unwrap()
+        .unwrap();
+    let next = uuid::Uuid::new_v4().to_string();
+    f.service
+        .journal
+        .replace_process(
+            crate::runner::ProcessReplacement {
+                runner_id: &assignment.runner_id,
+                resource_id: &runtime_id,
+                previous_instance: &previous.instance_id,
+                replacement_instance: &next,
+                endpoint: "ws://example.test/v1/runners/connect",
+            },
+            crate::runner::now(),
+        )
+        .unwrap();
+    assert_eq!(
+        f.service
+            .journal
+            .pending_instance(&assignment.runner_id)
+            .unwrap(),
+        Some(next.clone())
+    );
+    assert!(
+        f.service
+            .allocator
+            .recover_stopped(&assignment.lease.assignment_id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.assignment(&assignment.lease.assignment_id).lease.epoch,
+        assignment.lease.epoch + 1
+    );
+    assert_eq!(
+        f.service
+            .journal
+            .descriptor(&assignment.runner_id)
+            .unwrap()
+            .unwrap()
+            .instance_id,
+        next
+    );
+}
+
 struct MemoryHosts {
     inner: Arc<dyn allocation::Hosts>,
     all_full: std::sync::atomic::AtomicBool,
@@ -1187,6 +1373,7 @@ async fn concurrent_reservations_and_lost_launch_reply_do_not_duplicate_processe
             endpoint: "ws://example.test/v1/runners/connect".into(),
             enrollment_token: "example-enrollment".into(),
             expires_at_ms: crate::runner::now() + 60_000,
+            replacement_instance: None,
         },
     };
     assert!(host.call("origin-a", launch.clone()).await.is_err());
@@ -1276,6 +1463,7 @@ async fn launch_that_never_started_can_be_launched_again() {
             endpoint: "ws://example.test/v1/runners/connect".into(),
             enrollment_token: "example-enrollment".into(),
             expires_at_ms: crate::runner::now() + 60_000,
+            replacement_instance: None,
         },
     };
     assert!(host.call("origin-a", launch.clone()).await.is_err());
@@ -1325,6 +1513,7 @@ async fn released_idle_launch_is_not_repeated_without_proof_it_stopped() {
                 endpoint: "ws://example.test/v1/runners/connect".into(),
                 enrollment_token: "example-enrollment".into(),
                 expires_at_ms: crate::runner::now() + 60_000,
+                replacement_instance: None,
             },
         },
     )
@@ -1493,6 +1682,7 @@ async fn unresolved_launch_stays_fenced_after_its_reservation_is_released() {
             endpoint: "ws://example.test/v1/runners/connect".into(),
             enrollment_token: "example-enrollment".into(),
             expires_at_ms: crate::runner::now() + 60_000,
+            replacement_instance: None,
         },
     };
     host.call("origin-a", prepare.clone()).await.unwrap();

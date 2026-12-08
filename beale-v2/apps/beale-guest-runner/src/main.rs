@@ -68,34 +68,46 @@ async fn main() -> Result<()> {
     let root = PathBuf::from(&args[1]);
     std::fs::create_dir_all(&root)?;
     beale_guest_runner::files::regular_directory(&root)?;
-    let journal = Journal::open(&root.join("private"))?;
+    let launch_file = if args.len() == 4 {
+        let path = PathBuf::from(&args[3]);
+        ensure!(
+            std::fs::metadata(&path)?.len() <= 65_536,
+            "launch configuration exceeds limit"
+        );
+        let data = std::fs::read_to_string(&path)?;
+        std::fs::remove_file(path)?;
+        ensure!(
+            data.len() <= 65_536 && data.ends_with('\n'),
+            "bounded launch configuration line required"
+        );
+        Some(serde_json::from_str::<Launch>(&data).context("invalid launch configuration")?)
+    } else {
+        None
+    };
+    let journal = Journal::open_with_instance(
+        &root.join("private"),
+        launch_file
+            .as_ref()
+            .and_then(|launch| launch.bootstrap.replacement_instance.as_deref()),
+    )?;
     // The launcher uses this fresh process identity for replace_process before
     // supplying the new bootstrap. Reconnect credentials live only in memory.
     println!(
         "{}",
         serde_json::json!({"kind":"ready","protocol":VERSION,"runner_version":env!("CARGO_PKG_VERSION"),"instance_id":journal.instance(),"previous_instance_id":journal.previous_instance()})
     );
-    let mut reader = tokio::io::BufReader::new(tokio::io::stdin().take(65_537));
-    let mut line = String::new();
-    if args.len() == 4 {
-        let path = PathBuf::from(&args[3]);
-        ensure!(
-            std::fs::metadata(&path)?.len() <= 65_536,
-            "launch configuration exceeds limit"
-        );
-        line = std::fs::read_to_string(&path)?;
-        // One-time enrollment material is not retained in the recovery cache.
-        std::fs::remove_file(path)?;
+    let launch = if let Some(launch) = launch_file {
+        launch
     } else {
+        let mut reader = tokio::io::BufReader::new(tokio::io::stdin().take(65_537));
+        let mut line = String::new();
         reader.read_line(&mut line).await?;
-    }
-    ensure!(
-        line.len() <= 65_536 && line.ends_with('\n'),
-        "bounded launch configuration line required on stdin"
-    );
-    let launch: Launch = serde_json::from_str(&line).context("invalid launch configuration")?;
-    line.clear();
-    drop(reader);
+        ensure!(
+            line.len() <= 65_536 && line.ends_with('\n'),
+            "bounded launch configuration line required on stdin"
+        );
+        serde_json::from_str(&line).context("invalid launch configuration")?
+    };
     let hello = hello(journal.instance().into(), launch.environment)?;
     let (client, mut assignments, mut connection) =
         transport::start(launch.bootstrap, hello, journal.clone());

@@ -583,6 +583,7 @@ message SessionRecovery {
   SubmitSessionTurnRequest request = 2;
   repeated SessionToolDetailPage unresolved_tools = 3;
   uint64 after_event = 4;
+  bool stop_requested = 5;
 }
 message AcknowledgeSessionRecoveryRequest {
   repeated string tool_ids = 1;

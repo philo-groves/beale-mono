@@ -59,6 +59,12 @@ def main():
                     raise SystemExit("Guest binary contains a builder-local path")
     manifest = dict(info, filename=filename, size=len(data), sha256=hashlib.sha256(data).hexdigest())
     args.output.mkdir(parents=True, exist_ok=True)
+    # The harness verifies and atomically installs this directory when its
+    # active package is missing or belongs to an older protocol.
+    unpacked = args.output / args.target
+    unpacked.mkdir(parents=True, exist_ok=True)
+    (unpacked / filename).write_bytes(data)
+    (unpacked / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     # All archive members have deterministic, relative names. No builder paths,
     # user IDs, credentials or account metadata enter the package.
     with tempfile.TemporaryDirectory(prefix="beale-guest-package-") as temporary:

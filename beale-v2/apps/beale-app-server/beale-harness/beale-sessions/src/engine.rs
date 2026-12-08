@@ -178,7 +178,10 @@ pub(crate) fn goal_signal_for_answer(
     answer: &str,
     signal: Option<beale_goals::Signal>,
 ) -> Option<beale_goals::Signal> {
-    if answer.starts_with(INTERRUPTED_ANSWER) || answer == STOPPED_ANSWER {
+    if answer.starts_with(INTERRUPTED_ANSWER)
+        || answer == STOPPED_ANSWER
+        || answer == REVIEW_UNAVAILABLE_ANSWER
+    {
         None
     } else {
         signal.or(Some(beale_goals::Signal::Continue))
@@ -306,18 +309,11 @@ pub(crate) async fn run_recoverable(
                     })
                     .await;
             }
-            request.session_id = detail
-                .summary
-                .as_ref()
-                .ok_or(TurnError::Internal)?
-                .id
-                .clone();
-            request.prompt = beale_goals::continuation_prompt(&goal.objective)
-                .map_err(|_| TurnError::Internal)?;
-            request.goal_mode = false;
-            request.goal_max_turns = 0;
-            request.goal_max_duration_minutes = 0;
-            request.repeat_preset.clear();
+            prepare_goal_continuation(
+                &mut request,
+                &detail.summary.as_ref().ok_or(TurnError::Internal)?.id,
+                &goal.objective,
+            )?;
 
             automatic = true;
             recovery.next(&request).map_err(|_| TurnError::Internal)?;
@@ -325,6 +321,24 @@ pub(crate) async fn run_recoverable(
         }
         return Ok(detail);
     }
+}
+
+fn prepare_goal_continuation(
+    request: &mut SubmitSessionTurnRequest,
+    session_id: &str,
+    objective: &str,
+) -> Result<(), TurnError> {
+    request.session_id = session_id.to_owned();
+    request.prompt =
+        beale_goals::continuation_prompt(objective).map_err(|_| TurnError::Internal)?;
+    request.goal_mode = false;
+    request.goal_max_turns = 0;
+    request.goal_max_duration_minutes = 0;
+    request.repeat_preset.clear();
+    request.compute = None;
+    request.time_limit_minutes = 0;
+    request.swarm_max_agents = 0;
+    Ok(())
 }
 
 /// Request fields resolved before any host state is read.
@@ -1365,6 +1379,25 @@ mod tests {
         request.swarm_max_agents = 20;
         request.session_id = Uuid::new_v4().to_string();
         assert_eq!(validate_request(&request), Err(TurnError::Invalid));
+    }
+
+    #[test]
+    fn goal_continuation_drops_first_turn_only_options() {
+        let mut request = example_request();
+        request.goal_mode = true;
+        request.swarm_max_agents = 30;
+        request.time_limit_minutes = 15;
+        request.compute = Some(beale_contracts::compute::Selection::default().into());
+        assert!(validate_request(&request).is_ok());
+
+        let session_id = Uuid::new_v4().to_string();
+        prepare_goal_continuation(&mut request, &session_id, "Synthetic objective").unwrap();
+        assert_eq!(request.session_id, session_id);
+        assert!(validate_request(&request).is_ok());
+        assert!(!request.goal_mode);
+        assert!(request.compute.is_none());
+        assert_eq!(request.swarm_max_agents, 0);
+        assert_eq!(request.time_limit_minutes, 0);
     }
 
     #[test]

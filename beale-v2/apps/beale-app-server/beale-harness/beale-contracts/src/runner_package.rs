@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 pub const RUNNER_VERSION: &str = "0.1.0";
 /// Version of the harness CLI/bootstrap-file launch contract, independent of
 /// the guest WebSocket protocol and crate version.
-pub const LAUNCH_PROTOCOL: u32 = 1;
+pub const LAUNCH_PROTOCOL: u32 = 2;
 pub const TARGETS: &[&str] = &[
     "x86_64-pc-windows-msvc",
     "x86_64-unknown-linux-musl",

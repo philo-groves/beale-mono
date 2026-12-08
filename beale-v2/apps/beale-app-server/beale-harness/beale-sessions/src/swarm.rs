@@ -20,7 +20,10 @@ use beale_contracts::{
     runner::*,
     swarm::{self, Agent, AgentStatus, Delegate, FlowId, Outcome, Run},
 };
-use beale_storage::HostDatabase;
+use beale_storage::{
+    HostDatabase,
+    rusqlite::{OptionalExtension, TransactionBehavior},
+};
 use beale_swarm::{
     Store,
     flow::{Directive, Registry},
@@ -55,7 +58,7 @@ impl std::fmt::Display for SetupError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Endpoint => "guest runner WebSocket endpoint is unavailable",
-            Self::Package => "compatible guest runner package is missing or invalid",
+            Self::Package => "compatible guest runner package could not be installed or rebuilt",
             Self::Shell => "selected guest image is missing its required command shell",
             Self::Image => "selected guest image and runner package are incompatible",
             Self::Build => "selected container Dockerfile failed to build",
@@ -389,6 +392,7 @@ impl Service {
                 role: root.role.clone(),
                 task,
                 purpose: root.purpose,
+                allow_subdelegation: true,
                 status: AgentStatus::Queued,
                 cancel_requested: false,
                 outcome: None,
@@ -447,6 +451,121 @@ impl Service {
         let run = self.store.get(id)?;
         self.store
             .cancel(id, &run.root_agent_id, &run.root_agent_id)
+    }
+
+    /// Explicit operator settlement after Stop when every unfinished guest
+    /// lease has expired. Old runners are fenced and their outcomes remain
+    /// interrupted; this does not prove their host processes have exited.
+    pub(crate) fn settle_stopped_turn(&self, turn_id: &str) -> Result<Option<usize>> {
+        let _guard = self
+            .dispatch
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Swarm dispatch lock failed"))?;
+        let settled = self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let recovery: Option<(bool, bool, Option<String>)> = tx
+                .query_row(
+                    "SELECT stopped,done,session_key FROM session_recovery WHERE id=?1",
+                    [turn_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((true, false, Some(session_id))) = recovery else {
+                return Ok(None);
+            };
+            let mut query =
+                tx.prepare("SELECT document FROM swarm_runs WHERE id GLOB ?1 AND finished=0")?;
+            let runs = query
+                .query_map([format!("{turn_id}.*")], |row| row.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(query);
+            let [encoded] = runs.as_slice() else {
+                return Ok(None);
+            };
+            let run: Run = serde_json::from_str(encoded)?;
+            if run.session_id != session_id {
+                return Ok(None);
+            }
+            let now = crate::runner::now();
+            let mut abandoned = Vec::new();
+            for agent in run.agents.iter().filter(|agent| !agent.status.terminal()) {
+                if !agent.cancel_requested {
+                    return Ok(None);
+                }
+                match Journal::unfinished_on(&tx, &agent.assignment_id, now)? {
+                    Some(true) => {
+                        let (runner, document): (String, String) = tx.query_row(
+                            "SELECT runner_id,document FROM runner_assignments WHERE id=?1",
+                            [&agent.assignment_id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        let assignment: Assignment = serde_json::from_str(&document)?;
+                        if runner == crate::runner::HOST_RUNNER
+                            || assignment.lease_expires_at_ms > now
+                        {
+                            return Ok(None);
+                        }
+                        abandoned.push(&agent.assignment_id);
+                    }
+                    Some(false) => return Ok(None),
+                    None => {
+                        let completed: Option<bool> = tx
+                            .query_row(
+                                "SELECT completed FROM runner_assignments WHERE id=?1",
+                                [&agent.assignment_id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if completed != Some(true) {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+            for id in &abandoned {
+                Journal::abandon_on(
+                    &tx,
+                    id,
+                    now,
+                    "The operator closed a stopped turn with unconfirmed guest execution.",
+                )?;
+            }
+            tx.commit()?;
+            Ok(Some((abandoned.len(), run)))
+        })?;
+        let Some((count, run)) = settled else {
+            return Ok(None);
+        };
+        for agent in run.agents.iter().filter(|agent| !agent.status.terminal()) {
+            let observed = self
+                .journal
+                .observation(&agent.assignment_id, crate::runner::now())?
+                .context("settled guest assignment is unavailable")?;
+            ensure!(observed.completed, "settled guest assignment is unfinished");
+            let Phase::Done { answer, ending, .. } = observed.assignment.checkpoint.state.phase
+            else {
+                anyhow::bail!("settled guest assignment lacks a final checkpoint");
+            };
+            self.store.observe(
+                &run.id,
+                &agent.id,
+                Some(Outcome {
+                    ending,
+                    answer: bounded(answer),
+                }),
+                false,
+            )?;
+        }
+        for _ in 0..=run.agents.len() {
+            if self.store.get(&run.id)?.finished() {
+                return Ok(Some(count));
+            }
+            ensure!(
+                self.store.plan(&run.id)?.is_empty(),
+                "stopped run still needs external reconciliation"
+            );
+        }
+        anyhow::bail!("stopped run did not settle")
     }
     /// Host admission boundary; the scheduler owns every subsequent placement
     /// attempt. Workspace and provider ownership come from the selected run.
@@ -827,7 +946,7 @@ impl Service {
             if let Some(local) = self.local.get() {
                 local.start(&agent.assignment_id)?;
             }
-            if let Some(observation) = self
+            if let Some(mut observation) = self
                 .journal
                 .observation(&agent.assignment_id, crate::runner::now())?
             {
@@ -838,6 +957,27 @@ impl Service {
                         && observation.assignment.parent_agent_id == agent.parent_id,
                     "guest assignment ownership differs from Swarm lineage"
                 );
+                if observation.uncertain
+                    && !observation.completed
+                    && !agent.cancel_requested
+                    && observation.assignment.runner_id != crate::runner::HOST_RUNNER
+                {
+                    match self.allocator.recover_stopped(&agent.assignment_id).await {
+                        Ok(true) => {
+                            observation = self
+                                .journal
+                                .observation(&agent.assignment_id, crate::runner::now())?
+                                .context("recovered guest assignment missing")?;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            beale_host_log::error!(
+                                "Stopped guest recovery deferred for assignment {}: {error:#}",
+                                agent.assignment_id
+                            );
+                        }
+                    }
+                }
                 if !observation.completed
                     && let Err(error) = self.allocator.dispatched(&agent.assignment_id).await
                 {

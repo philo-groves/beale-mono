@@ -57,6 +57,7 @@ impl Fixture {
             root_agent_id: "root-example".into(),
             agents: vec![Agent {
                 purpose: beale_contracts::runner::Purpose::Discovery,
+                allow_subdelegation: true,
                 id: "root-example".into(),
                 assignment_id: "assignment-example".into(),
                 parent_id: None,
@@ -91,6 +92,7 @@ impl Fixture {
                 op,
                 &Delegate {
                     purpose: beale_contracts::runner::Purpose::Discovery,
+                    allow_subdelegation: true,
                     role: "worker".into(),
                     task: "Independent example task".into(),
                 },
@@ -246,6 +248,65 @@ fn nested_lineage_scopes_results_and_joins_descendants() {
     );
 }
 #[test]
+fn review_child_cannot_start_subreviews_without_an_explicit_grant() {
+    let f = Fixture::new();
+    f.running("root-example");
+    let request: Delegate = serde_json::from_value(serde_json::json!({
+        "role": "Example reviewer",
+        "task": "Review synthetic evidence and report directly",
+        "purpose": "discovery"
+    }))
+    .unwrap();
+    assert!(!request.allow_subdelegation);
+    let reviewer = f
+        .store
+        .delegate("run-example", "root-example", "review-example", &request)
+        .unwrap();
+    f.running(&reviewer.id);
+    let reopened = Store::open(HostDatabase::open(&f.path).unwrap(), Registry::default()).unwrap();
+    assert!(
+        !reopened
+            .get("run-example")
+            .unwrap()
+            .agent(&reviewer.id)
+            .unwrap()
+            .allow_subdelegation
+    );
+    let error = reopened
+        .delegate("run-example", &reviewer.id, "subreview-example", &request)
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot delegate further"));
+    assert_eq!(reopened.get("run-example").unwrap().agents.len(), 2);
+    let coordinator = f
+        .store
+        .delegate(
+            "run-example",
+            "root-example",
+            "coordinator-example",
+            &Delegate {
+                role: "coordinator".into(),
+                task: "Coordinate independent synthetic checks".into(),
+                allow_subdelegation: true,
+                ..request
+            },
+        )
+        .unwrap();
+    f.running(&coordinator.id);
+    f.store
+        .delegate(
+            "run-example",
+            &coordinator.id,
+            "worker-example",
+            &Delegate {
+                role: "worker".into(),
+                task: "Inspect one synthetic file".into(),
+                purpose: beale_contracts::runner::Purpose::Discovery,
+                allow_subdelegation: false,
+            },
+        )
+        .unwrap();
+}
+#[test]
 fn lost_delegation_ack_and_restart_keep_one_child_and_reject_conflicts() {
     let f = Fixture::new();
     f.running("root-example");
@@ -253,6 +314,7 @@ fn lost_delegation_ack_and_restart_keep_one_child_and_reject_conflicts() {
     let reopened = Store::open(HostDatabase::open(&f.path).unwrap(), Registry::default()).unwrap();
     let request = Delegate {
         purpose: beale_contracts::runner::Purpose::Discovery,
+        allow_subdelegation: true,
         role: "worker".into(),
         task: "Independent example task".into(),
     };
@@ -301,6 +363,7 @@ fn cancellation_preserves_unknown_execution_and_prevents_new_children() {
                 "late-example",
                 &Delegate {
                     purpose: beale_contracts::runner::Purpose::Discovery,
+                    allow_subdelegation: true,
                     role: "worker".into(),
                     task: "Late task".into()
                 }
@@ -393,6 +456,7 @@ fn concurrent_duplicate_delegation_is_atomic() {
                         "same-operation",
                         &Delegate {
                             purpose: beale_contracts::runner::Purpose::Discovery,
+                            allow_subdelegation: true,
                             role: "worker".into(),
                             task: "Example task".into(),
                         },
@@ -496,6 +560,7 @@ fn schema_one_upgrade_preserves_lineage_and_delegation_replay() {
                 "delegate-example",
                 &Delegate {
                     purpose: beale_contracts::runner::Purpose::Discovery,
+                    allow_subdelegation: true,
                     role: "worker".into(),
                     task: "Independent example task".into(),
                 },
@@ -538,6 +603,7 @@ fn legacy_purpose_migration_preserves_inherited_validation_and_receipt_replay() 
                 role: "worker".into(),
                 task: "Independent example task".into(),
                 purpose: beale_contracts::runner::Purpose::Validation,
+                allow_subdelegation: true,
             },
         )
         .unwrap();

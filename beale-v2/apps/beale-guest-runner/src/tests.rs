@@ -759,6 +759,21 @@ fn restart_distinguishes_prepared_known_and_uncertain_executions() {
     );
 }
 
+#[test]
+fn replacement_process_uses_host_fenced_identity() {
+    let root = Temp::new();
+    let private = root.0.join("private");
+    let first = journal::Journal::open(&private).unwrap();
+    let previous = first.instance().to_owned();
+    drop(first);
+    let expected = uuid::Uuid::new_v4().to_string();
+    let replacement = journal::Journal::open_with_instance(&private, Some(&expected)).unwrap();
+    assert_eq!(replacement.instance(), expected);
+    assert_eq!(replacement.previous_instance(), Some(previous.as_str()));
+    drop(replacement);
+    assert!(journal::Journal::open_with_instance(&private, Some("invalid identity!")).is_err());
+}
+
 #[tokio::test]
 async fn restarted_runner_reconciles_uncertainty_without_redispatch() {
     let host = Hosted::new(Loss::None, false).await;

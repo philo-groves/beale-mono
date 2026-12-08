@@ -384,6 +384,9 @@ impl host::Launcher for FakeLauncher {
                 capabilities: vec![
                     LOOP_CAPABILITY.into(),
                     TOOLS_CAPABILITY.into(),
+                    SHELL_CAPABILITY.into(),
+                    VERIFIER_CAPABILITY.into(),
+                    RUNBOOK_CAPABILITY.into(),
                     beale_contracts::swarm::artifacts::CAPABILITY.into(),
                 ],
             };
@@ -430,6 +433,9 @@ impl Fixture {
             capabilities: vec![
                 LOOP_CAPABILITY.into(),
                 TOOLS_CAPABILITY.into(),
+                SHELL_CAPABILITY.into(),
+                VERIFIER_CAPABILITY.into(),
+                RUNBOOK_CAPABILITY.into(),
                 beale_contracts::swarm::artifacts::CAPABILITY.into(),
             ],
         };
@@ -540,7 +546,7 @@ impl Fixture {
                     parent,
                     id,
                     beale_swarm::DELEGATE,
-                    json!({"purpose":"discovery","role":"worker","task":"Independent example task"}),
+                    json!({"purpose":"discovery","role":"worker","task":"Independent example task","allow_subdelegation":true}),
                 )
                 .unwrap(),
         )
@@ -582,6 +588,63 @@ fn profile() -> Profile {
         reasoning_effort: 0,
         custom_provider_id: String::new(),
     }
+}
+
+#[tokio::test]
+async fn stopped_turn_settlement_requires_expired_guest_leases_and_fences_them() {
+    let f = Fixture::new().await;
+    crate::recovery::migrate(&f.service.db).unwrap();
+    f.service.cancel("assignment-example").unwrap();
+    let turn = uuid::Uuid::new_v4().to_string();
+    let run_id = format!("{turn}.1");
+    f.service.db.with_connection(|db| {
+        db.execute(
+            "INSERT INTO session_recovery(id,request,current,session_key) VALUES(?1,x'00',x'00',?2)",
+            params![turn, "session-example"],
+        )?;
+        db.execute(
+            "INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config,finished)
+             SELECT ?1,workspace_id,session_id,json_set(document,'$.id',?1),initial,host_config,finished
+             FROM swarm_runs WHERE id='assignment-example'",
+            [&run_id],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.service.settle_stopped_turn(&turn).unwrap(), None);
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute("UPDATE session_recovery SET stopped=1 WHERE id=?1", [&turn])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(f.service.settle_stopped_turn(&turn).unwrap(), None);
+    let old_epoch = f.assignment("assignment-example").lease.epoch;
+    f.service.db.with_connection(|db| {
+        db.execute(
+            "UPDATE runner_assignments SET document=json_set(document,'$.lease_expires_at_ms',1) WHERE id='assignment-example'",
+            [],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(f.service.settle_stopped_turn(&turn).unwrap(), Some(1));
+    let settled = f
+        .service
+        .journal
+        .observation("assignment-example", crate::runner::now())
+        .unwrap()
+        .unwrap();
+    assert!(settled.completed && !settled.uncertain);
+    assert_eq!(settled.assignment.lease.epoch, old_epoch + 1);
+    assert!(matches!(
+        settled.assignment.checkpoint.state.phase,
+        Phase::Done {
+            ending: Ending::Interrupted,
+            ..
+        }
+    ));
+    assert!(f.service.get(&run_id).unwrap().finished());
+    assert_eq!(f.service.settle_stopped_turn(&turn).unwrap(), None);
 }
 
 #[tokio::test]
@@ -702,7 +765,7 @@ async fn dispatch_restart_reuses_assignments_and_reconciles_nested_results() {
                 &f.root,
                 "delegate-example",
                 beale_swarm::DELEGATE,
-                json!({"purpose":"discovery","role":"worker","task":"Independent example task"}),
+                json!({"purpose":"discovery","role":"worker","task":"Independent example task","allow_subdelegation":true}),
             )
             .unwrap(),
     )

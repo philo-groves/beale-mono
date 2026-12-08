@@ -106,6 +106,7 @@ impl Service {
                 role: "task-worker".into(),
                 task: job.task.spec.instructions.clone(),
                 purpose: job.task.spec.purpose,
+                allow_subdelegation: true,
                 status: AgentStatus::Queued,
                 cancel_requested: false,
                 outcome: None,

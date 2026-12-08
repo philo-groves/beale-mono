@@ -37,8 +37,6 @@ fn execution_enabled(state: &State) -> bool {
 
 pub(crate) fn start_execution_load(state: &mut State) {
     if !execution_enabled(state) || !state.session_swarm_graph_open {
-        state.session_execution = None;
-        state.session_execution_error = false;
         state.session_execution_popup = None;
         return;
     }
@@ -79,35 +77,36 @@ pub(crate) fn start_execution_load(state: &mut State) {
             if !current || !execution_enabled(state) {
                 return false;
             }
-            match result {
-                Ok(snapshot) => {
-                    let changed = state.session_execution.as_ref() != Some(&snapshot)
-                        || state.session_execution_error;
-                    state.session_execution_error = false;
-                    if state.session_execution_popup.as_ref().is_some_and(|id| {
-                        !id.starts_with("swarm-graph-local-")
-                            && !snapshot
-                                .servers
-                                .iter()
-                                .flat_map(|server| &server.resources)
-                                .any(|resource| &resource.id == id)
-                    }) {
-                        state.session_execution_popup = None;
-                    }
-                    state.session_execution = Some(snapshot);
-                    changed
-                }
-                Err(_) => {
-                    let changed =
-                        state.session_execution.is_some() || !state.session_execution_error;
-                    state.session_execution = None;
-                    state.session_execution_error = true;
-                    state.session_execution_popup = None;
-                    changed
-                }
-            }
+            apply_execution_result(state, result)
         });
     });
+}
+
+fn apply_execution_result(state: &mut State, result: Result<execution::Response, String>) -> bool {
+    match result {
+        Ok(snapshot) => {
+            let changed = state.session_execution.as_ref() != Some(&snapshot)
+                || state.session_execution_error;
+            state.session_execution_error = false;
+            if state.session_execution_popup.as_ref().is_some_and(|id| {
+                !id.starts_with("swarm-graph-local-")
+                    && !snapshot
+                        .servers
+                        .iter()
+                        .flat_map(|server| &server.resources)
+                        .any(|resource| &resource.id == id)
+            }) {
+                state.session_execution_popup = None;
+            }
+            state.session_execution = Some(snapshot);
+            changed
+        }
+        Err(_) => {
+            let changed = !state.session_execution_error;
+            state.session_execution_error = true;
+            changed
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -432,6 +431,10 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
         .iter()
         .filter(|item| item.status == "active")
         .count();
+    let unconfirmed_subagents = subagents
+        .iter()
+        .filter(|item| matches!(item.status.as_str(), "stopping" | "uncertain"))
+        .count();
     let show_subagents = !subagents.is_empty();
     let mut sidebar = col()
         .key("session-sidenav")
@@ -537,7 +540,11 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                 .center_y()
                 .gap(8.0)
                 .role("group")
-                .label(format!("{count} subagents, {active_subagents} active"))
+                .label(if state.session_stop_pending {
+                    format!("{count} subagents, stop pending")
+                } else {
+                    format!("{count} subagents, {active_subagents} active, {unconfirmed_subagents} unconfirmed")
+                })
                 .radius(8.0)
                 .fill(if active_menu == Some(UsageMenu::Subagents) {
                     theme.color("#303030")
@@ -569,7 +576,13 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                 )
                 .child(row().grow(1.0))
                 .child(
-                    text(format!("{active_subagents} Active"))
+                    text(if state.session_stop_pending {
+                        "Stop pending".to_owned()
+                    } else if unconfirmed_subagents > 0 {
+                        format!("{unconfirmed_subagents} Unconfirmed")
+                    } else {
+                        format!("{active_subagents} Active")
+                    })
                         .key("session-sidenav-subagents-active")
                         .font(ui_font(11.0, 400.0))
                         .color(theme.color("#929292")),
@@ -676,9 +689,7 @@ pub(crate) fn resource_pie_sized(
 
 pub(crate) fn execution_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     let id = state.session_execution_popup.as_ref()?;
-    let resource = state
-        .session_execution
-        .as_ref()?
+    let resource = crate::swarm_graph::current_execution(state)?
         .servers
         .iter()
         .flat_map(|server| &server.resources)
@@ -961,7 +972,7 @@ fn subagent_popup(
             .filter(|item| match status {
                 "active" => matches!(
                     item.status.as_str(),
-                    "queued" | "dispatching" | "active" | "uncertain"
+                    "queued" | "dispatching" | "active" | "stopping" | "uncertain"
                 ),
                 "failed" => matches!(item.status.as_str(), "failed" | "cancelled"),
                 _ => item.status == status,
@@ -1574,6 +1585,15 @@ mod tests {
         let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find("session-sidenav-subagents").is_some());
+        runtime.state.session_stop_pending = true;
+        runtime.state.session_busy = true;
+        runtime.state.session_stop_id = Some(uuid::Uuid::new_v4().to_string());
+        runtime.frame(1.0);
+        assert!(runtime.elements().iter().any(|item| {
+            item.key.as_deref() == Some("session-sidenav-subagents-active")
+                && item.text.as_deref() == Some("Stop pending")
+        }));
+        assert!(runtime.find("session-settle-stop").is_some());
         assert!(runtime.find("session-execution-divider").is_none());
         assert!(
             runtime
@@ -1618,6 +1638,38 @@ mod tests {
         assert!(!execution_enabled(&state));
         state.session_execution_popup = Some("resource-example".into());
         start_execution_load(&mut state);
+        assert!(state.session_execution_popup.is_none());
+    }
+
+    #[test]
+    fn failed_execution_refresh_keeps_last_placements() {
+        let mut state = crate::visual_preview::fixture("session-swarm-graph");
+        let original = state.session_execution.clone().unwrap();
+        state.session_execution_popup = Some("resource-example-1".into());
+
+        assert!(apply_execution_result(&mut state, Err("timeout".into())));
+        assert!(state.session_execution_error);
+        assert_eq!(state.session_execution, Some(original.clone()));
+        assert_eq!(
+            state.session_execution_popup.as_deref(),
+            Some("resource-example-1")
+        );
+        assert!(!apply_execution_result(&mut state, Err("timeout".into())));
+
+        assert!(apply_execution_result(&mut state, Ok(original)));
+        assert!(!state.session_execution_error);
+    }
+
+    #[test]
+    fn hiding_swarm_keeps_the_last_execution_snapshot() {
+        let mut state = crate::visual_preview::fixture("session-swarm-graph");
+        let snapshot = state.session_execution.clone();
+        state.session_swarm_graph_open = false;
+        state.session_execution_popup = Some("resource-example-1".into());
+
+        start_execution_load(&mut state);
+
+        assert_eq!(state.session_execution, snapshot);
         assert!(state.session_execution_popup.is_none());
     }
 }

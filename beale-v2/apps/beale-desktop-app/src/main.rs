@@ -2,7 +2,7 @@ use crate::design::FadeText;
 use rune::tok::TextStyle;
 use rune::{
     Align, AppSpec, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, ScrollSpec, Side,
-    TextEdit, Transition, Tx, col, el, icon, row, text, text_input,
+    TextEdit, Transition, Tx, canvas, col, el, icon, row, text, text_input,
 };
 use std::time::{Duration, Instant};
 
@@ -697,6 +697,7 @@ struct State {
     session_stop_id: Option<String>,
     session_submission: Option<sessions::SubmissionControl>,
     session_stopping: bool,
+    session_stop_pending: bool,
     session_error: String,
     session_recovery: Option<beale_contracts::v1::SessionRecovery>,
     session_pending_prompt: Option<String>,
@@ -1026,6 +1027,7 @@ impl Default for State {
             session_stop_id: None,
             session_submission: None,
             session_stopping: false,
+            session_stop_pending: false,
             session_error: String::new(),
             session_recovery: None,
             session_pending_prompt: None,
@@ -1466,6 +1468,10 @@ impl State {
         if self.session_swarm_graph_open {
             self.session_sidenav_visible = false;
             self.session_usage_menu = None;
+        } else {
+            self.session_execution_popup = None;
+            self.session_execution_hovered = None;
+            self.session_execution_popup_hovered = false;
         }
         match location {
             ViewLocation::Home => {
@@ -1696,13 +1702,10 @@ impl State {
         self.session_usage_menu = None;
         self.session_usage_row_hovered = None;
         self.session_usage_popup_hovered = false;
-        self.session_execution = None;
         self.session_execution_error = false;
         self.session_execution_popup = None;
         self.session_execution_hovered = None;
         self.session_execution_popup_hovered = false;
-        self.swarm_object_counts = None;
-        self.swarm_object_counts_requested_at = None;
         self.session_usage_snapshot_index = 0;
         self.session_insights_open = false;
         self.session_runbook_expanded = [false; 3];
@@ -1715,6 +1718,7 @@ impl State {
             self.session_busy = false;
             self.session_stop_id = None;
             self.session_stopping = false;
+            self.session_stop_pending = false;
             self.session_pending_prompt = None;
             self.session_pending_role.clear();
             self.session_error.clear();
@@ -1755,6 +1759,7 @@ impl State {
         self.session_submission = None;
         self.session_stop_id = None;
         self.session_stopping = false;
+        self.session_stop_pending = false;
         self.session_turn_started = None;
         self.session_agent_started_at.clear();
         self.session_elapsed_ms = 0;
@@ -1804,6 +1809,7 @@ impl State {
         self.session_busy = false;
         self.session_stop_id = None;
         self.session_stopping = false;
+        self.session_stop_pending = false;
         self.session_agent_started_at.clear();
         match result {
             Ok(detail) => {
@@ -1882,6 +1888,9 @@ impl State {
         }
 
         if event.kind == SessionStreamKind::Recovering as i32 {
+            if event.text.starts_with("Stop requested.") {
+                self.session_stop_pending = true;
+            }
             if event.segment_index > 0 {
                 self.session_live_events.retain(|item| {
                     !(item.agent_role == event.agent_role
@@ -2773,7 +2782,12 @@ fn begin_session_stream_after(
     let submission = sessions::SubmissionControl::after_event(after_event);
     state.session_submission = Some(submission.clone());
     state.session_stopping = false;
-    state.session_error.clear();
+    state.session_stop_pending = false;
+    state.session_error = if after_event > 0 {
+        "Recovery: waiting for saved session activity from the app server.".into()
+    } else {
+        String::new()
+    };
     {
         state.session_live_events.clear();
         state.session_agent_tab_manual = false;
@@ -2867,12 +2881,11 @@ fn stop_session_turn(state: &mut State) {
     };
     let generation = state.session_generation;
     state.session_stopping = true;
-    if state
-        .session_submission
-        .as_ref()
-        .is_some_and(|control| !control.cancel())
-    {
-        return;
+    if let Some(control) = &state.session_submission {
+        // A POST may already be in flight even before its response registers.
+        // Signal both paths: the stream replays Stop after admission, and the
+        // direct request covers a turn that was admitted without a response.
+        control.cancel();
     }
     std::thread::spawn(move || {
         let result = (|| {
@@ -2889,10 +2902,71 @@ fn stop_session_turn(state: &mut State) {
             if state.session_generation != generation || !state.session_busy {
                 return;
             }
-            if let Err(error) = result {
-                state.session_stopping = false;
-                state.session_error = error;
+            match result {
+                Ok(()) => {
+                    state.session_stop_pending = true;
+                    // Stop is an acknowledgment of the request, not proof that
+                    // every guest has terminated. Keep Retry available if the
+                    // completion stream stays pending.
+                    let handle = AUTH_HANDLE.get().cloned();
+                    if let Some(handle) = handle {
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(15));
+                            handle.update(move |state, _| {
+                                if state.session_generation == generation
+                                    && state.session_busy
+                                    && state.session_stopping
+                                {
+                                    state.session_stopping = false;
+                                    state.session_error = "Stop is still pending. Some agents have not confirmed termination; you can retry Stop.".into();
+                                }
+                            });
+                        });
+                    }
+                }
+                Err(error) => {
+                    state.session_stopping = false;
+                    state.session_error = error;
+                }
             }
+        });
+    });
+}
+
+fn settle_stopped_session_turn(state: &mut State) {
+    if !state.session_busy || !state.session_stop_pending || state.session_stopping {
+        return;
+    }
+    let Some(turn_id) = state.session_stop_id.clone() else {
+        return;
+    };
+    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+        state.session_error = "Desktop connection is not ready.".into();
+        return;
+    };
+    let generation = state.session_generation;
+    state.session_stopping = true;
+    state.session_error = "Fencing unconfirmed guest assignments...".into();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let addr = connection::configured_addr()
+                .map_err(|_| "Invalid local app-server address".to_owned())?;
+            let client = sessions::client()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
+            runtime.block_on(sessions::settle_stopped_turn(&client, addr, &turn_id))
+        })();
+        handle.update(move |state, _| {
+            if state.session_generation != generation || !state.session_busy {
+                return;
+            }
+            state.session_stopping = false;
+            state.session_error = match result {
+                Ok(()) => "Unconfirmed guest assignments were fenced. Waiting for the saved turn to close; external guest processes may still be running.".into(),
+                Err(error) => error,
+            };
         });
     });
 }
@@ -2912,9 +2986,13 @@ fn start_session_load(state: &mut State, id: String) {
     let generation = state.session_generation;
     state.session_loading_id = Some(id.clone());
     state.session_busy = true;
+    state.session_execution_error = false;
+    state.session_execution_popup = None;
+    state.session_execution_hovered = None;
     state.session_agent_started_at.clear();
     state.session_stop_id = None;
     state.session_stopping = false;
+    state.session_stop_pending = false;
     state.session_sidenav_visible = false;
     state.session_sidenav_triggered = false;
     state.session_usage_menu = None;
@@ -2989,6 +3067,7 @@ fn start_session_load(state: &mut State, id: String) {
                         return;
                     }
                     if let Some(request) = recovery.request {
+                        let stop_requested = recovery.stop_requested;
                         state.active_session = detail;
                         state.session_loading_id = None;
                         state.new_research_workspace_id = Some(request.workspace_id.clone());
@@ -2998,6 +3077,10 @@ fn start_session_load(state: &mut State, id: String) {
                             recovery.turn_id,
                             recovery.after_event,
                         );
+                        if stop_requested {
+                            state.session_stop_pending = true;
+                            state.session_error = "Stop remains pending. Guest termination is unconfirmed; saved work is retained.".into();
+                        }
                     } else if let Some(detail) = detail {
                         state.finish_session_load(generation, Ok(detail));
                     }
@@ -6760,6 +6843,19 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .min_h(0.0)
         .fill(color(CONTENT_SURFACE_COLOR));
+    if state.primary_view == PrimaryView::Workspace
+        && state.workspace_tab == workspace_view::WorkspaceTab::Findings
+        && state.workspace_findings.mode == findings_view::FindingsMode::Plot
+        && state.workspace_mode() == beale_contracts::workspace_mode::WorkspaceMode::Security
+    {
+        let [width, height] = cx.layout_size("content-surface").unwrap_or([840.0, 600.0]);
+        main_content = main_content.child(
+            canvas(grid_background::dots(width, height, theme.color("#303030")))
+                .key("findings-plot-background-grid")
+                .absolute(0.0, 0.0)
+                .size(width, height),
+        );
+    }
     if compact_auxiliary && in_session(state) && state.session_sidenav_visible && !state.canvas_open
     {
         main_content = main_content.child(

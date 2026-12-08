@@ -123,6 +123,7 @@ fn finish_remove(state: &mut State, id: Uuid, result: Result<(), String>) {
         state.session_busy = false;
         state.session_stop_id = None;
         state.session_stopping = false;
+        state.session_stop_pending = false;
         state.session_pending_prompt = None;
         state.session_live_events.clear();
         state.clear_tool_detail();

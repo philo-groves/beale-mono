@@ -14,6 +14,8 @@
 
 #### Changed
 
+- V2 Findings Plot uses an open chart surface with only center cross lines, without quadrant fills or outer borders. Its main content background uses the shared dot grid. Legend toggles show solid stage color and text when active, and muted icon and text when hidden.
+
 - V2 Swarm app-server cards stack resource circles and grow to contain them. The session sidenav keeps its subagent count and omits app-server resource rows.
 
 - V2 Auto-Review rechecks current workspace scope after concurrent edits and retries a changed review. Repeated scope changes stop only the affected tool with a retry message; unavailable scope or review service still blocks execution.
@@ -225,6 +227,16 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Swarm graph matches the Surfaces dot grid and retains the last valid agent placements through a slow or failed refresh. Execution snapshots batch agent activity reads to stay responsive under concurrent runs.
+
+- V2 Swarm graph reuses its last viewed placements and workspace totals immediately when reopened, then refreshes them in the background. Cached placements are scoped to their session.
+
+- V2 session token and cache totals update during guest and Swarm turns as provider calls finish, including usage recovered after an app-server restart and usage from children without a saved outcome.
+
+- V2 Stop requests reach the app server even while a session stream is being admitted. Pending Swarm agents show a stopping status, and Stop can be retried. An explicit recovery action fences expired guest assignments and closes a stopped turn without claiming that external processes exited (protocol 3.41).
+
+- V2 Goal Mode pauses when Auto-Review is unavailable and omits first-turn Swarm and time-limit options on later continuations. Auto-Review queues calls by provider and authentication mode and backs off on rate limits instead of retrying them immediately.
 
 - V2 stopped Swarm turns wait for child agents to reach terminal states before saving the session, so a stopped session no longer retains a working subagent.
 
@@ -662,6 +674,10 @@
 
 #### Changed
 
+- V2 OpenAI Daybreak selection mismatches write bounded request and response identifiers, transport, model, requested and selected programs, and response phase to the private host log. Codex subscription requests include a client request ID for correlation; prompts and credentials are excluded.
+
+- V2 Swarm children require an explicit delegation grant before they can start further agents. Ordinary review assignments default to direct reports, preventing recursive subreviews; existing children without a grant also stop branching after restart.
+
 - V2 guest runner connections are no longer closed when the host is busy. Inference and host tool calls beyond 64 across all runners, or 16 on one connection, wait in arrival order; heartbeats and checkpoints are not queued behind them.
 
 - V2 runner journal no longer retains inference and checkpoint request bodies that a committed checkpoint or completed assignment has superseded, which grew the database quadratically with turn length. Guest-runner schema 7 trims existing rows; fingerprints and cached responses are unchanged.
@@ -832,6 +848,10 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 Swarm automatically replaces a missing or outdated guest runner package from a verified local bundle, or rebuilds it from the trusted Beale source tree when native build tools are available. Package repair is serialized per target and retries blocked placements without using research workspace code.
+
+- V2 Swarm detects containers whose processes definitively stopped, fences their old runner credentials and assignment leases, and relaunches them during dispatch or session reconciliation. Compute peer protocol 5 and guest launch protocol 2 require updating participating app servers and rebuilding guest packages together.
 
 - V2 Hive rejects disabled members attempting to rejoin and commits introduction ownership with peer updates and inbound-token rotation. An idle guest whose launch may have succeeded retains its runtime receipt after its first reservation is released, preventing an unproven relaunch.
 

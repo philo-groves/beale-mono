@@ -103,8 +103,7 @@ fn live_tool_event(
     id: String,
     call: beale_contracts::agent_state::PendingCall,
     response: Option<RunnerResponse>,
-    agent_role: &str,
-    subagent_id: &str,
+    agent: (&str, &str),
 ) -> SessionStreamEvent {
     let name = call.call.name;
     let arguments = call.call.arguments;
@@ -124,10 +123,10 @@ fn live_tool_event(
             name: name.clone(),
             summary,
             is_error: false,
-            agent_role: agent_role.into(),
+            agent_role: agent.0.into(),
         }),
-        agent_role: agent_role.into(),
-        subagent_id: subagent_id.into(),
+        agent_role: agent.0.into(),
+        subagent_id: agent.1.into(),
         ..Default::default()
     };
     if let Some(RunnerResponse::ToolResult(output)) = response {
@@ -156,6 +155,71 @@ fn live_tool_event(
     event
 }
 
+type GuestOperationRow = (
+    i64,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+);
+
+fn pending_guest_operations(
+    db: &HostDatabase,
+    recovery: &recovery::Recovery,
+    assignment_id: &str,
+) -> Result<Vec<GuestOperationRow>, TurnError> {
+    db.with_connection(|db| {
+        let mut query = db.prepare("SELECT o.rowid,o.id,o.attempt,o.kind,o.state,o.request,o.response,a.profile
+            FROM runner_operations o JOIN runner_assignments a ON a.id=o.assignment_id
+            WHERE o.assignment_id=?1 AND (
+              (o.kind='infer' AND o.state='committed' AND (
+                NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':infer:'||o.id||':'||o.attempt||':done')
+                OR NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':infer:'||o.id||':'||o.attempt||':usage')))
+              OR (o.kind='call_tool' AND (
+                NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':tool:'||o.id||':'||o.attempt||':start')
+                OR (o.state='committed' AND NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':tool:'||o.id||':'||o.attempt||':finish'))
+              ))
+            ) ORDER BY o.rowid LIMIT 64")?;
+        Ok(query.query_map(params![assignment_id,&recovery.id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?,row.get(7)?)))?.collect::<Result<Vec<_>, _>>()?)
+    }).map_err(internal)
+}
+
+fn guest_usage_event(
+    profile: &str,
+    usage: Option<&beale_contracts::inference::InferenceUsage>,
+    turn_number: i64,
+    agent_role: &str,
+    subagent_id: &str,
+) -> Result<SessionStreamEvent, TurnError> {
+    let profile: Profile = serde_json::from_str(profile).map_err(internal)?;
+    let row = ModelUsageRow {
+        agent_id: if subagent_id.is_empty() {
+            "main"
+        } else {
+            subagent_id
+        }
+        .into(),
+        role: agent_role.into(),
+        provider: profile.provider,
+        method: profile.method,
+        model: profile.model,
+        input_tokens: usage.map(|usage| usage.input_tokens as i64),
+        output_tokens: usage.map(|usage| usage.output_tokens as i64),
+        cache_read_tokens: usage
+            .and_then(|usage| usage.cache_read_tokens.map(|value| value as i64)),
+        work_elapsed_ms: None,
+        duration_ms: 0,
+        observed_at_ms: 0,
+    };
+    let mut event = usage_update(&row, agent_role);
+    event.turn_number = turn_number as u64;
+    event.subagent_id = subagent_id.into();
+    Ok(event)
+}
+
 fn live_runner_activity(
     state: &SessionState,
     session: &StoredSession,
@@ -165,22 +229,12 @@ fn live_runner_activity(
     agent_role: &str,
     subagent_id: &str,
 ) -> Result<(), TurnError> {
-    let operations: Vec<(i64, String, i64, String, String, String, Option<String>)> = state.db.with_connection(|db| {
-        let mut query = db.prepare("SELECT o.rowid,o.id,o.attempt,o.kind,o.state,o.request,o.response
-            FROM runner_operations o WHERE o.assignment_id=?1 AND (
-              (o.kind='infer' AND o.state='committed' AND NOT EXISTS (
-                SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':infer:'||o.id||':'||o.attempt||':done'))
-              OR (o.kind='call_tool' AND (
-                NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':tool:'||o.id||':'||o.attempt||':start')
-                OR (o.state='committed' AND NOT EXISTS (SELECT 1 FROM session_recovery_guest_events e WHERE e.job=?2 AND e.event_key=?1||':tool:'||o.id||':'||o.attempt||':finish'))
-              ))
-            ) ORDER BY o.rowid LIMIT 64")?;
-        Ok(query.query_map(params![assignment_id,&recovery.id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?,row.get(6)?)))?.collect::<Result<Vec<_>, _>>()?)
-    }).map_err(internal)?;
-    for (rowid, id, attempt, kind, status, request, response) in operations {
+    let operations = pending_guest_operations(&state.db, recovery, assignment_id)?;
+    for (rowid, id, attempt, kind, status, request, response, profile) in operations {
         if kind == "infer" && status == "committed" {
             if let Some(Ok(RunnerResponse::Inference(InferenceResult::Completed {
                 reasoning_summaries,
+                usage,
                 ..
             }))) = response.as_deref().map(serde_json::from_str)
             {
@@ -215,6 +269,24 @@ fn live_runner_activity(
                         )
                         .map_err(internal)?;
                 }
+                let event = guest_usage_event(
+                    &profile,
+                    usage.as_ref(),
+                    turn_number,
+                    agent_role,
+                    subagent_id,
+                )?;
+                recovery
+                    .append_guest_event_once(
+                        &format!("{assignment_id}:infer:{id}:{attempt}:usage"),
+                        &event,
+                    )
+                    .map_err(internal)?;
+            } else {
+                // Non-completed provider replies have no billable usage row.
+                recovery
+                    .mark_guest_event_seen(&format!("{assignment_id}:infer:{id}:{attempt}:usage"))
+                    .map_err(internal)?;
             }
             recovery
                 .mark_guest_event_seen(&format!("{assignment_id}:infer:{id}:{attempt}:done"))
@@ -230,8 +302,7 @@ fn live_runner_activity(
                 id.clone(),
                 call.payload.clone(),
                 None,
-                agent_role,
-                subagent_id,
+                (agent_role, subagent_id),
             );
             recovery
                 .append_guest_event_once(
@@ -251,8 +322,7 @@ fn live_runner_activity(
                         id.clone(),
                         call.payload,
                         result,
-                        agent_role,
-                        subagent_id,
+                        (agent_role, subagent_id),
                     );
                     recovery
                         .append_guest_event_once(
@@ -265,6 +335,25 @@ fn live_runner_activity(
         }
     }
     Ok(())
+}
+
+fn subagent_stream_status(
+    agent: &beale_contracts::swarm::Agent,
+) -> (&'static str, SessionStreamKind) {
+    if agent.cancel_requested && !agent.status.terminal() {
+        return ("stopping", SessionStreamKind::SubagentStarted);
+    }
+    match agent.status {
+        AgentStatus::Queued => ("queued", SessionStreamKind::SubagentStarted),
+        AgentStatus::Dispatching => ("dispatching", SessionStreamKind::SubagentStarted),
+        AgentStatus::Running | AgentStatus::Joining => {
+            ("active", SessionStreamKind::SubagentStarted)
+        }
+        AgentStatus::Uncertain => ("uncertain", SessionStreamKind::SubagentStarted),
+        AgentStatus::Completed => ("completed", SessionStreamKind::SubagentCompleted),
+        AgentStatus::Failed => ("failed", SessionStreamKind::SubagentCompleted),
+        AgentStatus::Cancelled => ("cancelled", SessionStreamKind::SubagentCompleted),
+    }
 }
 
 fn live_swarm_agents(
@@ -299,17 +388,7 @@ fn live_swarm_agents(
             .as_ref()
             .and_then(|id| run.agent(id))
             .map_or("main", |parent| parent.role.as_str());
-        let (status, kind) = match agent.status {
-            AgentStatus::Queued => ("queued", SessionStreamKind::SubagentStarted),
-            AgentStatus::Dispatching => ("dispatching", SessionStreamKind::SubagentStarted),
-            AgentStatus::Running | AgentStatus::Joining => {
-                ("active", SessionStreamKind::SubagentStarted)
-            }
-            AgentStatus::Uncertain => ("uncertain", SessionStreamKind::SubagentStarted),
-            AgentStatus::Completed => ("completed", SessionStreamKind::SubagentCompleted),
-            AgentStatus::Failed => ("failed", SessionStreamKind::SubagentCompleted),
-            AgentStatus::Cancelled => ("cancelled", SessionStreamKind::SubagentCompleted),
-        };
+        let (status, kind) = subagent_stream_status(agent);
         let event = SessionStreamEvent {
             turn_number: turn_number as u64,
             kind: kind as i32,
@@ -912,23 +991,6 @@ pub(super) async fn run(
         service
             .resume_host_assignment(assignment_id)
             .map_err(runner_assignment_error)?;
-        if is_swarm {
-            // The pass is host-wide. A failure in another run, workspace or
-            // peer must not end this turn; the scheduler reports it and the
-            // loop below still observes this assignment's own outcome.
-            let _ = service.tick().await;
-            // This turn's own lead cannot start until the operator fixes the
-            // guest setup. End the run and report that specific problem.
-            if let Some(setup) = service
-                .placement_setup_failure(assignment_id)
-                .map_err(runner_assignment_error)?
-            {
-                service
-                    .cancel(assignment_id)
-                    .map_err(runner_assignment_error)?;
-                return Err(compute_error(anyhow::Error::new(setup)));
-            }
-        }
         if stop_requested(&stop) && !stop_sent {
             if is_swarm {
                 service
@@ -944,7 +1006,53 @@ pub(super) async fn run(
                     .control(&observation.assignment.lease, Control::Stop)
                     .map_err(runner_assignment_error)?;
             }
+            recovery
+                .append(
+                    &SessionStreamEvent {
+                        kind: SessionStreamKind::Recovering as i32,
+                        text: "Stop requested. Waiting for agents to confirm termination; saved work is retained.".into(),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .map_err(internal)?;
+            if is_swarm {
+                // Publish the stopping state before host-wide reconciliation,
+                // which may wait on an unresponsive guest host.
+                live_swarm_agents(
+                    state,
+                    &session,
+                    service,
+                    recovery,
+                    assignment_id,
+                    turn_number,
+                )?;
+            }
             stop_sent = true;
+        }
+        if is_swarm {
+            // The pass is host-wide. A failure in another run, workspace or
+            // peer must not end this turn; the scheduler reports it and the
+            // loop below still observes this assignment's own outcome.
+            if !(stop_requested(&stop)
+                && service
+                    .get(assignment_id)
+                    .map_err(runner_assignment_error)?
+                    .finished())
+            {
+                let _ = service.tick().await;
+            }
+            // This turn's own lead cannot start until the operator fixes the
+            // guest setup. End the run and report that specific problem.
+            if let Some(setup) = service
+                .placement_setup_failure(assignment_id)
+                .map_err(runner_assignment_error)?
+            {
+                service
+                    .cancel(assignment_id)
+                    .map_err(runner_assignment_error)?;
+                return Err(compute_error(anyhow::Error::new(setup)));
+            }
         }
         live_runner_activity(
             state,
@@ -1040,9 +1148,6 @@ pub(super) async fn run(
     if is_swarm {
         let run = service.get(assignment_id).map_err(internal)?;
         for child in run.agents.iter().filter(|agent| agent.parent_id.is_some()) {
-            let Some(outcome) = &child.outcome else {
-                continue;
-            };
             let mut child_activity = self::activity(
                 &state.db,
                 &child.assignment_id,
@@ -1065,16 +1170,6 @@ pub(super) async fn run(
                         .transpose()
                 })
                 .map_err(internal)?;
-            let mut messages = vec![json!({"role":"user","text":child.task})];
-            for reasoning in &child_activity.reasoning {
-                messages.push(json!({"role":"reasoning","text":reasoning.text}));
-            }
-            for tool in &mut child_activity.tools {
-                tool.agent_role = child.role.clone();
-                tool.ordinal = activity.tools.len() as i64;
-                messages.push(json!({"role":"tool","tool_call_id":tool.id,"name":tool.name,"summary":tool.summary,"is_error":tool.is_error}));
-                activity.tools.push(tool.clone());
-            }
             for usage in &mut child_activity.usage {
                 usage.agent_id = child.id.clone();
                 usage.role = child.role.clone();
@@ -1085,6 +1180,19 @@ pub(super) async fn run(
                 }
             }
             activity.usage.extend(child_activity.usage);
+            let Some(outcome) = &child.outcome else {
+                continue;
+            };
+            let mut messages = vec![json!({"role":"user","text":child.task})];
+            for reasoning in &child_activity.reasoning {
+                messages.push(json!({"role":"reasoning","text":reasoning.text}));
+            }
+            for tool in &mut child_activity.tools {
+                tool.agent_role = child.role.clone();
+                tool.ordinal = activity.tools.len() as i64;
+                messages.push(json!({"role":"tool","tool_call_id":tool.id,"name":tool.name,"summary":tool.summary,"is_error":tool.is_error}));
+                activity.tools.push(tool.clone());
+            }
             messages.push(json!({"role":"assistant","text":outcome.answer}));
             child_turns.push(ChildTurnRow {
                 agent_id: child.id.clone(),
@@ -1118,6 +1226,7 @@ pub(super) async fn run(
                 ending,
                 beale_contracts::agent_state::Ending::Stopped
                     | beale_contracts::agent_state::Ending::Interrupted
+                    | beale_contracts::agent_state::Ending::ReviewUnavailable
             ) {
                 None
             } else {
@@ -1205,6 +1314,25 @@ mod tests {
         inference::{InferenceCall, InferenceUsage},
         runner::{Infer, Operation, OperationContext, ToolResult},
     };
+
+    #[test]
+    fn cancellation_is_reported_as_stopping_until_the_runner_finishes() {
+        let mut agent = beale_contracts::swarm::Agent {
+            id: "agent-example".into(),
+            assignment_id: "assignment-example".into(),
+            parent_id: Some("parent-example".into()),
+            role: "helper".into(),
+            task: "Synthetic task".into(),
+            purpose: Purpose::Discovery,
+            allow_subdelegation: false,
+            status: AgentStatus::Running,
+            cancel_requested: true,
+            outcome: None,
+        };
+        assert_eq!(subagent_stream_status(&agent).0, "stopping");
+        agent.status = AgentStatus::Cancelled;
+        assert_eq!(subagent_stream_status(&agent).0, "cancelled");
+    }
 
     #[test]
     fn stale_runner_control_ends_recovery_instead_of_retrying() {
@@ -1295,6 +1423,85 @@ mod tests {
         assert_eq!(reopened.events(0).unwrap().0.len(), 2);
         drop(reopened);
         drop(first);
+        drop(db);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn committed_guest_usage_backfills_after_legacy_done_marker_once() {
+        let path = std::env::temp_dir().join(format!(
+            "beale-guest-usage-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let db = HostDatabase::open(&path).unwrap();
+        let _journal = crate::runner::Journal::open(db.clone()).unwrap();
+        recovery::migrate(&db).unwrap();
+        let job = uuid::Uuid::new_v4().to_string();
+        let assignment = "assignment-example";
+        let agent = uuid::Uuid::new_v4().to_string();
+        let recovery =
+            recovery::Recovery::admit(&db, &job, &SubmitSessionTurnRequest::default()).unwrap();
+        let profile = Profile {
+            id: "profile-example".into(),
+            provider: ProviderId::Openai as i32,
+            method: AuthMethod::ApiKey as i32,
+            model: "model-example".into(),
+            reasoning_effort: 0,
+            custom_provider_id: String::new(),
+        };
+        let response = RunnerResponse::Inference(InferenceResult::Completed {
+            text: String::new(),
+            calls: Vec::new(),
+            continuation: Vec::new(),
+            reasoning_summaries: Vec::new(),
+            usage: Some(InferenceUsage {
+                input_tokens: 12,
+                output_tokens: 8,
+                cache_read_tokens: Some(3),
+            }),
+        });
+        db.with_connection(|db| {
+            db.execute(
+                "INSERT INTO runner_assignments(id,runner_id,document,profile) VALUES(?1,'runner-example','{}',?2)",
+                params![assignment, serde_json::to_string(&profile)?],
+            )?;
+            db.execute(
+                "INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request,started_at_ms) VALUES(?1,'infer-example',0,'infer','example','committed',?2,'{}',100)",
+                params![assignment, serde_json::to_string(&response)?],
+            )?;
+            Ok(())
+        }).unwrap();
+        recovery
+            .mark_guest_event_seen("assignment-example:infer:infer-example:0:done")
+            .unwrap();
+        let pending = pending_guest_operations(&db, &recovery, assignment).unwrap();
+        assert_eq!(pending.len(), 1);
+        let RunnerResponse::Inference(InferenceResult::Completed { usage, .. }) = response else {
+            unreachable!()
+        };
+        let event = guest_usage_event(&pending[0].7, usage.as_ref(), 1, "worker", &agent).unwrap();
+        let delta = event.usage_delta.as_ref().unwrap();
+        let counts = delta.usage.as_ref().unwrap();
+        assert_eq!(
+            (
+                counts.input_tokens,
+                counts.output_tokens,
+                counts.cache_read_tokens
+            ),
+            (12, 8, 3)
+        );
+        assert_eq!(delta.role, "worker");
+        assert_eq!(event.subagent_id, agent);
+        let key = "assignment-example:infer:infer-example:0:usage";
+        recovery.append_guest_event_once(key, &event).unwrap();
+        recovery.append_guest_event_once(key, &event).unwrap();
+        assert!(
+            pending_guest_operations(&db, &recovery, assignment)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(recovery.events(0).unwrap().0.len(), 1);
+        drop(recovery);
         drop(db);
         let _ = std::fs::remove_dir_all(path);
     }

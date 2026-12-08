@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 pub const PATH: &str = "/v1/swarm/compute";
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -68,6 +68,12 @@ pub enum Request {
     Prepare {
         runtime_id: String,
     },
+    Stopped {
+        runtime_id: String,
+    },
+    RecoverStopped {
+        runtime_id: String,
+    },
     Launch {
         runtime_id: String,
         bootstrap: Bootstrap,
@@ -95,6 +101,8 @@ pub enum Response {
     MemoryPressure,
     Recorded,
     Prepared { attempted: bool },
+    Stopped { stopped: bool },
+    Recovered,
     Launched,
     Released,
 }

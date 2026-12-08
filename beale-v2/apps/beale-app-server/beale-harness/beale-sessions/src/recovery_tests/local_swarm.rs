@@ -515,6 +515,22 @@ async fn stopped_swarm_turn_waits_for_child_to_finish_stopping() {
     assert!(run.finished());
     assert_eq!(detail.subagents.len(), 1);
     assert_eq!(detail.subagents[0].status, "cancelled");
+    let live = super::Recovery {
+        db: state.db.clone(),
+        id: id.to_string(),
+    };
+    assert!(live.events(0).unwrap().0.iter().any(|event| {
+        event.kind == SessionStreamKind::Recovering as i32
+            && event.text.starts_with("Stop requested.")
+    }));
+    assert!(live.events(0).unwrap().0.iter().any(|event| {
+        event.kind == SessionStreamKind::SubagentStarted as i32
+            && event
+                .subagent
+                .as_ref()
+                .is_some_and(|item| item.status == "stopping")
+    }));
+    drop(live);
     drop(recovery);
     drop(proxy);
     drop(state);

@@ -2972,6 +2972,22 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                 .wrap(),
         );
     }
+    if state.session_busy && state.session_stop_pending {
+        let mut panel = col().w_full().gap(8.0).child(
+            text("Some guest runners have not confirmed termination. If they remain unreachable, close this turn to fence their Beale access and record their outcomes as interrupted. Check external VMs or containers separately; this cannot prove their processes exited.")
+                .font(ui_font(12.0, 400.0))
+                .color(theme.color("#969696"))
+                .wrap(),
+        );
+        if !state.session_stopping {
+            panel = panel.child(
+                crate::design::primary_button("Close turn with unconfirmed guests", theme)
+                    .key("session-settle-stop")
+                    .on_press(crate::settle_stopped_session_turn),
+            );
+        }
+        transcript = transcript.child(panel);
+    }
     if let Some(recovery) = crate::session_recovery::view(state, theme) {
         transcript = transcript.child(recovery);
     }

@@ -1112,11 +1112,17 @@ async fn probe_local(server: &mut FleetServer, connection: &HostConnection) -> R
 }
 
 pub(crate) async fn local_fleet_client() -> Result<(Client, String, String), String> {
+    local_fleet_client_with_timeout(Duration::from_secs(5)).await
+}
+
+pub(crate) async fn local_fleet_client_with_timeout(
+    timeout: Duration,
+) -> Result<(Client, String, String), String> {
     let addr = crate::connection::configured_addr()
         .map_err(|_| "Invalid local app-server address.".to_owned())?;
     let client = Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(5))
+        .timeout(timeout)
         .build()
         .map_err(|_| "Could not initialize local app-server connection.".to_owned())?;
     if !matches!(

@@ -2,8 +2,8 @@ use beale_contracts::{
     PROTOBUF_CONTENT_TYPE, PROTOBUF_STREAM_CONTENT_TYPE, SESSION_ARCHIVE_PATH,
     SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_METRICS_PATH,
     SESSION_STREAM_MAX_FRAME_BYTES, SESSION_SUBAGENT_DETAIL_PATH, SESSION_SWARM_LIMIT_PATH,
-    SESSION_TOOL_DETAIL_PATH, SESSION_TURN_ID_HEADER, SESSION_TURN_STOP_PATH,
-    SESSION_TURN_STREAM_PATH, SESSIONS_PATH,
+    SESSION_TOOL_DETAIL_PATH, SESSION_TURN_ID_HEADER, SESSION_TURN_SETTLE_PATH,
+    SESSION_TURN_STOP_PATH, SESSION_TURN_STREAM_PATH, SESSIONS_PATH,
     v1::{
         GoalStatus, ListSessionsResponse, SessionDetail, SessionMetricsResponse, SessionRole,
         SessionStreamEvent, SessionStreamKind, SessionSubagentDetail, SessionSubagentSummary,
@@ -507,6 +507,7 @@ fn valid_subagent_summary(item: &SessionSubagentSummary) -> bool {
             "queued"
                 | "dispatching"
                 | "active"
+                | "stopping"
                 | "uncertain"
                 | "completed"
                 | "failed"
@@ -514,7 +515,7 @@ fn valid_subagent_summary(item: &SessionSubagentSummary) -> bool {
         )
         && matches!(
             item.status.as_str(),
-            "queued" | "dispatching" | "active" | "uncertain"
+            "queued" | "dispatching" | "active" | "stopping" | "uncertain"
         ) == (item.completed_at_ms == 0)
 }
 
@@ -600,7 +601,7 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
                         && (event.kind == SessionStreamKind::SubagentStarted as i32)
                             == matches!(
                                 item.status.as_str(),
-                                "queued" | "dispatching" | "active" | "uncertain"
+                                "queued" | "dispatching" | "active" | "stopping" | "uncertain"
                             )
                 })
         }
@@ -1156,6 +1157,33 @@ pub(crate) async fn stop_turn(
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
     stop_authenticated(client, addr, turn_id, &token).await
 }
+
+pub(crate) async fn settle_stopped_turn(
+    client: &Client,
+    addr: SocketAddr,
+    turn_id: &str,
+) -> Result<(), String> {
+    if uuid::Uuid::parse_str(turn_id).is_err() {
+        return Err("Invalid turn ID".into());
+    }
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let path = SESSION_TURN_SETTLE_PATH.replace("{id}", turn_id);
+    let response = client
+        .post(url(addr, &path))
+        .timeout(Duration::from_secs(30))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| "Could not reach the app server to close the stopped turn".to_owned())?;
+    match response.status() {
+        StatusCode::NO_CONTENT => Ok(()),
+        StatusCode::CONFLICT => Err(
+            "Guest execution is still live, or Stop has not been recorded. Try again after the guest leases expire."
+                .into(),
+        ),
+        status => Err(format!("Could not close the stopped turn ({status})")),
+    }
+}
 async fn stop_authenticated(
     client: &Client,
     addr: SocketAddr,
@@ -1234,7 +1262,7 @@ mod assigned_swarm_tests {
     #[test]
     fn queued_subagent_event_is_valid_and_visible_in_session_sidebar() {
         let id = uuid::Uuid::new_v4().to_string();
-        let event = SessionStreamEvent {
+        let mut event = SessionStreamEvent {
             kind: SessionStreamKind::SubagentStarted as i32,
             agent_role: "main".into(),
             subagent_id: id.clone(),
@@ -1250,8 +1278,14 @@ mod assigned_swarm_tests {
         };
         assert!(valid_stream_event(&event));
         assert_eq!(
-            crate::session_sidenav::subagent_entries(None, &[event], "main")[0].status,
+            crate::session_sidenav::subagent_entries(None, &[event.clone()], "main")[0].status,
             "queued"
+        );
+        event.subagent.as_mut().unwrap().status = "stopping".into();
+        assert!(valid_stream_event(&event));
+        assert_eq!(
+            crate::session_sidenav::subagent_entries(None, &[event], "main")[0].status,
+            "stopping"
         );
     }
 }

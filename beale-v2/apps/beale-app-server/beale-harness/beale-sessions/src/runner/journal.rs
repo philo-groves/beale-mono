@@ -360,6 +360,15 @@ impl Journal {
             Ok(value.map(|s| serde_json::from_str(&s)).transpose()?)
         })
     }
+    pub fn pending_instance(&self, runner: &str) -> anyhow::Result<Option<String>> {
+        self.db.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT CASE WHEN hello IS NULL THEN expected_instance END FROM runner_hosts WHERE id=?1",
+                [runner],
+                |row| row.get(0),
+            )?)
+        })
+    }
     /// Registered process identity, not socket liveness. A disconnected runner
     /// retains assignments and capacity; this never authorizes a replacement.
     pub fn ready(&self, runner: &str) -> anyhow::Result<bool> {
@@ -400,6 +409,7 @@ impl Journal {
             endpoint: endpoint.into(),
             enrollment_token: token,
             expires_at_ms: expires,
+            replacement_instance: None,
         })
     }
     /// Swarm-facing control hook; does not choose or launch infrastructure.
@@ -492,6 +502,7 @@ impl Journal {
                 endpoint: endpoint.to_owned(),
                 enrollment_token: token,
                 expires_at_ms: expires,
+                replacement_instance: None,
             },
         ))
     }
@@ -545,6 +556,7 @@ impl Journal {
             endpoint: endpoint.into(),
             enrollment_token: token,
             expires_at_ms: expires,
+            replacement_instance: Some(replacement_instance.into()),
         })
     }
 
@@ -593,6 +605,7 @@ impl Journal {
             endpoint: endpoint.into(),
             enrollment_token: token,
             expires_at_ms: expires,
+            replacement_instance: Some(instance.into()),
         })
     }
 

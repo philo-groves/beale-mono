@@ -193,6 +193,7 @@ impl ArtifactHost {
                         role: "example".into(),
                         task: "Synthetic artifact test".into(),
                         purpose: a.purpose,
+                        allow_subdelegation: true,
                         status: swarm::AgentStatus::Queued,
                         cancel_requested: false,
                         outcome: None,

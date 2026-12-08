@@ -42,6 +42,8 @@ pub struct Bootstrap {
     pub endpoint: String,
     pub enrollment_token: String,
     pub expires_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replacement_instance: Option<String>,
 }
 impl std::fmt::Debug for Bootstrap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

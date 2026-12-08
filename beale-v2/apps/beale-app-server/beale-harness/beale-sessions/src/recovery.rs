@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 #[path = "recovery_ack.rs"]
 mod acknowledgement;
+#[cfg(test)]
+pub(super) use acknowledgement::view;
 pub(super) use acknowledgement::{acknowledge, lookup_turn};
 
 const SCHEMA: &str = "

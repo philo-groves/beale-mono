@@ -238,7 +238,7 @@ mod tests {
         assert!(!prompt.contains("example-feature"));
         assert_eq!(prompt.matches("RULES.md").count(), 1);
         assert_eq!(prompt.matches("AGENTS.md").count(), 2);
-        assert_eq!(prompt.matches("Base tools are").count(), 1);
+        assert_eq!(prompt.matches("Base tools include").count(), 1);
         assert_eq!(prompt.matches(COMMENTARY_GUIDANCE).count(), 1);
         for removed in [
             "get_scope",

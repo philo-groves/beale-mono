@@ -89,6 +89,13 @@ per completed worker segment and retries failed assessors within the run.
 
 ### Agent task tools
 
+Direct `swarm_delegate` children cannot delegate again unless their parent sets
+`allow_subdelegation: true` when creating them. The default is false, including
+for children saved before this field existed. Grant it only to children that must
+coordinate independent work. Review assignments should report their own analysis
+without spawning subreviews. Planned task workers retain delegation ability;
+their harness-created assessors cannot delegate.
+
 Swarm assignments expose six task tools; ordinary sessions do not expose them:
 
 | Tool | Behavior |

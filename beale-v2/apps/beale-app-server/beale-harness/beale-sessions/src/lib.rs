@@ -445,7 +445,7 @@ const MAX_HISTORY_BYTES: usize = 4_194_304;
 const TOOL_PAGE_BYTES: usize = 8_000;
 /// Entries returned by the session and archive lists: the newest ones.
 const MAX_LISTED_SESSIONS: usize = 1_024;
-use beale_agent_loop::answers::{INTERRUPTED_ANSWER, STOPPED_ANSWER};
+use beale_agent_loop::answers::{INTERRUPTED_ANSWER, REVIEW_UNAVAILABLE_ANSWER, STOPPED_ANSWER};
 
 fn compact_openai_context(input: &[Value]) -> Vec<Value> {
     let start = input
@@ -800,6 +800,11 @@ fn session_router(state: SessionState) -> Router {
     #[cfg(feature = "runbooks")]
     let router = router.route(runbooks::CELL_RUN_PATH, post(run_runbook_cell));
 
+    #[cfg(feature = "swarm")]
+    let router = router.route(
+        beale_contracts::SESSION_TURN_SETTLE_PATH,
+        post(settle_stopped_turn),
+    );
     #[cfg(feature = "swarm")]
     let router = router
         .route(
@@ -1959,6 +1964,27 @@ async fn stop_turn(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[cfg(feature = "swarm")]
+async fn settle_stopped_turn(
+    State(state): State<SessionState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+) -> Result<StatusCode, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let id = parse_id(&id)?;
+    let service = state.swarm.get().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    match service.settle_stopped_turn(&id.to_string()) {
+        Ok(Some(_)) => Ok(StatusCode::NO_CONTENT),
+        Ok(None) => Err(StatusCode::CONFLICT),
+        Err(error) => {
+            beale_host_log::error!("stopped Swarm settlement failed: {error:#}");
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
+}
+
 async fn stream_turn(
     State(state): State<SessionState>,
     headers: HeaderMap,
@@ -2232,6 +2258,7 @@ mod tests {
         ));
         assert!(goal_signal_for_answer(INTERRUPTED_ANSWER, None).is_none());
         assert!(goal_signal_for_answer(STOPPED_ANSWER, None).is_none());
+        assert!(goal_signal_for_answer(REVIEW_UNAVAILABLE_ANSWER, None).is_none());
     }
 
     #[tokio::test]
@@ -2290,6 +2317,42 @@ mod tests {
             app.oneshot(request).await.unwrap().status(),
             StatusCode::NOT_FOUND
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "swarm")]
+    #[tokio::test]
+    async fn stopped_turn_settlement_requires_auth_and_a_swarm_service() {
+        let root = std::env::temp_dir().join(format!("beale-settle-example-{}", Uuid::new_v4()));
+        let state = build_state(
+            "example-token".into(),
+            WorkspaceStore::at(root.clone()).unwrap(),
+        )
+        .unwrap();
+        let app = Router::new()
+            .route(
+                beale_contracts::SESSION_TURN_SETTLE_PATH,
+                post(settle_stopped_turn),
+            )
+            .with_state(state.clone());
+        let path =
+            beale_contracts::SESSION_TURN_SETTLE_PATH.replace("{id}", &Uuid::new_v4().to_string());
+        let request = |authorized: bool| {
+            let mut builder = Request::builder().method("POST").uri(&path);
+            if authorized {
+                builder = builder.header("authorization", "Bearer example-token");
+            }
+            builder.body(Body::empty()).unwrap()
+        };
+        assert_eq!(
+            app.clone().oneshot(request(false)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.oneshot(request(true)).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }
 

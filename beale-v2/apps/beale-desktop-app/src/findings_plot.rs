@@ -54,15 +54,11 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
     let [left, top, w, h] = bounds;
     let right = left + w;
     let bottom = top + h;
-    let card_height = bottom + 85.0;
+    let plot_height = bottom + 85.0;
     let middle = [left + w / 2.0, top + h / 2.0];
     let mut graph = el()
         .key("findings-plot")
-        .size(width, card_height)
-        .radius(16.0)
-        .continuous_corners()
-        .fill(theme.color("#171717"))
-        .border(1.0, theme.color("#303030"))
+        .size(width, plot_height)
         .child(
             text("Impact ↑")
                 .absolute(left, 21.0)
@@ -80,67 +76,39 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
             .font(ui_font(11.0, 500.0))
             .color(theme.color("#999999")),
         );
-    for (x, y, label, tint) in [
-        (
-            left,
-            top,
-            "Higher impact\nLower reachability",
-            theme.color("#7aa9e6"),
-        ),
-        (
-            middle[0],
-            top,
-            "Higher impact\nHigher reachability",
-            theme.color("#dca15f"),
-        ),
-        (
-            left,
-            middle[1],
-            "Lower impact\nLower reachability",
-            theme.color("#888888"),
-        ),
-        (
-            middle[0],
-            middle[1],
-            "Lower impact\nHigher reachability",
-            theme.accent(),
-        ),
+    for (x, y, label) in [
+        (left, top, "Higher impact\nLower reachability"),
+        (middle[0], top, "Higher impact\nHigher reachability"),
+        (left, middle[1], "Lower impact\nLower reachability"),
+        (middle[0], middle[1], "Lower impact\nHigher reachability"),
     ] {
-        graph = graph
-            .child(
-                el().absolute(x, y)
-                    .size(w / 2.0, h / 2.0)
-                    .fill(tint.alpha(0.035)),
-            )
-            .child(
-                text(label)
-                    .absolute(x + 12.0, y + 12.0)
-                    .w(w / 2.0 - 24.0)
-                    .wrap()
-                    .font(ui_font(10.0, 500.0))
-                    .color(theme.color("#888888").alpha(0.8)),
-            );
+        graph = graph.child(
+            text(label)
+                .absolute(x + 12.0, y + 12.0)
+                .w(w / 2.0 - 24.0)
+                .wrap()
+                .font(ui_font(10.0, 500.0))
+                .color(theme.color("#888888").alpha(0.8)),
+        );
     }
-    let mut grid = Shape::new();
+    let mut grid = Shape::new()
+        .line(
+            [middle[0], top],
+            [middle[0], bottom],
+            1.2,
+            LineCap::Butt,
+            theme.color("#555555"),
+        )
+        .line(
+            [left, middle[1]],
+            [right, middle[1]],
+            1.2,
+            LineCap::Butt,
+            theme.color("#555555"),
+        );
     for tick in [0, 25, 50, 75, 100] {
         let x = left + w * tick as f32 / 100.0;
         let y = bottom - h * tick as f32 / 100.0;
-        let color = theme.color(if tick == 50 { "#555555" } else { "#303030" });
-        grid = grid
-            .line(
-                [x, top],
-                [x, bottom],
-                if tick == 50 { 1.2 } else { 0.7 },
-                LineCap::Butt,
-                color,
-            )
-            .line(
-                [left, y],
-                [right, y],
-                if tick == 50 { 1.2 } else { 0.7 },
-                LineCap::Butt,
-                color,
-            );
         graph = graph
             .child(
                 text(tick.to_string())
@@ -175,7 +143,7 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
             theme.color("#777777"),
         );
     graph = graph
-        .child(canvas(grid).absolute(0.0, 0.0).size(width, card_height))
+        .child(canvas(grid).absolute(0.0, 0.0).size(width, plot_height))
         .child(
             text("Reachability →")
                 .absolute((right - 130.0).max(left), bottom + 36.0)
@@ -299,8 +267,6 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
                         .size(rect[2], rect[3])
                         .px(5.0)
                         .py(3.0)
-                        .radius(4.0)
-                        .fill(theme.color("#171717"))
                         .font(ui_font(10.5, 600.0))
                         .color(color),
                 );
@@ -333,8 +299,6 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
                 .w(w - 32.0)
                 .padding(16.0)
                 .gap(7.0)
-                .radius(10.0)
-                .fill(theme.color("#191919"))
                 .child(
                     text(title)
                         .w_full()
@@ -382,20 +346,6 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
                 .gap(7.0)
                 .center_y()
                 .radius(8.0)
-                .fill(if visible {
-                    color.alpha(0.08)
-                } else {
-                    theme.color("#171717")
-                })
-                .border(
-                    1.0,
-                    if visible {
-                        color.alpha(0.3)
-                    } else {
-                        theme.color("#303030")
-                    },
-                )
-                .hover(theme.color("#2d2d2d"))
                 .child(
                     icon(&FINDING_DIAMOND, 9.0)
                         .key(format!(
@@ -411,12 +361,12 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
                 .child(
                     text(label)
                         .font(ui_font(11.0, 500.0))
-                        .color(theme.color(if visible { "#dddddd" } else { "#888888" })),
+                        .color(theme.color(if visible { "#dddddd" } else { "#777777" })),
                 )
                 .child(
                     text(count.to_string())
                         .font(ui_font(10.0, 500.0))
-                        .color(theme.color(if visible { "#b8b8b8" } else { "#777777" })),
+                        .color(theme.color(if visible { "#dddddd" } else { "#777777" })),
                 )
                 .on_press(move |state: &mut State| {
                     state.workspace_findings.toggle_plot_stage(status)

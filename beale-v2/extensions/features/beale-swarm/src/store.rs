@@ -134,6 +134,7 @@ impl Store {
             role: root.role.clone(),
             task: root.task.clone(),
             purpose: root.purpose,
+            allow_subdelegation: root.allow_subdelegation,
         }
         .validate()
         .map_err(anyhow::Error::msg)?;
@@ -213,7 +214,7 @@ impl Store {
             let parent=run.agent(parent_id).context("parent is outside Swarm")?;
             ensure!(!parent.status.terminal() && parent.outcome.is_none() && !parent.cancel_requested,"parent is no longer accepting children");
             self.flows.get(&run.flow)?.admit(&run,parent,request)?;
-            let child=Agent {id:Uuid::new_v4().to_string(),assignment_id:Uuid::new_v4().to_string(),parent_id:Some(parent_id.into()),role:request.role.clone(),task:request.task.clone(),purpose:request.purpose,status:AgentStatus::Queued,cancel_requested:false,outcome:None};
+            let child=Agent {id:Uuid::new_v4().to_string(),assignment_id:Uuid::new_v4().to_string(),parent_id:Some(parent_id.into()),role:request.role.clone(),task:request.task.clone(),purpose:request.purpose,allow_subdelegation:request.allow_subdelegation,status:AgentStatus::Queued,cancel_requested:false,outcome:None};
             run.agents.push(child.clone());
             tx.execute("INSERT INTO swarm_members VALUES(?1,?2,?3)",params![child.assignment_id,run_id,child.id])?;
             tx.execute("INSERT INTO swarm_lineage_receipts VALUES(?1,?2,?3,?4,?5)",params![run_id,parent_id,operation,encoded,child.id])?;

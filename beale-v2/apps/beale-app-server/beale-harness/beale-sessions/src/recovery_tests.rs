@@ -656,6 +656,26 @@ async fn engine_refuses_unknown_execution_and_keeps_first_turn_discoverable() {
 }
 
 #[tokio::test]
+async fn recovery_lookup_reports_a_durable_pending_stop() {
+    let (root, state, recovery) = registered_fixture().await;
+    assert!(!recovery::view(&state, &recovery.id).unwrap().stop_requested);
+    state
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_recovery SET stopped=1 WHERE id=?1",
+                [&recovery.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(recovery::view(&state, &recovery.id).unwrap().stop_requested);
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn stop_after_result_before_checkpoint_retains_completed_tool_output() {
     let (root, state, recovery) = registered_fixture().await;
     let call = pending();

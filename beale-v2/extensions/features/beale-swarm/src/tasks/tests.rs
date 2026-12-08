@@ -50,6 +50,7 @@ impl Fixture {
                         role: "lead".into(),
                         task: "Inspect synthetic fixtures".into(),
                         purpose: Purpose::Discovery,
+                        allow_subdelegation: true,
                         status: AgentStatus::Queued,
                         cancel_requested: false,
                         outcome: None,

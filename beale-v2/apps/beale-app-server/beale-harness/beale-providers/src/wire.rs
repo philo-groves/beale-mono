@@ -66,6 +66,8 @@ struct DaybreakAccessError;
 struct DaybreakSelectionError {
     requested: String,
     selected: String,
+    phase: &'static str,
+    response_id: Option<String>,
 }
 
 impl fmt::Display for DaybreakSelectionError {
@@ -98,6 +100,39 @@ fn safe_code(value: Option<&str>) -> Option<String> {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         })
         .map(str::to_ascii_lowercase)
+}
+
+fn safe_diagnostic_id(value: Option<&str>) -> Option<&str> {
+    value.filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    })
+}
+
+fn log_daybreak_mismatch(
+    error: &anyhow::Error,
+    transport: &'static str,
+    model: &str,
+    client_request_id: Option<&str>,
+    upstream_request_id: Option<&str>,
+) {
+    let Some(selection) = error.downcast_ref::<DaybreakSelectionError>() else {
+        return;
+    };
+    beale_host_log::error!(
+        "Daybreak selection mismatch transport={} model={} requested={} selected={} phase={} client_request_id={} upstream_request_id={} response_id={}",
+        transport,
+        safe_diagnostic_id(Some(model)).unwrap_or("redacted"),
+        selection.requested,
+        selection.selected,
+        selection.phase,
+        safe_diagnostic_id(client_request_id).unwrap_or("unavailable"),
+        safe_diagnostic_id(upstream_request_id).unwrap_or("unavailable"),
+        selection.response_id.as_deref().unwrap_or("unavailable"),
+    );
 }
 
 fn safe_param(value: Option<&str>) -> Option<String> {
@@ -331,6 +366,25 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
                 | "OpenAI WebSocket send failed"
         )
     })
+}
+
+pub fn provider_error_rate_limited(error: &anyhow::Error) -> bool {
+    let websocket_failure = error
+        .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+        .and_then(|error| match error {
+            tokio_tungstenite::tungstenite::Error::Http(response) => Some(rejected_failure(
+                response.status().as_u16(),
+                response.body().as_deref().unwrap_or_default(),
+            )),
+            _ => None,
+        });
+    error
+        .downcast_ref::<ProviderFailure>()
+        .or(websocket_failure.as_ref())
+        .is_some_and(|failure| {
+            matches!(failure.kind, FailureKind::Http(429))
+                || failure.code.as_deref() == Some("rate_limit_exceeded")
+        })
 }
 
 pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow::Error) -> String {
@@ -870,6 +924,15 @@ where
                                     requested: requested_cyber_program.unwrap_or("none").to_owned(),
                                     selected: safe_code(Some(selected))
                                         .unwrap_or_else(|| "unknown".to_owned()),
+                                    phase: if event["type"] == "response.created" {
+                                        "created"
+                                    } else {
+                                        "completed"
+                                    },
+                                    response_id: safe_diagnostic_id(
+                                        event["response"]["id"].as_str(),
+                                    )
+                                    .map(str::to_owned),
                                 }
                                 .into()),
                                 (socket, requested_cyber_program),
@@ -1022,6 +1085,7 @@ impl ProviderClient {
                     return Ok(step);
                 }
                 Err(error) => {
+                    log_daybreak_mismatch(&error, "api_websocket", request.model, None, None);
                     let recoverable = recoverable_socket_error(&error);
                     connection.socket = None;
                     connection.previous_response_id = None;
@@ -1043,14 +1107,17 @@ impl ProviderClient {
     ) -> Result<ProviderStep> {
         async {
             let credential = crate::codex::credential()?;
-            let cyber_program = request_cyber_program(Provider::OpenAi, request.model, store)?;
+            let model = request.model;
+            let cyber_program = request_cyber_program(Provider::OpenAi, model, store)?;
             let body = codex_request_body(request, cyber_program);
+            let client_request_id = uuid::Uuid::new_v4().to_string();
             let response = self
                 .http
                 .post(route(Provider::OpenAi, AuthMode::Subscription).endpoint)
                 .bearer_auth(&credential.access_token)
                 .header("ChatGPT-Account-Id", &credential.account_id)
                 .header("originator", "pi")
+                .header("x-client-request-id", &client_request_id)
                 .header("OpenAI-Beta", "responses=experimental")
                 .header("Accept", "text/event-stream")
                 .json(&body)
@@ -1060,8 +1127,29 @@ impl ProviderClient {
             if !response.status().is_success() {
                 return Err(rejected_response(response).await.into());
             }
-            read_tool_stream_with_program(response, WireShape::Responses, progress, cyber_program)
-                .await
+            let upstream_request_id = response
+                .headers()
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| safe_diagnostic_id(Some(value)))
+                .map(str::to_owned);
+            let result = read_tool_stream_with_program(
+                response,
+                WireShape::Responses,
+                progress,
+                cyber_program,
+            )
+            .await;
+            if let Err(error) = &result {
+                log_daybreak_mismatch(
+                    error,
+                    "codex_sse",
+                    model,
+                    Some(&client_request_id),
+                    upstream_request_id.as_deref(),
+                );
+            }
+            result
         }
         .await
     }
@@ -1401,6 +1489,15 @@ where
                             requested: requested_cyber_program.unwrap_or("none").to_owned(),
                             selected: safe_code(Some(selected))
                                 .unwrap_or_else(|| "unknown".to_owned()),
+                            phase: match event["type"].as_str() {
+                                Some("response.created") => "created",
+                                Some("response.completed") => "completed",
+                                _ => "done",
+                            },
+                            response_id: safe_diagnostic_id(
+                                event.pointer("/response/id").and_then(Value::as_str),
+                            )
+                            .map(str::to_owned),
                         }
                         .into());
                     }
@@ -2278,6 +2375,17 @@ mod tests {
             provider_error_message(Provider::OpenAi, AuthMode::ApiKey, &error),
             "The provider rate limit was reached. Try again shortly."
         );
+        assert!(provider_error_rate_limited(&error));
+        let coded: anyhow::Error = ProviderFailure {
+            kind: FailureKind::Failed,
+            code: Some("rate_limit_exceeded".into()),
+            param: None,
+        }
+        .into();
+        assert!(provider_error_rate_limited(&coded));
+        assert!(!provider_error_rate_limited(&anyhow::anyhow!(
+            "unrelated failure"
+        )));
         assert!(safe_param(Some("private user prompt\nsecret")).is_none());
     }
 
@@ -2618,7 +2726,7 @@ mod tests {
 
     #[tokio::test]
     async fn codex_stream_rejects_a_downgraded_program() {
-        let events = futures_util::stream::iter([Ok(b"data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"access_programs\":{\"cyber\":\"standard\"},\"output\":[]}}\n\n".to_vec())]);
+        let events = futures_util::stream::iter([Ok(b"data: {\"type\":\"response.done\",\"response\":{\"id\":\"unsafe\\nidentifier\",\"status\":\"completed\",\"access_programs\":{\"cyber\":\"standard\"},\"output\":[]}}\n\n".to_vec())]);
         let error = read_tool_events_with_program(
             events,
             WireShape::Responses,
@@ -2627,7 +2735,11 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(error.downcast_ref::<DaybreakSelectionError>().is_some());
+        let mismatch = error.downcast_ref::<DaybreakSelectionError>().unwrap();
+        assert_eq!(mismatch.phase, "done");
+        assert!(mismatch.response_id.is_none());
+        assert!(safe_diagnostic_id(Some("unsafe\nrequest")).is_none());
+        assert!(safe_diagnostic_id(Some(&"x".repeat(129))).is_none());
     }
 
     #[tokio::test]
@@ -2757,7 +2869,7 @@ mod tests {
             .await;
             socket
                 .send(Message::Text(
-                    json!({"type":"response.created","response":{"access_programs":{"cyber":"standard"}}})
+                    json!({"type":"response.created","response":{"id":"resp-example","access_programs":{"cyber":"standard"}}})
                         .to_string()
                         .into(),
                 ))
@@ -2773,7 +2885,9 @@ mod tests {
         let error = read_openai_socket(&mut client, None, Some("daybreak_blue"))
             .await
             .unwrap_err();
-        assert!(error.downcast_ref::<DaybreakSelectionError>().is_some());
+        let mismatch = error.downcast_ref::<DaybreakSelectionError>().unwrap();
+        assert_eq!(mismatch.phase, "created");
+        assert_eq!(mismatch.response_id.as_deref(), Some("resp-example"));
         assert!(
             provider_error_message(Provider::OpenAi, AuthMode::Subscription, &error)
                 .contains("selected standard instead of daybreak_blue")

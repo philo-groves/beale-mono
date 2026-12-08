@@ -66,7 +66,7 @@ pub(crate) fn refresh(state: &mut State) {
     }
     if matches!(
         view.summary.status.as_str(),
-        "queued" | "dispatching" | "active" | "uncertain"
+        "queued" | "dispatching" | "active" | "stopping" | "uncertain"
     ) || view.loading
         || view.detail.is_some()
         || !has_saved_detail

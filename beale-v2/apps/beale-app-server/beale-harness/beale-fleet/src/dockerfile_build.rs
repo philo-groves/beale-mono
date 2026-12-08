@@ -194,12 +194,11 @@ fn classify(stderr: &[u8], source: &str) -> DockerfileBuildFailure {
             diagnostic.push_str(" Registry did not find the requested tag.");
         }
     }
-    if kind == DockerfileBuildError::DownloadHttp {
-        if let Some(status) = number_after(&message, "the requested url returned error:")
-            && (400..=599).contains(&status)
-        {
-            diagnostic.push_str(&format!(" Download returned HTTP {status}."));
-        }
+    if kind == DockerfileBuildError::DownloadHttp
+        && let Some(status) = number_after(&message, "the requested url returned error:")
+        && (400..=599).contains(&status)
+    {
+        diagnostic.push_str(&format!(" Download returned HTTP {status}."));
     }
     let packages = match kind {
         DockerfileBuildError::PythonPackage => {
@@ -289,7 +288,7 @@ pub async fn build_detailed(
     })
     .await;
     match result {
-        Ok(value) => value.map_err(Into::into),
+        Ok(value) => value,
         Err(_) => {
             let _ = child.kill().await;
             Err(DockerfileBuildError::Timeout.into())
