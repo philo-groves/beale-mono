@@ -75,12 +75,6 @@ pub(crate) static TRASH: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M3 6h18"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m19 6-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M10 11v6M14 11v6"/>"#,
 };
 
-pub(crate) static VM_RUN: Icon = Icon {
-    name: "beale-vm-run",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" d="M6 3.5 20 12 6 20.5Z"/>"#,
-};
-
 pub(crate) static FOLDER_OPEN: Icon = Icon {
     name: "lucide-folder-open",
     view: 24.0,
@@ -105,12 +99,6 @@ pub(crate) static AUTOMATION_ACTIVE: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 12h5l3-7 4 14 3-7h5"/>"#,
 };
 
-pub(crate) static AUTOMATION_SCHEDULE: Icon = Icon {
-    name: "beale-automation-schedule",
-    view: 24.0,
-    body: r#"<rect x="3" y="4" width="18" height="17" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 2v4M16 2v4M3 10h18M12 13v6M9 16h6"/>"#,
-};
-
 pub(crate) static TRACKING: Icon = Icon {
     name: "beale-tracking",
     view: 24.0,
@@ -121,12 +109,6 @@ pub(crate) static TRACKING_FILLED: Icon = Icon {
     name: "beale-tracking-filled",
     view: 24.0,
     body: r#"<path fill="currentColor" d="M3 3a1 1 0 0 1 1 1v15h17a1 1 0 1 1 0 2H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Zm3 13 4-5 4 3 5-8 1.5 1.3-5.8 9.3-4.4-3.3-2.8 3.5Z"/>"#,
-};
-
-pub(crate) static REPEAT: Icon = Icon {
-    name: "lucide-repeat",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m17 2 4 4-4 4M3 11V9a3 3 0 0 1 3-3h15m-14 16-4-4 4-4m14-1v2a3 3 0 0 1-3 3H3"/>"#,
 };
 
 pub(crate) static TARGET: Icon = Icon {
@@ -434,10 +416,10 @@ pub(crate) static PODMAN: Icon = Icon {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOMATION_ACTIVE, AUTOMATION_SCHEDULE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED, DOCKER,
-        FILTER, FINDINGS, FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HIVE, HOME_FILLED, PLUGIN_META,
-        PODMAN, RUNBOOK, SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED,
-        TRACKING, WORKSPACE_SURFACES,
+        AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED, DOCKER, FILTER, FINDINGS,
+        FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HIVE, HOME_FILLED, PLUGIN_META, PODMAN, RUNBOOK,
+        SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING,
+        WORKSPACE_SURFACES,
     };
 
     #[test]
@@ -473,7 +455,7 @@ mod tests {
 
     #[test]
     fn automation_action_icons_rasterize_in_rune() {
-        for mark in [&AUTOMATION_ACTIVE, &AUTOMATION_SCHEDULE] {
+        for mark in [&AUTOMATION_ACTIVE] {
             let coverage = rune::text::icon_coverage(mark, 32);
             assert!(
                 coverage.iter().filter(|&&pixel| pixel > 0).count() > 40,

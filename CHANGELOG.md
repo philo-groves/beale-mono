@@ -6,13 +6,31 @@
 
 #### Added
 
+- V2 OpenAI subscription model picker includes GPT-6.1 Sol, GPT-6.1 Terra, GPT-6.2 Sol, and GPT-6.2 Astra when the selected Daybreak mode permits them.
+
+- V2 session sidenav shows a separate Orchestrator activity card for orchestrated Swarms, with live spawn, cancellation, messaging, steering, and completion events.
+
+- V2 Swarm view places its title beside Status and Messaging tabs. Messaging shows the session's public and directed agent board messages in a flat list, loads earlier history on demand, and refreshes while open.
+
 - V2 command execution offers an installed-shell selector for POSIX `sh`, Bash, zsh, fish, PowerShell 7, Windows PowerShell, and Command Prompt. Linux guest images can use `sh` or zsh without Bash. macOS hosts and guests, and Linux guests with zsh as their login shell, use zsh for native commands. Protocol 3.36 and guest protocol 1.9 require updating Desktop, app servers, and guest runners together.
 
-- V2 Swarm topology shows workspace totals for enabled Findings, Memories, Surfaces, Runbooks, and Artifacts.
+- V2 Swarm topology shows workspace totals for enabled Findings, Surfaces, and Artifacts.
 
 - V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Its live topology groups agent placement and resource capacity by app server, with surrounding Inference and enabled feature storage cards.
 
 #### Changed
+
+- V2 session composer labels the live Swarm ceiling Max Agents, toggles Goal Mode directly, and removes its turn and duration inputs and Repeat setup. Scheduling setup is temporarily absent from Automations until its dedicated flow is added.
+
+- V2 Home uses a static Workspaces label and no Tasks sidenav. Swarm sessions delegate work directly through agent lineage; retired task tools, operator task routes, and task assessment scheduling no longer run. Historical Swarm schema steps remain for existing databases. Protocol 3.42 requires updating Desktop and app servers together.
+
+- V2 removes Memories and Runbooks from the default app-server feature catalog and desktop feature list. Existing stored records are left intact.
+
+- V2 Finding Details offers the next stage for Candidate, Validated, and Screened findings, plus Review for Rejected findings. The action opens an editable New Research prompt in the finding's workspace with normal swarm and compute selection.
+
+- V2 Desktop opens the session sidenav when saved subagents exist. New Research labels the existing Subagents mode Classic Subagents. Workspace Guidance rules save on addition and confirmed removal, without a Save Changes button.
+
+- V2 orchestrated Swarm sessions run the user-facing main agent alongside the orchestrator. During an active turn, Desktop can send direction to the main agent, which can steer the orchestrator.
 
 - V2 Findings Plot uses an open chart surface with only center cross lines, without quadrant fills or outer borders. Its main content background uses the shared dot grid. Legend toggles show solid stage color and text when active, and muted icon and text when hidden.
 
@@ -227,6 +245,12 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 session sidenav counts all Swarm descendants, including orchestrator workers, and the Swarm graph header matches placed agents instead of counting a queued lead.
+
+- V2 Desktop accepts saved orchestrator IDs from early orchestrated Swarm runs in session streams, so those sessions remain readable.
+
+- V2 Tasks sidebar distinguishes saved plans from admitted work within its Planned / Queued list and labels terminal work Closed. Unqueued agent plans close as cancelled when their session finishes, including plans left by older runs; active Goal Mode sessions retain plans across continuation turns.
 
 - V2 Swarm graph matches the Surfaces dot grid and retains the last valid agent placements through a slow or failed refresh. Execution snapshots batch agent activity reads to stay responsive under concurrent runs.
 
@@ -672,7 +696,29 @@
 
 ### app-server
 
+#### Added
+
+- OpenAI model routing recognizes the newer GPT-6.1 and GPT-6.2 Daybreak access rules and GPT-6 Cyber's Red program. API-key catalogs remain provider supplied.
+
+- Swarm schema 20 records durable coordination activity and exposes a session-scoped, authenticated read-only activity feed for the Desktop sidenav. Update participating app servers.
+
+- The authenticated read-only Swarm board endpoint pages all messages for a session across its runs, including directed messages for operator inspection. The request is bound to a registered workspace and session; board API version 1 is independent of the app-server protobuf protocol.
+
+- Swarm agents can post public or directed run-scoped coordination messages and read them by sequence cursor. Messages are separate from Findings and artifacts; the app server verifies assignment identity, bounds posts and pages, and persists the board through Swarm schema 19. Update participating app servers.
+
 #### Changed
+
+- Swarm now schedules delegated agents without the retired task planner, assessment worker, or operator task endpoints. Historical task migrations remain in sequence so existing databases open without data loss.
+
+- The default host no longer registers Memories or Runbooks tools, routes, or feature descriptors.
+
+- V2 Swarm RAM admission uses recent per-resource container and VM averages. Cold containers reserve 512 MiB, host headroom is 2% or at least 512 MiB, and VM startup allocation still applies. Swarm-compute schema 7 labels memory samples; existing reservations retain their saved charge until sampled or released. Update participating app servers together.
+
+- V2 Swarm dispatch continues while stopped guest recovery runs in the background. Orchestrated runs persist bounded user and main-agent steering messages so active agents can read them on later model calls. Swarm schema adds a steering log; update Desktop and app servers together.
+
+- V2 Swarm research uses a dedicated session orchestrator to admit direct-report workers before the lead synthesizes its bounded report. Host admission remains transactional, and existing lineage and manual task runs retain their flow. Orchestrated agent plans cannot be queued from another session; Swarm control calls no longer wait behind the session mutation lock.
+
+- V2 Swarm direct-report children without a delegation grant no longer receive task creation or queue tools and are directed to report proposed follow-up work to their parent.
 
 - V2 OpenAI Daybreak selection mismatches write bounded request and response identifiers, transport, model, requested and selected programs, and response phase to the private host log. Codex subscription requests include a client request ID for correlation; prompts and credentials are excluded.
 
@@ -848,6 +894,22 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 Swarm Docker runner liveness checks request PID and command columns; Docker rejects a command-only process table, which left healthy runners unconfirmed and workers dispatching.
+
+- V2 Swarm keeps placement pending when a guest manager health probe is deferred, instead of treating a stale runner enrollment as proof that it can accept work. Concurrent placements share the failed probe backoff rather than repeating the timeout for each worker. Manager outages are shown as transient placement issues without ending a guest lead turn.
+
+- V2 stopped Swarm turns can close when cancelled dispatches never reached a runner, and can fence an expired in-process host assignment only when no host worker is running. Unconfirmed external processes remain outside Beale termination proof.
+
+- V2 Swarm checks guest runner processes through the owning container or VM manager when a lease becomes uncertain. Powered-off VMs and stopped or removed containers provide termination proof for fenced restart; unavailable management commands keep the assignment unresolved and retry after a 30-second backoff.
+
+- V2 Swarm resumes a local orchestrator after an interrupted, receipt-safe checkpoint on restart. Cancelled orchestrator workers whose guest leases expire are fenced and recorded as interrupted so an unfinished worker cannot hold the session open indefinitely.
+
+- V2 Swarm passes the complete prepared session conversation to the orchestrator and shows its full bounded task in live subagent views; task metadata limits no longer remove research context.
+
+- V2 Swarm gives new session orchestrators deterministic UUID identities, preventing Desktop from rejecting their startup stream events.
+
+- V2 Swarm Stop commits a stopped turn when cancellation completes before the user-facing lead is dispatched.
 
 - V2 Swarm automatically replaces a missing or outdated guest runner package from a verified local bundle, or rebuilds it from the trusted Beale source tree when native build tools are available. Package repair is serialized per target and retries blocked placements without using research workspace code.
 

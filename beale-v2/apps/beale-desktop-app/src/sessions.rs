@@ -494,8 +494,15 @@ pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
         })
 }
 
+fn valid_subagent_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok()
+        || id.strip_prefix("orchestrator-").is_some_and(|suffix| {
+            suffix.len() == 24 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+}
+
 fn valid_subagent_summary(item: &SessionSubagentSummary) -> bool {
-    uuid::Uuid::parse_str(&item.id).is_ok()
+    valid_subagent_id(&item.id)
         && !item.parent_role.is_empty()
         && item.parent_role.len() <= beale_contracts::MAX_ID_BYTES
         && !item.role.is_empty()
@@ -527,7 +534,7 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
     {
         return false;
     }
-    if !event.subagent_id.is_empty() && uuid::Uuid::parse_str(&event.subagent_id).is_err() {
+    if !event.subagent_id.is_empty() && !valid_subagent_id(&event.subagent_id) {
         return false;
     }
     if event.subagent.is_some()
@@ -1158,6 +1165,37 @@ pub(crate) async fn stop_turn(
     stop_authenticated(client, addr, turn_id, &token).await
 }
 
+pub(crate) async fn steer_turn(
+    client: &Client,
+    addr: SocketAddr,
+    turn_id: &str,
+    request: beale_contracts::swarm::SteeringRequest,
+) -> Result<(), String> {
+    if uuid::Uuid::parse_str(turn_id).is_err() {
+        return Err("Invalid turn ID".into());
+    }
+    let token = crate::provider_auth::authenticated_token(client, addr).await?;
+    let path = beale_contracts::swarm::STEER_PATH.replace("{id}", turn_id);
+    let response = client
+        .post(url(addr, &path))
+        .bearer_auth(token)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|_| "Could not send direction to the main agent".to_owned())?;
+    match response.status() {
+        StatusCode::ACCEPTED => Ok(()),
+        StatusCode::CONFLICT => Err("The active Swarm turn can no longer accept direction.".into()),
+        StatusCode::BAD_REQUEST => Err("Direction is too long or invalid.".into()),
+        StatusCode::NOT_FOUND | StatusCode::NOT_IMPLEMENTED => {
+            Err("This app-server build does not support Swarm direction.".into())
+        }
+        status => Err(format!(
+            "Could not send direction to the main agent ({status})"
+        )),
+    }
+}
+
 pub(crate) async fn settle_stopped_turn(
     client: &Client,
     addr: SocketAddr,
@@ -1178,7 +1216,7 @@ pub(crate) async fn settle_stopped_turn(
     match response.status() {
         StatusCode::NO_CONTENT => Ok(()),
         StatusCode::CONFLICT => Err(
-            "Guest execution is still live, or Stop has not been recorded. Try again after the guest leases expire."
+            "Execution may still be live, or Stop has not been recorded. Try again after the leases expire."
                 .into(),
         ),
         status => Err(format!("Could not close the stopped turn ({status})")),
@@ -1278,15 +1316,45 @@ mod assigned_swarm_tests {
         };
         assert!(valid_stream_event(&event));
         assert_eq!(
-            crate::session_sidenav::subagent_entries(None, &[event.clone()], "main")[0].status,
+            crate::session_sidenav::subagent_entries(None, &[event.clone()])[0].status,
             "queued"
+        );
+        event.subagent.as_mut().unwrap().task = "x".repeat(beale_contracts::swarm::MAX_TASK_BYTES);
+        assert!(valid_stream_event(&event));
+        assert_eq!(
+            crate::session_sidenav::subagent_entries(None, &[event.clone()])[0]
+                .task
+                .len(),
+            beale_contracts::swarm::MAX_TASK_BYTES
         );
         event.subagent.as_mut().unwrap().status = "stopping".into();
         assert!(valid_stream_event(&event));
         assert_eq!(
-            crate::session_sidenav::subagent_entries(None, &[event], "main")[0].status,
+            crate::session_sidenav::subagent_entries(None, &[event])[0].status,
             "stopping"
         );
+    }
+
+    #[test]
+    fn saved_orchestrator_stream_id_remains_readable() {
+        let id = "orchestrator-0123456789abcdef01234567";
+        let mut event = SessionStreamEvent {
+            kind: SessionStreamKind::SubagentStarted as i32,
+            agent_role: "main".into(),
+            subagent_id: id.into(),
+            subagent: Some(SessionSubagentSummary {
+                id: id.into(),
+                parent_role: "main".into(),
+                role: "orchestrator".into(),
+                task: "Coordinate synthetic work".into(),
+                status: "queued".into(),
+                completed_at_ms: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(valid_stream_event(&event));
+        event.subagent_id = "orchestrator-invalid".into();
+        assert!(!valid_stream_event(&event));
     }
 }
 

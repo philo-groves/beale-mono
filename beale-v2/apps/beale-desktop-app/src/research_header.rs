@@ -311,7 +311,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
         tabs = tabs.child(
             tab(
                 "header-swarm-tab",
-                "Swarm, Subagents",
+                "Swarm, Classic Subagents",
                 Some(&icons::AGENT),
                 state.session_swarm_graph_open,
                 false,
@@ -329,7 +329,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
                     .color(theme.color("#e2e2e2")),
             )
             .child(
-                text("Subagents")
+                text("Classic Subagents")
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#aaaaaa")),
             )
@@ -337,6 +337,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
                 state.navigate_to(ViewLocation::Swarm);
                 crate::session_sidenav::start_execution_load(state);
                 crate::swarm_graph::start_object_counts_load(state);
+                crate::swarm_graph::start_board_load(state);
             }),
         );
     }

@@ -133,6 +133,10 @@ fn codex_catalog(store: &CredentialStore) -> Result<ModelCatalog> {
         ("gpt-6-sol", "GPT-6 Sol"),
         ("gpt-6-luna", "GPT-6 Luna"),
         ("gpt-6-astra", "GPT-6 Astra"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol"),
+        ("gpt-6.2-astra", "GPT-6.2 Astra"),
         ("gpt-daybreak-blue-latest", "Daybreak Blue"),
         ("gpt-daybreak-red-latest", "Daybreak Red"),
     ]
@@ -390,6 +394,15 @@ mod tests {
                 .any(|model| model.id == "gpt-daybreak-red-latest")
         );
         assert!(red.models.iter().any(|model| model.id == "gpt-6-astra"));
+        for id in [
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+        ] {
+            assert!(red.models.iter().any(|model| model.id == id));
+            assert!(!blue.models.iter().any(|model| model.id == id));
+        }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }

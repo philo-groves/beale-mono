@@ -32,6 +32,7 @@ fn compute_error(error: anyhow::Error) -> TurnError {
         beale_host_log::error!("guest compute setup failed: {setup}");
         return match setup {
             crate::swarm::SetupError::Endpoint => TurnError::ComputeEndpoint,
+            crate::swarm::SetupError::Manager => TurnError::Internal,
             crate::swarm::SetupError::Package => TurnError::ComputePackage,
             crate::swarm::SetupError::Shell => TurnError::ComputeShell,
             crate::swarm::SetupError::Image => TurnError::ComputeImage,
@@ -397,7 +398,7 @@ fn live_swarm_agents(
                 id: agent.id.clone(),
                 parent_role: parent_role.into(),
                 role: agent.role.clone(),
-                task: agent.task.chars().take(256).collect(),
+                task: agent.task.clone(),
                 status: status.into(),
                 completed_at_ms: if agent.status.terminal() {
                     crate::runner::now()
@@ -911,7 +912,7 @@ pub(super) async fn run(
                 .start(
                     assignment,
                     profile,
-                    FlowId::lineage(),
+                    FlowId::orchestrated(),
                     request.prompt.clone(),
                 )
                 .map_err(runner_assignment_error)?;
@@ -1047,6 +1048,7 @@ pub(super) async fn run(
             if let Some(setup) = service
                 .placement_setup_failure(assignment_id)
                 .map_err(runner_assignment_error)?
+                && setup != crate::swarm::SetupError::Manager
             {
                 service
                     .cancel(assignment_id)
@@ -1074,6 +1076,25 @@ pub(super) async fn run(
             )?;
         }
         live_runner_progress(state, recovery, assignment_id, turn_number, "main", "")?;
+        // The coordinator may be stopped before the main agent is ever
+        // dispatched. Its cancelled run is complete even though there is no
+        // main runner checkpoint to observe.
+        if is_swarm
+            && stop_requested(&stop)
+            && service
+                .get(assignment_id)
+                .map_err(runner_assignment_error)?
+                .finished()
+            && journal
+                .observation(assignment_id, crate::runner::now())
+                .map_err(runner_assignment_error)?
+                .is_none()
+        {
+            break (
+                crate::STOPPED_ANSWER.into(),
+                beale_contracts::agent_state::Ending::Stopped,
+            );
+        }
         if let Some(observation) = journal
             .observation(assignment_id, crate::runner::now())
             .map_err(runner_assignment_error)?

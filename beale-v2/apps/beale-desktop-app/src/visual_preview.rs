@@ -45,6 +45,8 @@ pub(crate) fn fixture(variant: &str) -> State {
         | "session-swarm"
         | "session-swarm-graph"
         | "session-swarm-graph-popup"
+        | "session-swarm-messaging"
+        | "session-orchestrator-activity"
         | "session-insights-empty"
         | "session-insights-missing"
         | "session-insights-compact"
@@ -81,7 +83,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         "typography-compact" => "typography",
         "anthropic" | "openrouter" | "xai" | "zai" | "api-key" => "providers",
         "custom-editor" => "custom",
-        "model-menu" | "goal-menu" => "research",
+        "model-menu" | "goal-mode" => "research",
         "session-activity" | "subagent-canvas" | "subagent-popup" => "session",
         "surface-add" | "surface-delete" | "relationship" => "surface-manage",
         "workspace-name" => "workspace",
@@ -135,7 +137,7 @@ pub(crate) fn fixture(variant: &str) -> State {
     s.workspace_id = Some(uuid::Uuid::parse_str(&workspace.id).unwrap());
     s.new_research_workspace_id = Some(workspace.id.clone());
     s.workspace_name_edit = TextEdit::new(&workspace.name);
-    let guidance = "Investigate the example application within its recorded scope. Keep observations, assumptions, and evidence separate. Record reproducible results in runbooks.";
+    let guidance = "Investigate the example application within its recorded scope. Keep observations, assumptions, and evidence separate. Record reproducible results as workspace artifacts.";
     s.workspace_guidance_edit = TextEdit::new(guidance);
     s.workspace_rule_edits = vec![
         "Research is authorized only for example.test and its local synthetic fixtures.".into(),
@@ -614,24 +616,11 @@ pub(crate) fn fixture(variant: &str) -> State {
     s.tracking.updated_at = Some(now);
     match name {
         "home" => {}
-        "tasks" | "tasks-pending" => crate::tasks_view::preview(&mut s, name == "tasks-pending"),
-        "task-create" => crate::task_form::preview(&mut s),
-        "task-create-menu" => {
-            crate::task_form::preview(&mut s);
-            crate::toggle_selection_menu(
-                &mut s,
-                SelectionMenu::Task(crate::task_form::Picker::Priority),
-            );
-        }
-        "task-compute" => crate::tasks_view::preview_compute(&mut s),
-        "task-cancel" => crate::tasks_view::preview_cancel(&mut s),
-        "task-requeue" => crate::tasks_view::preview_requeue(&mut s),
-        "tasks-sidebar" => crate::tasks_view::preview_sidebar(&mut s),
         "empty" => {
             s.workspaces.clear();
             s.session_summaries.clear();
         }
-        "research" | "session" | "canvas" => {
+        "research" | "session" => {
             s.primary_view = PrimaryView::NewResearch;
 
             if name != "research" {
@@ -641,13 +630,16 @@ pub(crate) fn fixture(variant: &str) -> State {
                     total_duration_ms: 142_000,
                     messages: vec![
                         SessionMessage { role: SessionRole::User as i32, text: "Map the trust boundary for the local example application and identify the next verification step.".into(), ..Default::default() },
-                        SessionMessage { role: SessionRole::Assistant as i32, text: "## Boundary review\nThe example request passes through three stages: parsing, authorization, and storage.\n\n### Observations\n- The local fixture defines two caller roles.\n- The authorization check runs before the storage operation.\n- No vulnerability has been confirmed.\n\n### Next verification\nCompare both roles against the same synthetic object and preserve the results in a runbook.".into(), duration_ms: 142_000, ..Default::default() }
+                        SessionMessage { role: SessionRole::Assistant as i32, text: "## Boundary review\nThe example request passes through three stages: parsing, authorization, and storage.\n\n### Observations\n- The local fixture defines two caller roles.\n- The authorization check runs before the storage operation.\n- No vulnerability has been confirmed.\n\n### Next verification\nCompare both roles against the same synthetic object and preserve the results as an artifact.".into(), duration_ms: 142_000, ..Default::default() }
                     ], token_usage: Some(SessionTokenUsage { input_tokens: 18200, output_tokens: 2400, cache_read_tokens: 12000, cache_input_tokens: 18200, measured_calls: 4, total_calls: 4, cache_measured_calls: 4 }), ..Default::default()
                 });
                 s.session_sidenav_visible = name == "session";
                 if matches!(
                     variant,
-                    "session-swarm" | "session-swarm-graph" | "session-swarm-graph-popup"
+                    "session-swarm"
+                        | "session-swarm-graph"
+                        | "session-swarm-graph-popup"
+                        | "session-swarm-messaging"
                 ) {
                     use beale_contracts::swarm::execution;
                     s.features.push(extensions_view::FeatureEntry {
@@ -689,7 +681,12 @@ pub(crate) fn fixture(variant: &str) -> State {
                             ],
                         }],
                     });
-                    if matches!(variant, "session-swarm-graph" | "session-swarm-graph-popup") {
+                    if matches!(
+                        variant,
+                        "session-swarm-graph"
+                            | "session-swarm-graph-popup"
+                            | "session-swarm-messaging"
+                    ) {
                         s.swarm_object_counts = Some(beale_contracts::swarm::objects::Response {
                             version: beale_contracts::swarm::objects::VERSION,
                             workspace_id: workspace.id.clone(),
@@ -732,6 +729,38 @@ pub(crate) fn fixture(variant: &str) -> State {
                         ];
                         s.session_swarm_graph_open = true;
                         s.session_sidenav_visible = false;
+                        if variant == "session-swarm-messaging" {
+                            s.session_swarm_panel = crate::swarm_graph::Panel::Messaging;
+                            s.swarm_board.session_id = s
+                                .active_session
+                                .as_ref()
+                                .and_then(|detail| detail.summary.as_ref())
+                                .map(|summary| summary.id.clone());
+                            s.swarm_board.entries = vec![
+                                beale_contracts::swarm::board::Entry {
+                                    run_id: "run-example".into(),
+                                    note: beale_contracts::swarm::BoardMessage {
+                                        sequence: 1,
+                                        from_agent_id: "agent-example-1".into(),
+                                        from_role: "orchestrator".into(),
+                                        recipient_agent_id: None,
+                                        reply_to_sequence: None,
+                                        message: "I am covering the shared example boundary. Please flag overlapping work before continuing.".into(),
+                                    },
+                                },
+                                beale_contracts::swarm::board::Entry {
+                                    run_id: "run-example".into(),
+                                    note: beale_contracts::swarm::BoardMessage {
+                                        sequence: 2,
+                                        from_agent_id: "agent-example-2".into(),
+                                        from_role: "worker".into(),
+                                        recipient_agent_id: Some("agent-example-1".into()),
+                                        reply_to_sequence: Some(1),
+                                        message: "I am checking the parser path. Another worker can take the storage path.".into(),
+                                    },
+                                },
+                            ];
+                        }
                         if variant == "session-swarm-graph-popup" {
                             s.session_execution_popup = Some("resource-example-1".into());
                         }
@@ -764,14 +793,59 @@ pub(crate) fn fixture(variant: &str) -> State {
                     s.session_work_expanded.insert(1);
                     s.session_sidenav_visible = false;
                 }
-                s.canvas_open = name == "canvas" || variant == "subagent-canvas";
-                if name == "canvas" {
-                    s.canvas_runbook = runbook_canvas::CanvasRunbookState::with_view(runbook_canvas::RunbookView {
-                        selected: Some(SessionRunbook { id: "R1".into(), title: "Example boundary verification".into(), status: "prepared".into(), ..Default::default() }),
-                        workspace_id: workspace.id.clone(), session_id: Some(s.session_summaries[0].id.clone()),
-                        document: Some(beale_contracts::runbooks::Document { id: "R1".into(), workspace_id: workspace.id.clone(), title: "Example boundary verification".into(), purpose: "Compare synthetic inputs and preserve a reproducible observation.".into(), cells: vec![beale_contracts::runbooks::Cell::Markdown { id: "L1".into(), name: "Procedure".into(), source: "Use only the local example fixture. Record the expected and observed results.".into() }, beale_contracts::runbooks::Cell::Code { id: "L2".into(), name: "Compare inputs".into(), language: "python".into(), source: "roles = [\"reader\", \"owner\"]\nfor role in roles:\n    print(role, \"example fixture\")".into() }], next_cell_number: 3, created_at_ms: 1_800_000_000_000, updated_at_ms: 1_800_000_000_000, revision: 1 }), ..Default::default()
-                    });
+                if variant == "session-orchestrator-activity" {
+                    let detail = s.active_session.as_mut().unwrap();
+                    detail.subagents = vec![
+                        SessionSubagentSummary {
+                            id: "agent-orchestrator-example".into(),
+                            parent_role: "main".into(),
+                            role: "orchestrator".into(),
+                            task: "Coordinate synthetic review".into(),
+                            status: "active".into(),
+                            ..Default::default()
+                        },
+                        SessionSubagentSummary {
+                            id: "agent-worker-example".into(),
+                            parent_role: "orchestrator".into(),
+                            role: "worker".into(),
+                            task: "Review example boundary".into(),
+                            status: "active".into(),
+                            ..Default::default()
+                        },
+                    ];
+                    s.orchestrator_activity.session_id = Some(s.session_summaries[0].id.clone());
+                    use beale_contracts::swarm::activity::{Entry, Kind};
+                    s.orchestrator_activity.entries = vec![
+                        Entry {
+                            sequence: 1,
+                            run_id: "run-example".into(),
+                            kind: Kind::Spawned,
+                            actor_id: "agent-orchestrator-example".into(),
+                            target_id: Some("agent-worker-example".into()),
+                            detail: "worker".into(),
+                            at_ms: 1,
+                        },
+                        Entry {
+                            sequence: 2,
+                            run_id: "run-example".into(),
+                            kind: Kind::Message,
+                            actor_id: "agent-worker-example".into(),
+                            target_id: Some("agent-orchestrator-example".into()),
+                            detail: "I am reviewing the synthetic parser boundary.".into(),
+                            at_ms: 2,
+                        },
+                        Entry {
+                            sequence: 3,
+                            run_id: "run-example".into(),
+                            kind: Kind::CancellationRequested,
+                            actor_id: "agent-orchestrator-example".into(),
+                            target_id: Some("agent-worker-example".into()),
+                            detail: "worker".into(),
+                            at_ms: 3,
+                        },
+                    ];
                 }
+                s.canvas_open = variant == "subagent-canvas";
             }
         }
         "features" | "plugins" | "kits" => {
@@ -866,7 +940,7 @@ pub(crate) fn fixture(variant: &str) -> State {
             s.quick_chat_workspace_id = Some(workspace.id.clone());
             s.quick_chat_messages = vec![
                 QuickChatMessage { role: SessionRole::User as i32, text: "What belongs in a reproducible research note?".into() },
-                QuickChatMessage { role: SessionRole::Assistant as i32, text: "Keep the **authorized scope**, synthetic input, expected behavior, and observed result together. Link the runbook and distinguish evidence from assumptions.".into() }
+                QuickChatMessage { role: SessionRole::Assistant as i32, text: "Keep the **authorized scope**, synthetic input, expected behavior, and observed result together. Link the artifact and distinguish evidence from assumptions.".into() }
             ];
         }
         "dialog" => {
@@ -1335,7 +1409,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         "model-menu" => {
             s.composer_menu_open = true;
         }
-        "goal-menu" => s.selection_menu = Some(SelectionMenu::GoalMode),
+        "goal-mode" => s.new_research_goal_mode = true,
         "surface-add" => {
             s.workspace_surface_dialog_scope = Some(workspace_creation::SurfaceScope::InScope)
         }
@@ -1411,7 +1485,7 @@ pub(crate) fn fixture(variant: &str) -> State {
     if variant == "chat-rich" {
         s.quick_chat_messages = vec![
             QuickChatMessage { role: SessionRole::User as i32, text: "Summarize the example review notes and next steps.".into() },
-            QuickChatMessage { role: SessionRole::Assistant as i32, text: "## Review notes\n\nThe **example scope** contains a saved runbook and one open question.\n\n- Check the recorded evidence.\n- Keep assumptions separate from observations.\n\n`example.test` is a synthetic placeholder.".into() },
+            QuickChatMessage { role: SessionRole::Assistant as i32, text: "## Review notes\n\nThe **example scope** contains a saved artifact and one open question.\n\n- Check the recorded evidence.\n- Keep assumptions separate from observations.\n\n`example.test` is a synthetic placeholder.".into() },
         ];
     }
 

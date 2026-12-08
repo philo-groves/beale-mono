@@ -13,6 +13,11 @@ pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const POLL_MS: u64 = 5_000;
 pub const SETTLE_MS: u64 = 30_000;
 const HISTORY_MS: u64 = 300_000;
+const MIB: u64 = 1024 * 1024;
+const CONTAINER_COLD_BYTES: u64 = 512 * MIB;
+const CONTAINER_MIN_BYTES: u64 = 256 * MIB;
+const VM_MIN_BYTES: u64 = GIB;
+const HOST_MIN_HEADROOM_BYTES: u64 = 512 * MIB;
 pub const MIGRATION:&str="
 ALTER TABLE swarm_compute_slots ADD COLUMN memory_bytes INTEGER NOT NULL DEFAULT 1073741824;
 ALTER TABLE swarm_compute_slots ADD COLUMN dispatched_at INTEGER;
@@ -21,6 +26,11 @@ ALTER TABLE swarm_compute_placements ADD COLUMN dispatch_ack INTEGER NOT NULL DE
 CREATE TABLE swarm_compute_memory_poll(singleton INTEGER PRIMARY KEY CHECK(singleton=1),at_ms INTEGER NOT NULL);
 INSERT INTO swarm_compute_memory_poll VALUES(1,0);
 CREATE TABLE swarm_compute_memory_samples(id INTEGER PRIMARY KEY,at_ms INTEGER NOT NULL,bytes INTEGER NOT NULL,workers INTEGER NOT NULL);
+";
+pub const ESTIMATES_MIGRATION: &str = "
+ALTER TABLE swarm_compute_memory_samples ADD COLUMN kind TEXT NOT NULL DEFAULT 'legacy';
+ALTER TABLE swarm_compute_memory_samples ADD COLUMN resource_key TEXT NOT NULL DEFAULT '';
+CREATE INDEX swarm_compute_memory_samples_resource_time ON swarm_compute_memory_samples(kind,resource_key,at_ms);
 ";
 #[derive(Clone, Copy, Default, serde::Deserialize)]
 pub struct Usage {
@@ -44,16 +54,25 @@ impl Budget {
 pub fn pending(db: &Connection) -> Result<u64> {
     Ok(u64::try_from(db.query_row("SELECT coalesce(sum(memory_bytes),0) FROM swarm_compute_slots WHERE released=0 AND memory_accounted=0",[],|r|r.get::<_,i64>(0))?)?)
 }
-fn estimate(db: &Connection, now: u64) -> Result<u64> {
-    let (bytes,workers):(i64,i64)=db.query_row("SELECT coalesce(sum(bytes),0),coalesce(sum(workers),0) FROM swarm_compute_memory_samples WHERE at_ms>=?1 AND at_ms<=?2",params![i64::try_from(now.saturating_sub(HISTORY_MS))?,i64::try_from(now)?],|r|Ok((r.get(0)?,r.get(1)?)))?;
+fn estimate(db: &Connection, now: u64, resource: &Resource) -> Result<u64> {
+    let (kind, cold, minimum) = match resource {
+        Resource::Container { .. } => ("container", CONTAINER_COLD_BYTES, CONTAINER_MIN_BYTES),
+        Resource::Vm { .. } => ("vm", GIB + GIB / 4, VM_MIN_BYTES),
+    };
+    let (bytes,workers):(i64,i64)=db.query_row("SELECT coalesce(sum(bytes),0),coalesce(sum(workers),0) FROM swarm_compute_memory_samples WHERE kind=?1 AND resource_key=?2 AND at_ms>=?3 AND at_ms<=?4",params![kind,resource.key(),i64::try_from(now.saturating_sub(HISTORY_MS))?,i64::try_from(now)?],|r|Ok((r.get(0)?,r.get(1)?)))?;
     let bytes = u64::try_from(bytes)?;
     let workers = u64::try_from(workers)?;
-    let mean = if workers == 0 {
-        GIB
-    } else {
-        bytes.div_ceil(workers).max(64 * 1024 * 1024)
-    };
+    if workers == 0 {
+        return Ok(cold);
+    }
+    let mean = bytes.div_ceil(workers).max(minimum);
     Ok(mean.saturating_add(mean.div_ceil(4)))
+}
+fn kind(resource: &Resource) -> &'static str {
+    match resource {
+        Resource::Container { .. } => "container",
+        Resource::Vm { .. } => "vm",
+    }
 }
 /// Multiple origin runners in one VM/non-scaling container are one physical
 /// memory sample. Scaling container runtimes each represent their own instance.
@@ -94,8 +113,7 @@ impl Host {
             }
             Ok(groups)
         })?;
-        let mut bytes = 0_u64;
-        let mut workers = 0_u64;
+        let mut samples_by_resource = BTreeMap::<String, (&'static str, u64, u64)>::new();
         let mut accounted = Vec::new();
         use futures_util::StreamExt;
         let samples = futures_util::stream::iter(groups.into_values())
@@ -110,17 +128,22 @@ impl Host {
             if let Ok(Some(usage)) = sample
                 && usage.resident_bytes > 0
             {
-                bytes = bytes.saturating_add(usage.resident_bytes);
-                workers += group.slots.len() as u64;
+                let sample = samples_by_resource.entry(group.resource.key()).or_insert((
+                    kind(&group.resource),
+                    0,
+                    0,
+                ));
+                sample.1 = sample.1.saturating_add(usage.resident_bytes);
+                sample.2 = sample.2.saturating_add(group.slots.len() as u64);
                 accounted.extend(group.slots);
             }
         }
         self.db.with_connection(|db| {
             let tx=db.transaction()?;
-            if workers>0 {
-                tx.execute("INSERT INTO swarm_compute_memory_samples(at_ms,bytes,workers) VALUES(?1,?2,?3)",params![i64::try_from(now)?,i64::try_from(bytes)?,i64::try_from(workers)?])?;
-                tx.execute("DELETE FROM swarm_compute_memory_samples WHERE id NOT IN (SELECT id FROM swarm_compute_memory_samples ORDER BY id DESC LIMIT 12)",[])?;
+            for (resource_key, (kind, bytes, workers)) in samples_by_resource {
+                tx.execute("INSERT INTO swarm_compute_memory_samples(at_ms,bytes,workers,kind,resource_key) VALUES(?1,?2,?3,?4,?5)",params![i64::try_from(now)?,i64::try_from(bytes)?,i64::try_from(workers)?,kind,resource_key])?;
             }
+            tx.execute("DELETE FROM swarm_compute_memory_samples WHERE id NOT IN (SELECT id FROM swarm_compute_memory_samples ORDER BY id DESC LIMIT 120)",[])?;
             for (owner,assignment) in accounted {tx.execute("UPDATE swarm_compute_slots SET memory_accounted=1 WHERE owner=?1 AND assignment_id=?2 AND released=0",params![owner,assignment])?;}
             tx.commit()?;Ok(())
         })
@@ -129,7 +152,7 @@ impl Host {
         self.poll_memory().await?;
         let mut worker = self
             .db
-            .with_connection(|db| estimate(db, crate::runner::now()))?;
+            .with_connection(|db| estimate(db, crate::runner::now(), resource))?;
         // For an unstarted VM, its configured startup allocation can exceed the
         // learned incremental worker size; account for that before booting it.
         if matches!(resource, Resource::Vm { .. })
@@ -140,7 +163,7 @@ impl Host {
         let (total, available) = self.launcher.host_memory(&self.root);
         Ok(Budget {
             available: available.min(total),
-            headroom: (total / 10).max(GIB / 2),
+            headroom: (total / 50).max(HOST_MIN_HEADROOM_BYTES),
             worker,
         })
     }
@@ -151,10 +174,11 @@ pub fn migrate(db: &HostDatabase) -> Result<()> {
         &[
             super::allocation::MIGRATION,
             MIGRATION,
-            super::task_compute::MIGRATION,
-            super::task_cancel::MIGRATION,
-            super::task_abandon::MIGRATION,
+            "CREATE TABLE swarm_task_compute_receipts(workspace_id TEXT NOT NULL, operation_id TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(workspace_id,operation_id)); CREATE TABLE swarm_compute_reservation_ids(assignment_id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL); CREATE TABLE swarm_compute_replacements(assignment_id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL);",
+            "CREATE TABLE swarm_task_cancel_receipts(workspace_id TEXT NOT NULL,operation_id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(workspace_id,operation_id)); CREATE TABLE swarm_compute_cancellations(assignment_id TEXT PRIMARY KEY);",
+            "CREATE TABLE swarm_task_abandon_receipts(workspace_id TEXT NOT NULL,operation_id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(workspace_id,operation_id));",
             super::host::LIFECYCLE_MIGRATION,
+            ESTIMATES_MIGRATION,
         ],
     )
 }

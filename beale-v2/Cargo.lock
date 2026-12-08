@@ -309,8 +309,6 @@ dependencies = [
  "beale-contracts",
  "beale-findings",
  "beale-host-log",
- "beale-memories",
- "beale-runbooks",
  "beale-storage",
  "beale-surfaces",
  "beale-tracking",

@@ -7,16 +7,10 @@ use beale_storage::{
 };
 use serde_json::Value;
 use uuid::Uuid;
-mod operator_tasks;
-mod task_assessments;
-mod task_assessor;
-mod task_continuation;
-pub use operator_tasks::{ManualTask, assignment_cluster};
-pub use task_assessor::{AssessorFeedback, MAX_FEEDBACK_ROUNDS};
-pub use task_continuation::WorkerContinuation;
+mod activity;
+mod board;
+mod legacy_task_schema;
 mod metrics;
-mod task_queue;
-mod task_tools;
 pub use metrics::{Metrics, Sample, StatusCounts, session_metrics};
 
 pub const MIGRATION: &str = "
@@ -35,17 +29,17 @@ pub const MIGRATIONS: &[&str] = &[
       document=json_set(document,'$.schema_version',2,'$.agents',json((SELECT json_group_array(json_set(value,'$.purpose',coalesce(json_extract(host_config,'$.root.purpose'),'discovery'))) FROM json_each(document,'$.agents')))),
       initial=json_set(initial,'$.schema_version',2,'$.agents',json((SELECT json_group_array(json_set(value,'$.purpose',coalesce(json_extract(host_config,'$.root.purpose'),'discovery'))) FROM json_each(initial,'$.agents'))));
      UPDATE swarm_lineage_receipts SET request=json_set(request,'$.purpose',coalesce((SELECT json_extract(host_config,'$.root.purpose') FROM swarm_runs WHERE id=run_id),'discovery'));",
-    crate::tasks::MIGRATION,
-    task_queue::MIGRATION,
-    task_tools::MIGRATION,
-    operator_tasks::MIGRATION,
-    operator_tasks::COMPUTE_MIGRATION,
-    operator_tasks::REQUEUE_MIGRATION,
-    task_assessments::MIGRATION,
+    legacy_task_schema::TASKS,
+    legacy_task_schema::QUEUE,
+    legacy_task_schema::TOOLS,
+    legacy_task_schema::OPERATOR,
+    legacy_task_schema::COMPUTE,
+    legacy_task_schema::REQUEUE,
+    legacy_task_schema::ASSESSMENTS,
     crate::artifacts::MIGRATION,
     crate::artifacts::cleanup::MIGRATION,
-    task_continuation::MIGRATION,
-    task_assessor::MIGRATION,
+    legacy_task_schema::CONTINUATION,
+    legacy_task_schema::ASSESSOR,
     crate::artifacts::USAGE_MIGRATION,
     metrics::MIGRATION,
     "UPDATE session_child_turns
@@ -56,6 +50,10 @@ pub const MIGRATIONS: &[&str] = &[
          AND json_extract(a.value,'$.id')=session_child_turns.agent_id
          AND json_extract(a.value,'$.status')='cancelled'
      );",
+    "CREATE TABLE IF NOT EXISTS swarm_steering(sequence INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, source TEXT NOT NULL, target TEXT NOT NULL, operation_id TEXT NOT NULL, message TEXT NOT NULL, UNIQUE(run_id,source,operation_id));
+     CREATE INDEX IF NOT EXISTS swarm_steering_target ON swarm_steering(run_id,target,sequence);",
+    board::MIGRATION,
+    activity::MIGRATION,
 ];
 
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -106,10 +104,42 @@ impl Store {
     fn start_on(&self, db: &Connection, run: Run, host_config: &Value) -> Result<Run> {
         self.flows.get(&run.flow)?;
         ensure!(
-            run.schema_version == SCHEMA_VERSION && run.revision == 0 && run.agents.len() == 1,
+            run.schema_version == SCHEMA_VERSION
+                && run.revision == 0
+                && run.agents.len()
+                    == if run.flow == FlowId::orchestrated() {
+                        2
+                    } else {
+                        1
+                    },
             "invalid initial Swarm state"
         );
         let root = run.agents[0].clone();
+        if run.flow == FlowId::orchestrated() {
+            let coordinator = &run.agents[1];
+            ensure!(
+                root.role == "main"
+                    && coordinator.role == "orchestrator"
+                    && coordinator.parent_id.as_deref() == Some(&root.id)
+                    && coordinator.allow_subdelegation
+                    && coordinator.status == AgentStatus::Queued
+                    && !coordinator.cancel_requested
+                    && coordinator.outcome.is_none()
+                    && coordinator.id != root.id
+                    && coordinator.assignment_id != root.assignment_id
+                    && identifier(&coordinator.id)
+                    && identifier(&coordinator.assignment_id),
+                "invalid initial Swarm orchestrator"
+            );
+            Delegate {
+                role: coordinator.role.clone(),
+                task: coordinator.task.clone(),
+                purpose: coordinator.purpose,
+                allow_subdelegation: true,
+            }
+            .validate()
+            .map_err(anyhow::Error::msg)?;
+        }
         ensure!(
             [
                 &run.id,
@@ -159,11 +189,34 @@ impl Store {
             );
             return read(db, &run.id);
         }
+        if run.flow == FlowId::orchestrated() {
+            let active: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM swarm_runs WHERE session_id=?1 AND finished=0 AND json_extract(document,'$.flow.name')='orchestrated')",
+                [&run.session_id],
+                |row| row.get(0),
+            )?;
+            ensure!(!active, "session orchestrator is already active");
+        }
         db.execute("INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config) VALUES(?1,?2,?3,?4,?4,?5)",params![run.id,run.workspace_id,run.session_id,initial,config])?;
         db.execute(
             "INSERT INTO swarm_members VALUES(?1,?2,?3)",
             params![root.assignment_id, run.id, root.id],
         )?;
+        if run.flow == FlowId::orchestrated() {
+            let coordinator = &run.agents[1];
+            db.execute(
+                "INSERT INTO swarm_members VALUES(?1,?2,?3)",
+                params![coordinator.assignment_id, run.id, coordinator.id],
+            )?;
+            activity::record(
+                db,
+                &run.id,
+                activity::Kind::Spawned,
+                &root.id,
+                Some(&coordinator.id),
+                &coordinator.role,
+            )?;
+        }
         metrics::record(db, &run)?;
         Ok(run)
     }
@@ -218,6 +271,7 @@ impl Store {
             run.agents.push(child.clone());
             tx.execute("INSERT INTO swarm_members VALUES(?1,?2,?3)",params![child.assignment_id,run_id,child.id])?;
             tx.execute("INSERT INTO swarm_lineage_receipts VALUES(?1,?2,?3,?4,?5)",params![run_id,parent_id,operation,encoded,child.id])?;
+            activity::record(&tx, run_id, activity::Kind::Spawned, parent_id, Some(&child.id), &child.role)?;
             save(&tx,&mut run)?; tx.commit()?; Ok(child)
         })
     }
@@ -237,7 +291,7 @@ impl Store {
             .collect())
     }
     pub fn cancel(&self, run_id: &str, caller: &str, target: &str) -> Result<()> {
-        self.change(run_id, |run| {
+        self.change(run_id, |db, run| {
             ensure!(
                 run.agent(caller).is_some()
                     && run.agent(target).is_some()
@@ -252,6 +306,16 @@ impl Store {
                 .collect();
             for agent in &mut run.agents {
                 if ids.contains(&agent.id) && !agent.status.terminal() {
+                    if !agent.cancel_requested {
+                        activity::record(
+                            db,
+                            run_id,
+                            activity::Kind::CancellationRequested,
+                            caller,
+                            Some(&agent.id),
+                            &agent.role,
+                        )?;
+                    }
                     agent.cancel_requested = true;
                 }
             }
@@ -273,7 +337,7 @@ impl Store {
                 "Swarm outcome exceeds limit"
             );
         }
-        self.change(run_id, |run| {
+        self.change(run_id, |_, run| {
             let agent = run
                 .agents
                 .iter_mut()
@@ -306,7 +370,7 @@ impl Store {
     /// Only the adapter may confirm that a cancelled dispatch intent never
     /// reached the execution journal, under its dispatch/control serialization.
     pub fn not_dispatched(&self, run_id: &str, agent_id: &str) -> Result<()> {
-        self.change(run_id, |run| {
+        self.change(run_id, |_, run| {
             let agent = run
                 .agents
                 .iter_mut()
@@ -328,7 +392,7 @@ impl Store {
     /// Capacity rejection occurs before reservation or guest assignment. Keep
     /// that work queued; it remains eligible for a future scheduling pass.
     pub fn queue(&self, run_id: &str, agent_id: &str) -> Result<()> {
-        self.change(run_id, |run| {
+        self.change(run_id, |_, run| {
             let agent = run
                 .agents
                 .iter_mut()
@@ -349,14 +413,24 @@ impl Store {
             let tx = db.transaction()?;
             let mut run = read(&tx, id)?;
             let before = run.clone();
+            for agent in &mut run.agents {
+                if agent.status.terminal() {
+                    continue;
+                }
+                let retired_attempt: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM swarm_task_attempts WHERE assignment_id=?1)",
+                    [&agent.assignment_id],
+                    |row| row.get(0),
+                )?;
+                if retired_attempt || agent.role == "task-assessor" {
+                    agent.cancel_requested = true;
+                }
+            }
             let directives = self.flows.get(&run.flow)?.plan(&run)?;
             let mut effects = Vec::new();
             for directive in directives {
                 match directive {
                     Directive::Dispatch(ref id) => {
-                        if !task_queue::ready(&tx, &run, id)? {
-                            continue;
-                        }
                         let agent = run
                             .agents
                             .iter_mut()
@@ -407,29 +481,88 @@ impl Store {
                             "invalid flow completion"
                         );
                         agent.status = status;
+                        let kind = match status {
+                            AgentStatus::Completed => activity::Kind::Completed,
+                            AgentStatus::Cancelled => activity::Kind::Cancelled,
+                            _ => activity::Kind::Failed,
+                        };
+                        activity::record(&tx, &run.id, kind, &agent.id, None, &agent.role)?;
                     }
                 }
             }
             if run != before {
                 save(&tx, &mut run)?;
-            } else {
-                task_queue::sync(&tx, &run)?;
             }
             tx.commit()?;
             Ok(effects)
         })
     }
-    fn change(&self, id: &str, change: impl FnOnce(&mut Run) -> Result<()>) -> Result<()> {
+    fn change(
+        &self,
+        id: &str,
+        change: impl FnOnce(&Connection, &mut Run) -> Result<()>,
+    ) -> Result<()> {
         self.db.with_connection(|db| {
             let tx = db.transaction()?;
             let mut run = read(&tx, id)?;
             let before = run.clone();
-            change(&mut run)?;
+            change(&tx, &mut run)?;
             if run != before {
                 save(&tx, &mut run)?;
             }
             tx.commit()?;
             Ok(())
+        })
+    }
+}
+impl Store {
+    pub fn steer(
+        &self,
+        run_id: &str,
+        source: &str,
+        target: &str,
+        operation: &str,
+        message: &str,
+    ) -> Result<u64> {
+        ensure!(
+            identifier(operation) && text(message, MAX_STEERING_BYTES),
+            "invalid Swarm steering message"
+        );
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let run = read(&tx, run_id)?;
+            ensure!(run.flow == FlowId::orchestrated(), "steering requires an orchestrated run");
+            ensure!(source == "operator" || run.agent(source).is_some(), "steering source is outside the run");
+            let prior: Option<(i64,String,String)> = tx.query_row(
+                "SELECT sequence,target,message FROM swarm_steering WHERE run_id=?1 AND source=?2 AND operation_id=?3",
+                params![run_id,source,operation],
+                |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
+            ).optional()?;
+            if let Some((sequence,prior_target,prior_message)) = prior {
+                ensure!(prior_target == target && prior_message == message, "steering identity conflict");
+                return Ok(u64::try_from(sequence)?);
+            }
+            ensure!(run.agent(target).is_some_and(|agent| !agent.status.terminal()), "steering target is unavailable");
+            tx.execute("INSERT INTO swarm_steering(run_id,source,target,operation_id,message) VALUES(?1,?2,?3,?4,?5)",
+                params![run_id,source,target,operation,message])?;
+            let sequence = u64::try_from(tx.last_insert_rowid())?;
+            activity::record(&tx, run_id, activity::Kind::Steered, source, Some(target), message)?;
+            tx.commit()?;
+            Ok(sequence)
+        })
+    }
+    pub fn steering(&self, run_id: &str, target: &str) -> Result<Vec<SteeringNote>> {
+        self.db.with_connection(|db| {
+            let run = read(db, run_id)?;
+            ensure!(run.agent(target).is_some(), "steering target is outside the run");
+            let mut statement = db.prepare("SELECT sequence,source,message FROM swarm_steering WHERE run_id=?1 AND target=?2 ORDER BY sequence DESC LIMIT 16")?;
+            let rows = statement.query_map(params![run_id,target], |row| Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?)))?
+                .collect::<std::result::Result<Vec<_>,_>>()?;
+            rows.into_iter().rev().map(|(sequence,source,message)| Ok(SteeringNote {
+                sequence: u64::try_from(sequence)?,
+                from: if source == "operator" { "user".into() } else { run.agent(&source).map_or("agent", |agent| agent.role.as_str()).to_owned() },
+                message,
+            })).collect()
         })
     }
 }
@@ -446,7 +579,6 @@ fn read(db: &Connection, id: &str) -> Result<Run> {
     Ok(run)
 }
 fn save(db: &Connection, run: &mut Run) -> Result<()> {
-    task_queue::sync(db, run)?;
     run.revision = run
         .revision
         .checked_add(1)

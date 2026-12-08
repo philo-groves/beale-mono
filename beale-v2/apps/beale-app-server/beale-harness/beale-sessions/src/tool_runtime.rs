@@ -52,6 +52,17 @@ async fn await_tool_review(
 
 /// Whether concurrent agents sharing a workspace must serialize this call.
 fn takes_mutation_lock(name: &str) -> bool {
+    #[cfg(feature = "swarm")]
+    if matches!(
+        name,
+        beale_swarm::DELEGATE
+            | beale_swarm::STATUS
+            | beale_swarm::CANCEL
+            | beale_swarm::BOARD_POST
+            | beale_swarm::BOARD_READ
+    ) {
+        return false;
+    }
     #[cfg(feature = "webfetch")]
     if beale_webfetch::is_tool(name) {
         return false;
@@ -108,18 +119,12 @@ pub(crate) fn append_operator_prompts(
     context: &mut String,
 ) -> anyhow::Result<()> {
     let mut prompts = state.db.session_user_prompts(session_id)?;
-    #[cfg(feature = "swarm")]
-    if let Some(service) = state.swarm.get()
-        && let Some(prompt) = service.operator_session_prompt(session_id)?
-    {
-        prompts.insert(0, prompt);
-    }
     if let Some(prompt) = current_user_prompt.filter(|prompt| !prompt.trim().is_empty()) {
         prompts.push(prompt.to_owned());
     }
     if !prompts.is_empty() {
         context.push_str(
-            "\nOperator session and task instructions (oldest to newest; automatic continuations omitted):",
+            "\nOperator session instructions (oldest to newest; automatic continuations omitted):",
         );
         for prompt in prompts {
             context.push_str("\n- ");
@@ -407,6 +412,10 @@ impl ToolRuntime<'_> {
         let mut execution_stop = { review_stop.clone() };
         let stop = &mut execution_stop;
         let _ = (call_id, reviewed, pending);
+
+        if name.starts_with("memory_") || name.starts_with("runbook_") {
+            return ToolResult::error("This feature has been retired.".into());
+        }
 
         #[cfg(feature = "webfetch")]
         if beale_webfetch::is_tool(name) {
@@ -893,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn only_reads_and_webfetch_skip_the_subagent_mutation_lock() {
+    fn host_control_tools_do_not_wait_for_workspace_mutations() {
         assert!(!takes_mutation_lock("read"));
         for name in [
             "write",
@@ -905,6 +914,15 @@ mod tests {
         }
         #[cfg(feature = "webfetch")]
         assert!(!takes_mutation_lock(beale_webfetch::FETCH));
+        #[cfg(feature = "swarm")]
+        for name in [
+            beale_swarm::DELEGATE,
+            beale_swarm::STATUS,
+            beale_swarm::BOARD_POST,
+            beale_swarm::BOARD_READ,
+        ] {
+            assert!(!takes_mutation_lock(name), "{name}");
+        }
         assert!(defers_mutation_lock("plugin_call"));
         assert!(defers_mutation_lock("runbook_run"));
         assert!(!defers_mutation_lock(beale_tools::COMMAND_TOOL_NAME));

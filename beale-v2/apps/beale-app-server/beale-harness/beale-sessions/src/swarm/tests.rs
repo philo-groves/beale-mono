@@ -5,8 +5,6 @@ use prost::Message;
 use tower::ServiceExt;
 mod artifact_cleanup;
 mod compute;
-mod task_http;
-mod tasks;
 
 fn test_container() -> beale_contracts::compute::Container {
     beale_contracts::compute::Container {
@@ -163,6 +161,94 @@ async fn new_research_guest_turn_commits_with_and_without_swarm_enabled() {
         let mut child_id = None;
         for turn in 1..=goal_limit.max(1) {
             let assignment_id = format!("{id}.{turn}");
+            if subagents {
+                let service = state.swarm.get().unwrap();
+                let coordinator = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    loop {
+                        if let Ok(run) = service.get(&assignment_id) {
+                            break run.agents[1].clone();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut coordinator_assignment =
+                    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                        loop {
+                            if let Some(observation) = journal
+                                .observation(&coordinator.assignment_id, crate::runner::now())
+                                .unwrap()
+                            {
+                                break observation.assignment;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    coordinator_assignment
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == beale_swarm::DELEGATE)
+                );
+                if turn == 1 {
+                    let child: Agent = serde_json::from_value(service.tool(
+                        &coordinator_assignment,
+                        "delegate-example",
+                        beale_swarm::DELEGATE,
+                        json!({"purpose":"discovery","role":"worker","task":"Inspect a synthetic example."}),
+                    ).unwrap()).unwrap();
+                    child_id = Some(child.id.clone());
+                    service.tick().await.unwrap();
+                    service.tick().await.unwrap();
+                    let child_observation = journal
+                        .observation(&child.assignment_id, crate::runner::now())
+                        .unwrap()
+                        .unwrap();
+                    let mut child_assignment = child_observation.assignment;
+                    child_assignment.checkpoint.revision += 1;
+                    child_assignment
+                        .checkpoint
+                        .state
+                        .finish(Ending::Answer, "Synthetic child answer".into());
+                    state
+                        .db
+                        .with_connection(|db| {
+                            db.execute(
+                                "UPDATE runner_assignments SET document=?2,completed=1 WHERE id=?1",
+                                params![
+                                    child.assignment_id,
+                                    serde_json::to_string(&child_assignment)?
+                                ],
+                            )?;
+                            Ok(())
+                        })
+                        .unwrap();
+                    service.tick().await.unwrap();
+                }
+                coordinator_assignment.checkpoint.revision += 1;
+                coordinator_assignment
+                    .checkpoint
+                    .state
+                    .finish(Ending::Answer, "Synthetic coordinator report".into());
+                state
+                    .db
+                    .with_connection(|db| {
+                        db.execute(
+                            "UPDATE runner_assignments SET document=?2,completed=1 WHERE id=?1",
+                            params![
+                                coordinator.assignment_id,
+                                serde_json::to_string(&coordinator_assignment)?
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                service.tick().await.unwrap();
+                service.tick().await.unwrap();
+            }
             let observation = tokio::time::timeout(std::time::Duration::from_secs(15), async {
                 loop {
                     if let Some(observation) = journal
@@ -177,50 +263,13 @@ async fn new_research_guest_turn_commits_with_and_without_swarm_enabled() {
             .await
             .unwrap();
             let mut assignment = observation.assignment;
-            assert_eq!(
-                assignment
+            assert!(
+                !assignment
                     .tools
                     .iter()
-                    .any(|tool| tool.name == beale_swarm::DELEGATE),
-                subagents,
+                    .any(|tool| tool.name == beale_swarm::DELEGATE)
             );
             session_id = assignment.session_id.clone();
-            if subagents && turn == 1 {
-                let service = state.swarm.get().unwrap();
-                let child: Agent = serde_json::from_value(service.tool(
-                    &assignment,
-                    "delegate-example",
-                    beale_swarm::DELEGATE,
-                    json!({"purpose":"discovery","role":"worker","task":"Inspect a synthetic example."}),
-                ).unwrap()).unwrap();
-                child_id = Some(child.id.clone());
-                service.tick().await.unwrap();
-                service.tick().await.unwrap();
-                let child_observation = journal
-                    .observation(&child.assignment_id, crate::runner::now())
-                    .unwrap()
-                    .unwrap();
-                let mut child_assignment = child_observation.assignment;
-                child_assignment.checkpoint.revision += 1;
-                child_assignment
-                    .checkpoint
-                    .state
-                    .finish(Ending::Answer, "Synthetic child answer".into());
-                state
-                    .db
-                    .with_connection(|db| {
-                        db.execute(
-                            "UPDATE runner_assignments SET document=?2,completed=1 WHERE id=?1",
-                            params![
-                                child.assignment_id,
-                                serde_json::to_string(&child_assignment)?
-                            ],
-                        )?;
-                        Ok(())
-                    })
-                    .unwrap();
-                service.tick().await.unwrap();
-            }
             if !feature_enabled && !goal_mode {
                 let before: i64 = state
                     .db
@@ -594,7 +643,19 @@ fn profile() -> Profile {
 async fn stopped_turn_settlement_requires_expired_guest_leases_and_fences_them() {
     let f = Fixture::new().await;
     crate::recovery::migrate(&f.service.db).unwrap();
+    let undispatched = f.child(&f.root, "undispatched-example");
     f.service.cancel("assignment-example").unwrap();
+    f.service
+        .store
+        .not_dispatched("assignment-example", &undispatched.id)
+        .unwrap();
+    assert!(
+        f.service
+            .journal
+            .observation(&undispatched.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_none()
+    );
     let turn = uuid::Uuid::new_v4().to_string();
     let run_id = format!("{turn}.1");
     f.service.db.with_connection(|db| {
@@ -644,7 +705,87 @@ async fn stopped_turn_settlement_requires_expired_guest_leases_and_fences_them()
         }
     ));
     assert!(f.service.get(&run_id).unwrap().finished());
+    assert_eq!(
+        f.service
+            .get(&run_id)
+            .unwrap()
+            .agent(&undispatched.id)
+            .unwrap()
+            .status,
+        AgentStatus::Cancelled
+    );
     assert_eq!(f.service.settle_stopped_turn(&turn).unwrap(), None);
+}
+
+struct SettleOnlyBackend;
+impl crate::runner::Backend for SettleOnlyBackend {
+    fn execution_scope(&self, _assignment: &Assignment) -> Result<String> {
+        Ok("synthetic-scope".into())
+    }
+    fn infer<'a>(
+        &'a self,
+        _assignment: &'a Assignment,
+        _profile: &'a Profile,
+        _request: &'a Infer,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async { anyhow::bail!("no inference in settlement test") })
+    }
+    fn tool<'a>(
+        &'a self,
+        _assignment: &'a Assignment,
+        _profile: &'a Profile,
+        _call: &'a beale_contracts::agent_state::PendingCall,
+    ) -> futures_util::future::BoxFuture<'a, Result<crate::runner::Action>> {
+        Box::pin(async { anyhow::bail!("no tool call in settlement test") })
+    }
+    fn output(&self, _report: &ExecutionReport) -> Response {
+        Response::Accepted
+    }
+}
+
+#[tokio::test]
+async fn stopped_turn_settlement_fences_only_idle_expired_host_assignment() {
+    let f = Fixture::new().await;
+    crate::recovery::migrate(&f.service.db).unwrap();
+    let backend = Arc::new(SettleOnlyBackend);
+    f.service
+        .attach_host_executor(crate::runner::Proxy::new(f.service.db.clone(), backend).unwrap())
+        .unwrap();
+    f.service.cancel("assignment-example").unwrap();
+    let turn = uuid::Uuid::new_v4().to_string();
+    let run_id = format!("{turn}.1");
+    let mut assignment = f.assignment("assignment-example");
+    assignment.runner_id = crate::runner::HOST_RUNNER.into();
+    assignment.lease_expires_at_ms = 1;
+    f.service.db.with_connection(|db| {
+        db.execute(
+            "UPDATE runner_assignments SET runner_id=?2,document=?3 WHERE id=?1",
+            params![assignment.lease.assignment_id, assignment.runner_id, serde_json::to_string(&assignment)?],
+        )?;
+        db.execute(
+            "INSERT INTO session_recovery(id,request,current,session_key,stopped) VALUES(?1,x'00',x'00',?2,1)",
+            params![turn, "session-example"],
+        )?;
+        db.execute(
+            "INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config,finished)
+             SELECT ?1,workspace_id,session_id,json_set(document,'$.id',?1),initial,host_config,finished
+             FROM swarm_runs WHERE id='assignment-example'",
+            [&run_id],
+        )?;
+        Ok(())
+    }).unwrap();
+    let local = f.service.local.get().unwrap();
+    local
+        .running_guard()
+        .unwrap()
+        .insert(assignment.lease.assignment_id.clone());
+    assert_eq!(f.service.settle_stopped_turn(&turn).unwrap(), None);
+    local
+        .running_guard()
+        .unwrap()
+        .remove(&assignment.lease.assignment_id);
+    assert_eq!(f.service.settle_stopped_turn(&turn).unwrap(), Some(1));
+    assert!(f.service.get(&run_id).unwrap().finished());
 }
 
 #[tokio::test]
@@ -678,6 +819,56 @@ async fn session_time_limit_winds_down_and_then_cancels_swarm() {
     f.service.tick().await.unwrap();
     let run = f.service.get("assignment-example").unwrap();
     assert!(run.agent(&run.root_agent_id).unwrap().cancel_requested);
+}
+
+#[tokio::test]
+async fn board_tools_use_assignment_identity_and_reach_workers() {
+    let fixture = Fixture::new().await;
+    for name in [beale_swarm::BOARD_POST, beale_swarm::BOARD_READ] {
+        assert!(fixture.root.tools.iter().any(|tool| tool.name == name));
+    }
+    let worker = fixture.child(&fixture.root, "board-worker-example");
+    fixture.service.tick().await.unwrap();
+    fixture.service.tick().await.unwrap();
+    let worker_assignment = fixture.assignment(&worker.assignment_id);
+    for name in [beale_swarm::BOARD_POST, beale_swarm::BOARD_READ] {
+        assert!(worker_assignment.tools.iter().any(|tool| tool.name == name));
+    }
+    let posted = fixture.service.tool(
+        &fixture.root,
+        "board-post-example",
+        beale_swarm::BOARD_POST,
+        json!({"message":"Coordinate the synthetic parser review","recipient_agent_id":worker.id}),
+    ).unwrap();
+    assert_eq!(posted["from_agent_id"], fixture.root.agent_id);
+    assert_eq!(posted["recipient_agent_id"], worker.id);
+    let read = fixture
+        .service
+        .tool(
+            &worker_assignment,
+            "board-read-example",
+            beale_swarm::BOARD_READ,
+            json!({"after_sequence":0,"limit":10}),
+        )
+        .unwrap();
+    assert_eq!(
+        read["messages"][0]["message"],
+        "Coordinate the synthetic parser review"
+    );
+    assert_eq!(read["next_sequence"], posted["sequence"]);
+    let mut forged = worker_assignment.clone();
+    forged.agent_id = "outside-example".into();
+    assert!(
+        fixture
+            .service
+            .tool(
+                &forged,
+                "board-forged-example",
+                beale_swarm::BOARD_POST,
+                json!({"message":"Forged example"}),
+            )
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -957,6 +1148,493 @@ async fn children_inherit_scope_and_all_enabled_feature_tools() {
     assert_eq!(
         assignment.checkpoint.state.input,
         vec![json!({"role":"user","content":"Independent example task"})]
+    );
+}
+
+#[tokio::test]
+async fn direct_report_children_cannot_delegate() {
+    let f = Fixture::new().await;
+    let child: Agent = serde_json::from_value(
+        f.service
+            .tool(
+                &f.root,
+                "direct-report-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"reviewer","task":"Review example input","allow_subdelegation":false}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    f.service.tick().await.unwrap();
+    let assignment = f.assignment(&child.assignment_id);
+    assert!(
+        !assignment
+            .tools
+            .iter()
+            .any(|tool| tool.name == beale_swarm::DELEGATE)
+    );
+    assert!(
+        assignment
+            .instructions
+            .contains("Report proposed follow-up work")
+    );
+    assert!(
+        f.service
+            .tool(
+                &assignment,
+                "forbidden",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"reviewer","task":"example"})
+            )
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn main_runs_with_orchestrator_and_exclusively_steers_it() {
+    let f = Fixture::new().await;
+    let mut compute = f.service.db.session_compute(&f.root.session_id).unwrap();
+    compute.lead = compute.discovery;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_compute SET document=?2 WHERE session_id=?1",
+                params![f.root.session_id, serde_json::to_string(&compute)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut root = f.root.clone();
+    root.lease.assignment_id = "orchestrated-run-example".into();
+    root.agent_id = "orchestrated-lead-example".into();
+    root.role = "main".into();
+    root.checkpoint.revision = 0;
+    root.instructions.push_str("\n\nMain research agent name: Example lead. Session identity: session-example. Use this stable name when identifying yourself as an author.\n\nYou are the lead agent for this Subagents session.");
+    let request = format!(
+        "Inspect synthetic coverage in this session. {} Final example constraint.",
+        "Review the example repository carefully. ".repeat(12)
+    );
+    root.checkpoint.state.input = vec![
+        json!({"role":"system","content":root.instructions.clone()}),
+        json!({"role":"user","content":"Earlier synthetic request"}),
+        json!({"role":"assistant","content":"Earlier synthetic context"}),
+        json!({"role":"user","content":request.clone()}),
+    ];
+    let run = f
+        .service
+        .start(
+            root.clone(),
+            profile(),
+            FlowId::orchestrated(),
+            request.clone(),
+        )
+        .unwrap();
+    assert_eq!(run.agents.len(), 2);
+    assert!(!run.agents[0].allow_subdelegation);
+    let coordinator = run.agents[1].clone();
+    assert!(uuid::Uuid::parse_str(&coordinator.id).is_ok());
+    assert_eq!(coordinator.role, "orchestrator");
+    assert_eq!(
+        f.service
+            .start(
+                root.clone(),
+                profile(),
+                FlowId::orchestrated(),
+                request.clone(),
+            )
+            .unwrap(),
+        run
+    );
+    let mut competing = root.clone();
+    competing.lease.assignment_id = "orchestrated-overlap-example".into();
+    assert!(
+        f.service
+            .start(competing, profile(), FlowId::orchestrated(), request,)
+            .unwrap_err()
+            .to_string()
+            .contains("session orchestrator is already active")
+    );
+    f.service.tick().await.unwrap();
+    let lead = f.assignment(&root.lease.assignment_id);
+    assert!(
+        lead.tools
+            .iter()
+            .any(|tool| tool.name == beale_swarm::STEER)
+    );
+    let coordinator_assignment = f.assignment(&coordinator.assignment_id);
+    assert!(
+        !coordinator_assignment
+            .tools
+            .iter()
+            .any(|tool| tool.name == beale_swarm::STEER)
+    );
+    assert_eq!(
+        coordinator_assignment.checkpoint.state.input[1..],
+        root.checkpoint.state.input[1..]
+    );
+    assert_eq!(
+        coordinator_assignment.checkpoint.state.input[0]["content"],
+        coordinator_assignment.instructions
+    );
+    assert!(
+        !coordinator_assignment
+            .instructions
+            .contains("You are the lead agent")
+    );
+    assert!(
+        !coordinator_assignment
+            .instructions
+            .contains("Main research agent name:")
+    );
+    assert!(coordinator.task.contains("Final example constraint."));
+    assert!(
+        coordinator_assignment
+            .tools
+            .iter()
+            .any(|tool| tool.name == beale_swarm::DELEGATE)
+    );
+    f.service
+        .store
+        .steer(
+            &run.id,
+            "operator",
+            &run.root_agent_id,
+            "user-example",
+            "Inspect the example boundary",
+        )
+        .unwrap();
+    let main_status = f
+        .service
+        .tool(
+            &lead,
+            "main-status-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":""}),
+        )
+        .unwrap();
+    assert_eq!(main_status["steering"][0]["from"], "user");
+    let sent = f
+        .service
+        .tool(
+            &lead,
+            "steer-example",
+            beale_swarm::STEER,
+            json!({"agent_id":coordinator.id,"message":"Keep the example boundary in scope"}),
+        )
+        .unwrap();
+    assert_eq!(sent["delivered"], true);
+    assert_eq!(
+        f.service
+            .tool(
+                &lead,
+                "steer-example",
+                beale_swarm::STEER,
+                json!({"agent_id":coordinator.id,"message":"Keep the example boundary in scope"})
+            )
+            .unwrap()["sequence"],
+        sent["sequence"]
+    );
+    assert!(
+        f.service
+            .tool(
+                &coordinator_assignment,
+                "invalid-steer-example",
+                beale_swarm::STEER,
+                json!({"agent_id":coordinator.id,"message":"Example"})
+            )
+            .is_err()
+    );
+    let coordinator_status = f
+        .service
+        .tool(
+            &coordinator_assignment,
+            "coordinator-status-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":""}),
+        )
+        .unwrap();
+    assert_eq!(coordinator_status["steering"][0]["from"], "main");
+    assert_eq!(
+        coordinator_status["steering"][0]["message"],
+        "Keep the example boundary in scope"
+    );
+    let worker: Agent = serde_json::from_value(
+        f.service
+            .tool(
+                &coordinator_assignment,
+                "worker-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"reviewer","task":"Inspect synthetic input"}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!worker.allow_subdelegation);
+    f.service.tick().await.unwrap();
+    let worker_assignment = f.assignment(&worker.assignment_id);
+    assert!(
+        !worker_assignment
+            .tools
+            .iter()
+            .any(|tool| tool.name == beale_swarm::DELEGATE)
+    );
+    f.complete(&worker.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    f.complete(&coordinator.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    for name in [beale_swarm::DELEGATE] {
+        assert!(!lead.tools.iter().any(|tool| tool.name == name));
+        assert!(
+            f.service
+                .tool(&lead, name, name, json!({}))
+                .unwrap_err()
+                .to_string()
+                .contains("only the session orchestrator")
+        );
+    }
+}
+
+#[tokio::test]
+async fn expired_cancelled_orchestrator_worker_does_not_hold_the_session_open() {
+    let f = Fixture::new().await;
+    let mut compute = f.service.db.session_compute(&f.root.session_id).unwrap();
+    compute.lead = compute.discovery;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_compute SET document=?2 WHERE session_id=?1",
+                params![f.root.session_id, serde_json::to_string(&compute)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut root = f.root.clone();
+    root.lease.assignment_id = "cancelled-worker-run-example".into();
+    root.agent_id = "cancelled-worker-lead-example".into();
+    root.role = "main".into();
+    let run = f
+        .service
+        .start(
+            root.clone(),
+            profile(),
+            FlowId::orchestrated(),
+            "Inspect synthetic input".into(),
+        )
+        .unwrap();
+    let coordinator = run
+        .agents
+        .iter()
+        .find(|agent| agent.role == "orchestrator")
+        .unwrap();
+    f.service.tick().await.unwrap();
+    let coordinator_assignment = f.assignment(&coordinator.assignment_id);
+    let worker: Agent = serde_json::from_value(
+        f.service
+            .tool(
+                &coordinator_assignment,
+                "worker-cancel-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"reviewer","task":"Inspect synthetic input"}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    f.service.tick().await.unwrap();
+    let lease = f.assignment(&worker.assignment_id).lease;
+    f.service
+        .store
+        .cancel(&run.id, &coordinator.id, &worker.id)
+        .unwrap();
+    f.service.db.with_connection(|db| {
+        db.execute("UPDATE runner_assignments SET document=json_set(document,'$.lease_expires_at_ms',1) WHERE id=?1",
+            [&worker.assignment_id])?;
+        Ok(())
+    }).unwrap();
+    f.service.tick().await.unwrap();
+    let observation = f
+        .service
+        .journal
+        .observation(&worker.assignment_id, crate::runner::now())
+        .unwrap()
+        .unwrap();
+    assert!(observation.completed && !observation.uncertain);
+    assert_eq!(observation.assignment.lease.epoch, lease.epoch + 1);
+    assert!(matches!(
+        observation.assignment.checkpoint.state.phase,
+        Phase::Done {
+            ending: Ending::Interrupted,
+            ..
+        }
+    ));
+    assert!(
+        f.service
+            .get(&run.id)
+            .unwrap()
+            .agent(&worker.id)
+            .unwrap()
+            .status
+            .terminal()
+    );
+    f.complete(&coordinator.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    assert!(
+        f.service
+            .journal
+            .observation(&root.lease.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn orchestrator_keeps_full_request_beyond_task_metadata_limit() {
+    let f = Fixture::new().await;
+    let mut compute = f.service.db.session_compute(&f.root.session_id).unwrap();
+    compute.lead = compute.discovery;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_compute SET document=?2 WHERE session_id=?1",
+                params![f.root.session_id, serde_json::to_string(&compute)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut root = f.root.clone();
+    root.lease.assignment_id = "long-context-run-example".into();
+    root.agent_id = "long-context-lead-example".into();
+    root.role = "main".into();
+    let request = format!(
+        "{}Final synthetic constraint.",
+        "Inspect example coverage. ".repeat(750)
+    );
+    root.checkpoint.state.input = vec![json!({"role":"user","content":request.clone()})];
+    let run = f
+        .service
+        .start(root, profile(), FlowId::orchestrated(), request.clone())
+        .unwrap();
+    assert!(
+        run.agents
+            .iter()
+            .all(|agent| agent.task.len() <= swarm::MAX_TASK_BYTES)
+    );
+    f.service.tick().await.unwrap();
+    let coordinator = f.assignment(&run.agents[1].assignment_id);
+    assert_eq!(coordinator.checkpoint.state.input[0]["content"], request);
+}
+
+#[tokio::test]
+async fn one_slot_orchestrator_cannot_queue_a_worker_it_would_block() {
+    let f = Fixture::new().await;
+    f.complete(&f.root.lease.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    let mut compute = f.service.db.session_compute(&f.root.session_id).unwrap();
+    compute.lead = compute.discovery;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_compute SET document=?2 WHERE session_id=?1",
+                params![f.root.session_id, serde_json::to_string(&compute)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    crate::swarm_limit::set(&f.service.db, &f.root.session_id, 1).unwrap();
+    let mut root = f.root.clone();
+    root.lease.assignment_id = "single-slot-run-example".into();
+    root.agent_id = "single-slot-lead-example".into();
+    root.role = "main".into();
+    let run = f
+        .service
+        .start(
+            root.clone(),
+            profile(),
+            FlowId::orchestrated(),
+            "Inspect synthetic input".into(),
+        )
+        .unwrap();
+    f.service.tick().await.unwrap();
+    let coordinator = f.assignment(&run.agents[1].assignment_id);
+    assert!(
+        f.service
+            .tool(
+                &coordinator,
+                "single-slot-delegate-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"worker","task":"Inspect synthetic input"}),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("one Swarm slot")
+    );
+    f.complete(&coordinator.lease.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    assert_eq!(f.service.get(&run.id).unwrap().agents.len(), 2);
+    assert_eq!(f.assignment(&root.lease.assignment_id).role, "main");
+}
+
+#[tokio::test]
+async fn reducing_to_one_slot_cancels_a_worker_still_waiting_for_admission() {
+    let f = Fixture::new().await;
+    f.complete(&f.root.lease.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    let mut compute = f.service.db.session_compute(&f.root.session_id).unwrap();
+    compute.lead = compute.discovery;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_compute SET document=?2 WHERE session_id=?1",
+                params![f.root.session_id, serde_json::to_string(&compute)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    crate::swarm_limit::set(&f.service.db, &f.root.session_id, 2).unwrap();
+    let mut root = f.root.clone();
+    root.lease.assignment_id = "reduced-slot-run-example".into();
+    root.agent_id = "reduced-slot-lead-example".into();
+    root.role = "main".into();
+    let run = f
+        .service
+        .start(
+            root,
+            profile(),
+            FlowId::orchestrated(),
+            "Inspect synthetic input".into(),
+        )
+        .unwrap();
+    f.service.tick().await.unwrap();
+    let coordinator = f.assignment(&run.agents[1].assignment_id);
+    let worker: Agent = serde_json::from_value(
+        f.service
+            .tool(
+                &coordinator,
+                "reduced-slot-delegate-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"worker","task":"Inspect synthetic input"}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    crate::swarm_limit::set(&f.service.db, &run.session_id, 1).unwrap();
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    assert_eq!(
+        f.service
+            .get(&run.id)
+            .unwrap()
+            .agent(&worker.id)
+            .unwrap()
+            .status,
+        AgentStatus::Cancelled
     );
 }
 

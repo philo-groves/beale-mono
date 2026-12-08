@@ -1,17 +1,81 @@
 //! Portable Swarm views and model tool inputs. Execution configuration is host-only.
+pub mod activity;
 pub mod artifacts;
+pub mod board;
 pub mod execution;
 pub mod objects;
 use crate::{agent_state::Ending, runner::Purpose};
 use serde::{Deserialize, Serialize};
 
-pub mod tasks;
 pub const FEATURE_ID: &str = "beale-swarm";
 
 pub const SCHEMA_VERSION: u32 = 2;
 pub const MAX_AGENTS: usize = 1024;
 pub const MAX_TASK_BYTES: usize = 16_384;
 pub const MAX_RESULT_BYTES: usize = 65_536;
+pub const MAX_STEERING_BYTES: usize = 4_096;
+pub const MAX_BOARD_MESSAGE_BYTES: usize = 4_096;
+pub const MAX_BOARD_PAGE: usize = 50;
+pub const STEER_PATH: &str = "/v1/sessions/turns/{id}/steer";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteeringRequest {
+    pub id: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteerAgent {
+    pub agent_id: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SteeringNote {
+    pub sequence: u64,
+    pub from: String,
+    pub message: String,
+}
+
+/// Run-scoped coordination, separate from workspace findings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardPost {
+    pub message: String,
+    #[serde(default)]
+    pub recipient_agent_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardRead {
+    pub after_sequence: u64,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardMessage {
+    pub sequence: u64,
+    pub from_agent_id: String,
+    pub from_role: String,
+    pub recipient_agent_id: Option<String>,
+    pub reply_to_sequence: Option<u64>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BoardPage {
+    pub messages: Vec<BoardMessage>,
+    pub next_sequence: u64,
+    pub has_more: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +87,12 @@ impl FlowId {
     pub fn lineage() -> Self {
         Self {
             name: "lineage".into(),
+            version: 1,
+        }
+    }
+    pub fn orchestrated() -> Self {
+        Self {
+            name: "orchestrated".into(),
             version: 1,
         }
     }

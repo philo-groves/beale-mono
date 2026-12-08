@@ -11,8 +11,8 @@ use rune_kit::{Markdown, MarkdownStyle};
 use crate::{
     Provider, SelectionMenu, State, ThemeStyle, catalog_index, effective_model_method,
     icons::{
-        ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, REPEAT, STOP, TARGET,
-        TERMINAL, WRENCH,
+        ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, STOP, TARGET, TERMINAL,
+        WRENCH,
     },
     in_place_menu, input_history, load_tool_detail_page, start_session_turn, toggle_selection_menu,
     toggle_tool_detail, ui_font, update_session_swarm_limit,
@@ -45,7 +45,7 @@ impl SwarmConfiguration {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::None => "None",
-            Self::Subagents => "Subagents",
+            Self::Subagents => "Classic Subagents",
         }
     }
 }
@@ -249,50 +249,6 @@ impl Effort {
             Self::High => ReasoningEffort::High,
             Self::XHigh => ReasoningEffort::Xhigh,
             Self::Max => ReasoningEffort::Max,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum RepeatPreset {
-    #[default]
-    None,
-    Minute,
-    Hour,
-    Day,
-    Week,
-    Month,
-}
-
-impl RepeatPreset {
-    pub(crate) const ALL: [Self; 6] = [
-        Self::None,
-        Self::Minute,
-        Self::Hour,
-        Self::Day,
-        Self::Week,
-        Self::Month,
-    ];
-
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Minute => "minute",
-            Self::Hour => "hour",
-            Self::Day => "day",
-            Self::Week => "week",
-            Self::Month => "month",
-        }
-    }
-
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::None => "No Repeat",
-            Self::Minute => "Every Minute",
-            Self::Hour => "Every Hour",
-            Self::Day => "Every Day",
-            Self::Week => "Every Week",
-            Self::Month => "Every Month",
         }
     }
 }
@@ -1111,7 +1067,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
             .color(theme.color("#eeeeee"))
             .on_edit(|state: &mut State| &mut state.new_research_time_limit_minutes)
             .on_input_change(|state: &mut State, _| {
-                normalize_goal_limit(
+                normalize_positive_limit(
                     &mut state.new_research_time_limit_minutes,
                     beale_contracts::MAX_SESSION_TIME_LIMIT_MINUTES,
                 );
@@ -1133,7 +1089,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
             .color(theme.color("#eeeeee"))
             .on_edit(|state: &mut State| &mut state.new_research_swarm_max_agents)
             .on_input_change(|state: &mut State, _| {
-                normalize_goal_limit(
+                normalize_positive_limit(
                     &mut state.new_research_swarm_max_agents,
                     u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
                 );
@@ -1275,13 +1231,6 @@ fn swarm_tool_label(name: &str, active: bool) -> Option<&'static str> {
         "swarm_delegate" => ("Delegating agent", "Delegated agent"),
         "swarm_status" => ("Checking Swarm status", "Checked Swarm status"),
         "swarm_cancel" => ("Cancelling agent", "Cancelled agent"),
-        "swarm_task_create" => ("Creating Swarm task", "Created Swarm task"),
-        "swarm_task_queue" => ("Queuing Swarm task", "Queued Swarm task"),
-        "swarm_task_status" => ("Inspecting Swarm task", "Inspected Swarm task"),
-        "swarm_task_list" => ("Listing Swarm tasks", "Listed Swarm tasks"),
-        "swarm_task_complete" => ("Completing Swarm task", "Completed Swarm task"),
-        "swarm_task_invalidate" => ("Invalidating Swarm task", "Invalidated Swarm task"),
-        "swarm_task_decide" => ("Deciding Swarm task", "Decided Swarm task"),
         "swarm_artifact_list" => ("Listing shared artifacts", "Listed shared artifacts"),
         "swarm_workspace_list" => ("Browsing workspace files", "Browsed workspace files"),
         "swarm_artifact_fetch" => ("Fetching shared artifact", "Fetched shared artifact"),
@@ -2048,7 +1997,7 @@ fn composer_history_key(state: &mut State, event: &KeyEvent, _: &mut Tx) -> bool
     }
 }
 
-fn normalize_goal_limit(edit: &mut TextEdit, max: u64) {
+fn normalize_positive_limit(edit: &mut TextEdit, max: u64) {
     let original = edit.text.as_bytes();
     let mut normalized = String::new();
     let mut value = 0_u64;
@@ -2087,113 +2036,6 @@ fn normalize_goal_limit(edit: &mut TextEdit, max: u64) {
     }
 }
 
-fn goal_limit_field(
-    edit: &TextEdit,
-    key: &'static str,
-    label: &'static str,
-    theme: ThemeStyle<'_>,
-    max: u64,
-    accessor: fn(&mut State) -> &mut TextEdit,
-) -> El {
-    row()
-        .w_full()
-        .center_y()
-        .gap(8.0)
-        .child(
-            text(label)
-                .grow(1.0)
-                .font(ui_font(13.0, 400.0))
-                .color(theme.color("#d4d4d4")),
-        )
-        .child(
-            text_input(edit, ui_font(13.0, 400.0))
-                .key(key)
-                .single_line()
-                .w(106.0)
-                .h(32.0)
-                .padding(7.0)
-                .placeholder("Unlimited", theme.color("#888888"))
-                .radius(8.0)
-                .continuous_corners()
-                .fill(theme.color("#303030"))
-                .color(theme.color("#eeeeee"))
-                .on_edit(accessor)
-                .on_input_change(move |state: &mut State, _| {
-                    normalize_goal_limit(accessor(state), max);
-                }),
-        )
-}
-
-pub(crate) fn goal_menu(state: &State, theme: ThemeStyle<'_>) -> El {
-    let selected = state.new_research_goal_mode;
-    in_place_menu::popup_surface(
-        col()
-            .key("goal-mode-menu")
-            .role("menu")
-            .label("Goal Mode")
-            .w(265.0)
-            .padding(8.0)
-            .gap(7.0)
-            .child(
-                row()
-                    .key("goal-mode-menu-toggle")
-                    .role("menuitem")
-                    .label(if selected {
-                        "Goal Mode, on"
-                    } else {
-                        "Goal Mode, off"
-                    })
-                    .w_full()
-                    .h(34.0)
-                    .px(8.0)
-                    .center_y()
-                    .radius(7.0)
-                    .hover(theme.color("#383838"))
-                    .on_press(|state: &mut State| {
-                        state.new_research_goal_mode = !state.new_research_goal_mode;
-                    })
-                    .child(
-                        text("Goal Mode")
-                            .grow(1.0)
-                            .font(ui_font(14.0, if selected { 550.0 } else { 400.0 }))
-                            .color(theme.color("#eeeeee")),
-                    )
-                    .child(
-                        el().key("goal-mode-checkbox")
-                            .size(18.0, 18.0)
-                            .center()
-                            .radius(5.0)
-                            .continuous_corners()
-                            .fill(theme.color(if selected { "#eeeeee" } else { "#303030" }))
-                            .child(if selected {
-                                icon(&CHECK, 13.0).color(theme.color("#0d0d0d"))
-                            } else {
-                                el().size(0.0, 0.0)
-                            }),
-                    ),
-            )
-            .child(el().w_full().h(1.0).fill(theme.color("#3b3b3b")))
-            .child(goal_limit_field(
-                &state.new_research_goal_max_turns,
-                "goal-mode-max-turns",
-                "Max turns",
-                theme,
-                i64::MAX as u64,
-                |state| &mut state.new_research_goal_max_turns,
-            ))
-            .child(goal_limit_field(
-                &state.new_research_goal_max_duration_minutes,
-                "goal-mode-max-duration",
-                "Max duration (min)",
-                theme,
-                crate::MAX_GOAL_DURATION_MINUTES,
-                |state| &mut state.new_research_goal_max_duration_minutes,
-            )),
-        theme.color("#242424"),
-    )
-    .anchored_fit("new-research-goal-control", Side::Bottom, Align::End, 4.0)
-}
-
 fn ribbon_status_dot(key: &'static str, theme: ThemeStyle<'_>) -> El {
     el().key(key)
         .absolute(20.0, 1.0)
@@ -2220,7 +2062,7 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
         row()
             .key("session-swarm-limit-control")
             .role("button")
-            .label(format!("Swarm maximum: {value} agents"))
+            .label(format!("Max Agents: {value}"))
             .h(28.0)
             .px(8.0)
             .center_y()
@@ -2251,7 +2093,12 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
                 }
             })
             .child(
-                text(format!("Swarm {value}"))
+                text("Max Agents")
+                    .font(ui_font(13.0, 500.0))
+                    .color(theme.color("#eeeeee")),
+            )
+            .child(
+                text(value.to_string())
                     .font(ui_font(13.0, 450.0))
                     .color(theme.color("#b8b8b8")),
             )
@@ -2296,7 +2143,7 @@ pub(crate) fn swarm_limit_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                     .color(theme.color("#eeeeee"))
                     .on_edit(|state: &mut State| &mut state.session_swarm_limit_edit)
                     .on_input_change(|state: &mut State, _| {
-                        normalize_goal_limit(
+                        normalize_positive_limit(
                             &mut state.session_swarm_limit_edit,
                             u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
                         );
@@ -2478,6 +2325,43 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
             .hover(theme.color("#eeeeee"))
             .on_press(start_session_turn);
     }
+    let orchestrated = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.compute.as_ref())
+        .map_or(
+            state.new_research_swarm == SwarmConfiguration::Subagents,
+            |compute| compute.swarm_configuration == "subagents",
+        );
+    if state.session_busy && state.session_stop_id.is_some() && has_text && orchestrated {
+        let steering = el()
+            .key("new-research-steer")
+            .role("button")
+            .label("Send direction to main agent")
+            .size(28.0, 28.0)
+            .center()
+            .radius(14.0)
+            .fill(if state.session_steering_pending {
+                theme.color("#303030")
+            } else {
+                theme.accent()
+            })
+            .child(
+                icon(&ARROW_RIGHT, 16.0).color(if state.session_steering_pending {
+                    theme.color("#777777")
+                } else {
+                    theme.accent_ink()
+                }),
+            );
+        let steering = if state.session_steering_pending {
+            steering
+        } else {
+            steering
+                .hover(theme.color("#eeeeee"))
+                .on_press(crate::send_session_steering)
+        };
+        return row().gap(8.0).center_y().child(steering).child(button);
+    }
     button
 }
 
@@ -2539,8 +2423,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .border(1.0, theme.color("#2a2a2a"))
         .child(composer_input)
         .child(composer_action(state, theme, has_workspaces));
-    let repeat_active = state.selection_menu == Some(SelectionMenu::Repeat);
-    let goal_active = state.selection_menu == Some(SelectionMenu::GoalMode);
     let workspace_menu_active = state.selection_menu == Some(SelectionMenu::ResearchWorkspace);
     let workspace_name = state
         .selected_research_workspace()
@@ -2647,13 +2529,15 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                 .center_y()
                 .radius(8.0)
                 .continuous_corners()
-                .fill(if goal_active {
+                .fill(if state.new_research_goal_mode {
                     theme.color("#303030")
                 } else {
                     Color::TRANSPARENT
                 })
                 .hover(theme.color("#303030"))
-                .on_press(|state: &mut State| toggle_selection_menu(state, SelectionMenu::GoalMode))
+                .on_press(|state: &mut State| {
+                    state.new_research_goal_mode = !state.new_research_goal_mode;
+                })
                 .child(
                     icon(&TARGET, 15.0).color(theme.color(if state.new_research_goal_mode {
                         "#eeeeee"
@@ -2663,41 +2547,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                 )
                 .child(if state.new_research_goal_mode {
                     ribbon_status_dot("new-research-goal-indicator", theme)
-                } else {
-                    el().size(0.0, 0.0)
-                }),
-        );
-    }
-    if show_draft_controls {
-        ribbon = ribbon.child(
-            row()
-                .key("new-research-repeat-control")
-                .role("button")
-                .label(format!(
-                    "Repeat schedule: {}",
-                    state.new_research_repeat.label()
-                ))
-                .size(28.0, 28.0)
-                .justify_center()
-                .center_y()
-                .radius(8.0)
-                .continuous_corners()
-                .fill(if repeat_active {
-                    theme.color("#303030")
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(theme.color("#303030"))
-                .on_press(|state: &mut State| toggle_selection_menu(state, SelectionMenu::Repeat))
-                .child(icon(&REPEAT, 15.0).color(theme.color(
-                    if state.new_research_repeat == RepeatPreset::None {
-                        "#a0a0a0"
-                    } else {
-                        "#eeeeee"
-                    },
-                )))
-                .child(if state.new_research_repeat != RepeatPreset::None {
-                    ribbon_status_dot("new-research-repeat-indicator", theme)
                 } else {
                     el().size(0.0, 0.0)
                 }),
@@ -2867,6 +2716,15 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
             theme,
         ));
     }
+    for (index, message) in state.session_steering_messages.iter().enumerate() {
+        transcript = transcript.child(transcript_message(
+            format!("session-steering-message-{index}"),
+            message.clone(),
+            true,
+            false,
+            theme,
+        ));
+    }
     let role_busy = state.session_role_busy();
     let role_live_events = state
         .session_live_events
@@ -2974,14 +2832,14 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
     }
     if state.session_busy && state.session_stop_pending {
         let mut panel = col().w_full().gap(8.0).child(
-            text("Some guest runners have not confirmed termination. If they remain unreachable, close this turn to fence their Beale access and record their outcomes as interrupted. Check external VMs or containers separately; this cannot prove their processes exited.")
+            text("Some assignments have not confirmed termination. Close this stopped turn after their leases expire to fence Beale access and record interrupted outcomes. Check external VMs or containers separately; this cannot prove their processes exited.")
                 .font(ui_font(12.0, 400.0))
                 .color(theme.color("#969696"))
                 .wrap(),
         );
         if !state.session_stopping {
             panel = panel.child(
-                crate::design::primary_button("Close turn with unconfirmed guests", theme)
+                crate::design::primary_button("Close stopped turn", theme)
                     .key("session-settle-stop")
                     .on_press(crate::settle_stopped_session_turn),
             );
@@ -3030,8 +2888,8 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
 mod tests {
     use super::{
         ComputePurpose, MenuSection, SwarmConfiguration, choices, combined_tool_series_label,
-        compute_menu_items, has_configured_provider, is_web_link, normalize_goal_limit, options,
-        reconcile_compute_selections, select_compute_cluster, select_swarm_configuration,
+        compute_menu_items, has_configured_provider, is_web_link, normalize_positive_limit,
+        options, reconcile_compute_selections, select_compute_cluster, select_swarm_configuration,
         selected_model, series_tool, swarm_enabled, swarm_menu_items, tool_single_label,
         work_duration,
     };
@@ -3107,7 +2965,7 @@ mod tests {
         assert_eq!(swarm_menu_items(&state).len(), 2);
         assert_eq!(swarm_menu_items(&state)[0].label, "None");
         assert!(swarm_menu_items(&state)[0].selected);
-        assert_eq!(swarm_menu_items(&state)[1].label, "Subagents");
+        assert_eq!(swarm_menu_items(&state)[1].label, "Classic Subagents");
         select_swarm_configuration(&mut state, "future-configuration");
         assert_eq!(state.new_research_swarm, SwarmConfiguration::None);
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
@@ -3128,6 +2986,42 @@ mod tests {
             runtime.state.new_research_swarm,
             SwarmConfiguration::Subagents
         );
+    }
+
+    #[test]
+    fn active_swarm_composer_offers_direction_beside_stop() {
+        let mut state = swarm_fixture(true, true);
+        state.new_research_swarm = SwarmConfiguration::Subagents;
+        state.session_busy = true;
+        state.session_stop_id = Some(uuid::Uuid::new_v4().to_string());
+        state.new_research_prompt = TextEdit::new("Inspect another example boundary");
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("new-research-steer").is_some());
+        assert!(runtime.find("new-research-stop").is_some());
+        runtime.state.new_research_swarm = SwarmConfiguration::None;
+        runtime.frame(1.0);
+        assert!(runtime.find("new-research-steer").is_none());
+    }
+
+    #[test]
+    fn goal_icon_toggles_without_a_menu_or_repeat_control() {
+        let state = visual_preview::fixture("research");
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("new-research-repeat-control").is_none());
+        let (x, y) = runtime.find("new-research-goal-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.state.new_research_goal_mode);
+        assert!(runtime.state.selection_menu.is_none());
+        assert!(runtime.find("goal-mode-max-turns").is_none());
+        assert!(runtime.find("goal-mode-max-duration").is_none());
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0);
+        assert!(!runtime.state.new_research_goal_mode);
     }
 
     #[test]
@@ -3942,19 +3836,19 @@ mod tests {
     }
 
     #[test]
-    fn goal_limit_fields_keep_only_positive_bounded_digits() {
+    fn numeric_limits_keep_only_positive_bounded_digits() {
         let mut edit = TextEdit::new("0");
-        normalize_goal_limit(&mut edit, 120);
+        normalize_positive_limit(&mut edit, 120);
         assert!(edit.text.is_empty());
 
         let mut edit = TextEdit::new("a0012b");
         edit.set_selection(2, 6);
-        normalize_goal_limit(&mut edit, 120);
+        normalize_positive_limit(&mut edit, 120);
         assert_eq!(edit.text, "12");
         assert_eq!((edit.anchor, edit.focus), (0, 2));
 
         let mut edit = TextEdit::new("1209");
-        normalize_goal_limit(&mut edit, 120);
+        normalize_positive_limit(&mut edit, 120);
         assert_eq!(edit.text, "120");
     }
 

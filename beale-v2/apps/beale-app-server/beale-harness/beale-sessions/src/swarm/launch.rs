@@ -461,7 +461,140 @@ impl NativeLauncher {
         output(start, None).await?;
         Ok(())
     }
+
+    async fn container_stopped(&self, id: &str, definition: &Container) -> Result<bool> {
+        let name = container_name(id, definition);
+        let mut inspect = command(engine(definition.engine));
+        inspect.args(["container", "inspect", &name]);
+        let data = match output_with_timeout(inspect, None, Duration::from_secs(15)).await {
+            Ok(data) => data,
+            Err(error) => {
+                // If the engine still answers inventory queries, absence of
+                // this exact container proves its runner cannot be running.
+                let mut list = command(engine(definition.engine));
+                list.args(["container", "ls", "--all", "--format", "{{.Names}}"]);
+                if let Ok(names) = output_with_timeout(list, None, Duration::from_secs(15)).await {
+                    let names = std::str::from_utf8(&names)?;
+                    if !names.lines().any(|entry| entry.trim() == name) {
+                        return Ok(true);
+                    }
+                }
+                return Err(error);
+            }
+        };
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&data)?;
+        ensure!(
+            rows.len() == 1
+                && rows[0]["Config"]["Labels"]["beale.swarm.container"]
+                    == definition.id.to_string(),
+            "container runtime identity conflict"
+        );
+        let running = rows[0]["State"]["Running"]
+            .as_bool()
+            .context("container process state unavailable")?;
+        if !running {
+            return Ok(true);
+        }
+        // Docker/Podman reads the process table from the owning engine. The
+        // guest runner need not be connected or able to answer a socket.
+        let platform: beale_contracts::runner_package::ImagePlatform =
+            serde_json::from_slice(&std::fs::read(self.root.join(id).join("platform.json"))?)?;
+        if platform.os == GuestOs::Windows {
+            let mut probe = command(engine(definition.engine));
+            probe.args([
+                "exec",
+                "--env",
+                &format!("BEALE_RUNTIME_ID={id}"),
+                &name,
+                "powershell.exe",
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                WINDOWS_CONTAINER_PROCESS_PROBE,
+            ]);
+            let result = output_with_timeout(probe, None, Duration::from_secs(15)).await?;
+            return process_probe_stopped(&result);
+        }
+        let mut top = command(engine(definition.engine));
+        match definition.engine {
+            ContainerEngine::Docker => {
+                // Docker requires PID in the ps output even when only the
+                // command line is needed by the guest liveness check.
+                top.args(["top", &name, "-eo", "pid,args"]);
+            }
+            ContainerEngine::Podman => {
+                top.args(["top", &name, "args"]);
+            }
+        }
+        let table = output_with_timeout(top, None, Duration::from_secs(15)).await?;
+        Ok(!process_table_contains(
+            &table,
+            &format!("{}/runner", guest_directory(id, false)),
+        )?)
+    }
 }
+fn process_table_contains(table: &[u8], executable: &str) -> Result<bool> {
+    let table = std::str::from_utf8(table).context("invalid guest process table")?;
+    let mut lines = table.lines();
+    let header = lines.next().context("empty guest process table")?.trim();
+    let columns = header.split_whitespace().collect::<Vec<_>>();
+    let has_pid = match columns.as_slice() {
+        [command]
+            if command.eq_ignore_ascii_case("COMMAND") || command.eq_ignore_ascii_case("ARGS") =>
+        {
+            false
+        }
+        [pid, command]
+            if pid.eq_ignore_ascii_case("PID")
+                && (command.eq_ignore_ascii_case("COMMAND")
+                    || command.eq_ignore_ascii_case("ARGS")) =>
+        {
+            true
+        }
+        _ => anyhow::bail!("guest process table has unknown format"),
+    };
+    let commands = lines.collect::<Vec<_>>();
+    ensure!(!commands.is_empty(), "guest process table has no processes");
+    for line in commands {
+        let command = if has_pid {
+            let line = line.trim_start();
+            let split = line
+                .find(char::is_whitespace)
+                .context("guest process row has no command")?;
+            let (pid, command) = line.split_at(split);
+            ensure!(
+                !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()),
+                "guest process row has invalid PID"
+            );
+            command.trim_start()
+        } else {
+            line.trim()
+        };
+        if command.contains(executable) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+#[cfg(any(windows, target_os = "macos", test))]
+fn vm_power_off(state: &str) -> bool {
+    matches!(state, "Off" | "Off (Critical)")
+}
+fn process_probe_stopped(result: &[u8]) -> Result<bool> {
+    match std::str::from_utf8(result)?.trim() {
+        "stopped" => Ok(true),
+        "running" => Ok(false),
+        _ => anyhow::bail!("guest runner process state unavailable"),
+    }
+}
+const WINDOWS_CONTAINER_PROCESS_PROBE: &str = r#"
+$ErrorActionPreference='Stop'
+$runner=Join-Path ('C:\beale-'+$env:BEALE_RUNTIME_ID) 'runner.exe'
+$processes=@(Get-CimInstance Win32_Process -Filter "Name='runner.exe'" -ErrorAction Stop)
+if (@($processes | Where-Object { -not $_.CommandLine }).Count -gt 0) { throw 'Runner process details unavailable' }
+if (@($processes | Where-Object { $_.CommandLine.Contains($runner) }).Count -gt 0) { 'running' } else { 'stopped' }
+"#;
 fn container_name(id: &str, definition: &Container) -> String {
     if definition.allow_auto_scaling {
         format!("beale-swarm-{id}")
@@ -482,23 +615,10 @@ fn guest_directory(id: &str, windows: bool) -> String {
 impl Launcher for NativeLauncher {
     fn stopped<'a>(&'a self, id: &'a str, resource: &'a Resource) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            let Resource::Container { definition } = resource else {
-                return Ok(false);
-            };
-            let mut inspect = command(engine(definition.engine));
-            inspect.args(["container", "inspect", &container_name(id, definition)]);
-            let data = output_with_timeout(inspect, None, Duration::from_secs(8)).await?;
-            let rows: Vec<serde_json::Value> = serde_json::from_slice(&data)?;
-            ensure!(
-                rows.len() == 1
-                    && rows[0]["Config"]["Labels"]["beale.swarm.container"]
-                        == definition.id.to_string(),
-                "container runtime identity conflict"
-            );
-            let running = rows[0]["State"]["Running"]
-                .as_bool()
-                .context("container process state unavailable")?;
-            Ok(!running)
+            match resource {
+                Resource::Container { definition } => self.container_stopped(id, definition).await,
+                Resource::Vm { id: vm } => self.vm_stopped(id, vm).await,
+            }
         })
     }
     fn memory<'a>(
@@ -767,6 +887,15 @@ fn executable(path: &Path) -> Result<()> {
 #[cfg(windows)]
 impl NativeLauncher {
     fn vm_command(&self, id: &str, vm: &str, script: &str) -> Result<Command> {
+        self.vm_command_with_session(id, vm, script, WINDOWS_SESSION)
+    }
+    fn vm_command_with_session(
+        &self,
+        id: &str,
+        vm: &str,
+        script: &str,
+        session: &str,
+    ) -> Result<Command> {
         use base64::Engine;
         let vm_id = uuid::Uuid::parse_str(
             vm.strip_prefix("hyper-v:")
@@ -779,8 +908,7 @@ impl NativeLauncher {
             PathBuf::from(std::env::var_os("SystemRoot").context("Windows root unavailable")?)
                 .join("System32/WindowsPowerShell/v1.0/powershell.exe");
         let mut process = command(shell);
-        let script =
-            format!("{WINDOWS_SESSION}\n{script}\n}} finally {{ Remove-PSSession $session }}");
+        let script = format!("{session}\n{script}\n}} finally {{ Remove-PSSession $session }}");
         let encoded = base64::engine::general_purpose::STANDARD.encode(
             script
                 .encode_utf16()
@@ -800,6 +928,26 @@ impl NativeLauncher {
             .env("BEALE_GUEST_PASSWORD", guest.password)
             .env("BEALE_RUNTIME_ID", id);
         Ok(process)
+    }
+    async fn vm_stopped(&self, id: &str, vm: &str) -> Result<bool> {
+        let machines = beale_fleet::virtual_machine_inventory()
+            .await
+            .map_err(|_| anyhow::anyhow!("VM power state unavailable"))?;
+        let machine = machines
+            .iter()
+            .find(|machine| machine.id == vm)
+            .context("VM power state unavailable")?;
+        if vm_power_off(&machine.state) {
+            return Ok(true);
+        }
+        ensure!(
+            machine.state == "Running",
+            "VM is not in a definitive running or off state"
+        );
+        let probe =
+            self.vm_command_with_session(id, vm, WINDOWS_PROCESS_PROBE, WINDOWS_OBSERVE_SESSION)?;
+        let result = output_with_timeout(probe, None, Duration::from_secs(12)).await?;
+        process_probe_stopped(&result)
     }
     async fn vm_prepare(&self, id: &str, vm: &str) -> Result<()> {
         let (package, binary) = self.package("x86_64-pc-windows-msvc").await?;
@@ -859,6 +1007,28 @@ try {
 $guestRoot=Invoke-Command -Session $session -ArgumentList $env:BEALE_RUNTIME_ID -ScriptBlock {param($id) $p=Join-Path $env:ProgramData ('Beale\Swarm\'+$id);New-Item -ItemType Directory -Force -Path $p | Out-Null;$p}
 "#;
 #[cfg(windows)]
+const WINDOWS_OBSERVE_SESSION: &str = r#"
+$ErrorActionPreference='Stop'
+[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+$credential=[PSCredential]::new($env:BEALE_GUEST_USER,(ConvertTo-SecureString $env:BEALE_GUEST_PASSWORD -AsPlainText -Force))
+Remove-Item Env:BEALE_GUEST_USER,Env:BEALE_GUEST_PASSWORD
+$vm=Get-VM -Id ([Guid]::Parse($env:BEALE_VM_ID)) -ErrorAction Stop
+if ($vm.State -ne 'Running') { throw 'VM is not running' }
+$session=New-PSSession -VMId $vm.Id -Credential $credential -ErrorAction Stop
+try {
+"#;
+#[cfg(windows)]
+const WINDOWS_PROCESS_PROBE: &str = r#"
+$running=Invoke-Command -Session $session -ArgumentList $env:BEALE_RUNTIME_ID -ScriptBlock {
+ param($id)
+ $runner=Join-Path (Join-Path $env:ProgramData ('Beale\Swarm\'+$id)) 'runner.exe'
+ $processes=@(Get-CimInstance Win32_Process -Filter "Name='runner.exe'" -ErrorAction Stop)
+ if (@($processes | Where-Object { -not $_.CommandLine }).Count -gt 0) { throw 'Runner process details unavailable' }
+ @($processes | Where-Object { $_.CommandLine.Contains($runner) }).Count -gt 0
+}
+if ($running) { 'running' } else { 'stopped' }
+"#;
+#[cfg(windows)]
 const WINDOWS_PREPARE: &str = r#"
 Copy-Item -LiteralPath $env:BEALE_GUEST_BINARY -Destination ($guestRoot+'\runner.exe') -ToSession $session -Force
 Invoke-Command -Session $session -ArgumentList $guestRoot,$env:BEALE_GUEST_DIGEST -ScriptBlock {
@@ -891,6 +1061,30 @@ impl NativeLauncher {
             "invalid Tart VM"
         );
         Ok(name)
+    }
+    async fn vm_stopped(&self, id: &str, vm: &str) -> Result<bool> {
+        let name = self.tart_name(vm)?;
+        let machines = beale_fleet::virtual_machine_inventory()
+            .await
+            .map_err(|_| anyhow::anyhow!("VM power state unavailable"))?;
+        let machine = machines
+            .iter()
+            .find(|machine| machine.id == vm)
+            .context("VM power state unavailable")?;
+        if vm_power_off(&machine.state) {
+            return Ok(true);
+        }
+        ensure!(
+            machine.state == "Running",
+            "VM is not in a definitive running or off state"
+        );
+        let mut probe = command("tart");
+        probe.args(["exec", name, "/bin/sh", "-c", "ps -axo command"]);
+        let table = output_with_timeout(probe, None, Duration::from_secs(12)).await?;
+        Ok(!process_table_contains(
+            &table,
+            &format!(".beale/swarm/{id}/runner"),
+        )?)
     }
     async fn tart(&self, name: &str, script: &str, input: Option<Vec<u8>>) -> Result<Vec<u8>> {
         let mut shell = None;
@@ -988,6 +1182,9 @@ impl NativeLauncher {
 }
 #[cfg(not(any(windows, target_os = "macos")))]
 impl NativeLauncher {
+    async fn vm_stopped(&self, _id: &str, _vm: &str) -> Result<bool> {
+        Ok(false)
+    }
     async fn vm_prepare(&self, _id: &str, _vm: &str) -> Result<()> {
         anyhow::bail!("VM provider unavailable on this host")
     }
@@ -999,6 +1196,42 @@ impl NativeLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn process_table_requires_a_known_format_and_exact_runtime_path() {
+        let table = b"COMMAND\n/bin/sh -c while true\n/beale-example/runner --state-dir /beale-example/state\n";
+        assert!(process_table_contains(table, "/beale-example/runner").unwrap());
+        assert!(!process_table_contains(table, "/beale-other/runner").unwrap());
+        let docker = b"PID   COMMAND\n21    /bin/sh -c while true\n42    /beale-example/runner --state-dir /beale-example/state\n";
+        assert!(process_table_contains(docker, "/beale-example/runner").unwrap());
+        assert!(!process_table_contains(docker, "/beale-other/runner").unwrap());
+        assert!(
+            process_table_contains(
+                b"PID COMMAND\ninvalid /beale-example/runner\n",
+                "/beale-example/runner"
+            )
+            .is_err()
+        );
+        assert!(process_table_contains(b"unknown\nrunner\n", "runner").is_err());
+        assert!(process_table_contains(b"COMMAND\n", "runner").is_err());
+    }
+
+    #[test]
+    fn only_powered_off_vms_prove_guest_termination() {
+        assert!(vm_power_off("Off"));
+        assert!(vm_power_off("Off (Critical)"));
+        for state in ["Running", "Saved", "Paused", "Stopping", "Unknown"] {
+            assert!(!vm_power_off(state));
+        }
+    }
+
+    #[test]
+    fn guest_process_probe_requires_an_explicit_state() {
+        assert!(process_probe_stopped(b"stopped\r\n").unwrap());
+        assert!(!process_probe_stopped(b"running\r\n").unwrap());
+        assert!(process_probe_stopped(b"unknown\r\n").is_err());
+        assert!(process_probe_stopped(b"").is_err());
+    }
 
     struct TempPackageRoot(PathBuf);
     impl TempPackageRoot {

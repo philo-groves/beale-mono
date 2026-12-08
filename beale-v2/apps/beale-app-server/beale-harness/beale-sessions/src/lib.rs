@@ -11,7 +11,7 @@ pub mod swarm;
 mod swarm_limit;
 mod time_limit;
 
-#[cfg(feature = "runbooks")]
+#[cfg(any(feature = "runbooks", feature = "swarm"))]
 use axum::Json;
 use axum::{
     Router,
@@ -694,14 +694,13 @@ impl SessionRuntime {
     #[cfg(feature = "swarm")]
     pub fn start_swarm_scheduler(&self) -> anyhow::Result<tokio::task::JoinHandle<()>> {
         let service = self.swarm()?.clone();
-        let state = self.state.clone();
         let memory_host = self.memory_host.clone();
         Ok(tokio::spawn(async move {
             let scheduling = async {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
                 loop {
                     tick.tick().await;
-                    if let Err(error) = service.tick_manual(Some(&state)).await {
+                    if let Err(error) = service.tick().await {
                         beale_host_log::error!("Swarm reconciliation failed: {error:#}");
                     }
                 }
@@ -797,86 +796,36 @@ fn session_router(state: SessionState) -> Router {
         beale_contracts::WORKSPACE_SURFACE_ACTIVITY_PATH,
         get(surface_activity::snapshot),
     );
-    #[cfg(feature = "runbooks")]
-    let router = router.route(runbooks::CELL_RUN_PATH, post(run_runbook_cell));
 
-    #[cfg(feature = "swarm")]
-    let router = router.route(
-        beale_contracts::SESSION_TURN_SETTLE_PATH,
-        post(settle_stopped_turn),
-    );
     #[cfg(feature = "swarm")]
     let router = router
         .route(
-            beale_contracts::swarm::objects::PATH,
-            post(object_counts::get).layer(DefaultBodyLimit::max(4096)),
+            beale_contracts::SESSION_TURN_SETTLE_PATH,
+            post(settle_stopped_turn),
         )
         .route(
-            beale_contracts::swarm::artifacts::client::LIST_PATH,
-            post(swarm::task_artifacts::list).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            beale_contracts::swarm::artifacts::client::MANIFEST_PATH,
-            post(swarm::task_artifacts::manifest).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route(
-            beale_contracts::swarm::artifacts::client::READ_PATH,
-            post(swarm::task_artifacts::read).layer(DefaultBodyLimit::max(4096)),
+            beale_contracts::swarm::STEER_PATH,
+            post(steer_swarm_turn).layer(DefaultBodyLimit::max(4_608)),
         );
     #[cfg(feature = "swarm")]
     let router = router.route(
-        beale_contracts::swarm::tasks::client::PATH,
-        post(swarm::task_http::query).layer(DefaultBodyLimit::max(
-            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
-        )),
-    );
-
-    #[cfg(feature = "swarm")]
-    let router = router.route(
-        beale_contracts::swarm::tasks::client::sidebar::PATH,
-        post(swarm::task_http::sidebar).layer(DefaultBodyLimit::max(
-            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
-        )),
+        beale_contracts::swarm::objects::PATH,
+        post(object_counts::get).layer(DefaultBodyLimit::max(4096)),
     );
     #[cfg(feature = "swarm")]
     let router = router.route(
         beale_contracts::swarm::execution::PATH,
-        post(swarm::task_http::execution).layer(DefaultBodyLimit::max(4096)),
+        post(swarm::execution_http::execution).layer(DefaultBodyLimit::max(4096)),
     );
     #[cfg(feature = "swarm")]
     let router = router.route(
-        beale_contracts::swarm::tasks::client::operator::SUBMIT_PATH,
-        post(swarm::task_http::submit).layer(DefaultBodyLimit::max(
-            beale_contracts::swarm::tasks::client::operator::MAX_BYTES,
-        )),
+        beale_contracts::swarm::board::PATH,
+        post(swarm::execution_http::board).layer(DefaultBodyLimit::max(4096)),
     );
     #[cfg(feature = "swarm")]
     let router = router.route(
-        beale_contracts::swarm::tasks::client::compute::PATH,
-        post(swarm::task_http::change_compute).layer(DefaultBodyLimit::max(
-            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
-        )),
-    );
-    #[cfg(feature = "swarm")]
-    let router = router.route(
-        beale_contracts::swarm::tasks::client::cancel::PATH,
-        post(swarm::task_http::cancel).layer(DefaultBodyLimit::max(
-            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
-        )),
-    );
-    #[cfg(feature = "swarm")]
-    let router = router.route(
-        beale_contracts::swarm::tasks::client::abandon::PATH,
-        post(swarm::task_http::abandon).layer(DefaultBodyLimit::max(
-            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
-        )),
-    );
-    #[cfg(feature = "swarm")]
-    let router = router.route(
-        beale_contracts::swarm::tasks::client::requeue::PATH,
-        post(swarm::task_http::requeue).layer(DefaultBodyLimit::max(
-            beale_contracts::swarm::tasks::client::MAX_REQUEST_BYTES,
-        )),
+        beale_contracts::swarm::activity::PATH,
+        post(swarm::execution_http::activity).layer(DefaultBodyLimit::max(4096)),
     );
     let router = router.layer(DefaultBodyLimit::max(20_000));
 
@@ -1983,6 +1932,44 @@ async fn settle_stopped_turn(
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+#[cfg(feature = "swarm")]
+async fn steer_swarm_turn(
+    State(state): State<SessionState>,
+    RoutePath(id): RoutePath<String>,
+    headers: HeaderMap,
+    Json(request): Json<beale_contracts::swarm::SteeringRequest>,
+) -> Result<StatusCode, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let id = parse_id(&id)?;
+    if !beale_contracts::swarm::identifier(&request.id)
+        || !beale_contracts::swarm::text(
+            &request.message,
+            beale_contracts::swarm::MAX_STEERING_BYTES,
+        )
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let active: bool = state
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_recovery WHERE id=?1 AND done=0 AND stopped=0)",
+        [id.to_string()], |row| row.get(0),
+    )?)
+        })
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !active {
+        return Err(StatusCode::CONFLICT);
+    }
+    let service = state.swarm.get().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    service
+        .steer_turn(&id.to_string(), &request)
+        .map_err(|_| StatusCode::CONFLICT)?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn stream_turn(

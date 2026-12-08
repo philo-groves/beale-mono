@@ -59,41 +59,38 @@ impl Backend for Scripted {
                 *count += 1;
                 step
             };
-            let child = assignment.parent_agent_id.is_some();
-            let calls = if (self.hold_command && step == 0)
-                || (self.hold_after_delegate && !child && step >= 2)
+            let lead = assignment.role == "main";
+            let orchestrator = assignment.role == "orchestrator";
+            let worker = !lead && !orchestrator;
+            let calls = if (self.hold_command && lead && step == 0)
+                || (self.hold_after_delegate && (orchestrator || lead) && step >= 1)
             {
                 vec![InferenceCall { id: "command-example".into(), name: beale_tools::COMMAND_TOOL_NAME.into(),
                     arguments: json!({"command":if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" }}).to_string() }]
-            } else if step == 0 {
-                vec![InferenceCall { id: "write-example".into(), name: "write".into(),
-                    arguments: serde_json::to_string_pretty(&json!({"path":if child { "child-example.txt" } else { "main-example.txt" },"content":"Synthetic host output"})).unwrap() }]
-            } else if !self.delegate && !self.hold_command && !child && step == 1 {
-                vec![InferenceCall { id: "publish-example".into(), name: beale_contracts::swarm::artifacts::PUBLISH.into(),
-                    arguments: json!({"path":"main-example.txt","name":"Example host artifact","description":"Synthetic fixture"}).to_string() }]
-            } else if !self.delegate && !self.hold_command && !child && step == 2 {
-                vec![InferenceCall { id: "fetch-example".into(), name: beale_contracts::swarm::artifacts::FETCH.into(),
-                    arguments: json!({"source":"workspace","reference":"main-example.txt","destination":"fetched-example.txt"}).to_string() }]
-            } else if self.delegate && !child && step == 1 {
+            } else if orchestrator && self.delegate && step == 0 {
                 vec![InferenceCall { id: "delegate-example".into(), name: beale_swarm::DELEGATE.into(),
                     arguments: json!({"purpose":"discovery","role":"worker","task":"Write a synthetic fixture on the selected compute."}).to_string() }]
-            } else {
-                if self.delegate && !child {
+            } else if orchestrator {
+                if self.delegate {
+                    let run_id: String = self
+                        .host
+                        .0
+                        .db
+                        .with_connection(|db| {
+                            Ok(db.query_row(
+                                "SELECT run_id FROM swarm_members WHERE assignment_id=?1",
+                                [&assignment.lease.assignment_id],
+                                |row| row.get(0),
+                            )?)
+                        })
+                        .unwrap();
                     tokio::time::timeout(std::time::Duration::from_secs(10), async {
                         loop {
-                            let run = self
-                                .host
-                                .0
-                                .swarm
-                                .get()
-                                .unwrap()
-                                .get(&assignment.lease.assignment_id)
-                                .unwrap();
-                            if run
-                                .agents
-                                .iter()
-                                .any(|agent| agent.parent_id.is_some() && agent.status.terminal())
-                            {
+                            let run = self.host.0.swarm.get().unwrap().get(&run_id).unwrap();
+                            if run.agents.iter().any(|agent| {
+                                agent.parent_id.as_deref() == Some(&assignment.agent_id)
+                                    && agent.status.terminal()
+                            }) {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -102,6 +99,17 @@ impl Backend for Scripted {
                     .await
                     .unwrap();
                 }
+                vec![]
+            } else if step == 0 {
+                vec![InferenceCall { id: "write-example".into(), name: "write".into(),
+                    arguments: serde_json::to_string_pretty(&json!({"path":if worker { "child-example.txt" } else { "main-example.txt" },"content":"Synthetic host output"})).unwrap() }]
+            } else if !self.delegate && !self.hold_command && lead && step == 1 {
+                vec![InferenceCall { id: "publish-example".into(), name: beale_contracts::swarm::artifacts::PUBLISH.into(),
+                    arguments: json!({"path":"main-example.txt","name":"Example host artifact","description":"Synthetic fixture"}).to_string() }]
+            } else if !self.delegate && !self.hold_command && lead && step == 2 {
+                vec![InferenceCall { id: "fetch-example".into(), name: beale_contracts::swarm::artifacts::FETCH.into(),
+                    arguments: json!({"source":"workspace","reference":"main-example.txt","destination":"fetched-example.txt"}).to_string() }]
+            } else {
                 vec![]
             };
             Ok(Response::Inference(InferenceResult::Completed {
@@ -124,7 +132,7 @@ impl Backend for Scripted {
         call: &'a PendingCall,
     ) -> BoxFuture<'a, anyhow::Result<Action>> {
         Box::pin(async move {
-            if self.delay_child_tool && assignment.parent_agent_id.is_some() {
+            if self.delay_child_tool && assignment.role == "worker" {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
             self.host.tool(assignment, profile, call).await
@@ -140,6 +148,10 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
     for delegate in [false, true] {
         let (root, state, recovery) = registered_fixture().await;
         let (mut request, _) = recovery.current().unwrap();
+        request.prompt = format!(
+            "Review synthetic scope. {} Final example constraint.",
+            "Inspect the example repository carefully. ".repeat(12)
+        );
         request.compute = Some(
             beale_contracts::compute::Selection {
                 swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
@@ -221,7 +233,7 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
             );
         }
         let run = state.swarm.get().unwrap().get(&format!("{id}.1")).unwrap();
-        assert_eq!(run.agents.len(), if delegate { 2 } else { 1 });
+        assert_eq!(run.agents.len(), if delegate { 3 } else { 2 });
         let live = super::Recovery {
             db: state.db.clone(),
             id: id.to_string(),
@@ -245,12 +257,22 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
                 .iter()
                 .any(|event| event.kind == SessionStreamKind::ToolFinished as i32)
         );
-        assert_eq!(
+        assert!(
             events
                 .iter()
-                .any(|event| event.kind == SessionStreamKind::SubagentStarted as i32),
-            delegate
+                .any(|event| event.kind == SessionStreamKind::SubagentStarted as i32)
         );
+        assert!(events.iter().all(|event| {
+            event.subagent_id.is_empty() || Uuid::parse_str(&event.subagent_id).is_ok()
+        }));
+        assert!(events.iter().any(|event| {
+            event.kind == SessionStreamKind::SubagentStarted as i32
+                && event.subagent_id == run.agents[1].id
+                && event.subagent.as_ref().is_some_and(|summary| {
+                    summary.task == run.agents[1].task
+                        && summary.task.contains("Final example constraint.")
+                })
+        }));
         if delegate {
             assert!(events.iter().any(|event| {
                 event.kind == SessionStreamKind::ToolFinished as i32
@@ -493,11 +515,14 @@ async fn stopped_swarm_turn_waits_for_child_to_finish_stopping() {
         loop {
             let run = state.swarm.get().unwrap().get(&assignment_id);
             if let Ok(run) = run
-                && let Some(child) = run.agents.iter().find(|agent| agent.parent_id.is_some())
+                && let (Some(coordinator), Some(worker)) = (
+                    run.agents.iter().find(|agent| agent.role == "orchestrator"),
+                    run.agents.iter().find(|agent| agent.role == "worker"),
+                )
             {
                 let running: i64 = state.db.with_connection(|db| Ok(db.query_row(
                     "SELECT COUNT(DISTINCT assignment_id) FROM runner_operations WHERE assignment_id IN (?1,?2) AND kind='call_tool' AND state='running'",
-                    beale_storage::rusqlite::params![assignment_id, child.assignment_id], |row| row.get(0)
+                    beale_storage::rusqlite::params![coordinator.assignment_id, worker.assignment_id], |row| row.get(0)
                 )?)).unwrap();
                 if running == 2 { break; }
             }
@@ -507,14 +532,22 @@ async fn stopped_swarm_turn_waits_for_child_to_finish_stopping() {
     sender.send_replace(true);
     let detail = tokio::time::timeout(std::time::Duration::from_secs(10), task)
         .await
-        .unwrap()
+        .unwrap_or_else(|_| {
+            let run = state.swarm.get().unwrap().get(&assignment_id).unwrap();
+            panic!("stop did not settle: {:?}", run.agents);
+        })
         .unwrap()
         .unwrap();
     assert_eq!(detail.messages.last().unwrap().text, crate::STOPPED_ANSWER);
     let run = state.swarm.get().unwrap().get(&assignment_id).unwrap();
     assert!(run.finished());
-    assert_eq!(detail.subagents.len(), 1);
-    assert_eq!(detail.subagents[0].status, "cancelled");
+    assert_eq!(detail.subagents.len(), 2);
+    assert!(
+        detail
+            .subagents
+            .iter()
+            .all(|agent| agent.status == "cancelled")
+    );
     let live = super::Recovery {
         db: state.db.clone(),
         id: id.to_string(),

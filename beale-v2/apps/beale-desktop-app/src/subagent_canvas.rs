@@ -162,7 +162,7 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
         row()
             .key("subagent-canvas-tab-bar")
             .w_full()
-            .h(crate::runbook_canvas::TAB_BAR_HEIGHT)
+            .h(crate::surface_canvas::TAB_BAR_HEIGHT)
             .px(12.0)
             .center_y()
             .fill(theme.color(CONTENT_SURFACE_COLOR))
@@ -192,7 +192,7 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
                             .hover(theme.color("#484848"))
                             .on_press(|state: &mut State| {
                                 state.canvas_subagent = None;
-                                state.canvas_open = state.canvas_runbook.has_views();
+                                state.canvas_open = state.canvas_surface.active().is_some();
                                 if !state.canvas_open {
                                     state.session_sidenav_visible = true;
                                 }

@@ -1,5 +1,4 @@
 //! Swarm-owned catalog and resumable filesystem transfer wire contracts.
-pub mod client;
 use serde::{Deserialize, Serialize};
 
 pub const CAPABILITY: &str = "swarm-artifacts.v1";

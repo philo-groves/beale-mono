@@ -1191,6 +1191,66 @@ impl Journal {
         })
     }
 
+    /// Commit a host checkpoint whose receipt was interrupted by a restart.
+    /// The checkpoint and its receipt share a transaction, so an indeterminate
+    /// receipt cannot have partially changed the saved checkpoint.
+    pub(crate) fn reconcile_host_checkpoint(&self, id: &str, now: u64) -> anyhow::Result<bool> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (mut assignment, _, completed) = saved_assignment(&tx, id)?;
+            if completed || assignment.runner_id != HOST_RUNNER || assignment.lease_expires_at_ms > now {
+                return Ok(false);
+            }
+            let pending = tx.query_row(
+                "SELECT id,attempt,fingerprint,request FROM runner_operations WHERE assignment_id=?1 AND kind='checkpoint' AND state='indeterminate'",
+                [id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?)),
+            ).optional()?;
+            let Some((operation_id, 0, fingerprint, request)) = pending else {
+                return Ok(false);
+            };
+            let Request::Checkpoint(operation) = serde_json::from_str::<Request>(&request)? else {
+                return Ok(false);
+            };
+            let mut payload = serde_json::to_value(Request::Checkpoint(operation.clone()))?;
+            payload["payload"]["context"]["lease"]["epoch"] = serde_json::json!(0);
+            if fingerprint != digest(&serde_json::to_vec(&payload)?) {
+                return Ok(false);
+            }
+            let context = &operation.context;
+            let save = &operation.payload;
+            let other: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND (id!=?2 OR attempt!=0) AND state!='committed')",
+                params![id, operation_id],
+                |row| row.get(0),
+            )?;
+            if other || context.operation_id != operation_id || context.lease != assignment.lease
+                || context.config_revision != assignment.config_revision
+                || save.expected_revision != assignment.checkpoint.revision
+                || save.checkpoint.revision != save.expected_revision.checked_add(1).ok_or_else(|| fault(ErrorCode::Invalid))?
+            {
+                return Ok(false);
+            }
+            for incorporated in &save.incorporated_operations {
+                let committed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND id=?2 AND state='committed')",
+                    params![id, incorporated],
+                    |row| row.get(0),
+                )?;
+                if !committed {
+                    return Ok(false);
+                }
+            }
+            check_checkpoint_receipts(&tx, &assignment, save)?;
+            assignment.checkpoint = save.checkpoint.clone();
+            tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![id, encode(&assignment)?])?;
+            put_response(&tx, context, 0, &Response::CheckpointCommitted { revision: assignment.checkpoint.revision }, "committed")?;
+            drop_superseded_requests(&tx, id, &save.incorporated_operations)?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     pub(super) fn heartbeat(
         &self,
         runner: &str,
@@ -1277,6 +1337,30 @@ impl Journal {
             params![id, encode(&assignment)?],
         )?;
         Ok(())
+    }
+
+    /// Fence an expired guest assignment after its owner requested cancellation.
+    /// The caller decides whether that cancellation may be settled automatically.
+    pub(crate) fn abandon_expired_guest(
+        &self,
+        lease: &Lease,
+        now: u64,
+        detail: &str,
+    ) -> anyhow::Result<bool> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (assignment, _, completed) = saved_assignment(&tx, &lease.assignment_id)?;
+            if completed
+                || assignment.runner_id == HOST_RUNNER
+                || assignment.lease != *lease
+                || assignment.lease_expires_at_ms > now
+            {
+                return Ok(false);
+            }
+            Self::abandon_on(&tx, &lease.assignment_id, now, detail)?;
+            tx.commit()?;
+            Ok(true)
+        })
     }
 
     /// Host-only recovery fence. Retains operation identities and receipts; this

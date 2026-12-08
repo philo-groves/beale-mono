@@ -1,3 +1,4 @@
+pub(crate) const TAB_BAR_HEIGHT: f32 = 42.0;
 use beale_contracts::v1::WorkspaceSurface;
 use rune::{El, ScrollSpec, col, el, icon, row, text};
 
@@ -99,7 +100,7 @@ pub(crate) fn close(state: &mut State, id: &str) {
         });
         state.workspace_surface_connecting = None;
         if state.canvas_surface.active().is_none() {
-            state.canvas_open = state.canvas_runbook.has_views() || state.canvas_subagent.is_some();
+            state.canvas_open = state.canvas_subagent.is_some();
         }
     }
 }
@@ -115,7 +116,7 @@ pub(crate) fn sync(state: &mut State) {
                 .position(|surface| surface.id == active)
         });
         if state.canvas_surface.active().is_none() {
-            state.canvas_open = state.canvas_runbook.has_views() || state.canvas_subagent.is_some();
+            state.canvas_open = state.canvas_subagent.is_some();
         }
     }
 }
@@ -125,7 +126,7 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     let mut tabs = row()
         .key("surface-canvas-tab-scroll")
         .w_full()
-        .h(crate::runbook_canvas::TAB_BAR_HEIGHT)
+        .h(TAB_BAR_HEIGHT)
         .px(12.0)
         .center_y()
         .gap(7.0)
@@ -206,7 +207,7 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
         col()
             .key("surface-canvas-tab-bar")
             .w_full()
-            .h(crate::runbook_canvas::TAB_BAR_HEIGHT)
+            .h(TAB_BAR_HEIGHT)
             .fill(theme.color(CONTENT_SURFACE_COLOR))
             .child(tabs),
     )

@@ -16,7 +16,7 @@ VIEWS = [
     'automations', 'tracking', 'providers', 'custom', 'safety', 'guardian',
     'appearance', 'typography', 'archive', 'archive-chats', 'dialog', 'menu', 'picker',
     'anthropic', 'openrouter', 'xai', 'zai', 'api-key', 'custom-editor',
-    'graph-editor', 'model-menu', 'goal-menu', 'surface-add', 'surface-delete',
+    'graph-editor', 'model-menu', 'goal-mode', 'surface-add', 'surface-delete',
     'relationship', 'workspace-name', 'workspace-rule', 'feature-detail',
     'plugin-add', 'plugin-detail', 'fleet-connect', 'fleet-import', 'fleet-detail',
     'safety-rule', 'finding-detail', 'campaign',

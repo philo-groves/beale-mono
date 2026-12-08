@@ -1,14 +1,17 @@
 use super::*;
 use crate::flow::{Flow, Lineage};
+use beale_contracts::swarm::{
+    BoardPost, BoardRead, MAX_BOARD_MESSAGE_BYTES, MAX_BOARD_PAGE, activity as activity_contract,
+    board,
+};
 use std::sync::Arc;
-mod task_queue;
 
 #[test]
 fn migration_restores_cancelled_child_status_from_saved_run() {
     let path = std::env::temp_dir().join(format!("beale-swarm-example-{}", Uuid::new_v4()));
     let _cleanup = Cleanup(path.clone());
     let db = HostDatabase::open(&path).unwrap();
-    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..MIGRATIONS.len() - 1])
+    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..MIGRATIONS.len() - 4])
         .unwrap();
     db.with_connection(|connection| {
         connection.execute_batch(
@@ -115,6 +118,457 @@ impl Fixture {
 }
 
 #[test]
+fn operator_activity_records_coordination_once_and_scopes_pages() {
+    let fixture = Fixture::new();
+    fixture.running("root-example");
+    let child = fixture.child("root-example", "delegate-example");
+    fixture
+        .store
+        .delegate(
+            "run-example",
+            "root-example",
+            "delegate-example",
+            &Delegate {
+                purpose: beale_contracts::runner::Purpose::Discovery,
+                allow_subdelegation: true,
+                role: "worker".into(),
+                task: "Independent example task".into(),
+            },
+        )
+        .unwrap();
+    fixture
+        .store
+        .board_post(
+            "run-example",
+            "root-example",
+            "message-example",
+            &BoardPost {
+                message: "Coordinate the example review".into(),
+                recipient_agent_id: Some(child.id.clone()),
+                reply_to_sequence: None,
+            },
+        )
+        .unwrap();
+    fixture
+        .store
+        .cancel("run-example", "root-example", &child.id)
+        .unwrap();
+    fixture
+        .store
+        .cancel("run-example", "root-example", &child.id)
+        .unwrap();
+    let mut request = activity_contract::Request {
+        version: activity_contract::VERSION,
+        workspace_id: "workspace-example".into(),
+        session_id: "session-example".into(),
+        after_sequence: None,
+        limit: 2,
+    };
+    let latest = fixture.store.activity_session_page(&request).unwrap();
+    latest.validate(&request).unwrap();
+    assert_eq!(latest.entries.len(), 2);
+    assert!(latest.has_more);
+    assert_eq!(latest.entries[0].kind, activity::Kind::Message);
+    assert_eq!(
+        latest.entries[1].kind,
+        activity::Kind::CancellationRequested
+    );
+    request.after_sequence = Some(latest.entries[0].sequence);
+    let newer = fixture.store.activity_session_page(&request).unwrap();
+    assert_eq!(newer.entries.len(), 1);
+    assert_eq!(newer.entries[0].kind, activity::Kind::CancellationRequested);
+    request.session_id = "session-other".into();
+    assert!(
+        fixture
+            .store
+            .activity_session_page(&request)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn board_messages_are_run_scoped_private_paged_and_idempotent() {
+    let fixture = Fixture::new();
+    fixture.running("root-example");
+    let alice = fixture.child("root-example", "delegate-alice-example");
+    let bob = fixture.child("root-example", "delegate-bob-example");
+    let public = BoardPost {
+        message: "Review the shared example boundary".into(),
+        recipient_agent_id: None,
+        reply_to_sequence: None,
+    };
+    let first = fixture
+        .store
+        .board_post(
+            "run-example",
+            "root-example",
+            "board-public-example",
+            &public,
+        )
+        .unwrap();
+    assert_eq!(first.sequence, 1);
+    assert_eq!(first.from_role, "lead");
+    for invalid in [
+        BoardPost {
+            message: String::new(),
+            recipient_agent_id: None,
+            reply_to_sequence: None,
+        },
+        BoardPost {
+            message: "x".repeat(MAX_BOARD_MESSAGE_BYTES + 1),
+            recipient_agent_id: None,
+            reply_to_sequence: None,
+        },
+        BoardPost {
+            message: "Example".into(),
+            recipient_agent_id: Some("outside-example".into()),
+            reply_to_sequence: None,
+        },
+    ] {
+        assert!(
+            fixture
+                .store
+                .board_post(
+                    "run-example",
+                    "root-example",
+                    "board-invalid-example",
+                    &invalid
+                )
+                .is_err()
+        );
+    }
+    assert_eq!(
+        fixture
+            .store
+            .board_post(
+                "run-example",
+                "root-example",
+                "board-public-example",
+                &public
+            )
+            .unwrap(),
+        first
+    );
+    let direct = BoardPost {
+        message: "Please inspect the example parser".into(),
+        recipient_agent_id: Some(alice.id.clone()),
+        reply_to_sequence: Some(first.sequence),
+    };
+    let second = fixture
+        .store
+        .board_post(
+            "run-example",
+            "root-example",
+            "board-direct-example",
+            &direct,
+        )
+        .unwrap();
+    assert_eq!(second.sequence, 2);
+    assert!(
+        fixture
+            .store
+            .board_post(
+                "run-example",
+                "root-example",
+                "board-public-reply-example",
+                &BoardPost {
+                    message: "A public summary cannot link a private message".into(),
+                    recipient_agent_id: None,
+                    reply_to_sequence: Some(second.sequence),
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .board_post(
+                "run-example",
+                "root-example",
+                "board-direct-example",
+                &public
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("identity conflict")
+    );
+    assert!(
+        fixture
+            .store
+            .board_post(
+                "run-example",
+                &bob.id,
+                "board-hidden-reply-example",
+                &BoardPost {
+                    message: "I cannot see that message".into(),
+                    recipient_agent_id: None,
+                    reply_to_sequence: Some(second.sequence),
+                }
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("reply is unavailable")
+    );
+    let third = fixture
+        .store
+        .board_post(
+            "run-example",
+            &alice.id,
+            "board-reply-example",
+            &BoardPost {
+                message: "I am checking the example parser".into(),
+                recipient_agent_id: Some("root-example".into()),
+                reply_to_sequence: Some(second.sequence),
+            },
+        )
+        .unwrap();
+    assert_eq!(third.sequence, 3);
+    let page = |agent_id: &str, after_sequence, limit| {
+        fixture
+            .store
+            .board_read(
+                "run-example",
+                agent_id,
+                &BoardRead {
+                    after_sequence,
+                    limit,
+                },
+            )
+            .unwrap()
+    };
+    let alice_first = page(&alice.id, 0, 1);
+    assert_eq!(alice_first.messages, vec![first.clone()]);
+    assert_eq!(alice_first.next_sequence, 1);
+    assert!(alice_first.has_more);
+    assert_eq!(
+        page(&alice.id, 1, 2).messages,
+        vec![second.clone(), third.clone()]
+    );
+    assert_eq!(page(&bob.id, 0, 50).messages, vec![first.clone()]);
+    assert_eq!(
+        page("root-example", 0, 50).messages,
+        vec![first, second, third]
+    );
+    assert!(
+        fixture
+            .store
+            .board_read(
+                "run-example",
+                "outside-example",
+                &BoardRead {
+                    after_sequence: 0,
+                    limit: 1
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .board_post(
+                "run-example",
+                "outside-example",
+                "outside-post-example",
+                &public
+            )
+            .is_err()
+    );
+    assert!(
+        fixture
+            .store
+            .board_read(
+                "run-example",
+                &alice.id,
+                &BoardRead {
+                    after_sequence: 0,
+                    limit: MAX_BOARD_PAGE + 1
+                }
+            )
+            .is_err()
+    );
+    let reopened = Store::open(
+        HostDatabase::open(&fixture.path).unwrap(),
+        Registry::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened
+            .board_read(
+                "run-example",
+                &alice.id,
+                &BoardRead {
+                    after_sequence: 0,
+                    limit: 50
+                }
+            )
+            .unwrap()
+            .messages
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn operator_board_pages_join_session_runs_without_crossing_sessions() {
+    let fixture = Fixture::new();
+    for index in 0..3 {
+        fixture
+            .store
+            .board_post(
+                "run-example",
+                "root-example",
+                &format!("post-example-{index}"),
+                &BoardPost {
+                    message: format!("Synthetic note {index}"),
+                    recipient_agent_id: None,
+                    reply_to_sequence: None,
+                },
+            )
+            .unwrap();
+    }
+    let mut next = fixture.store.get("run-example").unwrap();
+    next.id = "run-next-example".into();
+    next.revision = 0;
+    next.root_agent_id = "root-next-example".into();
+    next.agents[0].id = next.root_agent_id.clone();
+    next.agents[0].assignment_id = "assignment-next-example".into();
+    fixture
+        .store
+        .start(
+            next,
+            &serde_json::json!({"private_profile":"example-profile"}),
+        )
+        .unwrap();
+    fixture
+        .store
+        .board_post(
+            "run-next-example",
+            "root-next-example",
+            "post-next-example",
+            &BoardPost {
+                message: "Synthetic continuation".into(),
+                recipient_agent_id: None,
+                reply_to_sequence: None,
+            },
+        )
+        .unwrap();
+    let mut request = board::Request {
+        version: board::VERSION,
+        workspace_id: "workspace-example".into(),
+        session_id: "session-example".into(),
+        before_sequence: None,
+        after_sequence: None,
+        limit: 2,
+    };
+    let latest = fixture.store.board_session_page(&request).unwrap();
+    latest.validate(&request).unwrap();
+    assert_eq!(
+        latest
+            .entries
+            .iter()
+            .map(|entry| entry.note.sequence)
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+    assert_eq!(latest.entries[1].run_id, "run-next-example");
+    assert!(latest.has_more);
+    request.before_sequence = Some(3);
+    let older = fixture.store.board_session_page(&request).unwrap();
+    assert_eq!(
+        older
+            .entries
+            .iter()
+            .map(|entry| entry.note.sequence)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert!(!older.has_more);
+    request.before_sequence = None;
+    request.after_sequence = Some(2);
+    let newer = fixture.store.board_session_page(&request).unwrap();
+    assert_eq!(
+        newer
+            .entries
+            .iter()
+            .map(|entry| entry.note.sequence)
+            .collect::<Vec<_>>(),
+        [3, 4]
+    );
+    request.after_sequence = None;
+    request.session_id = "session-other".into();
+    assert!(
+        fixture
+            .store
+            .board_session_page(&request)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+}
+
+#[test]
+fn retired_assessor_is_cancelled_before_dispatch() {
+    let fixture = Fixture::new();
+    fixture.running("root-example");
+    let assessor = fixture
+        .store
+        .delegate(
+            "run-example",
+            "root-example",
+            "retired-assessor-example",
+            &Delegate {
+                purpose: beale_contracts::runner::Purpose::Discovery,
+                allow_subdelegation: false,
+                role: "task-assessor".into(),
+                task: "Review a synthetic result".into(),
+            },
+        )
+        .unwrap();
+    let directives = fixture.store.plan("run-example").unwrap();
+    assert_eq!(directives, vec![Directive::Stop(assessor.id.clone())]);
+    assert!(
+        fixture
+            .store
+            .get("run-example")
+            .unwrap()
+            .agent(&assessor.id)
+            .unwrap()
+            .cancel_requested
+    );
+}
+
+#[test]
+fn legacy_task_attempt_is_cancelled_before_dispatch() {
+    let fixture = Fixture::new();
+    fixture.running("root-example");
+    let worker = fixture.child("root-example", "legacy-worker-example");
+    fixture.store.db.with_connection(|db| {
+        db.execute("INSERT INTO swarm_task_records(workspace_id,id,document) VALUES('workspace-example','task-example','{}')", [])?;
+        db.execute(
+            "INSERT INTO swarm_task_attempts(id,workspace_id,task_id,run_id,agent_id,assignment_id,status,document) VALUES('attempt-example','workspace-example','task-example','run-example',?1,?2,'queued',?3)",
+            params![worker.id, worker.assignment_id, serde_json::json!({
+                "id":"attempt-example", "task_id":"task-example", "run_id":"run-example",
+                "agent_id":worker.id, "assignment_id":worker.assignment_id, "status":"queued"
+            }).to_string()],
+        )?;
+        Ok(())
+    }).unwrap();
+    let directives = fixture.store.plan("run-example").unwrap();
+    assert_eq!(directives, vec![Directive::Stop(worker.id.clone())]);
+    assert!(
+        fixture
+            .store
+            .get("run-example")
+            .unwrap()
+            .agent(&worker.id)
+            .unwrap()
+            .cancel_requested
+    );
+}
+
+#[test]
 fn metric_samples_follow_committed_lineage_revisions_and_page_by_cursor() {
     let f = Fixture::new();
     let initial = metrics::session_metrics(&f.store.db, "session-example", None, 0, 1)
@@ -165,49 +619,6 @@ fn metric_samples_follow_committed_lineage_revisions_and_page_by_cursor() {
         .unwrap();
     assert_eq!(legacy.current.running, 1);
     assert!(!legacy.history_complete);
-}
-
-#[test]
-fn guest_review_uses_only_operator_task_instructions() {
-    use beale_contracts::swarm::tasks::{Origin, Priority, TaskSpec};
-    let f = Fixture::new();
-    let tasks = crate::tasks::TaskStore::open(f.store.db.clone()).unwrap();
-    let task = tasks
-        .create(
-            "workspace-example",
-            "operator-task-example",
-            Origin::Operator,
-            TaskSpec {
-                description: "Example tool setup".into(),
-                instructions: "The operator allows installing example CLI tools.".into(),
-                invalidation_condition: "The example fixture is unavailable.".into(),
-                completion_criteria: "Record the synthetic result.".into(),
-                priority: Priority::Normal,
-                purpose: beale_contracts::runner::Purpose::Discovery,
-                depends_on: vec![],
-            },
-        )
-        .unwrap();
-    f.store.db.with_connection(|db| {
-        db.execute(
-            "INSERT INTO swarm_manual_tasks(task_id,run_id,session_id,agent_id,attempt_id,queued_at_ms) VALUES(?1,'run-operator-example','session-operator-example','agent-operator-example','attempt-operator-example',1)",
-            [&task.id],
-        )?;
-        Ok(())
-    }).unwrap();
-    assert_eq!(
-        f.store
-            .operator_session_prompt("session-operator-example")
-            .unwrap()
-            .as_deref(),
-        Some("Example tool setup\n\nThe operator allows installing example CLI tools.")
-    );
-    assert!(
-        f.store
-            .operator_session_prompt("session-agent-example")
-            .unwrap()
-            .is_none()
-    );
 }
 
 #[test]

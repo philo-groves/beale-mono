@@ -1,13 +1,13 @@
 # Beale desktop preview
 
-New Research shows a Swarm selector above Compute. When Swarm is enabled for the selected workspace, choose None for standalone work or Subagents. With Swarm disabled, the selector remains visible, muted, and disabled with a Feature Disabled value. Standalone work shows Agent Compute; Subagents shows Lead Compute, Discovery Compute, and Validation Compute. The first session request includes the selected mode and compute clusters. Local Only runs the main agent and subagents on the app-server host, including Subagents sessions. Lead Compute is independent from Discovery and Validation Compute. Only explicit VM/container selections use guest runners through the app-server proxy; Swarm itself does not require guest setup. Local standalone work retains the app-server session loop.
+New Research shows a Swarm selector above Compute. During an active Classic Subagents turn, the composer can send direction to the main agent while keeping Stop available. When Swarm is enabled for the selected workspace, choose None for standalone work or Classic Subagents. With Swarm disabled, the selector remains visible, muted, and disabled with a Feature Disabled value. Standalone work shows Agent Compute; Classic Subagents shows Lead Compute, Discovery Compute, and Validation Compute. The first session request includes the selected mode and compute clusters. Local Only runs the main agent and subagents on the app-server host, including Classic Subagents sessions. Lead Compute is independent from Discovery and Validation Compute. Only explicit VM/container selections use guest runners through the app-server proxy; Swarm itself does not require guest setup. Local standalone work retains the app-server session loop.
 
-When Subagents is enabled and selected, a Swarm header tab opens a live topology view. Compact app-server cards group local, VM, and container resources with capacity pies and current agent counts. Hover or select a pie to see its agents and latest commentary. Inference and workspace-enabled Findings, Memories, Surfaces, Runbooks, and Artifacts appear as surrounding cards with workspace totals; Memories totals include entities and assertions. The muted count beside the Swarm title shows active agents against the session maximum. The view updates from session events, the execution snapshot, and workspace object counts while visible. Its dot grid matches the Surfaces graph. Returning to the view shows the last matching session snapshot and workspace totals immediately, then refreshes them in the background. A failed execution refresh preserves the last valid placements; before the first snapshot, the card reports that placement is unavailable. Protocol 3.35 adds the object count query; update Desktop and app servers together.
+When Classic Subagents is enabled and selected, a Swarm header tab opens a live topology view. Compact app-server cards group local, VM, and container resources with capacity pies and current agent counts. Hover or select a pie to see its agents and latest commentary. Inference and workspace-enabled Findings, Surfaces, and Artifacts appear as surrounding cards with workspace totals. The muted count beside the Swarm title shows active agents against the session maximum. The view updates from session events, the execution snapshot, and workspace object counts while visible. Its dot grid matches the Surfaces graph. Returning to the view shows the last matching session snapshot and workspace totals immediately, then refreshes them in the background. A failed execution refresh preserves the last valid placements; before the first snapshot, the card reports that placement is unavailable. Protocol 3.35 adds the object count query; update Desktop and app servers together.
 
 New Research offers an optional Time Limit under Compute. Enter whole minutes or leave it empty for no limit. The main agent and Swarm workers are asked to finish at the limit; remaining work is stopped after up to 10 more minutes. Protocol 3.28 requires updating Desktop and app servers together.
 
 Stop requests are sent even while a session stream is being admitted. For Swarm turns, the app server records the request, reports nonterminal agents as stopping, and waits for guest agents to confirm termination before completing the turn. Desktop reports a pending stop and makes Stop available again after a wait so the request can be retried if a guest or connection remains unresponsive.
-If guest assignments remain unconfirmed after Stop, the recovery view offers Close turn with unconfirmed guests. This fences expired guest leases and records interrupted outcomes, but external guest processes may still run and must be checked separately. Protocol 3.41 carries the stopping subagent status, durable stop state, and settlement endpoint; update Desktop and app servers together.
+If assignments remain unconfirmed after Stop, the recovery view offers Close stopped turn. It settles cancelled work that never dispatched and fences expired guest or idle in-process host assignments as interrupted. External processes may still run and must be checked separately. Protocol 3.41 carries the stopping subagent status, durable stop state, and settlement endpoint; update Desktop and app servers together.
 
 Container Image can use a local Dockerfile. Load a UTF-8 file or describe the needed tools to the default model. Generation streams progress, reasoning, and the candidate source in a cancellable Quick Chat style panel; the resulting source remains editable in the container dialog before approval. The Dockerfile is saved with the container definition and built by its owning app server when a worker first prepares that container. No local files are included in the build context; multi-stage `COPY --from` works. The resulting image must pass the existing runner probe. Existing image references still work. Protocol 3.29 requires updating Desktop and app servers together.
 
@@ -25,13 +25,11 @@ HackerOne and Bugcrowd Research Kits are enabled globally by default in Settings
 
 The desktop writes timestamped diagnostics to `logs/desktop.log` beneath `BEALE_V2_HOME` or `~/.beale/v2` and prints the path at startup. The file rotates at 5 MiB with three backups; errors also appear on stderr. Connection changes and session load or turn failures are recorded without prompts or transcripts.
 
-Saved session turns can contain up to 4,096 tool summaries across the returned transcript. Adjacent base, Webfetch, Surfaces, Findings, Memories, Runbooks, Agent Feedback, and Goal Mode calls appear as one expandable row between commentary or reasoning entries, with counts by tool type; standalone calls show their available input or goal state. Collapsed completed work hides tool activity, commentary, and reasoning summaries while keeping the agent's final message visible. The desktop keeps live activity expanded when a turn or reload fails and retains the current transcript on a failed reload.
+Saved session turns can contain up to 4,096 tool summaries across the returned transcript. Adjacent base, Webfetch, Surfaces, Findings, Agent Feedback, and Goal Mode calls appear as one expandable row between commentary or reasoning entries, with counts by tool type; standalone calls show their available input or goal state. Collapsed completed work hides tool activity, commentary, and reasoning summaries while keeping the agent's final message visible. The desktop keeps live activity expanded when a turn or reload fails and retains the current transcript on a failed reload.
 
 Features includes optional Webfetch with a single `webfetch` tool for web search and readable page retrieval. It starts disabled and supports workspace scoping for local sessions. Enable it in Extensions > Features.
 
 Features includes optional Agent Feedback with one on-demand `agent_feedback` tool. It has no desktop report viewer; the app-server writes reports to its private `agent-feedback.jsonl` for development review.
-
-The optional Memories feature appears in Features with four on-demand, read-only agent tools. The app-server processes completed main and subagent turns asynchronously using the configured default small model. Session transcript search reads the existing host transcript; long-term entities and sourced assertions live in a separate local `memories.sqlite`. Host-authenticated status, retry, and disabled-workspace clear routes are available through protocol 2.12.
 
 The Extensions Plugins view opens on All Plugins; Available shows only uninstalled plugins, and Installed shows only installed plugins. Cards show a small squircle mark beside each name. The details area lists Skills, Scripts, References, and Assets above a divider, then MCP Servers, Tools, Prompt Templates, and Resources. Skill file counts come from the validated package; installed MCP inventories are discovered at server launch. Cards fill a responsive grid with up to four columns. Its info button opens a selectable, scrollable view of the plugin's `plugin.json` manifest. The desktop fetches the validated manifest from the app-server when connected and can show its embedded manifest for bundled plugins while offline. An installed Plugin card has a workspace dropdown beside its toggle. It starts at All Workspaces; select individual workspaces to limit where the Plugin applies, or deselect all for No Workspaces.
 
@@ -65,11 +63,15 @@ While the sidenav is collapsed, hover a top icon rail button to open that view's
 
 Workspace and research views have two navigable header tabs: the workspace view on the left and New Research or the session on the right. New Research is available as soon as a workspace opens and creates a draft for that workspace. Opening research from a workspace preserves its selected section, including Findings, Guidance, or Identity. Drafts show New Research with its existing icon; loading, running, and saved sessions show the robot icon and Main Agent. Switching tabs preserves draft text and session execution state. Header tabs default to a 240px maximum and shrink together as more agent tabs fill the window; the workspace tab can expand up to 360px for a long label. Neighboring tabs share one straight vertical separator, with no line before the first tab. Hover highlights use the selected tab's rounded shape and hide the separators on its sides. Workspace names truncate in narrow headers to keep the session tab and window controls accessible.
 
-The Home sidebar has a Workspaces/Tasks dropdown above its collection area. Workspaces shows the existing list, a bordered plus button beside the dropdown for creating a workspace, and a bordered search icon at the far right. Hovering anywhere on a saved session row shows its full title, time since its last saved message, and workspace name beside the sidebar. Hovering a workspace row shows its name, session count, and directory. During a New Research draft, an active italic New Session row appears beneath its selected workspace and returns to the same draft when clicked. Tasks shows planned work and status filters when Swarm is enabled. Its plus button opens New Task.
+The Home sidebar has a Workspaces label above its collection area. It shows the existing list, a bordered plus button for creating a workspace, and a bordered search icon at the far right. Hovering anywhere on a saved session row shows its full title, time since its last saved message, and workspace name beside the sidebar. Hovering a workspace row shows its name, session count, and directory. During a New Research draft, an active italic New Session row appears beneath its selected workspace and returns to the same draft when clicked.
 
 For a Swarm-enabled session, the Swarm topology groups resources in app-server cards. Each started VM or container instance is an outlined circle; active agents fill one capacity slice each. Circles stack within a card as needed, and the card grows vertically. Hovering a circle opens a popout with active agent roles and their latest commentary, refreshed while the Swarm view is visible. A resource without running agents remains outlined, including during startup. The session sidenav retains the subagent count without resource rows. Protocol 3.27 and peer compute protocol 4 require updating Desktop and participating app servers together.
 
-The New Research composer prompts "Research with Beale" and has a ribbon with a top and side border, a folder icon, selected workspace name, and menu chevron. The workspace menu lists saved workspaces and changes only this research draft. It initially uses the last opened workspace when available, otherwise the first listed workspace; with no saved workspaces, the ribbon shows Select Workspace without an active menu. Its repeat icon opens draft presets for no repeat or every minute, hour, day, week, or month. A green dot appears on the Repeat button when a preset other than No Repeat is selected, and on the Goal Mode button when enabled for the draft. These selections are retained while navigating the draft; repeat scheduling is not connected to the app-server yet.
+The Swarm view places its title at the workspace-title position, beside Status and Messaging tabs. Status shows the topology. Messaging shows a flat, read-only list of public and directed agent coordination messages for the selected session, including previous Swarm runs. It refreshes while open and can page to earlier messages. The Desktop reads through an authenticated app-server route; posting stays with Swarm agents.
+
+When a session has an orchestrator, a separate Orchestrator card appears below the session sidenav card. It polls the app-server activity feed while visible and shows worker spawns, cancellation requests, board messages, steering, and agent outcomes. The card keeps the newest events in a scrollable list and is absent for Classic Subagents sessions.
+
+The New Research composer prompts "Research with Beale" and has a ribbon with a top and side border, a folder icon, selected workspace name, and menu chevron. The workspace menu lists saved workspaces and changes only this research draft. It initially uses the last opened workspace when available, otherwise the first listed workspace; with no saved workspaces, the ribbon shows Select Workspace without an active menu. During a Swarm session, the ribbon shows Max Agents and a muted current value that opens the live agent ceiling control. Clicking the Goal Mode target icon toggles it for the draft, with a green dot while enabled. Repeat scheduling setup is not available in the composer or Automations view yet.
 
 The desktop displays OpenAI catalog names with spaces in place of dashes in both Providers and New Research, including when a running app-server sends older dashed labels. Model IDs remain unchanged.
 
@@ -95,9 +97,11 @@ cargo run -p beale-desktop-app -- --snap target/beale-desktop-snap.png --scale 1
 
 The desktop checks the app-server's versioned protobuf health endpoint, retries every two seconds, and offers `--check-connection` and `--provider-status` commands. OpenAI, xAI, Anthropic, and Z.ai support same-device subscription sign-in and API keys; OpenRouter uses API keys. Configured subscriptions offer Reconnect alongside Forget, and an expired OpenAI refresh grant points to Reconnect in the model picker. Anthropic sign-in opens the official Claude terminal, while Z.ai sign-in opens ZCode Model Settings. The Custom tab manages named OpenAI-compatible chat APIs, optional keys, and model IDs, with model discovery through the app-server. Each configured provider can become the Default Provider. Built-in providers load their model catalogs and save lead/small defaults; custom providers save those defaults with their definition. Provider and model choices use anchored menus. The app-server owns credentials and returns only status and model metadata to the desktop.
 
+OpenAI subscription models are provided by the app-server's local Codex catalog. GPT-6.1 Sol, GPT-6.1 Terra, GPT-6.2 Sol, and GPT-6.2 Astra appear in Daybreak Red mode; Daybreak Blue mode hides them because OpenAI requires Red approval to use their Daybreak Blue access program. API-key models come from OpenAI's live model list and are subject to the same Daybreak selection.
+
 New Research sends composer text through the selected provider. Completed turns, intermediate model commentary, reasoning summaries when supplied, and tool activity appear in the scrollable transcript and persist in app-server storage. Commentary keeps the regular text color; reasoning summaries and tool rows use the muted text color. Separate reasoning parts remain distinct while streaming and after reload. Model commentary and supplied summaries remain visible after a turn completes; the Working disclosure controls tool activity. Sessions can be reopened beneath their workspace in the Home sidebar.
 
-In a session, the list icon immediately left of Canvas opens an inset Session sidenav card at the top right. It opens automatically after a successful memory, lead, finding, runbook, or surface creation, or a graph subagent delegation; opening Canvas closes it. Both panels slide in and out. The card grows with its content. Below the small regular-weight heading and duration, an icon row shows compact session tokens on the left and muted input/output counts on the right; another shows the cache hit rate to one decimal place on the left and cached tokens on the right. Row accessibility labels retain exact counts, the cache-rate denominator, and telemetry coverage. Token totals include the selected top-level agent and its subagent calls in peer graphs; other sessions retain their session-wide totals. Calls without cache telemetry are excluded from the cache-rate denominator; an unavailable rate is shown as a dash. The duration counter sums completed turn durations from app-server storage and the current running turn, excluding time between turns. The app-server totals include turns outside the recent transcript window.
+In a session, the list icon immediately left of Canvas opens an inset Session sidenav card at the top right. It opens automatically after a successful lead, finding, or surface creation, or a graph subagent delegation; opening Canvas closes it. Both panels slide in and out. The card grows with its content. Below the small regular-weight heading and duration, an icon row shows compact session tokens on the left and muted input/output counts on the right; another shows the cache hit rate to one decimal place on the left and cached tokens on the right. Row accessibility labels retain exact counts, the cache-rate denominator, and telemetry coverage. Token totals include the selected top-level agent and its subagent calls in peer graphs; other sessions retain their session-wide totals. Calls without cache telemetry are excluded from the cache-rate denominator; an unavailable rate is shown as a dash. The duration counter sums completed turn durations from app-server storage and the current running turn, excluding time between turns. The app-server totals include turns outside the recent transcript window.
 
 Graph sessions show a per-role Subagents row with total and active counts. Its popover groups active, completed, and failed children, shows three of each until expanded, and opens a child transcript in Canvas. The child view reuses the session message, reasoning, and tool components; saved activity loads in pages and tool output remains inspectable. Parent transcripts no longer mix in child commentary.
 
@@ -105,7 +109,7 @@ The Session heading has a Tracking icon that opens a scrollable modal. Overview 
 
 The Tokens tab retains the token summary cards, input/output bars, mix ring, and ranked model breakdown. The All agents / Main / Subagents tabs filter token cards, activity chart, mix, reporting coverage, and models together. Token values cover the selected top-level agent and its subagents in peer graphs, across saved and live calls; other sessions retain session-wide values. Empty agent groups and unavailable older breakdowns have distinct states. The cumulative chart uses up to seven actual active-work samples including endpoints. Model sources retain provider and authentication identity; missing telemetry remains unavailable. The modal keeps close controls visible in smaller windows and closes with Done, the close icon, or Escape. Hovering either usage row opens an interactive chart menu to its left. The token menu plots cumulative total, input, and output tokens; the cache menu plots cache hit rate and cached input tokens. Both show five-minute active-work snapshots, include the latest partial interval, and let the user step through values.
 
-The Features view opens on All Features; Available shows disabled optional features, and Enabled shows active optional features. Goal Mode, Hive, and Tracking are standard harness components and do not appear there. Hive and Tracking remain in the icon rail. Each Feature card has a squircle mark beside its name, dividers around its stat rows, and an info button that fetches additional details. Feature enablement and plugin installation use toggle controls. Enabled Feature cards have a workspace dropdown beside the toggle with the same All Workspaces, individual selection, and No Workspaces choices as Plugins. The Goal Mode target icon appears beside Repeat in New Research when connected to the app-server. Its menu has a checkbox toggle for the current draft and optional positive-integer limits for max turns and max duration in minutes; blank limits mean unlimited. When selected for a session, the app-server keeps the initial prompt as the objective and streams each saved continuation turn back to the transcript. The composer shows Stop during a running turn; stopping pauses Goal Mode and saves completed activity. A completed, waiting, or paused goal displays its status below the transcript; a user message can resume a waiting or paused goal unless a configured limit was reached. Older turns remain saved when the recent transcript window rolls forward. Ordinary sessions and Quick Chats do not expose the Goal Mode tool.
+The Features view opens on All Features; Available shows disabled optional features, and Enabled shows active optional features. Goal Mode, Hive, and Tracking are standard harness components and do not appear there. Hive and Tracking remain in the icon rail. Each Feature card has a squircle mark beside its name, dividers around its stat rows, and an info button that fetches additional details. Feature enablement and plugin installation use toggle controls. Enabled Feature cards have a workspace dropdown beside the toggle with the same All Workspaces, individual selection, and No Workspaces choices as Plugins. The Goal Mode target icon appears in New Research when connected to the app-server and toggles the current draft on click. Goal Mode does not take a turn or duration limit from the composer; the New Research time limit remains separate. When selected for a session, the app-server keeps the initial prompt as the objective and streams each saved continuation turn back to the transcript. The composer shows Stop during a running turn; stopping pauses Goal Mode and saves completed activity. A completed, waiting, or paused goal displays its status below the transcript; a user message can resume a waiting or paused goal. Older turns remain saved when the recent transcript window rolls forward. Ordinary sessions and Quick Chats do not expose the Goal Mode tool.
 
 Global Token Tracking is no longer shown in the left rail or the multi-workspace interface. Session Insights and the session sidenav retain token usage and model breakdowns for the selected session. Provider subscription usage indicators remain in the rail.
 
@@ -117,7 +121,7 @@ The Findings header places Add Finding after Ledger and Plot. The form creates a
 
 ## Visual system and review
 
-Home is a Research desk: New research and Create workspace actions, Continue research with the five most recently active sessions (title, workspace, and relative activity time), and workspace cards with directory, session count, and last activity in one or two columns. Home uses only the workspace and session lists the sidebar already loads. Its main content shows the shared scrollbar when the page overflows. Per-view sidenav lists also show that scrollbar on overflow; Home keeps its Workspaces/Tasks selector above the scrolling list, and Automations keeps its primary action above the run list. The Beale title sits in the header above the sidebar content.
+Home is a Research desk: New research and Create workspace actions, Continue research with the five most recently active sessions (title, workspace, and relative activity time), and workspace cards with directory, session count, and last activity in one or two columns. Home uses only the workspace and session lists the sidebar already loads. Its main content shows the shared scrollbar when the page overflows. Per-view sidenav lists also show that scrollbar on overflow; Home keeps its Workspaces label above the scrolling list, and Automations keeps its primary action above the run list. The Beale title sits in the header above the sidebar content.
 
 Dark uses neutral black and charcoal surfaces, silver accents, and neutral text. Semantic status colors remain distinct from the interface palette. Dark and Midnight toggles dim their off state, so the lit accent track marks an enabled control.
 
@@ -151,19 +155,8 @@ The [visual review](VISUAL_REVIEW.md) records coverage, design criteria, and the
 
 Workspace **Identity** has **Remove Workspace** at the left of the Save Changes row. Removal requires typing the saved workspace name exactly and unregisters the workspace without deleting its directory, research history, or settings. Re-add it through **New Workspace > Local Directory**.
 
-With Swarm enabled, the **Workspaces/Tasks** selector changes only the Home sidenav.
-Task listings show descriptions clamped to two lines, workspace icon/name on the
-left and creation time on the right. Pinned, line-separated Queued, Working,
-Waiting and Done count rows filter the task list across registered workspaces.
-Selecting a task opens its details; changing collection or status leaves the
-main content unchanged. The read-only details include criteria, dependencies, priority,
-compute purpose, attempt history and admitted plans, agent reports, and recorded
-completion/invalidation decisions with provenance and evidence references.
-Task and attempt pages have Previous/Next controls and refresh while visible.
-Temporary errors retain loaded records with a notice; changing filters or scope
-ignores stale responses. Pending invalidation stays Blocked until execution is
-reconciled. Protocol 3.12 requires matching Desktop and app servers.
-All reads use the authenticated app-server API; Desktop does not open task storage.
+Home has a Workspaces label and lists registered workspaces. Swarm work stays within
+the session agent lineage.
 
 Workspace **Identity** supports an optional logo. Upload a PNG, JPEG, or WebP image (up to 8 MB and 4096 × 4096 pixels), then choose **Save Changes**. Replace or remove it from the same row. The app preserves aspect ratio and transparency in a 64 × 64 thumbnail. Saved logos appear beside workspace names in Home, the sidebar, headers, and the New Research and Quick Chat workspace controls; workspaces without a logo retain the folder icon. Logos are saved by the app-server and remain available after restart.
 
@@ -173,94 +166,6 @@ Workspace **Identity** supports an optional logo. Upload a PNG, JPEG, or WebP im
 Hive supports app-server pairing, host discovery, virtual-machine settings, and app-server-owned cluster/container inventory. Edits use revision checks; a stale edit asks the user to reload. App-server imports the previous Desktop inventory once. New Research sends Discovery and Validation compute selections, which persist with sessions and recurring jobs. Execution routing remains unchanged. Protocol 3.6 requires rebuilding Desktop and participating hosts together.
 
 Ordinary sessions run one turn at a time. Stop cancels authentication before submission; a Stop sent during submission is retried alongside stream consumption, with up to three attempts and a three-second deadline per attempt. An already-finished turn still delivers its completed result. If cancellation attempts fail, Desktop keeps the stream connected, reports the error, and enables another Stop attempt.
-
-The **New Task** plus button beside Tasks uses the same control as New Workspace.
-Its modal selects a Swarm-enabled workspace and records a short description,
-instructions, invalidation condition, completion criteria, priority, compute
-purpose and cluster. Cluster choices are filtered by workspace, with
-Local Only always available. Dropdowns use the shared anchored popup menus with
-selected-item checkmarks and keyboard navigation. **Create Task** saves a plan. **Create & Queue** requires no active run
-or parent agent. The harness waits for capacity and starts a new run using the
-app server's default research model and the selected compute cluster. The task stays queued
-through unavailable compute or recoverable startup errors, with a reason shown
-in task details. Closing the modal retains the draft in memory. An interrupted
-submission retains its exact request for Retry until the server confirms success
-or confirms that nothing was committed. No dependency editor is exposed here.
-
-Task details show the selected compute cluster, including inherited run selections.
-Protocol 3.13 adds authenticated `POST /v1/swarm/tasks/compute` edits with operation
-IDs and expected task revisions. Only queued tasks whose current attempt has not started
-or dispatched execution can change cluster; choices must match workspace and
-Discovery/Validation purpose. Refreshing stale data cannot bypass host validation.
-The editor retains an interrupted request for Retry, including after execution starts.
-
-Swarm-compute schema 3 journals edit receipts and reservation replacement intents.
-The scheduler fences edits against startup, releases any old reservation before
-reallocation, and uses a fresh reservation identity even when returning to the
-same host. Lost release acknowledgements keep the task queued until reconciled.
-Task and guest wire schemas remain unchanged; rebuild Desktop and hosts together.
-
-Task details provide **Cancel Task** for queued work that has not started execution.
-Cancellation retains task and attempt history under Done, removes manual startup
-intents from the queue, and cancels the associated queued agent without stopping
-its parent. Started or uncertain executions cannot use this action. Interrupted
-requests retain their identity for Retry; the host checks task revision and
-execution state while holding the scheduler and dispatch locks.
-
-Protocol 3.14 adds authenticated `POST /v1/swarm/tasks/cancel` and cancellation
-eligibility in task details. Swarm-compute migration 4 persists cancellation
-receipts and capacity cleanup intents. The harness retries lost reservation
-release acknowledgements across restarts, including cancellation during a pending
-compute change. Rebuild Desktop and app servers together. Task and guest schemas
-remain unchanged.
-
-
-Task details provide **Requeue Task** for cancelled or failed tasks whose prior
-execution is reconciled. Requeue preserves the task, plan, priority, compute choice,
-and all previous attempts. The harness admits a fresh run and attempt by priority
-when capacity is available, without requiring an active parent agent. The current
-queued attempt can be cancelled or moved to another eligible cluster even when an
-older attempt executed. Unavailable saved clusters leave the task queued.
-
-Protocol 3.15 adds authenticated `POST /v1/swarm/tasks/requeue` and requeue
-eligibility in task details. Swarm migration 9 archives replaced startup intents,
-retains original creation-to-attempt links, and stores replayable requeue receipts.
-An interrupted request retains its exact identity for Retry, including after the
-new attempt starts. Task and guest wire schemas and Swarm-compute schema 4 are
-unchanged. Rebuild Desktop and app servers together.
-
-
-The harness schedules an isolated assessor subagent in the completed task worker's
-run and session. Its prompt contains the task and attempt IDs without the
-worker's conversation. It independently inspects the plan, report and evidence,
-then records a revision-checked completion or invalidation decision when
-supported. If more work is needed, its answer becomes feedback to the same
-worker, preserving that worker's conversation and task attempt. Failed
-assessors retry in the same run up to three times; after that the task is
-Failed and eligible for requeue. Assessment is not a verifier verdict.
-
-Swarm migration 14 records assessor identities per worker segment. Existing
-assessment tasks and migration 10 links remain readable, but no new assessment
-tasks are scheduled. Task document schema 1 and guest wire versions are unchanged.
-
-
-Task details include a separately paginated Published artifacts section across
-all task attempts. Each entry identifies its producing agent, attempt and run.
-Download chooses a fresh file destination or creates the named directory inside
-a selected folder, preserving nested and empty directories. Transfers use bounded
-1 MiB chunks, verify manifest digests before installation, and never merge with
-existing content. Desktop persists a versioned local download journal before transfer,
-including immutable artifact selection and destination, without credentials.
-After restarting, open task details and choose Resume download to continue saved
-file or directory chunks. Progress is reconstructed from the cache; unavailable
-destination volumes retain their recovery records. Completion is persisted before
-cache cleanup, including recovery after installation but before acknowledgement.
-A per-transfer process lock prevents concurrent resumption. Completed downloads
-remove recovery records and caches; interrupted transfers retain them. The journal
-lives under `desktop-artifact-downloads` in the Desktop data directory. Published
-server content is unchanged. Protocol 3.18 requires updated Desktop and app servers;
-this local recovery journal does not change the protocol.
-
 
 All compiled features default to enabled when no saved preference exists; explicit
 disables and workspace scopes remain authoritative. Feature cards report the

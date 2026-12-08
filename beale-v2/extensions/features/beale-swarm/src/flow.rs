@@ -75,14 +75,42 @@ impl Flow for Lineage {
         Ok(actions)
     }
 }
+pub struct Orchestrated;
+impl Flow for Orchestrated {
+    fn id(&self) -> FlowId {
+        FlowId::orchestrated()
+    }
+    fn admit(&self, run: &Run, parent: &Agent, request: &Delegate) -> Result<()> {
+        ensure!(
+            parent.role == "orchestrator"
+                && parent.parent_id.as_deref() == Some(&run.root_agent_id)
+                && !request.allow_subdelegation,
+            "only the session orchestrator can admit direct-report workers"
+        );
+        Lineage.admit(run, parent, request)
+    }
+    fn plan(&self, run: &Run) -> Result<Vec<Directive>> {
+        ensure!(
+            run.agents.iter().any(|agent| {
+                agent.role == "orchestrator"
+                    && agent.parent_id.as_deref() == Some(&run.root_agent_id)
+            }),
+            "orchestrated run has no coordinator"
+        );
+        Lineage.plan(run)
+    }
+}
 #[derive(Clone)]
 pub struct Registry(BTreeMap<FlowId, Arc<dyn Flow>>);
 impl Default for Registry {
     fn default() -> Self {
-        Self(BTreeMap::from([(
-            FlowId::lineage(),
-            Arc::new(Lineage) as Arc<dyn Flow>,
-        )]))
+        Self(BTreeMap::from([
+            (FlowId::lineage(), Arc::new(Lineage) as Arc<dyn Flow>),
+            (
+                FlowId::orchestrated(),
+                Arc::new(Orchestrated) as Arc<dyn Flow>,
+            ),
+        ]))
     }
 }
 impl Registry {

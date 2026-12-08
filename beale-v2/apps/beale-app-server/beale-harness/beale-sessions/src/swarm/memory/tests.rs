@@ -1,6 +1,7 @@
 use super::*;
 use crate::swarm::host::{Host, Launcher};
 use beale_contracts::{
+    compute::{Container, ContainerEngine},
     runner::{Bootstrap, Purpose},
     swarm_compute::{Reservation, Response},
 };
@@ -17,10 +18,15 @@ struct Probe {
     usage: AtomicU64,
     calls: AtomicUsize,
     startup: AtomicU64,
+    host_total: AtomicU64,
+    host_available: AtomicU64,
 }
 impl Launcher for Probe {
     fn host_memory(&self, _root: &std::path::Path) -> (u64, u64) {
-        (10 * GIB, 6 * GIB)
+        (
+            self.host_total.load(Ordering::SeqCst),
+            self.host_available.load(Ordering::SeqCst),
+        )
     }
     fn prepare<'a>(&'a self, _id: &'a str, _r: &'a Resource) -> BoxFuture<'a, Result<()>> {
         Box::pin(async { Ok(()) })
@@ -65,6 +71,8 @@ impl Fixture {
             usage: AtomicU64::new(4 * GIB),
             calls: AtomicUsize::new(0),
             startup: AtomicU64::new(0),
+            host_total: AtomicU64::new(10 * GIB),
+            host_available: AtomicU64::new(6 * GIB),
         });
         Self {
             host: Host {
@@ -88,6 +96,21 @@ impl Fixture {
             },
         }
     }
+    fn container() -> Resource {
+        Resource::Container {
+            definition: Container {
+                id: uuid::Uuid::from_u128(42),
+                name: "Example container".into(),
+                engine: ContainerEngine::Docker,
+                host: "local".into(),
+                hosts: Vec::new(),
+                image: "example.test/container:1".into(),
+                dockerfile: None,
+                allow_auto_scaling: true,
+                max_concurrent_agents: 8,
+            },
+        }
+    }
     fn budget() -> Budget {
         Budget {
             available: 8 * GIB,
@@ -108,8 +131,82 @@ async fn cold_vm_startup_and_host_headroom_override_a_small_average() {
         .await
         .unwrap();
     assert_eq!(budget.worker, 8 * GIB);
-    assert_eq!(budget.headroom, GIB);
+    assert_eq!(budget.headroom, GIB / 2);
     assert!(!budget.fits(0));
+}
+
+#[tokio::test]
+async fn cold_container_uses_smaller_reserve_then_learns_container_usage_only() {
+    let f = Fixture::new();
+    let container = Fixture::container();
+    let mut other_container = Fixture::container();
+    if let Resource::Container { definition } = &mut other_container {
+        definition.id = uuid::Uuid::from_u128(43);
+    }
+    let budget = f.host.memory_budget(&container).await.unwrap();
+    assert_eq!(budget.worker, CONTAINER_COLD_BYTES);
+    assert_eq!(budget.headroom, HOST_MIN_HEADROOM_BYTES);
+    let now = crate::runner::now();
+    f.host.db.with_connection(|db| {
+        db.execute(
+            "INSERT INTO swarm_compute_memory_samples(at_ms,bytes,workers,kind,resource_key) VALUES(?1,?2,1,'container',?3)",
+            params![i64::try_from(now)?, i64::try_from(384 * MIB)?, container.key()],
+        )?;
+        db.execute(
+            "INSERT INTO swarm_compute_memory_samples(at_ms,bytes,workers,kind,resource_key) VALUES(?1,?2,1,'vm',?3)",
+            params![i64::try_from(now)?, i64::try_from(4 * GIB)?, Fixture::request("vm").resource.key()],
+        )?;
+        db.execute(
+            "INSERT INTO swarm_compute_memory_samples(at_ms,bytes,workers,kind,resource_key) VALUES(?1,?2,1,'container',?3)",
+            params![i64::try_from(now)?, i64::try_from(4 * GIB)?, other_container.key()],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        f.host
+            .db
+            .with_connection(|db| estimate(db, now, &container))
+            .unwrap(),
+        480 * MIB
+    );
+    assert_eq!(
+        f.host
+            .db
+            .with_connection(|db| estimate(db, now, &other_container))
+            .unwrap(),
+        5 * GIB
+    );
+    assert_eq!(
+        f.host
+            .db
+            .with_connection(|db| estimate(db, now, &Fixture::request("vm").resource))
+            .unwrap(),
+        5 * GIB
+    );
+    assert_eq!(
+        f.host
+            .db
+            .with_connection(|db| estimate(
+                db,
+                now,
+                &Resource::Vm {
+                    id: "other-vm".into()
+                }
+            ))
+            .unwrap(),
+        GIB + GIB / 4
+    );
+}
+
+#[tokio::test]
+async fn large_host_headroom_is_two_percent_instead_of_ten() {
+    let f = Fixture::new();
+    f.probe.host_total.store(32 * GIB, Ordering::SeqCst);
+    f.probe.host_available.store(11 * GIB / 2, Ordering::SeqCst);
+    let budget = f.host.memory_budget(&Fixture::container()).await.unwrap();
+    assert_eq!(budget.headroom, 32 * GIB / 50);
+    assert_eq!(budget.worker, CONTAINER_COLD_BYTES);
+    assert!(budget.fits(5 * GIB / 2));
 }
 
 #[test]
@@ -236,7 +333,7 @@ async fn poll_deduplicates_shared_guests_and_averages_per_settled_worker() {
     assert_eq!(
         f.host
             .db
-            .with_connection(|db| estimate(db, 140_000))
+            .with_connection(|db| estimate(db, 140_000, &Fixture::request("a").resource))
             .unwrap(),
         (5 * GIB) / 2
     );
@@ -247,7 +344,7 @@ async fn poll_deduplicates_shared_guests_and_averages_per_settled_worker() {
     assert_eq!(
         f.host
             .db
-            .with_connection(|db| estimate(db, 150_000))
+            .with_connection(|db| estimate(db, 150_000, &Fixture::request("a").resource))
             .unwrap(),
         (15 * GIB) / 4
     );
@@ -255,7 +352,7 @@ async fn poll_deduplicates_shared_guests_and_averages_per_settled_worker() {
     assert_eq!(
         f.host
             .db
-            .with_connection(|db| estimate(db, 500_001))
+            .with_connection(|db| estimate(db, 500_001, &Fixture::request("a").resource))
             .unwrap(),
         5 * GIB / 4
     );
@@ -289,7 +386,7 @@ async fn unavailable_samples_keep_pending_ram_and_do_not_learn_zero_size() {
     assert_eq!(
         f.host
             .db
-            .with_connection(|db| estimate(db, 100_000))
+            .with_connection(|db| estimate(db, 100_000, &Fixture::request("a").resource))
             .unwrap(),
         5 * GIB / 4
     );
@@ -325,7 +422,7 @@ fn schema_two_preserves_old_slots_and_budgets_them_until_observed() {
         db.with_connection(|c|{c.execute("INSERT INTO swarm_compute_slots VALUES('origin-example','assignment-example','runtime-example','{}',0)",[])?;Ok(())}).unwrap();
         migrate(&db).unwrap();
         migrate(&db).unwrap();
-        assert_eq!(db.schema_version("swarm-compute").unwrap(), 6);
+        assert_eq!(db.schema_version("swarm-compute").unwrap(), 7);
         assert_eq!(db.with_connection(|c| pending(c)).unwrap(), GIB);
     }
     std::fs::remove_dir_all(path).unwrap();

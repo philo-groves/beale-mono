@@ -27,13 +27,11 @@ struct FeatureSpec {
 }
 
 /// Catalog display order; features missing from this build are skipped.
-const CATALOG_ORDER: [&str; 7] = [
+const CATALOG_ORDER: [&str; 5] = [
     "webfetch",
     "beale-agent-feedback",
     "surfaces",
     "beale-findings",
-    "beale-memories",
-    "beale-runbooks",
     "beale-swarm",
 ];
 
@@ -319,8 +317,6 @@ mod tests {
         assert!(beale_tracking::FEATURE.tool_names.is_empty());
         legacy!("surfaces", beale_surfaces);
         legacy!("findings", beale_findings);
-        legacy!("memories", beale_memories);
-        legacy!("runbooks", beale_runbooks);
     }
 
     use axum::{body::Body, http::Request};

@@ -81,7 +81,7 @@ Each row identifies a screenshot scene; all four themes were visually reviewed. 
 | Custom provider editor | `custom-editor` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Graph node editor | `graph-editor` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Research model menu | `model-menu` | 8.0 | 8.0 | 8.0 | 8.0 |
-| Goal controls | `goal-menu` | 8.0 | 8.0 | 8.0 | 8.0 |
+| Goal Mode enabled | `goal-mode` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Add surface | `surface-add` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Remove-surface confirmation | `surface-delete` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Surface connection editor | `relationship` | 8.0 | 8.0 | 8.0 | 8.0 |

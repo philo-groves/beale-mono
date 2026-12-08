@@ -139,14 +139,6 @@ async fn serve() -> Result<()> {
             workspaces: workspaces.clone(),
         }),
     ));
-    #[cfg(feature = "memories")]
-    let app = app.merge(beale_memories::router(
-        token.clone(),
-        db.clone(),
-        workspaces.root().to_path_buf(),
-    ));
-    #[cfg(feature = "runbooks")]
-    let app = app.merge(beale_runbooks::router(token.clone(), db.clone()));
     let app = app.merge(beale_tracking::router(token.clone(), db.clone()));
     let app = app.merge(beale_fleet::router(
         token.clone(),
@@ -164,8 +156,6 @@ async fn serve() -> Result<()> {
     let (tray_exit_tx, tray_exit_rx) = tokio::sync::oneshot::channel();
     #[cfg(windows)]
     let _tray = tray::TrayHandle::start(addr, tray_token, tray_exit_tx)?;
-    #[cfg(feature = "memories")]
-    let memory_worker = beale_sessions::start_memory_worker(workspaces.clone(), plugins.clone())?;
     let recovery_worker = sessions.start_recovery_worker();
     let scheduler = sessions.start_automation_scheduler();
     #[cfg(feature = "swarm")]
@@ -187,8 +177,6 @@ async fn serve() -> Result<()> {
     #[cfg(feature = "swarm")]
     swarm_scheduler.abort();
 
-    #[cfg(feature = "memories")]
-    memory_worker.abort();
     result?;
     beale_host_log::info!("app-server stopped");
     Ok(())

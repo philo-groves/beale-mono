@@ -309,6 +309,52 @@ pub(crate) fn close_record(state: &mut State) {
     state.workspace_findings.detail_error.clear();
 }
 
+fn next_stage(status: Status) -> Option<(&'static str, &'static str)> {
+    match status {
+        Status::Candidate => Some((
+            "Validate",
+            "Validate this candidate using fresh tool evidence. Complete validation only if the evidence supports it; record counter-evidence and limitations.",
+        )),
+        Status::Validated => Some((
+            "Screen",
+            "Screen this validated finding. Review the root cause, attack path, reachability, validation quality, known issues, and authorized scope. Complete screening only when its requirements are met.",
+        )),
+        Status::Screened => Some((
+            "Report",
+            "Prepare a triage-facing report and reproducible proof for this screened finding. Complete reporting only after submission and record the report reference.",
+        )),
+        Status::Rejected => Some((
+            "Review",
+            "Review the rejection reason and any new evidence. Determine whether this finding should return to Candidate. Reopen it with a concrete reason only if reconsideration is warranted; otherwise leave it Rejected.",
+        )),
+        Status::Reported => None,
+    }
+}
+
+fn open_next_stage_research(state: &mut State) {
+    let Some(record) = state
+        .workspace_findings
+        .selected
+        .as_ref()
+        .filter(|record| {
+            state.workspace_findings.selected_id.as_deref() == Some(record.id.as_str())
+        })
+        .cloned()
+    else {
+        return;
+    };
+    let Some((_, instruction)) = next_stage(record.status()) else {
+        return;
+    };
+    let prompt = format!(
+        "Finding {}: {}\n\nRead the current finding record and workspace guidance before acting. {} Use this finding's existing record; summarize the outcome and any remaining work.",
+        record.id, record.title, instruction,
+    );
+    close_record(state);
+    state.start_new_research_in_workspace(record.workspace_id);
+    state.new_research_prompt = TextEdit::new(prompt);
+}
+
 pub(crate) fn open_create(state: &mut State) {
     close_record(state);
     let board = &mut state.workspace_findings;
@@ -1276,11 +1322,20 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
                 .color(theme.color("#e07676")),
         );
     }
-    let actions = row().w_full().child(el().grow(1.0)).child(
+    let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
         form_button("Close", theme)
             .key("finding-detail-close")
             .on_press(close_record),
     );
+    if let Some(record) = board.selected.as_ref().filter(|record| record.id == id)
+        && let Some((label, _)) = next_stage(record.status())
+    {
+        actions = actions.child(
+            crate::design::primary_button(label, theme)
+                .key("finding-detail-next-stage")
+                .on_press(open_next_stage_research),
+        );
+    }
     Some(crate::modal_dialog::render(
         crate::modal_dialog::DialogSpec {
             key: "finding-detail-dialog",
@@ -1300,6 +1355,95 @@ mod tests {
     use super::*;
     use crate::{PrimaryView, WorkspaceSummary, workspace_view::WorkspaceTab};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn finding_stage_actions_follow_status() {
+        assert_eq!(next_stage(Status::Candidate).unwrap().0, "Validate");
+        assert_eq!(next_stage(Status::Validated).unwrap().0, "Screen");
+        assert_eq!(next_stage(Status::Screened).unwrap().0, "Report");
+        assert_eq!(next_stage(Status::Rejected).unwrap().0, "Review");
+        assert!(next_stage(Status::Reported).is_none());
+    }
+
+    #[test]
+    fn next_stage_opens_editable_research_draft_with_normal_compute_controls() {
+        let state = crate::visual_preview::fixture("finding-detail");
+        let workspace_id = state.workspace_id.unwrap().to_string();
+        let original_swarm = state.new_research_swarm;
+        let original_compute = state.new_research_compute;
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 850.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (close, _) = runtime.presented("finding-detail-close").unwrap();
+        let (next, _) = runtime.presented("finding-detail-next-stage").unwrap();
+        assert!(next[0] > close[0]);
+        let (x, y) = runtime.find("finding-detail-next-stage").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(runtime.state.primary_view, PrimaryView::NewResearch);
+        assert_eq!(
+            runtime.state.new_research_workspace_id.as_deref(),
+            Some(workspace_id.as_str())
+        );
+        assert!(
+            runtime
+                .state
+                .new_research_prompt
+                .text
+                .contains("Finding F1:")
+        );
+        assert!(
+            runtime
+                .state
+                .new_research_prompt
+                .text
+                .contains("Validate this candidate")
+        );
+        assert_eq!(runtime.state.new_research_swarm, original_swarm);
+        assert_eq!(runtime.state.new_research_compute, original_compute);
+        assert!(runtime.find("new-research-swarm-control").is_some());
+        assert!(runtime.find("new-research-compute").is_some());
+        assert!(runtime.state.workspace_findings.selected_id.is_none());
+    }
+
+    #[test]
+    fn rejected_finding_review_opens_reconsideration_draft() {
+        let mut state = crate::visual_preview::fixture("finding-detail");
+        state
+            .workspace_findings
+            .selected
+            .as_mut()
+            .unwrap()
+            .state
+            .rejected = Some(findings::Rejected {
+            reason: "Synthetic review needs reconsideration".into(),
+            from: Status::Candidate,
+            at_ms: 1,
+            session_id: "session-example".into(),
+            evidence_refs: None,
+        });
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 850.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("finding-detail-next-stage").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(runtime.state.primary_view, PrimaryView::NewResearch);
+        assert!(
+            runtime
+                .state
+                .new_research_prompt
+                .text
+                .contains("Review the rejection reason")
+        );
+        assert!(
+            runtime
+                .state
+                .new_research_prompt
+                .text
+                .contains("Reopen it with a concrete reason only if")
+        );
+    }
 
     #[test]
     fn older_findings_request_cannot_replace_a_refreshed_ledger() {

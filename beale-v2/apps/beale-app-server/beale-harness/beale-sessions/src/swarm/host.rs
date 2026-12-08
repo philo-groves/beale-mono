@@ -589,7 +589,7 @@ impl Hosts for NetworkHosts {
                 // Cold source builds and image preparation can run on a peer.
                 Request::Prepare { .. } => 30 * 60,
                 Request::Launch { .. } | Request::RecoverStopped { .. } => 120,
-                Request::Stopped { .. } => 15,
+                Request::Stopped { .. } => 45,
                 _ => 5,
             };
             let response = self

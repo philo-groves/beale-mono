@@ -1,7 +1,6 @@
 //! Swarm artifact ownership and publication. Bytes are streamed into private
 //! app-server files; only manifests, provenance and receipts enter SQLite.
 pub mod cleanup;
-mod client;
 use anyhow::{Context, Result, ensure};
 use beale_artifact_io as io;
 use beale_contracts::swarm::artifacts::*;
@@ -135,8 +134,7 @@ impl Store {
         self.db.with_connection(|db| {
             let (run,agent,workspace,session):(String,String,String,String)=db.query_row("SELECT m.run_id,m.agent_id,r.workspace_id,r.session_id FROM swarm_members m JOIN swarm_runs r ON r.id=m.run_id WHERE m.assignment_id=?1",[&assignment.lease.assignment_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             ensure!(workspace==assignment.workspace_id && session==assignment.session_id && agent==assignment.agent_id,"artifact actor ownership mismatch");
-            let attempt=client::task_owner(db,&run,&agent)?;
-            Ok(Provenance {workspace_id:workspace,run_id:run,agent_id:agent,assignment_id:assignment.lease.assignment_id.clone(),operation_id:operation.into(),task_id:attempt.as_ref().map(|a|a.0.clone()),attempt_id:attempt.map(|a|a.1)})
+            Ok(Provenance {workspace_id:workspace,run_id:run,agent_id:agent,assignment_id:assignment.lease.assignment_id.clone(),operation_id:operation.into(),task_id:None,attempt_id:None})
         })
     }
     pub fn list(&self, workspace: &str, query: Query) -> Result<Value> {

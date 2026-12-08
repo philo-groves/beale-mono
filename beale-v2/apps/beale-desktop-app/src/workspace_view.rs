@@ -1176,6 +1176,36 @@ fn open_rule_dialog(state: &mut State) {
     state.workspace_rule_dialog_open = true;
 }
 
+fn save_rules_immediately(state: &mut State, rules: Vec<String>) -> bool {
+    let previous = std::mem::replace(&mut state.workspace_rule_edits, rules);
+    crate::start_workspace_save(state, WorkspaceTab::Rules);
+    if state.workspace_save_busy == Some(WorkspaceTab::Rules) {
+        true
+    } else {
+        state.workspace_rule_edits = previous;
+        false
+    }
+}
+
+fn close_rule_delete_dialog(state: &mut State) {
+    state.workspace_rule_delete_index = None;
+}
+
+fn confirm_rule_delete(state: &mut State) {
+    let Some(index) = state.workspace_rule_delete_index else {
+        return;
+    };
+    if index >= state.workspace_rule_edits.len() {
+        close_rule_delete_dialog(state);
+        return;
+    }
+    let mut rules = state.workspace_rule_edits.clone();
+    rules.remove(index);
+    if save_rules_immediately(state, rules) {
+        close_rule_delete_dialog(state);
+    }
+}
+
 fn rules(state: &State, theme: ThemeStyle<'_>) -> El {
     let mut list = col().key("saved-workspace-rules-form").w_full();
     if state.workspace_rule_edits.is_empty() {
@@ -1223,7 +1253,8 @@ fn rules(state: &State, theme: ThemeStyle<'_>) -> El {
                     remove
                 } else {
                     remove.on_press(move |state: &mut State| {
-                        state.workspace_rule_edits.remove(index);
+                        state.workspace_save_error.clear();
+                        state.workspace_rule_delete_index = Some(index);
                     })
                 }),
         );
@@ -1255,10 +1286,73 @@ fn add_rule(state: &mut State) {
         state.workspace_rule_dialog_error = "That rule is already listed.".to_owned();
         return;
     }
-    state.workspace_rule_edits.push(rule.to_owned());
-    state.workspace_save_error.clear();
-    state.workspace_save_message.clear();
-    close_rule_dialog(state);
+    let mut rules = state.workspace_rule_edits.clone();
+    rules.push(rule.to_owned());
+    if save_rules_immediately(state, rules) {
+        close_rule_dialog(state);
+    } else {
+        state.workspace_rule_dialog_error = state.workspace_save_error.clone();
+    }
+}
+
+pub(crate) fn rule_delete_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
+    let rule = state
+        .workspace_rule_delete_index
+        .and_then(|index| state.workspace_rule_edits.get(index))
+        .map(String::as_str)
+        .unwrap_or("This rule");
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text(rule.to_owned())
+                .w_full()
+                .wrap()
+                .font(ui_font(14.0, 500.0))
+                .color(theme.color("#e2e2e2")),
+        )
+        .child(
+            text("Remove this rule from the workspace?")
+                .w_full()
+                .wrap()
+                .font(ui_font(14.0, 400.0))
+                .color(theme.color("#b8b8b8")),
+        );
+    if !state.workspace_save_error.is_empty() {
+        body = body.child(
+            text(state.workspace_save_error.clone())
+                .font(ui_font(13.0, 400.0))
+                .color(theme.color("#e07676")),
+        );
+    }
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(el().grow(1.0))
+        .child(
+            form_button("Cancel", theme)
+                .key("saved-workspace-rule-delete-cancel")
+                .on_press(close_rule_delete_dialog),
+        )
+        .child(
+            form_button("Remove Rule", theme)
+                .key("saved-workspace-rule-delete-confirm")
+                .fill(theme.color("#e07676").alpha(0.14))
+                .hover(theme.color("#e07676").alpha(0.22))
+                .on_press(confirm_rule_delete),
+        );
+    modal_dialog::render(
+        modal_dialog::DialogSpec {
+            key: "saved-workspace-rule-delete-dialog",
+            title: "Remove Rule?",
+            width: 480.0,
+            focus_return: "saved-workspace-rules-form",
+        },
+        body,
+        actions,
+        theme,
+        close_rule_delete_dialog,
+    )
 }
 
 pub(crate) fn rule_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
@@ -2003,7 +2097,7 @@ pub(crate) fn render(
                 .min_h(resource_height)
                 .center()
                 .child(
-                    crate::design::empty_state(&TARGET, "Keep your research connected", "Open the research map or Findings above, or a session runbook in Canvas, to review this workspace's research. Enable additional capabilities in Extensions.", theme),
+                    crate::design::empty_state(&TARGET, "Keep your research connected", "Open the research map or Findings above to review this workspace's research. Enable additional capabilities in Extensions.", theme),
                 ),
         );
     }
@@ -2065,7 +2159,7 @@ pub(crate) fn render(
                 "saved-workspace-save-disabled"
             },
         );
-        if state.workspace_tab != WorkspaceTab::Surfaces {
+        if state.workspace_tab != WorkspaceTab::Surfaces && !guidance_rules {
             let mut actions = row().w_full();
             if state.workspace_tab == WorkspaceTab::Foundation {
                 actions = actions.child(
@@ -2164,6 +2258,33 @@ pub(crate) fn graph_open(state: &State) -> bool {
 #[cfg(test)]
 mod scope_state_tests {
     use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn guidance_rules_hide_save_and_require_remove_confirmation() {
+        let state = crate::visual_preview::fixture("rules");
+        let initial_rules = state.workspace_rule_edits.clone();
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("saved-workspace-save").is_none());
+        assert!(runtime.find("saved-workspace-save-disabled").is_none());
+        let (x, y) = runtime.find("saved-workspace-rule-remove-0").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(runtime.state.workspace_rule_edits, initial_rules);
+        assert!(
+            runtime
+                .find("saved-workspace-rule-delete-confirm")
+                .is_some()
+        );
+        let (x, y) = runtime.find("saved-workspace-rule-delete-cancel").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(2.0);
+        assert!(runtime.state.workspace_rule_delete_index.is_none());
+        assert_eq!(runtime.state.workspace_rule_edits, initial_rules);
+    }
 
     #[test]
     fn operator_approval_updates_candidate_surface() {

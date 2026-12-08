@@ -230,6 +230,7 @@ pub struct Allocator {
     pub journal: crate::runner::Journal,
     pub hosts: Arc<dyn Hosts>,
     enrollment: Arc<tokio::sync::Mutex<()>>,
+    recovery_backoff: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
 }
 impl Allocator {
     pub fn new(
@@ -243,22 +244,18 @@ impl Allocator {
             journal,
             hosts,
             enrollment: Arc::new(tokio::sync::Mutex::new(())),
+            recovery_backoff: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         })
     }
     pub fn selection(&self, assignment: &Assignment) -> Result<Selection> {
-        let override_cluster = self.db.with_connection(|db| {
-            beale_swarm::store::assignment_cluster(db, &assignment.lease.assignment_id)
-        })?;
-        let selection = match override_cluster {
-            Some(cluster) => Selection::for_purpose(cluster, assignment.purpose),
-            None => self.db.session_compute(&assignment.session_id)?,
-        };
-        Ok(selection)
+        self.db.session_compute(&assignment.session_id)
     }
-    /// A stopped container is definitive process-loss evidence. Reissue its
+    /// A stopped guest resource or runner is definitive process-loss evidence. Reissue its
     /// process-bound enrollment before restarting it; the journal fences every
     /// unfinished assignment on that runner in the same transaction.
-    pub async fn recover_stopped(&self, id: &str) -> Result<bool> {
+    /// `None` means the manager could not be probed yet. It must not be
+    /// interpreted as evidence that a saved runner is still alive.
+    pub async fn recover_stopped(&self, id: &str) -> Result<Option<bool>> {
         let placement: Option<(String, String, String)> = self.db.with_connection(|db| {
             Ok(db.query_row(
                 "SELECT candidate,runtime_id,runner_id FROM swarm_compute_placements WHERE assignment_id=?1 AND released=0 AND runtime_id IS NOT NULL AND runner_id IS NOT NULL",
@@ -267,42 +264,72 @@ impl Allocator {
             ).optional()?)
         })?;
         let Some((candidate, runtime_id, runner)) = placement else {
-            return Ok(false);
+            return Ok(None);
         };
         let candidate: Candidate = serde_json::from_str(&candidate)?;
-        if !matches!(candidate.resource, Resource::Container { .. }) {
-            return Ok(false);
-        }
+        // Serialize the liveness check with enrollment and recheck backoff
+        // after waiting. Otherwise every concurrent placement can enter the
+        // slow manager probe before the first failure starts its backoff.
         let _enrollment = self.enrollment.lock().await;
+        let key = format!("{}:{runtime_id}", candidate.host);
+        let now = crate::runner::now();
+        {
+            let mut backoff = self
+                .recovery_backoff
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            backoff.retain(|_, deadline| *deadline > now);
+            if backoff.contains_key(&key) {
+                return Ok(None);
+            }
+        }
+        let result = self
+            .recover_stopped_placed(&candidate, &runtime_id, &runner)
+            .await;
+        if result.is_err() {
+            self.recovery_backoff
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key, crate::runner::now().saturating_add(30_000));
+        }
+        result.map(Some)
+    }
+    async fn recover_stopped_placed(
+        &self,
+        candidate: &Candidate,
+        runtime_id: &str,
+        runner: &str,
+    ) -> Result<bool> {
         let Response::Stopped { stopped } = self
             .hosts
             .call(
                 &candidate.host,
                 Request::Stopped {
-                    runtime_id: runtime_id.clone(),
+                    runtime_id: runtime_id.to_owned(),
                 },
             )
-            .await?
+            .await
+            .context(super::SetupError::Manager)?
         else {
             anyhow::bail!("guest termination observation unavailable");
         };
-        let pending = self.journal.pending_instance(&runner)?;
+        let pending = self.journal.pending_instance(runner)?;
         let endpoint = self.hosts.endpoint(&candidate.host, &candidate.resource)?;
         if stopped {
             let bootstrap = if let Some(instance) = pending.as_deref() {
                 self.journal.renew_enrollment(
-                    &runner,
-                    &runtime_id,
+                    runner,
+                    runtime_id,
                     instance,
                     &endpoint,
                     crate::runner::now(),
                 )?
-            } else if let Some(previous) = self.journal.descriptor(&runner)? {
+            } else if let Some(previous) = self.journal.descriptor(runner)? {
                 let next = uuid::Uuid::new_v4().to_string();
                 self.journal.replace_process(
                     crate::runner::ProcessReplacement {
-                        runner_id: &runner,
-                        resource_id: &runtime_id,
+                        runner_id: runner,
+                        resource_id: runtime_id,
                         previous_instance: &previous.instance_id,
                         replacement_instance: &next,
                         endpoint: &endpoint,
@@ -311,8 +338,8 @@ impl Allocator {
                 )?
             } else {
                 self.journal.renew_initial_enrollment(
-                    &runner,
-                    &runtime_id,
+                    runner,
+                    runtime_id,
                     &endpoint,
                     crate::runner::now(),
                 )?
@@ -330,7 +357,7 @@ impl Allocator {
                         .call(
                             &candidate.host,
                             Request::RecoverStopped {
-                                runtime_id: runtime_id.clone()
+                                runtime_id: runtime_id.to_owned()
                             },
                         )
                         .await?,
@@ -345,7 +372,7 @@ impl Allocator {
                 .call(
                     &candidate.host,
                     Request::Prepare {
-                        runtime_id: runtime_id.clone(),
+                        runtime_id: runtime_id.to_owned(),
                     },
                 )
                 .await?
@@ -396,7 +423,7 @@ impl Allocator {
                             .call(
                                 &candidate.host,
                                 Request::Launch {
-                                    runtime_id,
+                                    runtime_id: runtime_id.to_owned(),
                                     bootstrap
                                 },
                             )
@@ -571,10 +598,11 @@ impl Allocator {
                 )?;
                 Ok(())
             })?;
-            if (attempted || self.journal.pending_instance(&runner)?.is_some())
-                && self.recover_stopped(id).await?
-            {
-                return Ok(None);
+            if attempted || self.journal.pending_instance(&runner)?.is_some() {
+                match self.recover_stopped(id).await? {
+                    Some(false) => {}
+                    Some(true) | None => return Ok(None),
+                }
             }
             if !attempted && !self.journal.ready(&runner)? {
                 let mut bootstrap: beale_contracts::runner::Bootstrap =
@@ -766,6 +794,7 @@ impl Allocator {
     pub fn failed(&self, id: &str, error: &anyhow::Error) -> Result<()> {
         let kind = match error.downcast_ref::<super::SetupError>() {
             Some(super::SetupError::Endpoint) => "endpoint",
+            Some(super::SetupError::Manager) => "manager",
             Some(super::SetupError::Package) => "package",
             Some(super::SetupError::Shell) => "shell",
             Some(super::SetupError::Image) => "image",
@@ -827,6 +856,7 @@ impl Allocator {
             .with_connection(|db| placement_issue(db, id))?
             .and_then(|kind| match kind.as_str() {
                 "endpoint" => Some(super::SetupError::Endpoint),
+                "manager" => Some(super::SetupError::Manager),
                 "package" => Some(super::SetupError::Package),
                 "shell" => Some(super::SetupError::Shell),
                 "image" => Some(super::SetupError::Image),

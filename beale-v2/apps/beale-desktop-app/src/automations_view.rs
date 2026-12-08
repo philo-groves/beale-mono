@@ -14,10 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::{
     AUTH_HANDLE, ConnectionStatus, PrimaryView, SelectionMenu, State, ThemeStyle, ViewLocation,
     form_button,
-    icons::{
-        ARCHIVE, AUTOMATION_ACTIVE, AUTOMATION_SCHEDULE, AUTOMATIONS, CHEVRON_DOWN, CHEVRON_UP,
-        SEARCH,
-    },
+    icons::{ARCHIVE, AUTOMATION_ACTIVE, AUTOMATIONS, CHEVRON_DOWN, CHEVRON_UP, SEARCH},
     start_session_load, toggle_selection_menu, ui_font,
 };
 
@@ -259,11 +256,6 @@ fn start_cancel(state: &mut State) {
             }
         });
     });
-}
-
-fn schedule_job(state: &mut State) {
-    state.start_new_research();
-    state.selection_menu = Some(SelectionMenu::Repeat);
 }
 
 fn selected_job(state: &State) -> Option<&AutomationJob> {
@@ -534,26 +526,6 @@ pub(crate) fn sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
         .h_full()
         .pl(12.0)
         .pt(10.0)
-        .child(
-            row()
-                .key("automations-schedule-job")
-                .role("button")
-                .label("Schedule a Job")
-                .w(width - 24.0)
-                .h(crate::design::SIDENAV_ROW_HEIGHT)
-                .px(4.0)
-                .center_y()
-                .gap(12.0)
-                .radius(8.0)
-                .hover(theme.color("#282828"))
-                .on_press(schedule_job)
-                .child(icon(&AUTOMATION_SCHEDULE, 16.0).color(theme.color("#bdbdbd")))
-                .child(
-                    text("Schedule a Job")
-                        .font(ui_font(14.0, 400.0))
-                        .color(theme.color("#dddddd")),
-                ),
-        )
         .child(
             row()
                 .key("automations-runs-row")

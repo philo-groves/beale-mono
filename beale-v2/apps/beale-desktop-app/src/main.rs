@@ -2,7 +2,7 @@ use crate::design::FadeText;
 use rune::tok::TextStyle;
 use rune::{
     Align, AppSpec, Color, Cursor, Cx, Drag, El, Icon, Key, KeyEvent, Phase, ScrollSpec, Side,
-    TextEdit, Transition, Tx, canvas, col, el, icon, row, text, text_input,
+    TextEdit, Transition, Tx, col, el, icon, row, text, text_input,
 };
 use std::time::{Duration, Instant};
 
@@ -37,7 +37,6 @@ mod provider_models;
 mod provider_usage;
 mod quick_chat;
 mod research_header;
-mod runbook_canvas;
 mod session_heat;
 mod session_insights;
 mod session_recovery;
@@ -47,12 +46,8 @@ mod settings_scroll;
 mod subagent_canvas;
 mod surface_activity;
 mod surface_canvas;
+mod swarm_client;
 mod swarm_graph;
-mod task_artifact_client;
-mod task_client;
-mod task_download_journal;
-mod task_form;
-mod tasks_view;
 mod token_charts;
 mod tracking_data;
 mod tracking_view;
@@ -257,19 +252,15 @@ enum ModelRole {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SelectionMenu {
     WorkspaceMode,
-    GoalMode,
-    Repeat,
     ResearchWorkspace,
     ResearchWorkspaceHeading,
     ResearchSwarm,
     ResearchCompute(new_research::ComputePurpose),
     QuickChatWorkspace,
-    HomeCollection,
     AutomationList,
     FleetAdd,
     ClusterMembers(hive_inventory_view::ClusterMemberField),
     Container(hive_inventory_view::ContainerField),
-    Task(task_form::Picker),
     ResearchKit,
     SurfaceFilter,
     SurfaceKind,
@@ -645,8 +636,6 @@ struct State {
     primary_view: PrimaryView,
     automations: automations_view::AutomationState,
     tracking: tracking_view::TrackingState,
-    tasks: tasks_view::TasksState,
-    home_collection: home_sidebar::HomeCollection,
     expanded_session_workspaces: std::collections::HashSet<String>,
     new_research_prompt: TextEdit,
     session_input_history: input_history::InputHistory,
@@ -656,10 +645,7 @@ struct State {
     research_workspace_view: Option<(uuid::Uuid, workspace_view::WorkspaceTab)>,
     new_research_model: Option<new_research::ModelSelection>,
     new_research_effort: new_research::Effort,
-    new_research_repeat: new_research::RepeatPreset,
     new_research_goal_mode: bool,
-    new_research_goal_max_turns: TextEdit,
-    new_research_goal_max_duration_minutes: TextEdit,
     new_research_time_limit_minutes: TextEdit,
     new_research_swarm_max_agents: TextEdit,
     session_swarm_limit_open: bool,
@@ -695,12 +681,14 @@ struct State {
     session_loading_id: Option<String>,
     session_busy: bool,
     session_stop_id: Option<String>,
+    session_steering_pending: bool,
     session_submission: Option<sessions::SubmissionControl>,
     session_stopping: bool,
     session_stop_pending: bool,
     session_error: String,
     session_recovery: Option<beale_contracts::v1::SessionRecovery>,
     session_pending_prompt: Option<String>,
+    session_steering_messages: Vec<String>,
     session_pending_role: String,
     session_pending_turn: u64,
     session_stream_turn: u64,
@@ -709,11 +697,14 @@ struct State {
     session_agent_role: String,
     session_agent_tab_manual: bool,
     session_swarm_graph_open: bool,
+    session_swarm_panel: swarm_graph::Panel,
+    swarm_board: swarm_graph::BoardViewer,
     hovered_header_tab: Option<String>,
     session_elapsed_ms: u64,
     session_turn_started: Option<Instant>,
     session_agent_started_at: std::collections::HashMap<String, Instant>,
     session_sidenav_visible: bool,
+    orchestrator_activity: session_sidenav::ActivityViewer,
     session_sidenav_triggered: bool,
     session_usage_menu: Option<session_sidenav::UsageMenu>,
     session_insights_open: bool,
@@ -740,7 +731,6 @@ struct State {
     swarm_object_counts_loading: bool,
     swarm_object_counts_requested_at: Option<std::time::Instant>,
     session_usage_snapshot_index: usize,
-    session_runbook_expanded: [bool; 3],
     session_subagent_expanded: [bool; 3],
     session_work_expanded: std::collections::HashSet<usize>,
     expanded_tool_series_id: Option<String>,
@@ -792,6 +782,7 @@ struct State {
     workspace_rule_input: TextEdit,
     workspace_rule_dialog_open: bool,
     workspace_rule_dialog_error: String,
+    workspace_rule_delete_index: Option<usize>,
     workspace_surface_kind: workspace_creation::SurfaceKind,
     workspace_surface_value: TextEdit,
     workspace_surface_type_id: TextEdit,
@@ -920,9 +911,7 @@ struct State {
     window_narrow: bool,
     sidenav_width: f32,
     canvas_open: bool,
-    canvas_runbook: runbook_canvas::CanvasRunbookState,
     canvas_subagent: Option<subagent_canvas::SubagentCanvas>,
-    canvas_scroll: SettingsScroll,
     canvas_surface_scroll: SettingsScroll,
     home_scroll: SettingsScroll,
     sidenav_scrolls: SidenavScrolls,
@@ -971,8 +960,6 @@ impl Default for State {
             primary_view: PrimaryView::Settings,
             automations: automations_view::AutomationState::default(),
             tracking: tracking_view::TrackingState::default(),
-            tasks: tasks_view::TasksState::default(),
-            home_collection: home_sidebar::HomeCollection::default(),
             expanded_session_workspaces: std::collections::HashSet::new(),
             new_research_prompt: TextEdit::new(""),
             session_input_history: input_history::InputHistory::default(),
@@ -982,10 +969,7 @@ impl Default for State {
             research_workspace_view: None,
             new_research_model: None,
             new_research_effort: new_research::Effort::default(),
-            new_research_repeat: new_research::RepeatPreset::default(),
             new_research_goal_mode: false,
-            new_research_goal_max_turns: TextEdit::new(""),
-            new_research_goal_max_duration_minutes: TextEdit::new(""),
             new_research_time_limit_minutes: TextEdit::new(""),
             new_research_swarm_max_agents: TextEdit::new(
                 beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string(),
@@ -1025,12 +1009,14 @@ impl Default for State {
             session_loading_id: None,
             session_busy: false,
             session_stop_id: None,
+            session_steering_pending: false,
             session_submission: None,
             session_stopping: false,
             session_stop_pending: false,
             session_error: String::new(),
             session_recovery: None,
             session_pending_prompt: None,
+            session_steering_messages: Vec::new(),
             session_pending_role: String::new(),
             session_pending_turn: 0,
             session_stream_turn: 0,
@@ -1039,11 +1025,14 @@ impl Default for State {
             session_agent_role: "main".to_owned(),
             session_agent_tab_manual: false,
             session_swarm_graph_open: false,
+            session_swarm_panel: swarm_graph::Panel::Status,
+            swarm_board: swarm_graph::BoardViewer::default(),
             hovered_header_tab: None,
             session_elapsed_ms: 0,
             session_turn_started: None,
             session_agent_started_at: std::collections::HashMap::new(),
             session_sidenav_visible: false,
+            orchestrator_activity: session_sidenav::ActivityViewer::default(),
             session_sidenav_triggered: false,
             session_usage_menu: None,
             session_insights_open: false,
@@ -1070,7 +1059,6 @@ impl Default for State {
             swarm_object_counts_loading: false,
             swarm_object_counts_requested_at: None,
             session_usage_snapshot_index: 0,
-            session_runbook_expanded: [false; 3],
             session_subagent_expanded: [false; 3],
             session_work_expanded: std::collections::HashSet::new(),
             expanded_tool_series_id: None,
@@ -1122,6 +1110,7 @@ impl Default for State {
             workspace_rule_input: TextEdit::new(""),
             workspace_rule_dialog_open: false,
             workspace_rule_dialog_error: String::new(),
+            workspace_rule_delete_index: None,
             workspace_surface_kind: workspace_creation::SurfaceKind::default(),
             workspace_surface_value: TextEdit::new(""),
             workspace_surface_type_id: TextEdit::new(""),
@@ -1255,9 +1244,7 @@ impl Default for State {
             window_narrow: false,
             sidenav_width: SIDENAV_DEFAULT_WIDTH,
             canvas_open: false,
-            canvas_runbook: runbook_canvas::CanvasRunbookState::default(),
             canvas_subagent: None,
-            canvas_scroll: SettingsScroll::for_key("canvas-runbook-scroll"),
             canvas_surface_scroll: SettingsScroll::for_key("surface-canvas-scroll"),
             home_scroll: SettingsScroll::for_key("home-overview"),
             sidenav_scrolls: SidenavScrolls::default(),
@@ -1303,23 +1290,18 @@ impl State {
 
     fn close_sidenav_flyout(&mut self) {
         if self.sidenav_flyout.take().is_some()
-            && matches!(
-                self.selection_menu,
-                Some(SelectionMenu::HomeCollection | SelectionMenu::AutomationList)
-            )
+            && matches!(self.selection_menu, Some(SelectionMenu::AutomationList))
         {
             self.selection_menu = None;
         }
     }
 
     fn close_unhovered_sidenav_flyout(&mut self) {
-        if !matches!(
-            self.selection_menu,
-            Some(SelectionMenu::HomeCollection | SelectionMenu::AutomationList)
-        ) && self
-            .sidenav_flyout
-            .as_ref()
-            .is_some_and(|flyout| !flyout.icon_hovered && !flyout.panel_hovered)
+        if !matches!(self.selection_menu, Some(SelectionMenu::AutomationList))
+            && self
+                .sidenav_flyout
+                .as_ref()
+                .is_some_and(|flyout| !flyout.icon_hovered && !flyout.panel_hovered)
         {
             self.close_sidenav_flyout();
         }
@@ -1468,16 +1450,16 @@ impl State {
         if self.session_swarm_graph_open {
             self.session_sidenav_visible = false;
             self.session_usage_menu = None;
+            swarm_graph::start_board_load(self);
         } else {
             self.session_execution_popup = None;
             self.session_execution_hovered = None;
             self.session_execution_popup_hovered = false;
         }
+        session_sidenav::start_activity_load(self);
         match location {
             ViewLocation::Home => {
                 self.primary_view = PrimaryView::Home;
-                tasks_view::close(self);
-                tasks_view::start_load(self);
             }
             ViewLocation::Automations => {
                 self.primary_view = PrimaryView::Automations;
@@ -1529,8 +1511,7 @@ impl State {
                 if self.workspace_id != Some(id) {
                     self.workspace_guidance_view = workspace_view::GuidanceView::default();
                     if self.canvas_surface.active().is_some() {
-                        self.canvas_open =
-                            self.canvas_runbook.has_views() || self.canvas_subagent.is_some();
+                        self.canvas_open = self.canvas_subagent.is_some();
                     }
                     self.canvas_surface.clear();
                     self.workspace_surface_selected = None;
@@ -1609,6 +1590,7 @@ impl State {
         self.workspace_rule_dialog_open = false;
         self.workspace_rule_dialog_error.clear();
         self.workspace_rule_input.clear();
+        self.workspace_rule_delete_index = None;
         self.workspace_name_dialog_open = false;
         workspace_registration::close(self);
         self.workspace_name_dialog_error.clear();
@@ -1692,6 +1674,8 @@ impl State {
         self.session_input_history.reset();
         self.clear_tool_detail();
         self.session_live_events.clear();
+        self.session_steering_messages.clear();
+        self.session_steering_pending = false;
         self.session_agent_role = "main".to_owned();
         self.session_agent_tab_manual = false;
         self.session_elapsed_ms = 0;
@@ -1708,7 +1692,6 @@ impl State {
         self.session_execution_popup_hovered = false;
         self.session_usage_snapshot_index = 0;
         self.session_insights_open = false;
-        self.session_runbook_expanded = [false; 3];
         self.session_subagent_expanded = [false; 3];
         self.session_work_expanded.clear();
         let had_session = self.active_session.take().is_some();
@@ -1724,8 +1707,6 @@ impl State {
             self.session_error.clear();
             self.new_research_prompt.clear();
             self.new_research_goal_mode = false;
-            self.new_research_goal_max_turns.clear();
-            self.new_research_goal_max_duration_minutes.clear();
             self.new_research_time_limit_minutes.clear();
             self.new_research_swarm_max_agents =
                 TextEdit::new(beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string());
@@ -1778,7 +1759,6 @@ impl State {
                     session_insights::refresh(self);
                 }
                 subagent_canvas::refresh(self);
-                runbook_canvas::refresh(self);
                 self.session_pending_prompt = None;
                 self.session_pending_role.clear();
                 self.session_error.clear();
@@ -1821,7 +1801,6 @@ impl State {
                 self.session_usage_popup_hovered = false;
                 self.session_usage_snapshot_index = 0;
                 self.session_insights_open = false;
-                self.session_runbook_expanded = [false; 3];
                 self.session_subagent_expanded = [false; 3];
                 self.open_session_sidenav_for_activity(&detail);
                 self.clear_tool_detail();
@@ -1970,19 +1949,6 @@ impl State {
                 self.session_live_events.push(event);
             }
             Ok(SessionStreamKind::ToolFinished) => {
-                let refresh_runbook = event
-                    .tool
-                    .as_ref()
-                    .is_some_and(|tool| tool.name == "runbook_run")
-                    && self.canvas_runbook.selected.is_some();
-                if event
-                    .tool
-                    .as_ref()
-                    .is_some_and(|tool| tool.name == "runbook_run")
-                {
-                    self.session_live_events
-                        .retain(|item| item.runbook_progress.is_none());
-                }
                 if session_sidenav::campaign_activity_event(&event) {
                     self.activate_session_sidenav();
                 }
@@ -2004,9 +1970,6 @@ impl State {
                         self.tool_detail_error.clear();
                     }
                 }
-                if refresh_runbook {
-                    runbook_canvas::refresh(self);
-                }
             }
             Ok(SessionStreamKind::SubagentsSpawned) => self.activate_session_sidenav(),
             Ok(SessionStreamKind::SubagentStarted | SessionStreamKind::SubagentCompleted) => {
@@ -2020,20 +1983,6 @@ impl State {
                 self.activate_session_sidenav();
             }
             Ok(SessionStreamKind::UsageUpdated) => self.session_live_events.push(event),
-            Ok(SessionStreamKind::RunbookProgress) => {
-                self.activate_session_sidenav();
-                if let Some(progress) = &event.runbook_progress {
-                    self.session_live_events.retain(|prior| {
-                        prior
-                            .runbook_progress
-                            .as_ref()
-                            .is_none_or(|prior_progress| {
-                                prior_progress.runbook_id != progress.runbook_id
-                            })
-                    });
-                }
-                self.session_live_events.push(event);
-            }
             Ok(SessionStreamKind::TurnCompleted) => {
                 if let Some(detail) = event.detail {
                     self.clear_tool_detail();
@@ -2062,7 +2011,6 @@ impl State {
                     {
                         self.session_agent_role = role.agent_role.clone();
                     }
-                    runbook_canvas::refresh(self);
                 }
             }
             _ => {}
@@ -2076,6 +2024,7 @@ impl State {
                 self.session_sidenav_visible = true;
             }
         }
+        session_sidenav::start_activity_load(self);
     }
 
     pub(crate) fn session_role_busy(&self) -> bool {
@@ -2091,7 +2040,7 @@ impl State {
     }
 
     fn open_session_sidenav_for_activity(&mut self, detail: &SessionDetail) {
-        if session_sidenav::has_campaign_activity(detail) {
+        if session_sidenav::has_campaign_activity(detail) || !detail.subagents.is_empty() {
             self.activate_session_sidenav();
         }
     }
@@ -2340,6 +2289,7 @@ impl State {
                 self.workspace_surface_connecting = None;
                 self.workspace_surface_relationship_target = None;
                 self.workspace_rule_edits = sections.details.rules.clone();
+                self.workspace_rule_delete_index = None;
                 if let Some(summary) = &sections.details.summary
                     && let Some(item) = self
                         .workspaces
@@ -2413,7 +2363,14 @@ impl State {
                 }
                 self.workspace_save_message = "Rules saved.".to_owned();
             }
-            Err(error) => self.workspace_save_error = error,
+            Err(error) => {
+                if tab == workspace_view::WorkspaceTab::Rules
+                    && let Some(details) = &self.workspace_details
+                {
+                    self.workspace_rule_edits = details.rules.clone();
+                }
+                self.workspace_save_error = error;
+            }
         }
     }
 
@@ -2545,9 +2502,7 @@ fn drag_color_picker(state: &mut State, drag: &mut Drag, tx: &mut Tx, axis: Pick
 
 static AUTH_HANDLE: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
 
-pub(crate) const MAX_GOAL_DURATION_MINUTES: u64 = i64::MAX as u64 / 60_000;
-
-fn parse_goal_limit(value: &str) -> Option<u64> {
+fn parse_positive_limit(value: &str) -> Option<u64> {
     let value = value.trim();
     if value.is_empty() {
         Some(0)
@@ -2665,31 +2620,8 @@ fn start_session_turn(state: &mut State) {
     let goal_mode = state.new_research_goal_mode
         && extensions_view::goal_mode_enabled(state)
         && session_id.is_empty();
-    let (goal_max_turns, goal_max_duration_minutes) = if goal_mode {
-        let Some(turns) = parse_goal_limit(&state.new_research_goal_max_turns.text) else {
-            state.session_error = "Max turns must be a positive whole number.".to_owned();
-            return;
-        };
-        let Some(minutes) = parse_goal_limit(&state.new_research_goal_max_duration_minutes.text)
-            .filter(|minutes| *minutes <= MAX_GOAL_DURATION_MINUTES)
-        else {
-            state.session_error =
-                "Max duration must be a positive whole number of minutes.".to_owned();
-            return;
-        };
-        (turns, minutes)
-    } else {
-        (0, 0)
-    };
-    let repeat_preset =
-        if session_id.is_empty() && state.new_research_repeat != new_research::RepeatPreset::None {
-            state.new_research_repeat.key().to_owned()
-        } else {
-            String::new()
-        };
-
     let time_limit_minutes = if session_id.is_empty() {
-        let Some(minutes) = parse_goal_limit(&state.new_research_time_limit_minutes.text)
+        let Some(minutes) = parse_positive_limit(&state.new_research_time_limit_minutes.text)
             .filter(|minutes| *minutes <= beale_contracts::MAX_SESSION_TIME_LIMIT_MINUTES)
         else {
             state.session_error =
@@ -2751,9 +2683,9 @@ fn start_session_turn(state: &mut State) {
         prompt: prompt.clone(),
         reasoning_effort: state.new_research_effort.wire() as i32,
         goal_mode,
-        goal_max_turns,
-        goal_max_duration_minutes,
-        repeat_preset,
+        goal_max_turns: 0,
+        goal_max_duration_minutes: 0,
+        repeat_preset: String::new(),
         agent_role: String::new(),
     };
 
@@ -2778,6 +2710,7 @@ fn begin_session_stream_after(
     let generation = state.session_generation;
     state.session_busy = true;
     state.session_stop_id = Some(turn_id.clone());
+    state.session_steering_pending = false;
     state.session_recovery = None;
     let submission = sessions::SubmissionControl::after_event(after_event);
     state.session_submission = Some(submission.clone());
@@ -2800,6 +2733,7 @@ fn begin_session_stream_after(
             .map_or(1, |d| d.committed_turn_number.saturating_add(1));
         state.session_stream_turn = 0;
         state.session_pending_prompt = Some(prompt);
+        state.session_steering_messages.clear();
         state.session_pending_role = if request.agent_role.is_empty() {
             state.session_agent_role.clone()
         } else {
@@ -2863,6 +2797,71 @@ fn begin_session_stream_after(
             state.finish_session_turn(generation, result);
             if failed && state.session_generation == generation {
                 session_recovery::check(state, turn_id);
+            }
+        });
+    });
+}
+
+fn send_session_steering(state: &mut State) {
+    if !state.session_busy || state.session_steering_pending {
+        return;
+    }
+    let Some(turn_id) = state.session_stop_id.clone() else {
+        return;
+    };
+    let message = state.new_research_prompt.text.trim().to_owned();
+    if message.is_empty() {
+        return;
+    }
+    if message.len() > beale_contracts::swarm::MAX_STEERING_BYTES {
+        state.session_error = "Direction exceeds the 4 KB limit.".into();
+        return;
+    }
+    let Some(handle) = AUTH_HANDLE.get().cloned() else {
+        state.session_error = "Desktop connection is not ready.".into();
+        return;
+    };
+    let generation = state.session_generation;
+    state.session_steering_pending = true;
+    state.new_research_prompt.clear();
+    state.session_error.clear();
+    std::thread::spawn(move || {
+        let result = (|| {
+            let addr = connection::configured_addr()
+                .map_err(|_| "Invalid local app-server address".to_owned())?;
+            let client = sessions::client()?;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| "Could not initialize session connection".to_owned())?;
+            runtime.block_on(sessions::steer_turn(
+                &client,
+                addr,
+                &turn_id,
+                beale_contracts::swarm::SteeringRequest {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    message: message.clone(),
+                },
+            ))
+        })();
+        handle.update(move |state, _| {
+            if state.session_generation != generation {
+                return;
+            }
+            state.session_steering_pending = false;
+            match result {
+                Ok(()) => {
+                    state.session_steering_messages.push(message);
+                    if state.session_steering_messages.len() > 16 {
+                        state.session_steering_messages.remove(0);
+                    }
+                }
+                Err(error) => {
+                    if state.new_research_prompt.text.is_empty() {
+                        state.new_research_prompt.replace_text(message);
+                    }
+                    state.session_error = error;
+                }
             }
         });
     });
@@ -2946,7 +2945,7 @@ fn settle_stopped_session_turn(state: &mut State) {
     };
     let generation = state.session_generation;
     state.session_stopping = true;
-    state.session_error = "Fencing unconfirmed guest assignments...".into();
+    state.session_error = "Fencing unconfirmed assignments...".into();
     std::thread::spawn(move || {
         let result = (|| {
             let addr = connection::configured_addr()
@@ -2964,7 +2963,7 @@ fn settle_stopped_session_turn(state: &mut State) {
             }
             state.session_stopping = false;
             state.session_error = match result {
-                Ok(()) => "Unconfirmed guest assignments were fenced. Waiting for the saved turn to close; external guest processes may still be running.".into(),
+                Ok(()) => "Unconfirmed assignments were fenced. Waiting for the saved turn to close; external guest processes may still be running.".into(),
                 Err(error) => error,
             };
         });
@@ -2991,6 +2990,7 @@ fn start_session_load(state: &mut State, id: String) {
     state.session_execution_hovered = None;
     state.session_agent_started_at.clear();
     state.session_stop_id = None;
+    state.session_steering_pending = false;
     state.session_stopping = false;
     state.session_stop_pending = false;
     state.session_sidenav_visible = false;
@@ -3015,6 +3015,7 @@ fn start_session_load(state: &mut State, id: String) {
     state.session_elapsed_ms = 0;
     state.session_error.clear();
     state.session_pending_prompt = None;
+    state.session_steering_messages.clear();
     state.session_pending_role.clear();
     state.new_research_workspace_id = state
         .session_summaries
@@ -4007,17 +4008,6 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
             hive_inventory_view::cluster_member_items(state, field)
         }
         SelectionMenu::Container(field) => hive_inventory_view::container_menu_items(state, field),
-        SelectionMenu::Task(picker) => task_form::menu_items(state, picker),
-        SelectionMenu::HomeCollection => home_sidebar::HomeCollection::ALL
-            .into_iter()
-            .filter(|_| home_sidebar::tasks_enabled(state))
-            .map(|collection| in_place_menu::MenuItem {
-                value: collection.key().to_owned(),
-                label: collection.label().to_owned(),
-                detail: None,
-                selected: home_sidebar::collection(state) == collection,
-            })
-            .collect(),
         SelectionMenu::AutomationList => automations_view::AutomationList::ALL
             .into_iter()
             .map(|list| in_place_menu::MenuItem {
@@ -4054,21 +4044,6 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
             })
             .collect(),
         SelectionMenu::SurfaceFilter => workspace_view::surface_filter_items(state),
-        SelectionMenu::Repeat => new_research::RepeatPreset::ALL
-            .into_iter()
-            .map(|preset| in_place_menu::MenuItem {
-                value: preset.key().to_owned(),
-                label: preset.label().to_owned(),
-                detail: None,
-                selected: state.new_research_repeat == preset,
-            })
-            .collect(),
-        SelectionMenu::GoalMode => vec![in_place_menu::MenuItem {
-            value: "toggle".to_owned(),
-            label: "Goal Mode".to_owned(),
-            detail: None,
-            selected: state.new_research_goal_mode,
-        }],
         SelectionMenu::ResearchWorkspace | SelectionMenu::ResearchWorkspaceHeading => {
             let selected_id = state
                 .selected_research_workspace()
@@ -4214,17 +4189,13 @@ fn selection_menu_anchor(menu: SelectionMenu) -> String {
         SelectionMenu::ClusterWorkspaces { id } => {
             return hive_inventory_view::cluster_scope_key(id);
         }
-        SelectionMenu::HomeCollection => "home-collection-control",
         SelectionMenu::AutomationList => "automations-list-control",
         SelectionMenu::FleetAdd => "fleet-add-server",
         SelectionMenu::ClusterMembers(field) => field.key(),
         SelectionMenu::Container(field) => field.key(),
-        SelectionMenu::Task(picker) => picker.key(),
         SelectionMenu::ResearchKit => "workspace-research-kit-control",
         SelectionMenu::WorkspaceMode => "workspace-mode-control",
         SelectionMenu::SurfaceFilter => "workspace-surface-filter-control",
-        SelectionMenu::Repeat => "new-research-repeat-control",
-        SelectionMenu::GoalMode => "new-research-goal-control",
         SelectionMenu::ResearchWorkspace => "new-research-workspace-control",
         SelectionMenu::ResearchWorkspaceHeading => "new-research-heading-workspace-control",
         SelectionMenu::QuickChatWorkspace => "quick-chat-workspace-control",
@@ -4268,14 +4239,11 @@ fn toggle_selection_menu(state: &mut State, menu: SelectionMenu) {
     state.selection_menu = Some(menu);
     if matches!(
         menu,
-        SelectionMenu::GoalMode
-            | SelectionMenu::Repeat
-            | SelectionMenu::ResearchWorkspace
+        SelectionMenu::ResearchWorkspace
             | SelectionMenu::ResearchWorkspaceHeading
             | SelectionMenu::ResearchSwarm
             | SelectionMenu::ResearchCompute(_)
             | SelectionMenu::QuickChatWorkspace
-            | SelectionMenu::HomeCollection
             | SelectionMenu::AutomationList
     ) {
         state.composer_menu_open = false;
@@ -4305,15 +4273,6 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
         state.selection_menu = None;
     }
     match menu {
-        SelectionMenu::HomeCollection => {
-            if home_sidebar::tasks_enabled(state)
-                && let Some(collection) = home_sidebar::HomeCollection::ALL
-                    .into_iter()
-                    .find(|collection| collection.key() == value)
-            {
-                home_sidebar::select_collection(state, collection);
-            }
-        }
         SelectionMenu::AutomationList => {
             if let Some(list) = automations_view::AutomationList::ALL
                 .into_iter()
@@ -4330,7 +4289,6 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
         SelectionMenu::ClusterMembers(_) => {
             hive_inventory_view::toggle_cluster_member(state, &value)
         }
-        SelectionMenu::Task(picker) => task_form::select(state, picker, value),
         SelectionMenu::Container(field) => {
             hive_inventory_view::select_container_field(state, field, value)
         }
@@ -4351,15 +4309,6 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
             }
         }
         SelectionMenu::SurfaceFilter => workspace_view::select_surface_filter(state, &value),
-        SelectionMenu::Repeat => {
-            if let Some(preset) = new_research::RepeatPreset::ALL
-                .into_iter()
-                .find(|preset| preset.key() == value)
-            {
-                state.new_research_repeat = preset;
-            }
-        }
-        SelectionMenu::GoalMode => state.new_research_goal_mode = !state.new_research_goal_mode,
         SelectionMenu::ResearchWorkspace | SelectionMenu::ResearchWorkspaceHeading => {
             state.new_research_workspace_id = Some(value);
             new_research::reconcile_compute_selections(state);
@@ -4705,6 +4654,7 @@ fn session_sidenav_toggle(open: bool, theme: ThemeStyle<'_>) -> El {
             state.session_sidenav_visible = !state.session_sidenav_visible;
             if state.session_sidenav_visible {
                 state.canvas_open = false;
+                session_sidenav::start_activity_load(state);
             } else {
                 state.session_usage_menu = None;
                 state.session_usage_row_hovered = None;
@@ -6843,19 +6793,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .min_h(0.0)
         .fill(color(CONTENT_SURFACE_COLOR));
-    if state.primary_view == PrimaryView::Workspace
-        && state.workspace_tab == workspace_view::WorkspaceTab::Findings
-        && state.workspace_findings.mode == findings_view::FindingsMode::Plot
-        && state.workspace_mode() == beale_contracts::workspace_mode::WorkspaceMode::Security
-    {
-        let [width, height] = cx.layout_size("content-surface").unwrap_or([840.0, 600.0]);
-        main_content = main_content.child(
-            canvas(grid_background::dots(width, height, theme.color("#303030")))
-                .key("findings-plot-background-grid")
-                .absolute(0.0, 0.0)
-                .size(width, height),
-        );
-    }
     if compact_auxiliary && in_session(state) && state.session_sidenav_visible && !state.canvas_open
     {
         main_content = main_content.child(
@@ -6863,7 +6800,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .key("session-summary-inline")
                 .w_full()
                 .padding(12.0)
-                .child(session_sidenav::render(state, theme).w_full()),
+                .child(session_sidenav::stack(state, theme).w_full()),
         );
     }
     if state.primary_view == PrimaryView::NewResearch && state.session_swarm_graph_open {
@@ -6882,11 +6819,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         let page_width = cx
             .layout_size("content-surface")
             .map_or(1040.0, |size| size[0]);
-        main_content = main_content.child(if tasks_view::is_open(state) {
-            tasks_view::render(state, theme)
-        } else {
-            home_view::render(state, theme, page_width)
-        });
+        main_content = main_content.child(home_view::render(state, theme, page_width));
     } else if workspace_view::graph_open(state) {
         let [width, height] = cx.layout_size("content-surface").unwrap_or([840.0, 600.0]);
         main_content = main_content
@@ -6978,7 +6911,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     Transition::offset(session_sidenav::WIDTH + session_sidenav::INSET, 0.0)
                         .combined(Transition::opacity()),
                 )
-                .child(session_sidenav::render(state, theme)),
+                .child(session_sidenav::stack(state, theme)),
         );
     }
     if state.canvas_open {
@@ -6993,11 +6926,10 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         let canvas_height = (window_height - surface_top - 6.0).max(0.0);
         let mut canvas_content = col().w_full().h(canvas_height).min_h(0.0);
         let mut tab_height = 0.0;
-        if let Some(tabs) = surface_canvas::tab_bar(state, theme)
-            .or_else(|| subagent_canvas::tab_bar(state, theme))
-            .or_else(|| runbook_canvas::tab_bar(state, theme))
+        if let Some(tabs) =
+            surface_canvas::tab_bar(state, theme).or_else(|| subagent_canvas::tab_bar(state, theme))
         {
-            tab_height = runbook_canvas::TAB_BAR_HEIGHT;
+            tab_height = surface_canvas::TAB_BAR_HEIGHT;
             canvas_content = canvas_content.child(tabs);
         }
         canvas_content = canvas_content.child(if state.canvas_surface.active().is_some() {
@@ -7005,7 +6937,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         } else if state.canvas_subagent.is_some() {
             subagent_canvas::render(state, theme, (canvas_height - tab_height).max(0.0))
         } else {
-            runbook_canvas::render(state, theme, (canvas_height - tab_height).max(0.0))
+            col().into()
         });
         settings_surface = settings_surface.child(
             row()
@@ -7236,7 +7168,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         window = window.child(provider_usage::tooltip(provider, usage, theme));
     }
     if home_sidenav_visible
-        && home_sidebar::collection(state) == home_sidebar::HomeCollection::Workspaces
         && let Some(tooltip) = home_sidebar::session_tooltip(state, theme)
             .or_else(|| home_sidebar::workspace_tooltip(state, theme))
     {
@@ -7310,6 +7241,15 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
     }
     if state.primary_view == PrimaryView::Workspace
+        && state.workspace_tab == workspace_view::WorkspaceTab::Rules
+        && state.workspace_guidance_view == workspace_view::GuidanceView::Rules
+        && state.workspace_rule_delete_index.is_some()
+    {
+        for layer in workspace_view::rule_delete_dialog(state, theme) {
+            window = window.child(layer);
+        }
+    }
+    if state.primary_view == PrimaryView::Workspace
         && state.workspace_tab == workspace_view::WorkspaceTab::Findings
         && let Some(layers) = findings_view::dialog(state, theme)
     {
@@ -7342,11 +7282,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.primary_view == PrimaryView::Extensions && state.feature_details_id.is_some() {
         for layer in extensions_view::feature_details_dialog(state, theme) {
-            window = window.child(layer);
-        }
-    }
-    if task_form::is_open(state) {
-        for layer in task_form::dialog(state, theme) {
             window = window.child(layer);
         }
     }
@@ -7420,7 +7355,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     && state.workspace_draft.import_pending_id.is_none()
                     && !state.workspace_create_busy
             }
-            SelectionMenu::Task(_) => task_form::is_open(state),
             SelectionMenu::ResearchKit => {
                 state.primary_view == PrimaryView::WorkspaceCreation
                     && state.workspace_draft.tab == workspace_creation::CreationTab::Import
@@ -7440,9 +7374,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             SelectionMenu::SurfaceFilter => {
                 state.primary_view == PrimaryView::Workspace && workspace_view::graph_open(state)
             }
-            SelectionMenu::HomeCollection => {
-                home_sidenav_visible && home_sidebar::tasks_enabled(state)
-            }
             SelectionMenu::AutomationList => {
                 (state.sidenav_visible && state.primary_view == PrimaryView::Automations)
                     || flyout.is_some_and(|flyout| flyout.view == PrimaryView::Automations)
@@ -7461,13 +7392,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     && state.fleet_section == fleet_view::FleetSection::VirtualMachines
                     && state.fleet.inventory_view.is_editing()
             }
-            SelectionMenu::GoalMode => {
-                state.primary_view == PrimaryView::NewResearch
-                    && extensions_view::goal_mode_enabled(state)
-            }
-            SelectionMenu::Repeat | SelectionMenu::ResearchWorkspace => {
-                state.primary_view == PrimaryView::NewResearch
-            }
+            SelectionMenu::ResearchWorkspace => state.primary_view == PrimaryView::NewResearch,
             SelectionMenu::ResearchWorkspaceHeading | SelectionMenu::ResearchCompute(_) => {
                 state.primary_view == PrimaryView::NewResearch && state.active_session.is_none()
             }
@@ -7511,12 +7436,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         }
     {
-        if menu == SelectionMenu::GoalMode {
-            window = window.child(
-                new_research::goal_menu(state, theme)
-                    .modal(true, |s: &mut State| s.selection_menu = None),
-            );
-        } else if menu == SelectionMenu::SurfaceFilter {
+        if menu == SelectionMenu::SurfaceFilter {
             window = window.child(
                 workspace_view::surface_filter_menu(state, theme)
                     .modal(true, |s: &mut State| s.selection_menu = None),
@@ -7525,16 +7445,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             let items = selection_menu_items(state, menu);
             if !items.is_empty() {
                 let (title, width) = match menu {
-                    SelectionMenu::HomeCollection => ("Sidebar collection", 170.0),
                     SelectionMenu::AutomationList => ("Automation list", 170.0),
                     SelectionMenu::FleetAdd => ("Add App Server", 240.0),
                     SelectionMenu::ClusterMembers(field) => (field.label(), 300.0),
                     SelectionMenu::Container(field) => (field.label(), 220.0),
-                    SelectionMenu::Task(picker) => (picker.label(), 280.0),
                     SelectionMenu::ResearchKit => ("Research Kit", 170.0),
                     SelectionMenu::WorkspaceMode => ("Workspace Mode", 220.0),
-                    SelectionMenu::Repeat => ("Repeat schedule", 190.0),
-                    SelectionMenu::GoalMode => ("Goal Mode", 150.0),
                     SelectionMenu::ResearchWorkspace => ("Workspace", 280.0),
                     SelectionMenu::ResearchWorkspaceHeading => ("Workspace", 280.0),
                     SelectionMenu::ResearchCompute(purpose) => (purpose.label(), 280.0),
@@ -7576,10 +7492,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     )
                     .modal(true, move |s: &mut State| {
                         s.selection_menu = None;
-                        if matches!(
-                            menu,
-                            SelectionMenu::HomeCollection | SelectionMenu::AutomationList
-                        ) {
+                        if matches!(menu, SelectionMenu::AutomationList) {
                             s.close_sidenav_flyout();
                         }
                     })
@@ -7608,16 +7521,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 state.session_swarm_limit_open = false
             }),
         );
-    }
-    if state.canvas_open
-        && let Some(menu) = runbook_canvas::language_popup(state, theme)
-    {
-        window = window.child(menu);
-    }
-    if state.canvas_open
-        && let Some(menu) = runbook_canvas::name_popup(state, theme)
-    {
-        window = window.child(menu);
     }
     if in_session(state)
         && state.session_sidenav_visible
@@ -8077,6 +7980,8 @@ fn main() -> std::process::ExitCode {
                 if in_session(state) {
                     session_sidenav::start_execution_load(state);
                     swarm_graph::start_object_counts_load(state);
+                    swarm_graph::start_board_load(state);
+                    session_sidenav::start_activity_load(state);
                 }
                 if state.primary_view == PrimaryView::Workspace
                     && state.workspace_tab == workspace_view::WorkspaceTab::Surfaces
@@ -8108,7 +8013,6 @@ fn main() -> std::process::ExitCode {
                     if state.primary_view == PrimaryView::Tracking {
                         tracking_view::start_load(state);
                     }
-                    tasks_view::start_load(state);
                     if state.primary_view == PrimaryView::Workspace
                         && state.workspace_tab == workspace_view::WorkspaceTab::Findings
                         && !state.workspace_findings.loading

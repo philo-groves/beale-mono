@@ -10,15 +10,6 @@ Research sessions may set a whole-minute wall-clock time limit on their first tu
 
 For a new research session, the app server asks the selected provider's configured small model to name the session while the first turn runs. If no small model is configured, it uses the turn's model. The generated title is saved with the first turn; a bounded prompt-derived title remains if title generation fails. Title generation does not block session startup or change the agent's transcript.
 
-Protocol 3.9 adds task sidebar summaries and exact status counts across registered,
-Swarm-enabled workspaces through `POST /v1/swarm/tasks/sidebar`, alongside
-authenticated, workspace-scoped task inspection through
-`POST /v1/swarm/tasks/query` when Swarm is compiled and enabled for the registered
-workspace. The read-only version 1 JSON envelope publishes bounded task plans,
-cross-run attempt history and recorded assessments. See the
-[Swarm documentation](../../extensions/features/beale-swarm/README.md#desktop-inspection).
-Update Desktop and app servers together; the current protocol is 3.37 and Swarm database schema is 16.
-
 Authenticated `GET /v1/sessions/{id}/metrics` returns named session metrics with explicit units and scopes, committed event history, and Swarm status samples when compiled. `after_event`, `after_swarm`, and `limit` (1–256) page the two histories independently; optional `run_id` selects one Swarm run. Totals derive from canonical committed records, including older sessions. Host schema 7 starts turn event collection and Swarm schema 16 starts lineage status sampling; history-complete flags indicate when a session predates either collection point. Swarm samples describe state after each lineage revision and do not imply continuous occupancy between revisions. No composite score is assigned.
 
 Research sessions persist a Swarm maximum of 20 concurrent agents by default, including the lead. New Research can set 1–1024 agents. An authenticated client can change it during a session with `POST /v1/sessions/{id}/swarm-limit`; the protobuf request and response carry `max_agents`. The scheduler admits at most two new agents per session each second while capacity is available. Lowering the maximum stops new admission until active assignments finish; it does not cancel them. Queued work stays queued. Host migration `session-swarm-limit` stores the value; existing sessions read as 20.
@@ -45,7 +36,7 @@ An app server runs only containers defined in its own inventory, recorded there 
 
 ## Data and execution
 
-Tool reviews reload the workspace's recorded scope for each call. A scope change during review or while waiting for execution invalidates approval; Runbooks also recheck before each cell. These checks do not provide network or OS isolation.
+Tool reviews reload the workspace's recorded scope for each call. A scope change during review or while waiting for execution invalidates approval. These checks do not provide network or OS isolation.
 
 Auto-Review and Guardian are independently optional. Guardian directly reviews
 calls when Auto-Review is disabled; when both are enabled, it reconsiders
@@ -63,7 +54,7 @@ Swarm execution snapshots group active agents by compute resource and include th
 
 Host schema 6 stores successful guest tool evidence digests and provenance atomically with runner receipts. Findings can cite these references from the same workspace across agents and sessions. Security validation still requires an eligible tool and evidence gathered after the Candidate, with role restrictions where applicable. Guest-runner schema 5 records the host admission time; legacy receipts without that timestamp are retained but are not retroactively registered as evidence. Failed, empty, interrupted, and indeterminate results do not publish evidence references. This registry does not turn guest command output into an independent verifier verdict.
 
-`BEALE_V2_HOME` selects the private data directory; otherwise the server uses `~/.beale/v2`. It stores host records in `state.sqlite`, extracted Memories in `memories.sqlite`, and diagnostics in `logs/app-server.log`. The log rotates at 5 MiB with three backups. The server prints the active log path at startup. Daybreak selection mismatches record bounded client and upstream request IDs, response ID, response phase, model, and selected program without prompts or credentials. Logs can contain local paths and should be reviewed before sharing.
+`BEALE_V2_HOME` selects the private data directory; otherwise the server uses `~/.beale/v2`. It stores host records in `state.sqlite` and diagnostics in `logs/app-server.log`. The log rotates at 5 MiB with three backups. The server prints the active log path at startup. Daybreak selection mismatches record bounded client and upstream request IDs, response ID, response phase, model, and selected program without prompts or credentials. Logs can contain local paths and should be reviewed before sharing.
 
 The server creates `SYSTEM.md` in that directory if absent, preserves operator edits, and rereads it for each session turn. Workspace guidance and authorized scope live in the selected workspace. The app server owns workspace creation, sessions, archives, Quick Chats, feature state, plugin installation, and provider settings. Its storage owners migrate their own schemas; an incompatible database from an earlier v2 development build is left unchanged and requires operator inspection before replacement.
 
@@ -79,7 +70,7 @@ Hive migrations 7 and 8 remove Can Run and VM Auto-Scaling without changing regi
 
 ## Components
 
-Worker assignment catalogs retain enabled feature tools, including `findings_verify` and `runbook_run`. The selected VM or container runs their processes; the app server reviews calls, evaluates verifier oracles, and records feature results with the execution receipt. Guest runner protocol 1.7 requires matching app-server and guest builds.
+Worker assignment catalogs retain enabled feature tools, including `findings_verify`. The selected VM or container runs their processes; the app server reviews calls, evaluates verifier oracles, and records feature results with the execution receipt. Guest runner protocol 1.7 requires matching app-server and guest builds.
 
 | Crate | Responsibility |
 | --- | --- |
@@ -92,7 +83,7 @@ Worker assignment catalogs retain enabled feature tools, including `findings_ver
 | `beale-extender`, `beale-feature-api` | Plugins and native feature catalog |
 | `beale-tools` | Host file and command tools |
 
-The default build includes native features such as Hive, Tracking, Goal Mode, Surfaces, Findings, Runbooks, Memories, Webfetch, and Agent Feedback. Optional features expose tools only when enabled and in scope for the workspace. Their contracts and boundaries live in their crates and tests.
+The default build includes Hive, Tracking, Goal Mode, Surfaces, Findings, Webfetch, and Agent Feedback. Optional features expose tools only when enabled and in scope for the workspace. Their contracts and boundaries live in their crates and tests.
 
 ## Checks
 
@@ -111,7 +102,7 @@ Research Tools has been removed, including its catalog, preference endpoints, de
 
 Workspace registration uses authenticated protobuf `POST /v1/workspaces/register` with an existing directory. It validates `workspace.json` and registers its saved identity without rewriting workspace files. `DELETE /v1/workspaces/{id}` requires the current workspace name and removes only its registry entry; saved sessions and extension settings remain. Protocol 3.5 adds these operations; rebuild Desktop and app-server together.
 
-Guest runner contracts are defined in `beale-contracts::runner`, with shared checkpoint state in `agent_state` and session descriptor projection in `runner_contract`. `SessionRuntime` serves `/v1/runners/connect` using runner-scoped credentials. Its host-only proxy API enrolls runners, assigns work and fences leases; the canonical database stores request fingerprints, cached responses, execution outcomes and checkpoints. Reconnects reuse receipts; interrupted effects remain indeterminate until reconciled. See [Guest runner contract v1](docs/guest-runner.md) for implemented adapters and remaining boundaries. Host-owned workspace/plugin staging, resumable blob transfer and atomic artifact publication are implemented. The [guest executable](../beale-guest-runner/README.md) provides AgentPorts, local base execution and a recovery journal, with reconnect/renewal, heartbeat and lease-scoped controls. The optional [Swarm feature](../../extensions/features/beale-swarm/README.md) coordinates versioned parent/child lineages with durable dispatch, nested delegation, result joins and subtree cancellation. Its harness allocates Discovery/Validation workers from session clusters, enforces Max Concurrent Agents, and starts registered VM guests or selected containers using compatible runner packages. See the Swarm README for host package/proxy setup. Guest Runbook/verifier execution is journaled through the app server; Hive clusters provide infrastructure.
+Guest runner contracts are defined in `beale-contracts::runner`, with shared checkpoint state in `agent_state` and session descriptor projection in `runner_contract`. `SessionRuntime` serves `/v1/runners/connect` using runner-scoped credentials. Its host-only proxy API enrolls runners, assigns work and fences leases; the canonical database stores request fingerprints, cached responses, execution outcomes and checkpoints. Reconnects reuse receipts; interrupted effects remain indeterminate until reconciled. See [Guest runner contract v1](docs/guest-runner.md) for implemented adapters and remaining boundaries. Host-owned workspace/plugin staging, resumable blob transfer and atomic artifact publication are implemented. The [guest executable](../beale-guest-runner/README.md) provides AgentPorts, local base execution and a recovery journal, with reconnect/renewal, heartbeat and lease-scoped controls. The optional [Swarm feature](../../extensions/features/beale-swarm/README.md) coordinates versioned parent/child lineages with durable dispatch, nested delegation, result joins and subtree cancellation. New research Swarms run an orchestrator alongside the user-facing lead and restrict model-driven worker admission to that coordinator; saved lineage runs retain their flow. Its harness allocates Discovery/Validation workers from session clusters, enforces Max Concurrent Agents, and starts registered VM guests or selected containers using compatible runner packages. See the Swarm README for host package/proxy setup. Guest verifier execution is journaled through the app server; Hive clusters provide infrastructure.
 
 Completed guest inference receipts publish token and cache deltas to the live session stream, including for active subagents. Recovery replays each delta once after a host restart; final turn persistence records the same receipts as durable session usage.
 
@@ -125,82 +116,6 @@ Research sessions use host-owned session-recovery schema 2, which adds durable o
 Ordinary session turns checkpoint the shared agent loop, tool activity, reasoning, usage, and Goal Mode signal in the canonical database. Tool intents precede execution; completed provider responses and tool results precede checkpoint acknowledgement. Final transcript commits atomically mark their recovery receipt, preventing a lost final response from repeating a turn. Startup resumes pending sessions and automation occurrences under their original identities. Stop persists across disconnects and restarts. Transient provider failures retry with exponential backoff capped at 30 seconds, retaining the exact tool exchange; authentication, quota, and other permanent errors require attention. Interrupted provider inference can retry after a host restart; its previous billing outcome may be unknown. Unknown tool outcomes remain retained and unresolved, block competing turns, and are never automatically executed again. Protocol 3.23 adds authenticated GET `/v1/sessions/turns/{id}/recovery` and POST `/v1/sessions/turns/{id}/recovery/acknowledge`. Acknowledgement requires the exact unresolved tool IDs after operator inspection. It records unknown outcomes as errors, stops and commits the interrupted turn without repeating effects, and releases the session for new work. The returned `after_event` cursor skips the earlier terminal failure when reattaching. Retries are idempotent; guest lease fencing is unchanged. Quick Chats retain their separate request lifecycle.
 
 Explicit provider safeguard errors have a separate recovery path in the shared host/guest loop. Once per turn, a harness notice asks the agent to reassess machine impact, recorded authorization and scope creep, and possible benign ambiguity using the preserved conversation. Clarification must be truthful; the notice does not authorize blocked actions, expanded scope, or provider switching to evade safeguards. A repeated safeguard saves an interrupted turn and pauses Goal Mode for operator steering. The counter and provider receipts survive reconnects and restarts; Stop takes precedence. Structured provider error codes, Responses incomplete reasons, Chat content-filter endings, and bounded safety phrases inside provider error envelopes are recognized. Successful refusal text, arbitrary tool output, account/access errors, and Auto-Review/guardian decisions do not enter this recovery flow. Raw provider error messages are not included in the notice or persisted error result. Guest protocol 1.4 requires updating hosts and packaged runners together; older checkpoints default the new counter to zero.
-
-Protocol 3.12 exposes authenticated manual task creation with a boolean queue
-choice. Manual queueing needs no active run or provider configuration at admission.
-Swarm migration 7 persists startup identities before provisioning. The harness
-uses the default research model and selected compute cluster, retains recoverable
-startup failures with a bounded retry delay, and commits session/run/attempt
-creation together after the selected host route or guest is ready. Existing guest protocol
-and task document schema versions are unchanged.
-
-Task details show the selected compute cluster, including inherited run selections.
-Protocol 3.13 adds authenticated `POST /v1/swarm/tasks/compute` edits with operation
-IDs and expected task revisions. Only queued tasks whose current attempt has not started
-or dispatched execution can change cluster; choices must match workspace and
-Discovery/Validation purpose. Refreshing stale data cannot bypass host validation.
-The editor retains an interrupted request for Retry, including after execution starts.
-
-Swarm-compute schema 3 journals edit receipts and reservation replacement intents.
-The scheduler fences edits against startup, releases any old reservation before
-reallocation, and uses a fresh reservation identity even when returning to the
-same host. Lost release acknowledgements keep the task queued until reconciled.
-Task and guest wire schemas remain unchanged; rebuild Desktop and hosts together.
-
-Task details provide **Cancel Task** for queued work that has not started execution.
-Cancellation retains task and attempt history under Done, removes manual startup
-intents from the queue, and cancels the associated queued agent without stopping
-its parent. Started or uncertain executions cannot use this action. Interrupted
-requests retain their identity for Retry; the host checks task revision and
-execution state while holding the scheduler and dispatch locks.
-
-Protocol 3.14 adds authenticated `POST /v1/swarm/tasks/cancel` and cancellation
-eligibility in task details. Swarm-compute migration 4 persists cancellation
-receipts and capacity cleanup intents. The harness retries lost reservation
-release acknowledgements across restarts, including cancellation during a pending
-compute change. Rebuild Desktop and app servers together. Task and guest schemas
-remain unchanged.
-
-
-Task details provide **Requeue Task** for cancelled or failed tasks whose prior
-execution is reconciled. Requeue preserves the task, plan, priority, compute choice,
-and all previous attempts. The harness admits a fresh run and attempt by priority
-when capacity is available, without requiring an active parent agent. The current
-queued attempt can be cancelled or moved to another eligible cluster even when an
-older attempt executed. Unavailable saved clusters leave the task queued.
-
-Protocol 3.15 adds authenticated `POST /v1/swarm/tasks/requeue` and requeue
-eligibility in task details. Swarm migration 9 archives replaced startup intents,
-retains original creation-to-attempt links, and stores replayable requeue receipts.
-An interrupted request retains its exact identity for Retry, including after the
-new attempt starts. Task and guest wire schemas and Swarm-compute schema 4 are
-unchanged. Rebuild Desktop and app servers together.
-
-
-After a task worker completes a segment, the harness schedules an assessor
-subagent in the same run and session. Its prompt has the task and attempt IDs but
-none of the worker's conversation. It inspects the plan, report and evidence,
-then may record a revision-checked completion or invalidation decision. The task
-stays Waiting until a decision or further work. An assessor answer without a
-decision becomes feedback to the same worker; the next assignment preserves the
-worker's conversation and task attempt. Failed assessors retry in the same run
-up to three times, after which the task becomes Failed and can be requeued.
-External decisions cancel assessors that are no longer needed. Assessment is
-neither a verifier verdict nor independent proof of a research conclusion.
-
-Swarm migration 14 stores assessor identities per worker segment. Existing
-`Origin::Assessment` task records and their migration 10 links remain readable;
-the new scheduler does not duplicate assessment for those legacy attempts.
-Task document schema 1 and guest wire versions are unchanged.
-
-The host can prepare a durable continuation for a completed task worker through
-`Service::continue_task_worker`. It preserves the run, agent, session, task and
-attempt, while recording a new assignment with the prior conversation and
-assessment feedback. The completed assignment remains in the runner journal.
-Swarm migration 13 makes the assignment handoff and task state change atomic;
-repeating the same handoff after a crash returns its original identity. Normal
-Swarm dispatch resumes the worker on a later scheduler pass.
-
 
 ### Swarm filesystem artifacts
 
@@ -259,43 +174,23 @@ The maintenance loop runs separately from dispatch and memory polling, including
 when Swarm is disabled. Guest caches without a terminal acknowledgement remain
 recovery data; this cleanup is owned by the app server.
 
-New task assignments stage only requested startup metadata/plugins. Previously
+New delegated assignments stage only requested startup metadata/plugins. Previously
 published content is fetched explicitly. Existing canonical startup snapshots
 remain intact. Swarm schema 11 adds artifact metadata/receipts. Protocol 3.17 and
 guest protocol 1.7 require updating clients, app servers and packaged runners
 together; transfer bindings require `swarm-artifacts.v1`.
 
 
-Task details access accepted publications through authenticated `POST` endpoints
-`/v1/swarm/tasks/artifacts`, `/v1/swarm/tasks/artifacts/manifest`, and
-`/v1/swarm/tasks/artifacts/read`. Access requires a registered workspace with
-Swarm enabled and an artifact belonging to that task. Listings cover all attempts,
-page 20 records at a time, and derive delegated-agent ownership from the nearest
-ancestor with a task attempt. Manifests page 100 entries; byte ranges are bounded
-to 1 MiB with 64-bit offsets. Published content remains available after guest
-completion, without a live runner or lease. Protocol 3.18 requires rebuilding
-Desktop and app servers together; guest protocol 1.7 requires matching packaged runners, while Swarm schema 12 remains
-unchanged.
-
-
 All compiled features now default to enabled for unconfigured installations and
 features without a stored toggle. Explicit disables and workspace scopes survive
 restart and upgrade. Features absent from a build remain unavailable. Standard
-server builds already compile every feature; Swarm tools still require a harness
+server builds compile the supported features; Swarm tools still require a harness
 assignment and do not implicitly turn ordinary sessions into Swarm runs.
 
-Protocol 3.19 expands the advertised feature tools without changing storage or
-guest wire schemas. In Security Mode, Surfaces exposes query/get/add/edit and separate threat-model
-read/upsert/removal tools; edits still require the observed workspace revision.
-Findings exposes separate metadata, candidate, validation, screening and report
-updates with state-specific patch fields, plus revision history. Completion and
-verification keep their existing evidence and predecessor checks. Webfetch exposes
-`web_search` and `web_fetch`. Swarm separates task listing from task details and
-completion from invalidation; dispatch and recovery remain harness-owned. Review
-policy, workspace scope and guest app-server routing apply to the new names.
-The ordinary tool catalog grows from 28 to 37 tools (including Goal Mode when
-active); Swarm adds its own 13 tools on assigned workers. Update Desktop and app
-servers together.
+Feature tool catalogs use enabled, workspace-scoped descriptors. Findings and
+Surfaces keep their separate read and mutation tools; Swarm exposes delegation,
+status, steering, cancellation, and shared artifact tools for assigned agents.
+Memories, Runbooks, and the former Swarm task planner are no longer registered.
 
 ### Candidate ratings and session heat
 
@@ -368,12 +263,9 @@ schema 9 stores questions, upgrades older manifests on normal writes, and preser
 surface IDs and lineage. Protocol 3.21 adds the question DTO; update clients and
 hosts together.
 
-Memory extraction uses the workspace's domain categories and preserves the
-distinction between a source's statement and an established conclusion. Runbooks,
 Goals and Swarm retain their execution and coordination semantics with domain
 research guidance. A completed run or published artifact is not a completed
-research assessment. No new formal proof checker or automatic publication workflow
-is supplied; reviewed proofs, command results and publication remain distinct.
+research assessment.
 
 ### Live surface activity
 
@@ -414,8 +306,7 @@ affected surfaces withdraw validation; verification is current only while its
 hypothesis, validation inputs and bound object revisions still match.
 
 `related_objects` can pin a surface, finding, threat scenario (`S1/T1`), artifact,
-or document revision. `runbook:` document references resolve through Runbooks;
-other document citations remain external. Shared DTOs live in `beale-contracts`.
+or document revision. Document citations remain external. Shared DTOs live in `beale-contracts`.
 Feature crates do not depend on each other: the host supplies a narrow
 `ReferenceResolver`, checking compilation, runtime enablement and workspace scope
 before consulting an owner's storage. Disabled or absent owners return
@@ -434,12 +325,4 @@ with `findings_reopen`, an expected revision and a reason; earlier rejection and
 assessment records remain in revision history and prior completion is withdrawn.
 
 Surfaces permits distinct relationship types to the same target while retaining
-unique containment parents and cycle checks. Memories schema 2 identifies entities
-by workspace, kind and canonical reference; display names need not be unique.
-Assertions can use extraction-local keys or existing entity IDs. Ambiguous legacy
-name references are rejected atomically. Migration preserves prior data and foreign
-keys; historical name-based merges cannot be automatically separated without new
-evidence. Memory evidence uses the common `reference` field, accepting legacy `ref`
-when reading existing citations.
-
-Task workers receive only Swarm tools that apply to their admitted task. Planning, queueing, workspace task listing, and completion of a still-running attempt are omitted from their tool catalog; the host still validates every call against the assigned binding.
+unique containment parents and cycle checks.

@@ -1520,6 +1520,144 @@ async fn cancelled_host_task_stays_indeterminate_without_redispatch() {
     f.cleanup();
 }
 
+#[test]
+fn expired_host_checkpoint_commits_once_before_recovery_fence() {
+    let f = Fixture::new(FakeBackend::default());
+    let mut assignment = f.assignment.clone();
+    assignment.runner_id = HOST_RUNNER.into();
+    assignment.lease_expires_at_ms = now() - 1;
+    let request = Request::Checkpoint(Operation {
+        context: f.context("checkpoint-example"),
+        payload: SaveCheckpoint {
+            expected_revision: assignment.checkpoint.revision,
+            checkpoint: Checkpoint {
+                revision: assignment.checkpoint.revision + 1,
+                ..assignment.checkpoint.clone()
+            },
+            incorporated_operations: vec![],
+        },
+    });
+    let mut fingerprint_payload = serde_json::to_value(&request).unwrap();
+    fingerprint_payload["payload"]["context"]["lease"]["epoch"] = json!(0);
+    let fingerprint = super::journal::digest(&serde_json::to_vec(&fingerprint_payload).unwrap());
+    f.proxy.journal.db.with_connection(|db| {
+        db.execute("UPDATE runner_assignments SET runner_id=?2,document=?3 WHERE id=?1",
+            beale_storage::rusqlite::params![assignment.lease.assignment_id, HOST_RUNNER, serde_json::to_string(&assignment)?])?;
+        db.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,request) VALUES(?1,'checkpoint-example',0,'checkpoint',?2,'indeterminate',?3)",
+            beale_storage::rusqlite::params![assignment.lease.assignment_id,fingerprint,serde_json::to_string(&request)?])?;
+        db.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,request) VALUES(?1,'unknown-example',0,'call_tool','example','indeterminate','{}')",
+            [&assignment.lease.assignment_id])?;
+        Ok(())
+    }).unwrap();
+    assert!(
+        !f.proxy
+            .journal
+            .reconcile_host_checkpoint(&assignment.lease.assignment_id, now())
+            .unwrap()
+    );
+    f.proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "DELETE FROM runner_operations WHERE assignment_id=?1 AND id='unknown-example'",
+                [&assignment.lease.assignment_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        f.proxy
+            .journal
+            .reconcile_host_checkpoint(&assignment.lease.assignment_id, now())
+            .unwrap()
+    );
+    assert!(
+        !f.proxy
+            .journal
+            .reconcile_host_checkpoint(&assignment.lease.assignment_id, now())
+            .unwrap()
+    );
+    let observed = f
+        .proxy
+        .journal
+        .observation(&assignment.lease.assignment_id, now())
+        .unwrap()
+        .unwrap();
+    assert_eq!(observed.assignment.checkpoint.revision, 1);
+    let fenced = f
+        .proxy
+        .journal
+        .fence(&observed.assignment.lease, now())
+        .unwrap();
+    assert_eq!(fenced.lease.epoch, assignment.lease.epoch + 1);
+    assert!(
+        !f.proxy
+            .journal
+            .observation(&assignment.lease.assignment_id, now())
+            .unwrap()
+            .unwrap()
+            .uncertain
+    );
+    f.cleanup();
+}
+
+#[test]
+fn cancelled_guest_settlement_requires_expired_lease_and_fences_late_writes() {
+    let f = Fixture::new(FakeBackend::default());
+    let lease = f.assignment.lease.clone();
+    assert!(
+        !f.proxy
+            .journal
+            .abandon_expired_guest(&lease, now(), "Synthetic cancellation")
+            .unwrap()
+    );
+    f.proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            let mut assignment = f.assignment.clone();
+            assignment.lease_expires_at_ms = now() - 1;
+            db.execute(
+                "UPDATE runner_assignments SET document=?2 WHERE id=?1",
+                beale_storage::rusqlite::params![
+                    lease.assignment_id,
+                    serde_json::to_string(&assignment)?
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        f.proxy
+            .journal
+            .abandon_expired_guest(&lease, now(), "Synthetic cancellation")
+            .unwrap()
+    );
+    assert!(
+        !f.proxy
+            .journal
+            .abandon_expired_guest(&lease, now(), "Synthetic cancellation")
+            .unwrap()
+    );
+    let observed = f
+        .proxy
+        .journal
+        .observation(&lease.assignment_id, now())
+        .unwrap()
+        .unwrap();
+    assert!(observed.completed && !observed.uncertain);
+    assert_eq!(observed.assignment.lease.epoch, lease.epoch + 1);
+    assert!(matches!(
+        observed.assignment.checkpoint.state.phase,
+        beale_contracts::agent_state::Phase::Done {
+            ending: beale_contracts::agent_state::Ending::Interrupted,
+            ..
+        }
+    ));
+    f.cleanup();
+}
+
 #[tokio::test]
 async fn guest_execution_receipt_redacts_reconnect_credential_before_commit() {
     let f = Fixture::new(FakeBackend::default());

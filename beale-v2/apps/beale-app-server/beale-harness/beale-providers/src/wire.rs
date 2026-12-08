@@ -503,10 +503,15 @@ pub(crate) fn openai_requires_daybreak_red(model: &str) -> bool {
     matches!(
         model,
         "gpt-5.5-cyber"
+            | "gpt-5.5-cyber-preview"
             | "gpt-5.6-cyber"
+            | "gpt-6-cyber"
             | "gpt-daybreak-red-latest"
             | "gpt-6.1-sol"
+            | "gpt-6.1-terra"
             | "gpt-6-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.2-astra"
     )
 }
 
@@ -514,7 +519,11 @@ fn openai_cyber_program(model: &str, mode: &str) -> Result<&'static str> {
     ensure!(matches!(mode, "blue" | "red"), "invalid Daybreak mode");
     let red_program = matches!(
         model,
-        "gpt-5.5-cyber" | "gpt-5.6-cyber" | "gpt-daybreak-red-latest"
+        "gpt-5.5-cyber"
+            | "gpt-5.5-cyber-preview"
+            | "gpt-5.6-cyber"
+            | "gpt-6-cyber"
+            | "gpt-daybreak-red-latest"
     );
     if mode != "red" && openai_requires_daybreak_red(model) {
         return Err(DaybreakAccessError.into());
@@ -2920,10 +2929,19 @@ mod tests {
             openai_cyber_program("gpt-6-astra", "red").unwrap(),
             "daybreak_blue"
         );
+        for model in ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"] {
+            assert_eq!(openai_cyber_program(model, "red").unwrap(), "daybreak_blue");
+            assert!(openai_cyber_program(model, "blue").is_err());
+        }
         assert_eq!(
             openai_cyber_program("gpt-5.6-cyber", "red").unwrap(),
             "daybreak_red"
         );
+        assert_eq!(
+            openai_cyber_program("gpt-6-cyber", "red").unwrap(),
+            "daybreak_red"
+        );
+        assert!(openai_cyber_program("gpt-6-cyber", "blue").is_err());
         let error = openai_cyber_program("gpt-6.1-sol", "blue").unwrap_err();
         assert_eq!(
             provider_error_message(Provider::OpenAi, AuthMode::Subscription, &error),

@@ -18,12 +18,8 @@ pub fn native_features() -> Vec<&'static Feature> {
         &beale_surfaces::FEATURE,
         #[cfg(feature = "findings")]
         &beale_findings::FEATURE,
-        #[cfg(feature = "memories")]
-        &beale_memories::FEATURE,
         #[cfg(feature = "agent-feedback")]
         &beale_agent_feedback::FEATURE,
-        #[cfg(feature = "runbooks")]
-        &beale_runbooks::FEATURE,
         &beale_goals::FEATURE,
     ]
 }
@@ -227,6 +223,16 @@ mod tests {
         }
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retired_features_are_not_registered() {
+        let features = native_features();
+        assert!(
+            !features
+                .iter()
+                .any(|feature| matches!(feature.id, "beale-memories" | "beale-runbooks"))
+        );
     }
 
     #[test]

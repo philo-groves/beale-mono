@@ -1,23 +1,125 @@
 use crate::design::FadeText;
-use beale_contracts::swarm::execution;
+use beale_contracts::swarm::{activity, execution};
 use beale_contracts::v1::{
-    SessionDetail, SessionRunbook, SessionStreamEvent, SessionStreamKind, SessionSubagentSummary,
+    SessionDetail, SessionStreamEvent, SessionStreamKind, SessionSubagentSummary,
     SessionTokenUsage, SessionUsageSnapshot,
 };
 use rune::{
     Align, Color, El, Icon, LineCap, ScrollSpec, Shape, Side, canvas, col, el, icon, row, text,
 };
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
-    State, ThemeStyle,
+    SettingsScroll, State, ThemeStyle,
     icons::{ARROW_LEFT, ARROW_RIGHT, SESSION_CACHE_RATE, SESSION_TOKENS, TRACKING},
     in_place_menu, ui_font,
 };
 
 pub(crate) const WIDTH: f32 = 292.0;
 pub(crate) const INSET: f32 = 12.0;
+
+pub(crate) struct ActivityViewer {
+    pub(crate) session_id: Option<String>,
+    pub(crate) entries: Vec<activity::Entry>,
+    loading: bool,
+    error: String,
+    requested_at: Option<Instant>,
+    generation: u64,
+    scroll: SettingsScroll,
+}
+
+impl Default for ActivityViewer {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            entries: Vec::new(),
+            loading: false,
+            error: String::new(),
+            requested_at: None,
+            generation: 0,
+            scroll: SettingsScroll::for_key("session-orchestrator-events"),
+        }
+    }
+}
+
+pub(crate) fn start_activity_load(state: &mut State) {
+    if !state.session_sidenav_visible || state.canvas_open || !execution_enabled(state) {
+        return;
+    }
+    let Some(summary) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+    else {
+        return;
+    };
+    if !subagent_entries(state.active_session.as_ref(), &state.session_live_events)
+        .iter()
+        .any(|agent| agent.role == "orchestrator")
+    {
+        return;
+    }
+    let session_id = summary.id.clone();
+    let workspace_id = summary.workspace_id.clone();
+    if state.orchestrator_activity.session_id.as_deref() != Some(session_id.as_str()) {
+        let generation = state.orchestrator_activity.generation.wrapping_add(1);
+        state.orchestrator_activity = ActivityViewer::default();
+        state.orchestrator_activity.session_id = Some(session_id.clone());
+        state.orchestrator_activity.generation = generation;
+    }
+    let viewer = &mut state.orchestrator_activity;
+    if viewer.loading
+        || viewer
+            .requested_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+    {
+        return;
+    }
+    let request = activity::Request {
+        version: activity::VERSION,
+        workspace_id,
+        session_id,
+        after_sequence: viewer.entries.last().map(|entry| entry.sequence),
+        limit: beale_contracts::swarm::MAX_BOARD_PAGE,
+    };
+    let Some(handle) = crate::AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    let generation = viewer.generation;
+    viewer.loading = true;
+    viewer.requested_at = Some(Instant::now());
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Activity runtime unavailable".to_owned())
+            .and_then(|runtime| runtime.block_on(crate::swarm_client::activity(&request)));
+        handle.update_if(move |state, _| {
+            let viewer = &mut state.orchestrator_activity;
+            if viewer.generation != generation
+                || viewer.session_id.as_deref() != Some(&request.session_id)
+            {
+                return false;
+            }
+            viewer.loading = false;
+            match result {
+                Ok(page) => {
+                    viewer.error.clear();
+                    viewer.entries.extend(page.entries);
+                    if viewer.entries.len() > 50 {
+                        viewer.entries.drain(..viewer.entries.len() - 50);
+                    }
+                    if page.has_more && request.after_sequence.is_some() {
+                        viewer.requested_at = Some(Instant::now() - Duration::from_secs(5));
+                    }
+                }
+                Err(error) => viewer.error = error,
+            }
+            true
+        });
+    });
+}
 
 fn execution_enabled(state: &State) -> bool {
     let Some(workspace) = state
@@ -64,7 +166,7 @@ pub(crate) fn start_execution_load(state: &mut State) {
             .enable_all()
             .build()
             .map_err(|_| "Execution runtime unavailable".to_owned())
-            .and_then(|runtime| runtime.block_on(crate::task_client::execution(&request)));
+            .and_then(|runtime| runtime.block_on(crate::swarm_client::execution(&request)));
         handle.update_if(move |state, _| {
             state.session_execution_loading = false;
             let current = state
@@ -113,7 +215,6 @@ fn apply_execution_result(state: &mut State, result: Result<execution::Response,
 pub(crate) enum UsageMenu {
     Tokens,
     Cache,
-    Runbooks,
     Subagents,
 }
 
@@ -122,7 +223,6 @@ impl UsageMenu {
         match self {
             Self::Tokens => "session-sidenav-token-row",
             Self::Cache => "session-sidenav-cache-row",
-            Self::Runbooks => "session-sidenav-runbooks-row",
             Self::Subagents => "session-sidenav-subagents-row",
         }
     }
@@ -142,20 +242,15 @@ fn open_menu(state: &mut State, menu: UsageMenu) {
 pub(crate) fn subagent_entries(
     detail: Option<&SessionDetail>,
     live_events: &[SessionStreamEvent],
-    role: &str,
 ) -> Vec<SessionSubagentSummary> {
     let mut entries = BTreeMap::new();
     if let Some(detail) = detail {
         for item in &detail.subagents {
-            if item.parent_role == role {
-                entries.insert(item.id.clone(), item.clone());
-            }
+            entries.insert(item.id.clone(), item.clone());
         }
     }
     for event in live_events {
-        if let Some(item) = &event.subagent
-            && item.parent_role == role
-        {
+        if let Some(item) = &event.subagent {
             entries.insert(item.id.clone(), item.clone());
         }
     }
@@ -165,15 +260,10 @@ pub(crate) fn subagent_entries(
 fn activates_sidenav(name: &str) -> bool {
     matches!(
         name,
-        "memory_create"
-            | "memory_save"
-            | "lead_create"
+        "lead_create"
             | "finding_create"
             | "findings_create"
             | "claim_create"
-            | "runbook_create"
-            | "runbook_edit"
-            | "runbook_run"
             | "surface_add"
             | "surface_save"
             | "surface_edit"
@@ -405,28 +495,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
             }
         },
     );
-    let live_run = live_events.iter().any(|event| {
-        event.kind == SessionStreamKind::ToolStarted as i32
-            && event
-                .tool
-                .as_ref()
-                .is_some_and(|tool| tool.name == "runbook_run")
-    });
-    let live_touched = live_events.iter().any(|event| {
-        event.tool.as_ref().is_some_and(|tool| {
-            matches!(
-                tool.name.as_str(),
-                "runbook_create" | "runbook_edit" | "runbook_run"
-            ) && (event.kind == SessionStreamKind::ToolStarted as i32 || !tool.is_error)
-        })
-    });
-    let runbooks = detail
-        .map_or(0, |detail| detail.runbook_count)
-        .max(u64::from(live_touched));
-    let active_runbooks = detail
-        .map_or(0, |detail| detail.active_runbook_count)
-        .max(u64::from(live_run));
-    let subagents = subagent_entries(detail, live_events, agent_role);
+    let subagents = subagent_entries(detail, live_events);
     let active_subagents = subagents
         .iter()
         .filter(|item| item.status == "active")
@@ -519,7 +588,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     theme,
                 )),
         );
-    if runbooks > 0 || show_subagents {
+    if show_subagents {
         sidebar = sidebar.child(
             el().key("session-sidenav-feature-divider")
                 .role("separator")
@@ -589,59 +658,176 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                 ),
         );
     }
-    if runbooks > 0 {
-        sidebar = sidebar.child(
-            row()
-                .key("session-sidenav-runbooks-row")
+    sidebar
+}
+
+fn activity_agent_label(id: &str, agents: &[SessionSubagentSummary]) -> String {
+    if id == "operator" {
+        return "User".into();
+    }
+    agents.iter().find(|agent| agent.id == id).map_or_else(
+        || format!("Agent {}", id.get(..8).unwrap_or(id)),
+        |agent| {
+            if agent.role == "orchestrator" {
+                "Orchestrator".into()
+            } else {
+                format!("{} · {}", agent.role, id.get(..8).unwrap_or(id))
+            }
+        },
+    )
+}
+
+fn activity_row(
+    entry: &activity::Entry,
+    agents: &[SessionSubagentSummary],
+    theme: ThemeStyle<'_>,
+) -> El {
+    let actor = activity_agent_label(&entry.actor_id, agents);
+    let target = entry
+        .target_id
+        .as_deref()
+        .map(|id| activity_agent_label(id, agents));
+    let title = match entry.kind {
+        activity::Kind::Spawned => format!("Spawned {}", entry.detail),
+        activity::Kind::CancellationRequested => {
+            format!("Cancel requested for {}", target.unwrap_or_default())
+        }
+        activity::Kind::Message => format!(
+            "{actor} messaged {}",
+            target.unwrap_or_else(|| "all agents".into())
+        ),
+        activity::Kind::Steered => format!("{actor} sent direction"),
+        activity::Kind::Completed => format!("{actor} completed"),
+        activity::Kind::Failed => format!("{actor} failed"),
+        activity::Kind::Cancelled => format!("{actor} cancelled"),
+    };
+    let show_detail = matches!(
+        entry.kind,
+        activity::Kind::Message | activity::Kind::Steered
+    );
+    let mut line = col()
+        .key(format!("orchestrator-activity-{}", entry.sequence))
+        .w_full()
+        .py(9.0)
+        .gap(4.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.color("#303030"))
+        .child(
+            text(title)
                 .w_full()
-                .h(30.0)
-                .px(2.0)
-                .center_y()
-                .gap(8.0)
-                .role("group")
-                .label(format!("{runbooks} runbooks, {active_runbooks} active"))
-                .radius(8.0)
-                .fill(if active_menu == Some(UsageMenu::Runbooks) {
-                    theme.color("#303030")
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(theme.color("#303030"))
-                .on_hover(|state: &mut State| {
-                    state.session_usage_row_hovered = Some(UsageMenu::Runbooks);
-                    open_menu(state, UsageMenu::Runbooks);
-                })
-                .on_hover_change(|state: &mut State, inside, _| {
-                    if inside {
-                        state.session_usage_row_hovered = Some(UsageMenu::Runbooks);
-                        open_menu(state, UsageMenu::Runbooks);
-                    } else if state.session_usage_row_hovered == Some(UsageMenu::Runbooks) {
-                        state.session_usage_row_hovered = None;
-                        if !state.session_usage_popup_hovered {
-                            state.session_usage_menu = None;
-                        }
-                    }
-                })
-                .hover_delays(Duration::ZERO, Duration::from_millis(250))
-                .child(
-                    text(format!(
-                        "{runbooks} Runbook{}",
-                        if runbooks == 1 { "" } else { "s" }
-                    ))
-                    .key("session-sidenav-runbooks")
-                    .font(ui_font(12.0, 400.0))
-                    .color(theme.color("#e7e7e7")),
-                )
-                .child(row().grow(1.0))
-                .child(
-                    text(format!("{active_runbooks} Active"))
-                        .key("session-sidenav-runbooks-active")
-                        .font(ui_font(11.0, 400.0))
-                        .color(theme.color("#929292")),
-                ),
+                .wrap()
+                .font(ui_font(12.0, 500.0))
+                .color(theme.color("#e4e4e4")),
+        );
+    if show_detail {
+        line = line.child(
+            text(entry.detail.clone())
+                .w_full()
+                .wrap()
+                .font(ui_font(12.0, 400.0))
+                .color(theme.color("#a6a6a6")),
         );
     }
-    sidebar
+    line
+}
+
+pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    let agents = subagent_entries(state.active_session.as_ref(), &state.session_live_events);
+    let orchestrator = agents.iter().find(|agent| agent.role == "orchestrator")?;
+    let session_id = state.active_session.as_ref()?.summary.as_ref()?.id.as_str();
+    let viewer = &state.orchestrator_activity;
+    let current = viewer.session_id.as_deref() == Some(session_id);
+    let scroll_watch = viewer.scroll.clone();
+    let scroll_bar = scroll_watch.clone();
+    let list_height = (viewer.entries.len().min(4) as f32 * 54.0 + 28.0).clamp(56.0, 240.0);
+    let mut rows = col().w_full().pr(5.0);
+    if current {
+        for entry in viewer.entries.iter().rev() {
+            rows = rows.child(activity_row(entry, &agents, theme));
+        }
+    }
+    if !current || viewer.entries.is_empty() {
+        rows = rows.child(
+            text(if viewer.loading {
+                "Loading activity…"
+            } else {
+                "No recorded events yet."
+            })
+            .font(ui_font(12.0, 400.0))
+            .color(theme.color("#969696")),
+        );
+    }
+    if current && !viewer.error.is_empty() {
+        rows = rows.child(
+            text(viewer.error.clone())
+                .w_full()
+                .wrap()
+                .font(ui_font(12.0, 400.0))
+                .color(theme.color("#db8b8b")),
+        );
+    }
+    Some(
+        col()
+            .key("session-orchestrator-card")
+            .role("group")
+            .label("Orchestrator activity")
+            .w(WIDTH)
+            .px(16.0)
+            .pt(14.0)
+            .pb(12.0)
+            .gap(8.0)
+            .radius(18.0)
+            .continuous_corners()
+            .fill(theme.color("#1b1b1b"))
+            .border(1.0, theme.color("#303030"))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(
+                        text("Orchestrator")
+                            .key("session-orchestrator-title")
+                            .font(ui_font(14.0, 500.0))
+                            .color(theme.color("#e7e7e7")),
+                    )
+                    .child(el().grow(1.0))
+                    .child(
+                        text(orchestrator.status.clone())
+                            .font(ui_font(11.0, 400.0))
+                            .color(theme.color("#969696")),
+                    ),
+            )
+            .child(
+                el().w_full()
+                    .h(list_height)
+                    .child(
+                        col()
+                            .key("session-orchestrator-events")
+                            .w_full()
+                            .h(list_height)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
+                            .on_wheel(|state: &mut State, event, tx| {
+                                state.orchestrator_activity.scroll.wheel(event, tx)
+                            })
+                            .child(rows),
+                    )
+                    .child(scroll_bar.bar(theme)),
+            ),
+    )
+}
+
+pub(crate) fn stack(state: &State, theme: ThemeStyle<'_>) -> El {
+    let mut cards = col()
+        .key("session-sidenav-cards")
+        .w(WIDTH)
+        .gap(12.0)
+        .child(render(state, theme));
+    if let Some(card) = orchestrator_card(state, theme) {
+        cards = cards.child(card);
+    }
+    cards
 }
 
 pub(crate) fn resource_pie_sized(
@@ -913,54 +1099,13 @@ fn work_label(ms: u64) -> String {
     format!("{minutes}:{seconds:02} work")
 }
 
-fn runbook_entries(
-    detail: Option<&SessionDetail>,
-    live_events: &[SessionStreamEvent],
-) -> Vec<SessionRunbook> {
-    let mut books = detail.map_or_else(Vec::new, |detail| detail.runbooks.clone());
-    for progress in live_events
-        .iter()
-        .filter_map(|event| event.runbook_progress.as_ref())
-    {
-        if let Some(book) = books.iter_mut().find(|book| book.id == progress.runbook_id) {
-            book.title = progress.title.clone();
-            book.status = "running".to_owned();
-            book.current_cell_number = progress.cell_number;
-            book.current_cell_name = progress.cell_name.clone();
-        } else {
-            books.push(SessionRunbook {
-                id: progress.runbook_id.clone(),
-                title: progress.title.clone(),
-                status: "running".to_owned(),
-                current_cell_number: progress.cell_number,
-                current_cell_name: progress.cell_name.clone(),
-                ..Default::default()
-            });
-        }
-    }
-    books
-}
-
-fn runbook_date(ms: u64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms.min(i64::MAX as u64) as i64)
-        .map_or_else(
-            || "—".to_owned(),
-            |date| {
-                date.with_timezone(&chrono::Local)
-                    .format("%b %-d, %-I:%M %p")
-                    .to_string()
-            },
-        )
-}
-
 fn subagent_popup(
     detail: Option<&SessionDetail>,
     live_events: &[SessionStreamEvent],
-    agent_role: &str,
     expanded: [bool; 3],
     theme: ThemeStyle<'_>,
 ) -> El {
-    let entries = subagent_entries(detail, live_events, agent_role);
+    let entries = subagent_entries(detail, live_events);
     let mut content = col().w_full().gap(12.0);
     for (section, status, index) in [
         ("Active", "active", 0),
@@ -1108,173 +1253,15 @@ fn subagent_popup(
         .hover_delays(Duration::ZERO, Duration::from_millis(250))
 }
 
-fn runbook_popup(
-    detail: Option<&SessionDetail>,
-    live_events: &[SessionStreamEvent],
-    expanded: [bool; 3],
-    elapsed_ms: u64,
-    theme: ThemeStyle<'_>,
-) -> El {
-    let books = runbook_entries(detail, live_events);
-    let mut content = col().w_full().gap(12.0);
-    for (section, status, index) in [
-        ("Active", "running", 0),
-        ("Prepared", "prepared", 1),
-        ("Done", "done", 2),
-    ] {
-        let mut entries: Vec<_> = books.iter().filter(|book| book.status == status).collect();
-        entries.sort_by(|left, right| {
-            let time = |book: &SessionRunbook| {
-                if status == "done" {
-                    book.completed_at_ms
-                } else {
-                    book.updated_at_ms
-                }
-            };
-            time(right)
-                .cmp(&time(left))
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        let mut group = col()
-            .key(format!("session-runbook-{status}-section"))
-            .w_full()
-            .gap(5.0)
-            .child(
-                text(section)
-                    .font(ui_font(12.0, 400.0))
-                    .color(theme.color("#929292")),
-            );
-        if entries.is_empty() {
-            group = group.child(
-                text("None")
-                    .font(ui_font(11.0, 400.0))
-                    .color(theme.color("#777777")),
-            );
-        }
-        let visible = if expanded[index] {
-            entries.len()
-        } else {
-            entries.len().min(3)
-        };
-        for book in entries.iter().take(visible) {
-            let selected = (*book).clone();
-            let secondary = match status {
-                "running" => {
-                    if book.current_cell_name.is_empty() {
-                        format!("Running cell #{}", book.current_cell_number.max(1))
-                    } else {
-                        format!("Running {}...", book.current_cell_name)
-                    }
-                }
-                "prepared" => format!("Updated {}", runbook_date(book.updated_at_ms)),
-                _ => format!("Completed {}", runbook_date(book.completed_at_ms)),
-            };
-            let mut secondary_row = row().center_y().gap(6.0);
-            if status == "running" {
-                let frame = ["◴", "◷", "◶", "◵"][(elapsed_ms / 1_000) as usize % 4];
-                secondary_row = secondary_row
-                    .child(text(frame).font(ui_font(13.0, 400.0)).color(theme.accent()));
-            }
-            secondary_row = secondary_row.child(
-                text(secondary)
-                    .key(format!("session-runbook-{}-secondary", book.id))
-                    .font(ui_font(11.0, 400.0))
-                    .color(theme.color("#929292")),
-            );
-            group = group.child(
-                col()
-                    .key(format!("session-runbook-{}", book.id))
-                    .role("button")
-                    .label(format!("Open {} in Canvas", book.title))
-                    .w_full()
-                    .padding(6.0)
-                    .gap(2.0)
-                    .radius(7.0)
-                    .hover(theme.color("#3b3b3b"))
-                    .on_press(move |state: &mut State| {
-                        crate::runbook_canvas::open(state, selected.clone())
-                    })
-                    .child(
-                        text(book.title.clone())
-                            .font(ui_font(12.0, 400.0))
-                            .color(theme.color("#eeeeee"))
-                            .w_full()
-                            .wrap(),
-                    )
-                    .child(secondary_row),
-            );
-        }
-        if entries.len() > 3 {
-            group = group.child(
-                el().key(format!("session-runbook-{status}-toggle"))
-                    .role("button")
-                    .label(if expanded[index] {
-                        "Show less"
-                    } else {
-                        "Show more"
-                    })
-                    .w_full()
-                    .h(25.0)
-                    .px(4.0)
-                    .center_y()
-                    .radius(6.0)
-                    .hover(theme.color("#3b3b3b"))
-                    .on_press(move |state: &mut State| {
-                        state.session_runbook_expanded[index] =
-                            !state.session_runbook_expanded[index]
-                    })
-                    .child(
-                        text(if expanded[index] {
-                            "Show less"
-                        } else {
-                            "Show more"
-                        })
-                        .font(ui_font(11.0, 400.0))
-                        .color(theme.color("#b8b8b8")),
-                    ),
-            );
-        }
-        content = content.child(group);
-    }
-    let panel = col()
-        .key("session-runbooks-popup")
-        .role("dialog")
-        .label("Session runbooks")
-        .w(350.0)
-        .padding(14.0)
-        .gap(10.0)
-        .child(
-            text("Runbooks")
-                .font(ui_font(14.0, 550.0))
-                .color(theme.color("#eeeeee")),
-        )
-        .child(content.max_h(480.0).scroll(ScrollSpec {
-            stick_bottom: false,
-        }));
-    in_place_menu::popup_surface(panel, theme.color("#242424"))
-        .anchored_fit(UsageMenu::Runbooks.anchor(), Side::Left, Align::Start, 24.0)
-        .on_hover_change(|state: &mut State, inside, _| {
-            state.session_usage_popup_hovered = inside;
-            if !inside && state.session_usage_row_hovered.is_none() {
-                state.session_usage_menu = None;
-            }
-        })
-        .hover_delays(Duration::ZERO, Duration::from_millis(250))
-}
-
 pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El {
     let detail = state.active_session.as_ref();
     let live_events = &state.session_live_events;
     let agent_role = state.session_agent_role.as_str();
     let selected = state.session_usage_snapshot_index;
-    let runbook_expanded = state.session_runbook_expanded;
     let subagent_expanded = state.session_subagent_expanded;
     let elapsed_ms = state.session_role_live_ms();
-    if menu == UsageMenu::Runbooks {
-        return runbook_popup(detail, live_events, runbook_expanded, elapsed_ms, theme);
-    }
     if menu == UsageMenu::Subagents {
-        return subagent_popup(detail, live_events, agent_role, subagent_expanded, theme);
+        return subagent_popup(detail, live_events, subagent_expanded, theme);
     }
     let scoped = crate::sessions::detail_for_agent(detail, live_events, agent_role, elapsed_ms);
     let detail = scoped.as_ref();
@@ -1283,7 +1270,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
     let title = match menu {
         UsageMenu::Tokens => "Session tokens",
         UsageMenu::Cache => "Cache usage",
-        UsageMenu::Runbooks | UsageMenu::Subagents => unreachable!(),
+        UsageMenu::Subagents => unreachable!(),
     };
     let mut panel = col()
         .key("session-usage-popup")
@@ -1396,7 +1383,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
                         theme,
                     ));
             }
-            UsageMenu::Runbooks | UsageMenu::Subagents => unreachable!(),
+            UsageMenu::Subagents => unreachable!(),
         }
         let current = &points[selected];
         let detail = match menu {
@@ -1417,7 +1404,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
                     )
                 }
             }
-            UsageMenu::Runbooks | UsageMenu::Subagents => unreachable!(),
+            UsageMenu::Subagents => unreachable!(),
         };
         panel = panel
             .child(
@@ -1505,6 +1492,48 @@ mod tests {
     use rune::{Env, Runtime};
 
     #[test]
+    fn orchestrator_activity_is_a_separate_session_card() {
+        let state = crate::visual_preview::fixture("session-orchestrator-activity");
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("session-sidenav").is_some());
+        assert!(runtime.find("session-orchestrator-card").is_some());
+        assert!(runtime.find("orchestrator-activity-3").is_some());
+        let session = runtime.find("session-sidenav").unwrap();
+        let activity = runtime.find("session-orchestrator-card").unwrap();
+        assert!(activity.1 > session.1);
+
+        let mut classic = Runtime::new(
+            crate::visual_preview::fixture("session"),
+            crate::view,
+            (1200.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        classic.frame(0.0);
+        assert!(classic.find("session-orchestrator-card").is_none());
+    }
+
+    #[test]
+    fn saved_subagent_opens_session_sidenav_by_default() {
+        let mut state = crate::visual_preview::fixture("session-swarm");
+        state.session_sidenav_visible = false;
+        state.session_sidenav_triggered = false;
+        let detail = state.active_session.as_mut().unwrap();
+        detail.subagents.push(SessionSubagentSummary {
+            id: "agent-example-1".into(),
+            parent_role: "main".into(),
+            role: "Example helper".into(),
+            task: "Inspect a synthetic fixture".into(),
+            status: "active".into(),
+            completed_at_ms: 0,
+        });
+        let detail = detail.clone();
+        state.open_session_sidenav_for_activity(&detail);
+        assert!(state.session_sidenav_visible);
+        assert!(state.session_sidenav_triggered);
+    }
+
+    #[test]
     fn queued_swarm_agent_appears_in_session_popup() {
         let mut state = crate::visual_preview::fixture("session");
         let id = uuid::Uuid::new_v4().to_string();
@@ -1527,6 +1556,51 @@ mod tests {
         let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find(&format!("session-subagent-{id}")).is_some());
+    }
+
+    #[test]
+    fn session_sidenav_counts_orchestrator_and_its_workers() {
+        let mut state = crate::visual_preview::fixture("session-swarm");
+        let coordinator_id = uuid::Uuid::new_v4().to_string();
+        let worker_id = uuid::Uuid::new_v4().to_string();
+        state.active_session.as_mut().unwrap().subagents = vec![SessionSubagentSummary {
+            id: coordinator_id,
+            parent_role: "main".into(),
+            role: "orchestrator".into(),
+            task: "Coordinate synthetic work".into(),
+            status: "active".into(),
+            completed_at_ms: 0,
+        }];
+        state.session_live_events = vec![SessionStreamEvent {
+            kind: SessionStreamKind::SubagentStarted as i32,
+            agent_role: "orchestrator".into(),
+            subagent_id: worker_id.clone(),
+            subagent: Some(SessionSubagentSummary {
+                id: worker_id.clone(),
+                parent_role: "orchestrator".into(),
+                role: "worker".into(),
+                task: "Inspect a synthetic fixture".into(),
+                status: "active".into(),
+                completed_at_ms: 0,
+            }),
+            ..Default::default()
+        }];
+        state.session_usage_menu = Some(UsageMenu::Subagents);
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert_eq!(
+            runtime
+                .elements()
+                .iter()
+                .find(|item| item.key.as_deref() == Some("session-sidenav-subagents"))
+                .and_then(|item| item.text.as_deref()),
+            Some("2 Subagents")
+        );
+        assert!(
+            runtime
+                .find(&format!("session-subagent-{worker_id}"))
+                .is_some()
+        );
     }
 
     #[test]

@@ -214,47 +214,6 @@ struct LostReserve {
     lost: std::sync::atomic::AtomicBool,
 }
 
-#[tokio::test]
-async fn task_reservation_response_loss_preserves_attempt_and_reuses_slot() {
-    use beale_contracts::swarm::tasks::{AttemptStatus, Priority};
-    let mut f = Fixture::with_limit(2).await;
-    f.service.allocator.hosts = Arc::new(LostReserve {
-        inner: f.service.allocator.hosts.clone(),
-        lost: std::sync::atomic::AtomicBool::new(false),
-    });
-    let task = super::tasks::create(&f, "lost-reserve", Priority::Normal, vec![]);
-    let admitted = super::tasks::enqueue(&f, &task, "lost-reserve");
-    assert!(f.service.tick().await.is_err());
-    let restarted = Service::new(
-        HostDatabase::open(&f.path).unwrap(),
-        Journal::open(HostDatabase::open(&f.path).unwrap()).unwrap(),
-        Registry::default(),
-        f.service.allocator.hosts.clone(),
-    )
-    .unwrap();
-    restarted.tick().await.unwrap();
-    assert_eq!(
-        f.assignment(&admitted.agent.assignment_id).runner_id,
-        f.root.runner_id
-    );
-    let tasks = beale_swarm::tasks::TaskStore::open(f.service.db.clone()).unwrap();
-    let attempts = tasks.attempts(&task.workspace_id, &task.id).unwrap();
-    assert_eq!(attempts.len(), 1);
-    assert_eq!(attempts[0].id, admitted.attempt.id);
-    assert_eq!(attempts[0].status, AttemptStatus::Running);
-    let slots: i64 = f
-        .service
-        .db
-        .with_connection(|db| {
-            Ok(db.query_row(
-                "SELECT count(*) FROM swarm_compute_slots WHERE released=0",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(slots, 2);
-}
 impl allocation::Hosts for LostReserve {
     fn call<'a>(
         &'a self,
@@ -891,6 +850,226 @@ async fn stopped_container_restarts_with_fenced_assignment() {
 }
 
 #[tokio::test]
+async fn stopped_vm_restarts_with_fenced_assignment() {
+    let mut f = Fixture::new().await;
+    let launcher = Arc::new(RestartableLauncher {
+        db: f.service.db.clone(),
+        stopped: AtomicBool::new(true),
+        launches: AtomicUsize::new(0),
+        expire_bootstrap_on_prepare: false,
+    });
+    f.service.allocator.hosts = Arc::new(FakeHosts(host_fixture(&f, launcher.clone())));
+    let assignment = f.root.clone();
+    f.service
+        .db
+        .with_connection(|db| {
+            let (encoded, runtime_id): (String, String) = db.query_row(
+                "SELECT candidate,runtime_id FROM swarm_compute_placements WHERE assignment_id=?1",
+                [&assignment.lease.assignment_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let mut candidate: allocation::Candidate = serde_json::from_str(&encoded)?;
+            candidate.resource = Resource::Vm {
+                id: "vm-example".into(),
+            };
+            db.execute(
+                "UPDATE swarm_compute_placements SET candidate=?2 WHERE assignment_id=?1",
+                params![
+                    assignment.lease.assignment_id,
+                    serde_json::to_string(&candidate)?
+                ],
+            )?;
+            db.execute(
+                "UPDATE swarm_compute_instances SET resource=?2 WHERE id=?1",
+                params![runtime_id, serde_json::to_string(&candidate.resource)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        f.service
+            .allocator
+            .recover_stopped(&assignment.lease.assignment_id)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        f.assignment(&assignment.lease.assignment_id).lease.epoch,
+        assignment.lease.epoch + 1
+    );
+}
+
+struct UnavailableStopped {
+    inner: Arc<dyn allocation::Hosts>,
+    probes: AtomicUsize,
+}
+
+struct SlowStopped {
+    inner: Arc<dyn allocation::Hosts>,
+}
+impl allocation::Hosts for SlowStopped {
+    fn call<'a>(
+        &'a self,
+        host: &'a str,
+        request: Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            if matches!(request, Request::Stopped { .. }) {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            self.inner.call(host, request).await
+        })
+    }
+    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
+        self.inner.endpoint(host, resource)
+    }
+}
+
+#[tokio::test]
+async fn slow_guest_recovery_does_not_block_scheduler_pass() {
+    let mut f = Fixture::new().await;
+    f.service.allocator.hosts = Arc::new(SlowStopped {
+        inner: f.service.allocator.hosts.clone(),
+    });
+    let id = &f.root.lease.assignment_id;
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            f.service.recover_guest(id)
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .is_none()
+    );
+    assert!(f.service.recover_guest(id).await.unwrap().is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(f.service.recover_guest(id).await.unwrap().is_some());
+}
+impl allocation::Hosts for UnavailableStopped {
+    fn call<'a>(
+        &'a self,
+        host: &'a str,
+        request: Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            if matches!(request, Request::Stopped { .. }) {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("synthetic manager timeout");
+            }
+            self.inner.call(host, request).await
+        })
+    }
+    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
+        self.inner.endpoint(host, resource)
+    }
+}
+
+#[tokio::test]
+async fn unavailable_guest_manager_is_not_probed_on_every_scheduler_pass() {
+    let mut f = Fixture::new().await;
+    let unavailable = Arc::new(UnavailableStopped {
+        inner: f.service.allocator.hosts.clone(),
+        probes: AtomicUsize::new(0),
+    });
+    f.service.allocator.hosts = unavailable.clone();
+    let id = &f.root.lease.assignment_id;
+    let error = f.service.allocator.recover_stopped(id).await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<SetupError>(),
+        Some(&SetupError::Manager)
+    );
+    assert_eq!(f.service.allocator.recover_stopped(id).await.unwrap(), None);
+    assert_eq!(unavailable.probes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unavailable_guest_manager_does_not_place_work_on_stale_runner() {
+    let mut f = Fixture::new().await;
+    let unavailable = Arc::new(UnavailableStopped {
+        inner: f.service.allocator.hosts.clone(),
+        probes: AtomicUsize::new(0),
+    });
+    f.service.allocator.hosts = unavailable.clone();
+    assert!(
+        f.service
+            .allocator
+            .recover_stopped(&f.root.lease.assignment_id)
+            .await
+            .is_err()
+    );
+
+    let mut next = f.root.clone();
+    next.lease.assignment_id = "next-assignment-example".into();
+    next.agent_id = "next-agent-example".into();
+    assert!(f.service.allocator.allocate(&next).await.unwrap().is_none());
+    assert_eq!(unavailable.probes.load(Ordering::SeqCst), 1);
+    assert!(
+        f.service
+            .journal
+            .observation(&next.lease.assignment_id, crate::runner::now())
+            .unwrap()
+            .is_none()
+    );
+}
+
+struct SlowUnavailableStopped {
+    inner: Arc<dyn allocation::Hosts>,
+    probes: AtomicUsize,
+}
+impl allocation::Hosts for SlowUnavailableStopped {
+    fn call<'a>(
+        &'a self,
+        host: &'a str,
+        request: Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            if matches!(request, Request::Stopped { .. }) {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                anyhow::bail!("synthetic manager timeout");
+            }
+            self.inner.call(host, request).await
+        })
+    }
+    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
+        self.inner.endpoint(host, resource)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_placements_share_failed_guest_probe_backoff() {
+    let mut f = Fixture::new().await;
+    let unavailable = Arc::new(SlowUnavailableStopped {
+        inner: f.service.allocator.hosts.clone(),
+        probes: AtomicUsize::new(0),
+    });
+    f.service.allocator.hosts = unavailable.clone();
+    f.service.db.with_connection(|db| {
+        db.execute(
+            "INSERT INTO swarm_compute_placements(assignment_id,candidate,runtime_id,runner_id,renewed_at)
+             SELECT 'second-assignment-example',candidate,runtime_id,runner_id,renewed_at
+             FROM swarm_compute_placements WHERE assignment_id=?1",
+            [&f.root.lease.assignment_id],
+        )?;
+        Ok(())
+    }).unwrap();
+    let (first, second) = tokio::join!(
+        f.service
+            .allocator
+            .recover_stopped(&f.root.lease.assignment_id),
+        f.service
+            .allocator
+            .recover_stopped("second-assignment-example")
+    );
+    assert!(first.is_err() || second.is_err());
+    assert!(first.unwrap_or(None).is_none() || second.unwrap_or(None).is_none());
+    assert_eq!(unavailable.probes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn interrupted_container_replacement_reuses_its_fenced_identity() {
     let mut f = Fixture::new().await;
     let launcher = Arc::new(RestartableLauncher {
@@ -946,6 +1125,7 @@ async fn interrupted_container_replacement_reuses_its_fenced_identity() {
             .recover_stopped(&assignment.lease.assignment_id)
             .await
             .unwrap()
+            .unwrap()
     );
     assert_eq!(launcher.launches.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -960,168 +1140,6 @@ async fn interrupted_container_replacement_reuses_its_fenced_identity() {
             .unwrap()
             .instance_id,
         next
-    );
-}
-
-struct MemoryHosts {
-    inner: Arc<dyn allocation::Hosts>,
-    all_full: std::sync::atomic::AtomicBool,
-    tried: Mutex<Vec<String>>,
-}
-impl allocation::Hosts for MemoryHosts {
-    fn call<'a>(
-        &'a self,
-        host: &'a str,
-        request: Request,
-    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
-        Box::pin(async move {
-            if matches!(request, Request::Snapshot) {
-                return Ok(Response::Snapshot(Snapshot {
-                    memory_available: if host == "server-a" {
-                        20 * memory::GIB
-                    } else {
-                        10 * memory::GIB
-                    },
-                    disk_available: 100 * memory::GIB,
-                    machines: vec![],
-                    warm_resources: vec![],
-                }));
-            }
-            if matches!(request, Request::Reserve { .. }) {
-                self.tried.lock().unwrap().push(host.into());
-                if host == "server-a" || self.all_full.load(Ordering::SeqCst) {
-                    return Ok(Response::MemoryPressure);
-                }
-            }
-            self.inner.call(host, request).await
-        })
-    }
-    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
-        self.inner.endpoint(host, resource)
-    }
-}
-#[tokio::test]
-async fn ram_pressure_tries_another_server_and_keeps_work_queued_until_one_fits() {
-    let mut f = Fixture::with_limit(10).await;
-    let a = Container {
-        id: uuid::Uuid::from_u128(80),
-        name: "Example A".into(),
-        host: "server-a".into(),
-        ..test_container()
-    };
-    let b = Container {
-        id: uuid::Uuid::from_u128(81),
-        name: "Example B".into(),
-        host: "server-b".into(),
-        ..test_container()
-    };
-    let selected = cluster(vec![
-        MemberId::Container { id: a.id },
-        MemberId::Container { id: b.id },
-    ]);
-    for edit in [
-        Edit::SaveContainer(a),
-        Edit::SaveContainer(b),
-        Edit::SaveCluster(selected.clone()),
-    ] {
-        f.service
-            .db
-            .edit_compute_inventory(Mutation {
-                expected_revision: f.service.db.compute_inventory().unwrap().revision,
-                edit,
-            })
-            .unwrap();
-    }
-    f.service
-        .db
-        .with_connection(|db| {
-            db.execute(
-                "INSERT OR REPLACE INTO session_compute VALUES('session-example',?1)",
-                [serde_json::to_string(&Selection {
-                    discovery: Some(selected.id),
-                    ..Default::default()
-                })?],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let hosts = Arc::new(MemoryHosts {
-        inner: f.service.allocator.hosts.clone(),
-        all_full: std::sync::atomic::AtomicBool::new(true),
-        tried: Mutex::new(vec![]),
-    });
-    f.service.allocator.hosts = hosts.clone();
-    let tasks = beale_swarm::tasks::TaskStore::open(f.service.db.clone()).unwrap();
-    let task = super::tasks::create(
-        &f,
-        "memory-placement-example",
-        beale_contracts::swarm::tasks::Priority::Normal,
-        vec![],
-    );
-    let mut spec = task.spec.clone();
-    spec.purpose = Purpose::Discovery;
-    let task = tasks
-        .edit(&task.workspace_id, &task.id, task.revision, spec)
-        .unwrap();
-    let child = super::tasks::enqueue(&f, &task, "memory-placement-example").agent;
-    f.service.tick().await.unwrap();
-    assert_eq!(
-        tasks.get(&task.workspace_id, &task.id).unwrap().status,
-        beale_contracts::swarm::tasks::TaskStatus::Queued
-    );
-    assert_eq!(
-        f.service
-            .get("assignment-example")
-            .unwrap()
-            .agent(&child.id)
-            .unwrap()
-            .status,
-        AgentStatus::Queued
-    );
-    assert!(!f.service.allocator.reserved(&child.assignment_id).unwrap());
-    assert!(
-        f.service
-            .journal
-            .observation(&child.assignment_id, crate::runner::now())
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(*hosts.tried.lock().unwrap(), ["server-a", "server-b"]);
-    hosts.all_full.store(false, Ordering::SeqCst);
-    f.service.tick().await.unwrap();
-    assert_eq!(
-        tasks.get(&task.workspace_id, &task.id).unwrap().status,
-        beale_contracts::swarm::tasks::TaskStatus::Running
-    );
-    assert_eq!(
-        f.service
-            .get("assignment-example")
-            .unwrap()
-            .agent(&child.id)
-            .unwrap()
-            .status,
-        AgentStatus::Running
-    );
-    let candidate: String = f
-        .service
-        .db
-        .with_connection(|db| {
-            Ok(db.query_row(
-                "SELECT candidate FROM swarm_compute_placements WHERE assignment_id=?1",
-                [&child.assignment_id],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<allocation::Candidate>(&candidate)
-            .unwrap()
-            .host,
-        "server-b"
-    );
-    assert_eq!(
-        *hosts.tried.lock().unwrap(),
-        ["server-a", "server-b", "server-a", "server-b"]
     );
 }
 
@@ -1757,6 +1775,13 @@ async fn repeated_placement_failures_back_off_and_report_setup_problems() {
     assert_eq!(
         allocator.setup_failure(id).unwrap(),
         Some(SetupError::BuildPythonPackage)
+    );
+    allocator
+        .failed(id, &anyhow::Error::new(SetupError::Manager))
+        .unwrap();
+    assert_eq!(
+        allocator.setup_failure(id).unwrap(),
+        Some(SetupError::Manager)
     );
 }
 

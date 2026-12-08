@@ -104,6 +104,12 @@ impl Executor {
         }
     }
 
+    pub(crate) fn running_guard(&self) -> Result<std::sync::MutexGuard<'_, HashSet<String>>> {
+        self.running
+            .lock()
+            .map_err(|_| anyhow::anyhow!("host worker lock failed"))
+    }
+
     pub(crate) fn start(&self, id: &str) -> Result<()> {
         let mut running = self
             .running
@@ -119,6 +125,13 @@ impl Executor {
             return Ok(());
         }
         let mut assignment = observation.assignment;
+        if self.journal.reconcile_host_checkpoint(id, now())? {
+            assignment = self
+                .journal
+                .observation(id, now())?
+                .context("reconciled host assignment missing")?
+                .assignment;
+        }
         let unresolved: bool = self.journal.db.with_connection(|db| Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND state='indeterminate')",
             [id], |row| row.get(0),

@@ -459,6 +459,20 @@ impl Backend for HostBackend {
                 instructions.push_str("\n\n");
                 instructions.push_str(crate::time_limit::SOFT_NOTICE);
             }
+            #[cfg(feature = "swarm")]
+            if let Some(swarm) = self.0.swarm.get()
+                && matches!(assignment.role.as_str(), "main" | "orchestrator")
+                && assignment
+                    .features
+                    .iter()
+                    .any(|feature| feature.id == beale_swarm::FEATURE_ID)
+            {
+                let notes = swarm.steering_for(assignment)?;
+                if !notes.is_empty() {
+                    instructions.push_str("\n\nCurrent Swarm steering messages, ordered by sequence. Apply each new message once and keep the user's recorded scope and constraints: ");
+                    instructions.push_str(&serde_json::to_string(&notes)?);
+                }
+            }
             let call = self.0.provider.tool_step(
                 provider,
                 mode,
