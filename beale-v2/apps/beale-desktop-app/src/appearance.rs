@@ -311,6 +311,32 @@ pub(crate) struct ThemeStyle<'a> {
 }
 
 impl<'a> ThemeStyle<'a> {
+    fn uses_default_dark_surfaces(self) -> bool {
+        self.theme == AppearanceTheme::Dark
+            && self
+                .preferences
+                .palette_color_is_default(AppearanceTheme::Dark, PaletteColor::Panel)
+            && self
+                .preferences
+                .palette_color_is_default(AppearanceTheme::Dark, PaletteColor::Card)
+    }
+
+    pub(crate) fn form_surface(self) -> Color {
+        if self.uses_default_dark_surfaces() {
+            rune::color::hex("#161616").unwrap_or(Color::BLACK)
+        } else {
+            self.color("#191919")
+        }
+    }
+
+    pub(crate) fn composer_ribbon_surface(self) -> Color {
+        if self.uses_default_dark_surfaces() {
+            rune::color::hex("#181818").unwrap_or(Color::BLACK)
+        } else {
+            self.color("#1b1b1b")
+        }
+    }
+
     pub(crate) fn is_dark(self) -> bool {
         matches!(
             self.theme,

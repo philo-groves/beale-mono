@@ -33,7 +33,7 @@ fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
         && a[1] + a[3] + 4.0 > b[1]
 }
 
-pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
+pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32) -> El {
     let board = &state.workspace_findings;
     let mut groups: BTreeMap<(u8, u8), Vec<&Summary>> = BTreeMap::new();
     let mut unrated = Vec::new();
@@ -49,7 +49,31 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
         }
     }
     let graph_width = (width - 88.0).max(80.0);
-    let graph_height = (graph_width * 0.55).clamp(260.0, 420.0);
+    let mut legend_rows = 1;
+    let mut legend_row_width = 0.0;
+    for (status, label, _) in LANES {
+        let count = board
+            .records
+            .iter()
+            .filter(|record| record.status == status && scores(record).is_some())
+            .count();
+        let item_width = 43.0
+            + rune::text::measure(label, &[], ui_font(11.0, 500.0), None).0
+            + rune::text::measure(&count.to_string(), &[], ui_font(10.0, 500.0), None).0;
+        let next_width =
+            legend_row_width + if legend_row_width > 0.0 { 8.0 } else { 0.0 } + item_width;
+        if legend_row_width > 0.0 && next_width > width {
+            legend_rows += 1;
+            legend_row_width = item_width;
+        } else {
+            legend_row_width = next_width;
+        }
+    }
+    // Plot chrome: 66px above the graph, 85px below, then a 12px gap and wrapped legend.
+    // A collapsed unrated section adds another 12px gap and 44px row.
+    let unrated_height = if unrated.is_empty() { 0.0 } else { 56.0 };
+    let graph_height =
+        (height - 195.0 - (legend_rows - 1) as f32 * 40.0 - unrated_height).max(160.0);
     let bounds = [52.0, 66.0, graph_width, graph_height];
     let [left, top, w, h] = bounds;
     let right = left + w;
@@ -429,7 +453,8 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
                     }
                 ))
                 .w_full()
-                .padding(12.0)
+                .h(44.0)
+                .px(12.0)
                 .center_y()
                 .gap(10.0)
                 .radius(10.0)

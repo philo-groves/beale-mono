@@ -841,6 +841,28 @@ message AutomationJob {
   uint64 next_run_at_ms = 6;
   uint64 last_run_at_ms = 7;
   bool canceled = 8;
+  string kind = 9;
+  string schedule = 10;
+  string last_error = 11;
+  string listener_rule = 12;
+}
+
+message CreateAutomationRequest {
+  string workspace_id = 1;
+  string prompt = 2;
+  ProviderId provider = 3;
+  AuthMethod method = 4;
+  string model = 5;
+  string schedule = 6; // Five-field cron expression in UTC.
+  uint64 time_limit_minutes = 7;
+}
+
+message BuildEventListenerRequest {
+  string workspace_id = 1;
+  string prompt = 2;
+  ProviderId provider = 3;
+  AuthMethod method = 4;
+  string model = 5;
 }
 
 message ListAutomationJobsResponse {
@@ -951,6 +973,8 @@ message FeatureSummary {
   uint32 tool_count = 6;
   repeated string workspace_ids = 7;
   bool all_workspaces = 8;
+  uint32 min_tool_count = 9;
+  uint32 max_tool_count = 10;
 }
 
 message SetExtensionWorkspaceScopeRequest {
@@ -973,6 +997,13 @@ message FeatureDetailsResponse {
   string description = 3;
   string prompt_extension = 4;
   repeated string tool_names = 5;
+  repeated FeatureModeDetails modes = 6;
+}
+
+message FeatureModeDetails {
+  int32 mode = 1;
+  string prompt_extension = 2;
+  repeated string tool_names = 3;
 }
 
 message SetFeatureEnabledRequest {

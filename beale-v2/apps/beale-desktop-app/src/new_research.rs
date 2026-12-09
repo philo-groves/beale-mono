@@ -335,6 +335,38 @@ fn choices(state: &State) -> Vec<ModelChoice> {
     choices
 }
 
+pub(crate) fn available_models(state: &State) -> Vec<(ModelSelection, String)> {
+    choices(state)
+        .into_iter()
+        .map(|choice| (choice.selection, choice.name))
+        .collect()
+}
+
+pub(crate) struct ModelGroup {
+    pub(crate) provider: ModelSelection,
+    pub(crate) label: String,
+    pub(crate) models: Vec<(ModelSelection, String)>,
+}
+
+pub(crate) fn model_groups(state: &State) -> Vec<ModelGroup> {
+    let mut groups: Vec<ModelGroup> = Vec::new();
+    for choice in choices(state) {
+        if let Some(group) = groups
+            .iter_mut()
+            .find(|group| same_model_provider(&group.provider, &choice.selection))
+        {
+            group.models.push((choice.selection, choice.name));
+        } else {
+            groups.push(ModelGroup {
+                label: provider_label(state, &choice.selection).to_owned(),
+                provider: choice.selection.clone(),
+                models: vec![(choice.selection, choice.name)],
+            });
+        }
+    }
+    groups
+}
+
 fn has_configured_provider(state: &State) -> bool {
     state
         .auth_status
@@ -491,7 +523,7 @@ fn provider_options(
     options
 }
 
-fn same_model_provider(first: &ModelSelection, second: &ModelSelection) -> bool {
+pub(crate) fn same_model_provider(first: &ModelSelection, second: &ModelSelection) -> bool {
     first.provider == second.provider
         && first.method == second.method
         && custom_provider_id(first) == custom_provider_id(second)
@@ -1181,7 +1213,6 @@ fn transcript_message_sized(
                 .radius(if compact { 12.0 } else { 14.0 })
                 .continuous_corners()
                 .fill(Color::TRANSPARENT)
-                .border(1.0, theme.color("#303030"))
                 .child(message),
         )
     } else {
@@ -2420,7 +2451,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .mt(-8.0)
         .radius(20.0)
         .continuous_corners()
-        .fill(theme.color("#191919"))
+        .fill(theme.form_surface())
         .border(1.0, theme.color("#2a2a2a"))
         .child(composer_input)
         .child(composer_action(state, theme, has_workspaces));
@@ -2509,7 +2540,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .gap(7.0)
         .corners([18.0, 18.0, 0.0, 0.0])
         .continuous_corners()
-        .fill(theme.color("#1b1b1b"))
+        .fill(theme.composer_ribbon_surface())
         .border_sides([1.0, 1.0, 0.0, 1.0], theme.color("#2a2a2a"))
         .children(show_draft_controls.then_some(workspace_control))
         .children(model_control)
@@ -2937,6 +2968,8 @@ mod tests {
             enabled,
             has_prompt_extension: true,
             tool_count: 0,
+            min_tool_count: 0,
+            max_tool_count: 0,
             workspace_ids: Vec::new(),
             all_workspaces,
         });

@@ -23,7 +23,8 @@ use axum::{
 #[cfg(feature = "runbooks")]
 use beale_contracts::runbooks::{self, CellRunRequest, CellRunResponse};
 use beale_contracts::{
-    ARCHIVE_PATH, AUTOMATIONS_CANCEL_PATH, AUTOMATIONS_PATH, PROTOBUF_STREAM_CONTENT_TYPE,
+    ARCHIVE_PATH, AUTOMATIONS_CANCEL_PATH, AUTOMATIONS_PATH,
+    AUTOMATIONS_CREATE_PATH, AUTOMATIONS_BUILD_LISTENER_PATH, PROTOBUF_STREAM_CONTENT_TYPE,
     QUICK_CHAT_DETAIL_PATH, QUICK_CHAT_TURNS_PATH, SESSION_ARCHIVE_PATH,
     SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_METRICS_PATH,
     SESSION_RESTORE_PATH, SESSION_SUBAGENT_DETAIL_PATH, SESSION_SWARM_LIMIT_PATH,
@@ -774,6 +775,8 @@ fn session_router(state: SessionState) -> Router {
         .route(SESSION_SUBAGENT_DETAIL_PATH, get(subagent_details))
         .route(SESSION_TURNS_PATH, post(submit_turn))
         .route(AUTOMATIONS_PATH, get(automations::list))
+        .route(AUTOMATIONS_CREATE_PATH, post(automations::create))
+        .route(AUTOMATIONS_BUILD_LISTENER_PATH, post(automations::build_listener))
         .route(AUTOMATIONS_CANCEL_PATH, post(automations::cancel))
         .route(SESSION_TURN_STREAM_PATH, post(stream_turn))
         .route(SESSION_TURN_STOP_PATH, post(stop_turn))

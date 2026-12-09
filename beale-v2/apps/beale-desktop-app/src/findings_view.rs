@@ -26,10 +26,10 @@ static FINDING_DIAMOND: rune::Icon = rune::Icon {
 
 pub(crate) fn lane_scrolls() -> [SettingsScroll; 4] {
     [
-        SettingsScroll::for_key("findings-lane-candidate-scroll"),
-        SettingsScroll::for_key("findings-lane-validated-scroll"),
-        SettingsScroll::for_key("findings-lane-screened-scroll"),
-        SettingsScroll::for_key("findings-lane-reported-scroll"),
+        SettingsScroll::for_hover_key("findings-lane-candidate-scroll"),
+        SettingsScroll::for_hover_key("findings-lane-validated-scroll"),
+        SettingsScroll::for_hover_key("findings-lane-screened-scroll"),
+        SettingsScroll::for_hover_key("findings-lane-reported-scroll"),
     ]
 }
 
@@ -53,11 +53,13 @@ pub(crate) struct FindingsBoard {
     pub(crate) error: String,
     generation: u64,
     selected_id: Option<String>,
+    selected_workspace_id: Option<uuid::Uuid>,
+    selected_from_session: bool,
     selected: Option<Finding>,
     detail_loading: bool,
     detail_error: String,
     detail_generation: u64,
-    rejected_expanded: bool,
+    rejected_open: bool,
     create_open: bool,
     create_busy: bool,
     create_generation: u64,
@@ -265,7 +267,30 @@ fn open_record(state: &mut State, id: String) {
     let Some(workspace_id) = state.workspace_id else {
         return;
     };
+    open_record_in_workspace(state, workspace_id, id, false);
+}
+
+pub(crate) fn open_session_record(state: &mut State, id: String) {
+    let Some(workspace_id) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+        .and_then(|summary| uuid::Uuid::parse_str(&summary.workspace_id).ok())
+    else {
+        return;
+    };
+    open_record_in_workspace(state, workspace_id, id, true);
+}
+
+fn open_record_in_workspace(
+    state: &mut State,
+    workspace_id: uuid::Uuid,
+    id: String,
+    from_session: bool,
+) {
     state.workspace_findings.selected_id = Some(id.clone());
+    state.workspace_findings.selected_workspace_id = Some(workspace_id);
+    state.workspace_findings.selected_from_session = from_session;
     state.workspace_findings.selected = None;
     state.workspace_findings.detail_loading = true;
     state.workspace_findings.detail_error.clear();
@@ -289,7 +314,7 @@ fn open_record(state: &mut State, id: String) {
             runtime.block_on(get_record(&client, addr, &workspace_id.to_string(), &id))
         })();
         handle.update(move |state, _| {
-            if state.workspace_id == Some(workspace_id) {
+            if state.workspace_findings.selected_workspace_id == Some(workspace_id) {
                 state
                     .workspace_findings
                     .finish_detail(generation, &id, result);
@@ -304,9 +329,15 @@ pub(crate) fn close_record(state: &mut State) {
     state.workspace_findings.detail_generation =
         state.workspace_findings.detail_generation.wrapping_add(1);
     state.workspace_findings.selected_id = None;
+    state.workspace_findings.selected_workspace_id = None;
+    state.workspace_findings.selected_from_session = false;
     state.workspace_findings.selected = None;
     state.workspace_findings.detail_loading = false;
     state.workspace_findings.detail_error.clear();
+}
+
+pub(crate) fn session_dialog_open(state: &State) -> bool {
+    state.workspace_findings.selected_from_session && state.workspace_findings.selected_id.is_some()
 }
 
 fn next_stage(status: Status) -> Option<(&'static str, &'static str)> {
@@ -351,12 +382,14 @@ fn open_next_stage_research(state: &mut State) {
         record.id, record.title, instruction,
     );
     close_record(state);
+    close_rejected(state);
     state.start_new_research_in_workspace(record.workspace_id);
     state.new_research_prompt = TextEdit::new(prompt);
 }
 
 pub(crate) fn open_create(state: &mut State) {
     close_record(state);
+    close_rejected(state);
     let board = &mut state.workspace_findings;
     board.create_generation = board.create_generation.wrapping_add(1);
     board.create_open = true;
@@ -367,6 +400,14 @@ pub(crate) fn open_create(state: &mut State) {
     board.create_impact = TextEdit::new("");
     board.create_reachability = TextEdit::new("");
     board.create_error.clear();
+}
+
+pub(crate) fn open_rejected(state: &mut State) {
+    state.workspace_findings.rejected_open = true;
+}
+
+fn close_rejected(state: &mut State) {
+    state.workspace_findings.rejected_open = false;
 }
 
 fn close_create(state: &mut State) {
@@ -725,6 +766,10 @@ fn lane(
     }
     col()
         .key(format!("findings-lane-{}", label.to_lowercase()))
+        .on_hover_change(move |state: &mut State, inside, tx| {
+            state.findings_lane_scrolls[lane_index].set_hovered(inside);
+            tx.live_only();
+        })
         .w(width)
         .h(height)
         .min_h(0.0)
@@ -851,11 +896,6 @@ pub(crate) fn render(
         return research::render(state, theme, page_height);
     }
     let board = &state.workspace_findings;
-    let rejected: Vec<_> = board
-        .records
-        .iter()
-        .filter(|item| item.status == Status::Rejected)
-        .collect();
     let mut page = col()
         .key("workspace-findings-view")
         .w_full()
@@ -885,7 +925,7 @@ pub(crate) fn render(
         );
     }
     if board.mode == FindingsMode::Plot {
-        page = page.child(plot::render(state, theme, page_width));
+        page = page.child(plot::render(state, theme, page_width, page_height));
     } else {
         let columns = if page_width >= 920.0 {
             4
@@ -895,10 +935,9 @@ pub(crate) fn render(
             1
         };
         let width = ((page_width - (columns - 1) as f32) / columns as f32).max(180.0);
-        let reserved = 25.0 + 24.0 + 56.0 + 14.0 + if rejected.is_empty() { 0.0 } else { 53.0 };
-        let available = (page_height - reserved).max(280.0);
+        let available = page_height.max(0.0);
         let rows = 4 / columns;
-        let lane_height = ((available - (rows - 1) as f32) / rows as f32).max(280.0);
+        let lane_height = ((available - (rows - 1) as f32) / rows as f32).max(0.0);
         let mut lanes = col().key("findings-lanes").w_full();
         for (group_index, group) in LANES.chunks(columns).enumerate() {
             if group_index > 0 {
@@ -931,57 +970,6 @@ pub(crate) fn render(
             lanes = lanes.child(line);
         }
         page = page.child(lanes);
-    }
-    if !rejected.is_empty() {
-        let count = rejected.len();
-        page = page.child(
-            row()
-                .key("findings-rejected-toggle")
-                .role("button")
-                .label(if board.rejected_expanded {
-                    "Hide rejected findings"
-                } else {
-                    "Show rejected findings"
-                })
-                .w_full()
-                .h(38.0)
-                .px(12.0)
-                .center_y()
-                .gap(8.0)
-                .radius(10.0)
-                .continuous_corners()
-                .fill(theme.color("#171717"))
-                .hover(theme.color("#222222"))
-                .child(
-                    text(format!("Rejected · {count}"))
-                        .font(ui_font(13.0, 500.0))
-                        .color(theme.color("#999999")),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text(if board.rejected_expanded {
-                        "Hide"
-                    } else {
-                        "Show"
-                    })
-                    .font(ui_font(12.0, 400.0))
-                    .color(theme.color("#8a8a8a")),
-                )
-                .on_press(|state: &mut State| {
-                    state.workspace_findings.rejected_expanded =
-                        !state.workspace_findings.rejected_expanded
-                }),
-        );
-        if board.rejected_expanded {
-            let mut list = col().key("findings-rejected-list").w_full();
-            for (index, item) in rejected.into_iter().enumerate() {
-                if index > 0 {
-                    list = list.child(finding_separator(&item.id, theme));
-                }
-                list = list.child(finding_row(item, theme));
-            }
-            page = page.child(list);
-        }
     }
     page
 }
@@ -1181,13 +1169,66 @@ fn create_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     )
 }
 
+fn rejected_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
+    let rejected = state
+        .workspace_findings
+        .records
+        .iter()
+        .filter(|item| item.status == Status::Rejected);
+    let mut list = col()
+        .key("findings-rejected-list")
+        .w_full()
+        .max_h(560.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+    let mut count = 0;
+    for (index, item) in rejected.enumerate() {
+        count += 1;
+        if index > 0 {
+            list = list.child(finding_separator(&item.id, theme));
+        }
+        list = list.child(finding_row(item, theme));
+    }
+    if count == 0 {
+        list = list.child(
+            text("No rejected findings.")
+                .font(ui_font(13.0, 400.0))
+                .color(theme.color("#999999")),
+        );
+    }
+    let actions = row().w_full().child(el().grow(1.0)).child(
+        form_button("Close", theme)
+            .key("findings-rejected-close")
+            .on_press(close_rejected),
+    );
+    crate::modal_dialog::render(
+        crate::modal_dialog::DialogSpec {
+            key: "findings-rejected-dialog",
+            title: "Rejected findings",
+            width: 640.0,
+            focus_return: "workspace-rejected-findings",
+        },
+        list,
+        actions,
+        theme,
+        close_rejected,
+    )
+}
+
 pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
     let board = &state.workspace_findings;
     if board.create_open {
         return Some(create_dialog(state, theme));
     }
-    if research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security {
+    if !board.selected_from_session
+        && research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security
+    {
         return research::dialog(state, theme);
+    }
+    if board.selected_id.is_none() && board.rejected_open {
+        return Some(rejected_dialog(state, theme));
     }
     let id = board.selected_id.as_deref()?;
     let mut body = col()
@@ -1341,7 +1382,11 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
             key: "finding-detail-dialog",
             title: "Finding details",
             width: 640.0,
-            focus_return: "workspace-tab-findings",
+            focus_return: if board.selected_from_session {
+                "session-sidenav-findings-row"
+            } else {
+                "workspace-tab-findings"
+            },
         },
         body,
         actions,
@@ -1355,6 +1400,30 @@ mod tests {
     use super::*;
     use crate::{PrimaryView, WorkspaceSummary, workspace_view::WorkspaceTab};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn session_finding_uses_its_own_workspace_for_details() {
+        let mut state = crate::visual_preview::fixture("session");
+        let session_workspace = uuid::Uuid::parse_str(&state.workspaces[1].id).unwrap();
+        assert_ne!(state.workspace_id, Some(session_workspace));
+        state
+            .active_session
+            .as_mut()
+            .unwrap()
+            .summary
+            .as_mut()
+            .unwrap()
+            .workspace_id = session_workspace.to_string();
+
+        open_session_record(&mut state, "F1".into());
+        assert_eq!(
+            state.workspace_findings.selected_workspace_id,
+            Some(session_workspace)
+        );
+        assert!(session_dialog_open(&state));
+        close_record(&mut state);
+        assert!(!session_dialog_open(&state));
+    }
 
     #[test]
     fn finding_stage_actions_follow_status() {
@@ -1569,11 +1638,29 @@ mod tests {
         assert!(runtime.find("findings-lane-divider-0-1").is_some());
         assert!(runtime.find("findings-lane-rejected").is_none());
         assert!(runtime.find("finding-row-F5").is_none());
-        let (x, y) = runtime.find("findings-rejected-toggle").unwrap();
+        let (add, _) = runtime.presented("workspace-add-finding").unwrap();
+        let (rejected, _) = runtime.presented("workspace-rejected-findings").unwrap();
+        assert!(rejected[0] >= add[0] + add[2]);
+        assert!(((add[1] + add[3] / 2.0) - (rejected[1] + rejected[3] / 2.0)).abs() < 1.0);
+        let (x, y) = runtime.find("workspace-rejected-findings").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("findings-rejected-dialog").is_some());
         assert!(runtime.find("finding-row-F5").is_some());
+        runtime.pointer_down(
+            runtime.find("finding-row-F5").unwrap().0,
+            runtime.find("finding-row-F5").unwrap().1,
+        );
+        runtime.pointer_up(
+            runtime.find("finding-row-F5").unwrap().0,
+            runtime.find("finding-row-F5").unwrap().1,
+        );
+        runtime.frame(2.0 / 60.0);
+        assert!(runtime.find("finding-detail-dialog").is_some());
+        close_record(&mut runtime.state);
+        runtime.frame(3.0 / 60.0);
+        assert!(runtime.find("findings-rejected-dialog").is_none());
     }
 
     #[test]
@@ -1624,6 +1711,7 @@ mod tests {
         }
         let (toggle, _) = narrow.presented("findings-view-toggle").unwrap();
         let (add, _) = narrow.presented("workspace-add-finding").unwrap();
+        let (rejected, _) = narrow.presented("workspace-rejected-findings").unwrap();
         let (title, _) = narrow.presented("workspace-title-squircle").unwrap();
         let (title_text, _) = narrow.presented("workspace-view-title").unwrap();
         let (tabs, _) = narrow.presented("workspace-view-tabs").unwrap();
@@ -1633,6 +1721,9 @@ mod tests {
         assert!(((add[1] + add[3] / 2.0) - (toggle[1] + toggle[3] / 2.0)).abs() < 1.0);
         assert!((title_text[1] + title_text[3] / 2.0 - toggle[1] - toggle[3] / 2.0).abs() < 2.0);
         assert!(add[0] + add[2] < tabs[0]);
+        assert!(add[0] + add[2] <= rejected[0]);
+        assert!(rejected[0] + rejected[2] <= tabs[0]);
+        assert!(((add[1] + add[3] / 2.0) - (rejected[1] + rejected[3] / 2.0)).abs() < 1.0);
         assert_balanced_padding(&narrow);
 
         let state = crate::visual_preview::fixture("findings");
@@ -1712,6 +1803,31 @@ mod tests {
         );
         assert!(runtime.find("finding-separator-before-F6").is_none());
         let (viewport, _) = runtime.presented("findings-lane-candidate-scroll").unwrap();
+        assert_eq!(
+            runtime.state.findings_lane_scrolls[0]
+                .overflow_opacity()
+                .get(),
+            0.0
+        );
+        runtime.pointer_move(
+            viewport[0] + viewport[2] / 2.0,
+            viewport[1] + viewport[3] / 2.0,
+        );
+        runtime.frame(1.0 / 60.0);
+        assert_eq!(
+            runtime.state.findings_lane_scrolls[0]
+                .overflow_opacity()
+                .get(),
+            1.0
+        );
+        runtime.pointer_move(2.0, 2.0);
+        runtime.frame(2.0 / 60.0);
+        assert_eq!(
+            runtime.state.findings_lane_scrolls[0]
+                .overflow_opacity()
+                .get(),
+            0.0
+        );
         runtime.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(
             viewport[0] + viewport[2] / 2.0,
             viewport[1] + viewport[3] / 2.0,
@@ -1736,23 +1852,51 @@ mod tests {
 
     #[test]
     fn ledger_lanes_reach_the_window_bottom() {
-        for height in [800.0, 1200.0] {
-            let mut state = crate::visual_preview::fixture("findings");
-            state
-                .workspace_findings
-                .records
-                .retain(|record| record.status != Status::Rejected);
+        for (width, height) in [
+            (1440.0, 800.0),
+            (1440.0, 1200.0),
+            (840.0, 800.0),
+            (600.0, 800.0),
+            (500.0, 800.0),
+        ] {
+            let state = crate::visual_preview::fixture("findings");
             let mut runtime =
-                Runtime::new(state, crate::view, (1440.0, height), Env::new(true, 1.0));
+                Runtime::new(state, crate::view, (width, height), Env::new(true, 1.0));
             runtime.frame(0.0);
             runtime.frame(1.0);
             let (content, _) = runtime.presented("content-surface").unwrap();
             let (lanes, _) = runtime.presented("findings-lanes").unwrap();
             let gap = content[1] + content[3] - lanes[1] - lanes[3];
             assert!(
-                (0.0..=45.0).contains(&gap),
-                "height {height}: bottom gap {gap}"
+                (4.0..=14.0).contains(&gap),
+                "size {width}x{height}: bottom gap {gap}"
             );
+            assert_eq!(runtime.state.workspace_scroll.overflow_opacity().get(), 0.0);
+        }
+    }
+
+    #[test]
+    fn plot_content_fits_the_window_height() {
+        for (width, height) in [
+            (1440.0, 800.0),
+            (1440.0, 1200.0),
+            (840.0, 800.0),
+            (600.0, 800.0),
+            (500.0, 800.0),
+        ] {
+            let state = crate::visual_preview::fixture("findings-plot");
+            let mut runtime =
+                Runtime::new(state, crate::view, (width, height), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            runtime.frame(1.0);
+            let (content, _) = runtime.presented("content-surface").unwrap();
+            let (bottom, _) = runtime.presented("findings-unrated-toggle").unwrap();
+            let gap = content[1] + content[3] - bottom[1] - bottom[3];
+            assert!(
+                (4.0..=14.0).contains(&gap),
+                "size {width}x{height}: bottom gap {gap}"
+            );
+            assert_eq!(runtime.state.workspace_scroll.overflow_opacity().get(), 0.0);
         }
     }
     fn click(runtime: &mut Runtime<State>, key: &str) {
@@ -1824,8 +1968,11 @@ mod tests {
         click(&mut runtime, "findings-unrated-toggle");
         assert!(runtime.find("finding-row-F6").is_some());
         assert!(runtime.find("finding-row-F7").is_some());
-        click(&mut runtime, "findings-rejected-toggle");
+        click(&mut runtime, "workspace-rejected-findings");
+        assert!(runtime.find("findings-rejected-dialog").is_some());
         assert!(runtime.find("finding-row-F11").is_some());
+        click(&mut runtime, "findings-rejected-close");
+        assert!(runtime.find("findings-rejected-dialog").is_none());
         click(&mut runtime, "findings-mode-ledger");
         assert_eq!(runtime.state.workspace_findings.mode, FindingsMode::Ledger);
         assert!(runtime.find("findings-lanes").is_some());
@@ -1971,7 +2118,7 @@ mod tests {
             .find(|el| el.key.as_deref() == Some("finding-point-88-86"))
             .unwrap();
         assert!(point.label.unwrap().starts_with("2 findings"));
-        assert!(runtime.find("findings-rejected-toggle").is_some());
+        assert!(runtime.find("workspace-rejected-findings").is_some());
     }
 
     #[test]

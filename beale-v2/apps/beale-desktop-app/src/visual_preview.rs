@@ -69,6 +69,7 @@ pub(crate) fn fixture(variant: &str) -> State {
         | "surface-connections" => "surfaces",
         "archive-empty" => "archive",
         "archive-chats-empty" => "archive-chats",
+        "automations-schedule" | "automations-listener" => "automations",
         "tracking-selected"
         | "tracking-subagents"
         | "tracking-empty"
@@ -649,6 +650,8 @@ pub(crate) fn fixture(variant: &str) -> State {
                         enabled: true,
                         has_prompt_extension: true,
                         tool_count: 0,
+                        min_tool_count: 0,
+                        max_tool_count: 0,
                         workspace_ids: vec![],
                         all_workspaces: true,
                     });
@@ -893,10 +896,15 @@ pub(crate) fn fixture(variant: &str) -> State {
                 session_id: s.session_summaries[0].id.clone(),
                 title: "Example daily boundary review".into(),
                 repeat_preset: "day".into(),
+                kind: "schedule".into(),
+                schedule: "day".into(),
                 next_run_at_ms: now + 86_400_000,
                 ..Default::default()
             });
             s.automations.selected_id = Some("example-job".into());
+            if matches!(variant, "automations-schedule" | "automations-listener") {
+                automations_view::preview_setup(&mut s, variant == "automations-listener");
+            }
         }
         "tracking" => {
             s.primary_view = PrimaryView::Tracking;

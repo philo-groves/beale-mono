@@ -1363,6 +1363,47 @@ pub mod v1 {
         pub last_run_at_ms: u64,
         #[prost(bool, tag = "8")]
         pub canceled: bool,
+        #[prost(string, tag = "9")]
+        pub kind: String,
+        #[prost(string, tag = "10")]
+        pub schedule: String,
+        #[prost(string, tag = "11")]
+        pub last_error: String,
+        #[prost(string, tag = "12")]
+        pub listener_rule: String,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct CreateAutomationRequest {
+        #[prost(string, tag = "1")]
+        pub workspace_id: String,
+        #[prost(string, tag = "2")]
+        pub prompt: String,
+        #[prost(enumeration = "ProviderId", tag = "3")]
+        pub provider: i32,
+        #[prost(enumeration = "AuthMethod", tag = "4")]
+        pub method: i32,
+        #[prost(string, tag = "5")]
+        pub model: String,
+        /// Five-field cron expression interpreted in UTC.
+        #[prost(string, tag = "6")]
+        pub schedule: String,
+        #[prost(uint64, tag = "7")]
+        pub time_limit_minutes: u64,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct BuildEventListenerRequest {
+        #[prost(string, tag = "1")]
+        pub workspace_id: String,
+        #[prost(string, tag = "2")]
+        pub prompt: String,
+        #[prost(enumeration = "ProviderId", tag = "3")]
+        pub provider: i32,
+        #[prost(enumeration = "AuthMethod", tag = "4")]
+        pub method: i32,
+        #[prost(string, tag = "5")]
+        pub model: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1547,6 +1588,10 @@ pub mod v1 {
         pub workspace_ids: Vec<String>,
         #[prost(bool, tag = "8")]
         pub all_workspaces: bool,
+        #[prost(uint32, tag = "9")]
+        pub min_tool_count: u32,
+        #[prost(uint32, tag = "10")]
+        pub max_tool_count: u32,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1582,6 +1627,18 @@ pub mod v1 {
         #[prost(string, tag = "4")]
         pub prompt_extension: String,
         #[prost(string, repeated, tag = "5")]
+        pub tool_names: Vec<String>,
+        #[prost(message, repeated, tag = "6")]
+        pub modes: Vec<FeatureModeDetails>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct FeatureModeDetails {
+        #[prost(int32, tag = "1")]
+        pub mode: i32,
+        #[prost(string, tag = "2")]
+        pub prompt_extension: String,
+        #[prost(string, repeated, tag = "3")]
         pub tool_names: Vec<String>,
     }
 
@@ -1915,7 +1972,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 42;
+pub const PROTOCOL_MINOR: u32 = 43;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;
@@ -1973,6 +2030,8 @@ pub const SESSION_TURN_ID_HEADER: &str = "x-beale-turn-id";
 pub const SESSION_TOOL_DETAIL_PATH: &str = "/v1/sessions/{id}/tools/{tool_id}";
 pub const SESSION_SUBAGENT_DETAIL_PATH: &str = "/v1/sessions/{id}/subagents/{agent_id}";
 pub const AUTOMATIONS_PATH: &str = "/v1/automations";
+pub const AUTOMATIONS_CREATE_PATH: &str = "/v1/automations/create";
+pub const AUTOMATIONS_BUILD_LISTENER_PATH: &str = "/v1/automations/build-listener";
 pub const AUTOMATIONS_CANCEL_PATH: &str = "/v1/automations/cancel";
 pub const PERMISSION_RULES_PATH: &str = "/v1/permissions/rules";
 pub const PLUGINS_PATH: &str = "/v1/plugins";

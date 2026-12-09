@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub const QUERY_PATH: &str = "/v1/findings/query";
 pub const GET_PATH: &str = "/v1/findings/get";
 pub const CREATE_PATH: &str = "/v1/findings/create";
+pub const SESSION_PATH: &str = "/v1/findings/session";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -391,6 +392,30 @@ pub struct QueryPage {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct SessionRequest {
+    pub workspace_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default)]
+    pub limit: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionFinding {
+    pub id: String,
+    pub title: String,
+    pub rating: Rating,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionPage {
+    pub records: Vec<SessionFinding>,
+    pub next_offset: Option<u32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GetRequest {
     pub workspace_id: String,
     pub id: String,
@@ -444,7 +469,8 @@ pub struct Summary {
     pub verified: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Rating {
     Low,
     Medium,

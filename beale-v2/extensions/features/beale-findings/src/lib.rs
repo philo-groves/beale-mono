@@ -11,8 +11,8 @@ use axum::{
 };
 use beale_contracts::findings::{
     self, Candidate, Completion, EvidenceKind, Finding, FindingAttackPath, FindingRootCause,
-    FindingState, GetRequest, Oracle, QueryRequest, Rejected, Reported, Screened, Status, Summary,
-    Validated, Verification, VerificationRun,
+    FindingState, GetRequest, Oracle, QueryRequest, Rejected, Reported, Screened, SessionPage,
+    SessionRequest, Status, Summary, Validated, Verification, VerificationRun,
 };
 use beale_storage::HostDatabase;
 #[cfg(test)]
@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use store::{
     EVIDENCE_TOOLS, EvidenceBinding, EvidenceSource, FindingStore, MIGRATIONS, migrate, now_ms,
-    session_score, transaction_store,
+    session_page, session_score, transaction_store,
 };
 
 pub const FEATURE_ID: &str = "beale-findings";
@@ -1037,6 +1037,7 @@ pub fn router_with_references(
     Router::new()
         .route(beale_contracts::research::PATH, post(research_request))
         .route(findings::QUERY_PATH, post(query))
+        .route(findings::SESSION_PATH, post(session_findings))
         .route(findings::GET_PATH, post(get))
         .route(findings::CREATE_PATH, post(create))
         .layer(axum::extract::DefaultBodyLimit::max(131_072))
@@ -1159,6 +1160,53 @@ async fn query(
         }
     }
     Ok(Json(json!(records)))
+}
+async fn session_findings(
+    State(state): State<HttpState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<SessionPage>, StatusCode> {
+    if !authorized(&headers, &state.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let request: SessionRequest = decode(&headers, &body)?;
+    if request.workspace_id.is_empty()
+        || request.session_id.is_empty()
+        || request.session_id.len() > 128
+        || request.offset > 100_000
+        || request.limit > 50
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    state
+        .db
+        .workspace_mode(&request.workspace_id)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    if !state
+        .db
+        .feature_enabled(FEATURE_ID)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        || !state
+            .db
+            .extension_applies_to("feature", FEATURE_ID, &request.workspace_id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let limit = if request.limit == 0 {
+        50
+    } else {
+        request.limit
+    };
+    session_page(
+        &state.db,
+        &request.workspace_id,
+        &request.session_id,
+        request.offset,
+        limit,
+    )
+    .map(Json)
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn get(
     State(state): State<HttpState>,
@@ -2146,12 +2194,43 @@ mod tests {
             }
             builder.body(Body::from(body.clone())).unwrap()
         };
+        let session_request = |authorized: bool| {
+            let mut builder = Request::builder()
+                .uri(findings::SESSION_PATH)
+                .method("POST")
+                .header(header::CONTENT_TYPE, "application/json");
+            if authorized {
+                builder = builder.header(header::AUTHORIZATION, "Bearer example-token");
+            }
+            builder
+                .body(Body::from(
+                    json!({"workspace_id":"workspace-example","session_id":"session-example"})
+                        .to_string(),
+                ))
+                .unwrap()
+        };
         assert_eq!(
             app.clone().oneshot(request(false)).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
             app.clone().oneshot(request(true)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(session_request(false))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(session_request(true))
+                .await
+                .unwrap()
+                .status(),
             StatusCode::FORBIDDEN
         );
         db.set_feature_enabled(FEATURE_ID, true).unwrap();
@@ -2161,6 +2240,15 @@ mod tests {
             serde_json::from_slice(&to_bytes(response.into_body(), 16_384).await.unwrap()).unwrap();
         assert_eq!(value["records"][0]["status"], "candidate");
         assert_eq!(value["total"], 1);
+        let session_response = app.clone().oneshot(session_request(true)).await.unwrap();
+        assert_eq!(session_response.status(), StatusCode::OK);
+        let session_value: Value = serde_json::from_slice(
+            &to_bytes(session_response.into_body(), 16_384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(session_value["records"][0]["rating"], "low");
         let id = value["records"][0]["id"].as_str().unwrap();
         let get_request = |workspace_id: &str, authorized: bool| {
             let mut builder = Request::builder()

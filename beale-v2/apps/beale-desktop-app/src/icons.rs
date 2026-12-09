@@ -51,6 +51,12 @@ pub(crate) static PLUS: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14"/>"#,
 };
 
+pub(crate) static MENU: Icon = Icon {
+    name: "lucide-menu",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M4 6h16M4 12h16M4 18h16"/>"#,
+};
+
 pub(crate) static INFO: Icon = Icon {
     name: "lucide-info",
     view: 24.0,
@@ -237,10 +243,22 @@ pub(crate) static CANVAS: Icon = Icon {
     body: r#"<rect x="2" y="2" width="20" height="20" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v10M7 12h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 };
 
+pub(crate) static VIEW: Icon = Icon {
+    name: "beale-open-in-canvas",
+    view: 24.0,
+    body: r#"<rect x="3" y="3" width="18" height="18" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m9 15 6-6M9 9h6v6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub(crate) static SESSION_SIDENAV: Icon = Icon {
     name: "lucide-list",
     view: 24.0,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1" fill="currentColor"/><circle cx="4" cy="12" r="1" fill="currentColor"/><circle cx="4" cy="18" r="1" fill="currentColor"/>"#,
+};
+
+pub(crate) static SESSION_PANEL: Icon = Icon {
+    name: "lucide-panel-right",
+    view: 24.0,
+    body: r#"<rect fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18" x="3" y="3" rx="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 3v18"/>"#,
 };
 
 pub(crate) static SESSION_TOKENS: Icon = Icon {
@@ -418,7 +436,7 @@ mod tests {
     use super::{
         AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED, DOCKER, FILTER, FINDINGS,
         FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HIVE, HOME_FILLED, PLUGIN_META, PODMAN, RUNBOOK,
-        SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING,
+        SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING, VIEW,
         WORKSPACE_SURFACES,
     };
 
@@ -472,6 +490,7 @@ mod tests {
             &FINDINGS,
             &SESSION_SIDENAV,
             &TRACKING,
+            &VIEW,
             &FILTER,
         ] {
             let coverage = rune::text::icon_coverage(mark, 17);

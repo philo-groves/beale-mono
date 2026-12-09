@@ -620,11 +620,12 @@ pub(super) fn pending_summaries(
 /// durable turn uses the occurrence ID, so a restart cannot create a duplicate.
 pub(super) async fn sync_automations(state: &SessionState) -> Result<()> {
     let rows = state.db.with_connection(|db| {
-        let mut stmt = db.prepare("SELECT r.id,r.done,a.job_id,j.canceled FROM session_recovery r JOIN automation_runs a ON a.id=r.id JOIN automation_jobs j ON j.id=a.job_id WHERE a.status=1")?;
-        Ok(stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
+        let mut stmt = db.prepare("SELECT r.id,r.done,a.job_id,j.canceled,0 FROM session_recovery r JOIN automation_runs a ON a.id=r.id JOIN automation_jobs j ON j.id=a.job_id WHERE a.status=1
+            UNION ALL SELECT r.id,r.done,a.job_id,j.canceled,1 FROM session_recovery r JOIN automation_definition_runs a ON a.id=r.id JOIN automation_definitions j ON j.id=a.job_id WHERE a.status=1")?;
+        Ok(stmt.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,bool>(1)?,r.get::<_,String>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
     })?;
     let now = tool_runtime::unix_ms();
-    for (id, done, _job, canceled) in rows {
+    for (id, done, _job, canceled, independent) in rows {
         if done {
             let event = state.db.with_connection(|db| {
                 let bytes: Vec<u8> = db.query_row("SELECT event FROM session_recovery_events WHERE job=?1 ORDER BY sequence DESC LIMIT 1", [&id], |r| r.get(0))?;
@@ -642,19 +643,26 @@ pub(super) async fn sync_automations(state: &SessionState) -> Result<()> {
             } else {
                 3
             };
-            state.db.finish_automation_run(
-                &id,
-                session,
-                status,
-                if status == 3 {
-                    "Session recovery requires attention."
-                } else {
-                    ""
-                },
-                now,
-            )?;
+            let error = if status == 3 {
+                "Session recovery requires attention."
+            } else {
+                ""
+            };
+            if independent {
+                state
+                    .db
+                    .finish_definition_run(&id, session, status, error, now)?;
+            } else {
+                state
+                    .db
+                    .finish_automation_run(&id, session, status, error, now)?;
+            }
         } else {
-            state.db.renew_automation_lease(&id, now)?;
+            if independent {
+                state.db.renew_definition_lease(&id, now)?;
+            } else {
+                state.db.renew_automation_lease(&id, now)?;
+            }
             if canceled {
                 state.db.with_connection(|db| {
                     db.execute("UPDATE session_recovery SET stopped=1 WHERE id=?1", [&id])?;

@@ -2,7 +2,7 @@ use beale_contracts::v1::{SessionStreamKind, SessionSubagentDetail, SessionSubag
 use rune::{El, ScrollSpec, col, el, icon, row, text};
 
 use crate::{
-    AUTH_HANDLE, CONTENT_SURFACE_COLOR, State, ThemeStyle,
+    AUTH_HANDLE, State, ThemeStyle,
     icons::{BRAIN, CLOSE},
     ui_font,
 };
@@ -165,7 +165,6 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
             .h(crate::surface_canvas::TAB_BAR_HEIGHT)
             .px(12.0)
             .center_y()
-            .fill(theme.color(CONTENT_SURFACE_COLOR))
             .child(
                 row()
                     .key("subagent-canvas-tab")
@@ -174,7 +173,6 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
                     .center_y()
                     .gap(7.0)
                     .radius(11.0)
-                    .fill(theme.color("#303030"))
                     .border(1.0, theme.color("#555555"))
                     .child(icon(&BRAIN, 16.0).color(theme.color("#d8d8d8")))
                     .child(

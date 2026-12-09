@@ -565,6 +565,19 @@ const SIDENAV_AUTO_COLLAPSE_WIDTH: f32 = 1000.0;
 const CANVAS_MIN_CONTENT_WIDTH: f32 = 320.0;
 const CONTENT_SURFACE_COLOR: &str = "#0d0d0d";
 
+fn dark_content_is_black(appearance: &AppearancePreferences) -> bool {
+    appearance.theme == AppearanceTheme::Dark
+        && appearance.palette_color_is_default(AppearanceTheme::Dark, PaletteColor::Panel)
+}
+
+fn content_surface_background(appearance: &AppearancePreferences) -> Color {
+    if dark_content_is_black(appearance) {
+        Color::BLACK
+    } else {
+        appearance.style().color(CONTENT_SURFACE_COLOR)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrimaryView {
     Home,
@@ -700,11 +713,19 @@ struct State {
     session_swarm_panel: swarm_graph::Panel,
     swarm_board: swarm_graph::BoardViewer,
     hovered_header_tab: Option<String>,
+    header_quick_access_open: bool,
+    header_quick_access_group: research_header::QuickAccessGroup,
+    header_quick_access_button_hovered: bool,
+    header_quick_access_menu_hovered: bool,
+    header_quick_access_history_hovered: bool,
+    header_quick_access_workspace_id: Option<String>,
+    header_quick_access_automation_list: Option<automations_view::AutomationList>,
     session_elapsed_ms: u64,
     session_turn_started: Option<Instant>,
     session_agent_started_at: std::collections::HashMap<String, Instant>,
     session_sidenav_visible: bool,
     orchestrator_activity: session_sidenav::ActivityViewer,
+    session_findings: session_sidenav::FindingsViewer,
     session_sidenav_triggered: bool,
     session_usage_menu: Option<session_sidenav::UsageMenu>,
     session_insights_open: bool,
@@ -841,6 +862,7 @@ struct State {
     extension_scope_generation: u64,
     feature_details_id: Option<String>,
     feature_details: Option<beale_contracts::v1::FeatureDetailsResponse>,
+    feature_details_mode: beale_contracts::workspace_mode::WorkspaceMode,
     feature_details_loading: bool,
     feature_details_error: String,
     feature_details_generation: u64,
@@ -1028,11 +1050,19 @@ impl Default for State {
             session_swarm_panel: swarm_graph::Panel::Status,
             swarm_board: swarm_graph::BoardViewer::default(),
             hovered_header_tab: None,
+            header_quick_access_open: false,
+            header_quick_access_group: research_header::QuickAccessGroup::default(),
+            header_quick_access_button_hovered: false,
+            header_quick_access_menu_hovered: false,
+            header_quick_access_history_hovered: false,
+            header_quick_access_workspace_id: None,
+            header_quick_access_automation_list: None,
             session_elapsed_ms: 0,
             session_turn_started: None,
             session_agent_started_at: std::collections::HashMap::new(),
             session_sidenav_visible: false,
             orchestrator_activity: session_sidenav::ActivityViewer::default(),
+            session_findings: session_sidenav::FindingsViewer::default(),
             session_sidenav_triggered: false,
             session_usage_menu: None,
             session_insights_open: false,
@@ -1169,6 +1199,7 @@ impl Default for State {
             extension_scope_generation: 0,
             feature_details_id: None,
             feature_details: None,
+            feature_details_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
             feature_details_loading: false,
             feature_details_error: String::new(),
             feature_details_generation: 0,
@@ -1239,7 +1270,7 @@ impl Default for State {
             rail_tooltip: None,
             sidenav_flyout: None,
             rail_usage_tooltip: None,
-            sidenav_visible: true,
+            sidenav_visible: false,
             sidenav_auto_collapsed: false,
             window_narrow: false,
             sidenav_width: SIDENAV_DEFAULT_WIDTH,
@@ -1565,6 +1596,7 @@ impl State {
         self.plugin_manifest_generation = self.plugin_manifest_generation.wrapping_add(1);
         self.feature_details_id = None;
         self.feature_details = None;
+        self.feature_details_mode = beale_contracts::workspace_mode::WorkspaceMode::Security;
         self.feature_details_loading = false;
         self.feature_details_error.clear();
         self.feature_details_generation = self.feature_details_generation.wrapping_add(1);
@@ -4394,6 +4426,10 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
 }
 
 fn selection_menu_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.header_quick_access_open && matches!(event.key, Key::Escape) {
+        research_header::close_quick_access(state);
+        return true;
+    }
     if state.composer_menu_open {
         if new_research::show_composer_model_selector(state) {
             return new_research::menu_key(state, event, tx);
@@ -4649,7 +4685,7 @@ fn session_sidenav_toggle(open: bool, theme: ThemeStyle<'_>) -> El {
         .size(44.0, 38.0)
         .center()
         .hover(theme.color("#303030"))
-        .child(icon(&SESSION_SIDENAV, 17.0).color(theme.color("#c8c8c8")))
+        .child(icon(&SESSION_PANEL, 17.0).color(theme.color("#c8c8c8")))
         .on_press(|state: &mut State| {
             state.session_sidenav_visible = !state.session_sidenav_visible;
             if state.session_sidenav_visible {
@@ -4772,8 +4808,10 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
     let mut title = row()
         .key("header-view-tab")
         .role("tab")
-        .min_w(160.0)
-        .max_w(440.0)
+        .w(research_header::HEADER_TAB_WIDTH)
+        .min_w(0.0)
+        .max_w(research_header::HEADER_TAB_WIDTH)
+        .shrink()
         .h(34.0)
         .px(14.0)
         .center_y()
@@ -4917,13 +4955,20 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         .h_full()
         .pl(HEADER_TITLE_INSET)
         .center_y()
-        .gap(10.0)
+        .gap(0.0)
         .window_drag();
-    if let Some(tabs) = research_header::tabs(state, theme, window_width) {
+    let mut show_quick_access_divider = false;
+    if let Some((tabs, show_divider)) = research_header::tabs(state, theme, window_width) {
         title_area = title_area.child(tabs);
+        show_quick_access_divider = show_divider;
     } else if state.primary_view != PrimaryView::Home {
         title_area = title_area.child(title);
     }
+    title_area = title_area.child(research_header::quick_access_control(
+        state,
+        theme,
+        show_quick_access_divider,
+    ));
     let mut bar = row()
         .key("custom-header")
         .role("banner")
@@ -5293,7 +5338,7 @@ fn sidenav_flyout(state: &State, view: PrimaryView, theme: ThemeStyle<'_>) -> El
                 Some(NAVIGATION_SHELL_INSET + SIDENAV_BOTTOM_GAP),
             )
             .w(state.sidenav_width),
-        theme.color(CONTENT_SURFACE_COLOR),
+        content_surface_background(&state.appearance),
     )
     .border(1.0, theme.color(NAVIGATION_DIVIDER_COLOR))
     .on_press(|_: &mut State| {})
@@ -5627,7 +5672,7 @@ fn settings_form_card(rows: impl IntoIterator<Item = El>, theme: ThemeStyle<'_>)
         .w_full()
         .px(20.0)
         .radius(design::CARD_RADIUS)
-        .fill(color("#191919"))
+        .fill(theme.form_surface())
         .border(1.0, color("#2a2a2a"));
     for (index, item) in rows.into_iter().enumerate() {
         if index > 0 {
@@ -5991,7 +6036,7 @@ fn provider_detail(state: &State) -> El {
                 .gap(10.0)
                 .padding(16.0)
                 .radius(10.0)
-                .fill(color("#191919"))
+                .fill(theme.form_surface())
                 .child(
                     text(format!("Configure {} API key", provider.name()))
                         .font(ui_font(15.0, 550.0))
@@ -6689,6 +6734,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     let theme = state.appearance.style();
     let palette = theme.palette();
     let color = |value| theme.color(value);
+    let content_background = content_surface_background(&state.appearance);
     let macos_controls_visible = cfg!(target_os = "macos") && cx.titlebar_inset() > 0.0;
     let window_width = cx.layout_size("app-surface").map_or(1040.0, |size| size[0]);
     let window_height = cx.layout_size("window").map_or(720.0, |size| size[1]);
@@ -6793,7 +6839,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .fill(color(CONTENT_SURFACE_COLOR));
+        .fill(content_background);
     if compact_auxiliary && in_session(state) && state.session_sidenav_visible && !state.canvas_open
     {
         main_content = main_content.child(
@@ -6858,6 +6904,15 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             PrimaryView::Fleet => col().w_full().px(24.0).pt(36.0).pb(24.0),
             PrimaryView::Automations => col().w_full().px(24.0).pt(36.0).pb(24.0),
             PrimaryView::Tracking => col().w_full().px(24.0).pt(36.0).pb(24.0),
+            PrimaryView::Workspace
+                if state.workspace_tab == workspace_view::WorkspaceTab::Findings =>
+            {
+                col()
+                    .w_full()
+                    .px(24.0)
+                    .pt(25.0)
+                    .pb(workspace_view::FINDINGS_BOTTOM_INSET)
+            }
             PrimaryView::Workspace => col().w_full().px(24.0).pt(25.0).pb(24.0),
             PrimaryView::WorkspaceCreation => col().w_full().px(24.0).pt(36.0).pb(24.0),
             PrimaryView::Home | PrimaryView::NewResearch => col().w_full(),
@@ -6907,7 +6962,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .pt(session_sidenav::INSET)
                 .pr(session_sidenav::INSET)
-                .fill(color(CONTENT_SURFACE_COLOR))
+                .fill(content_background)
                 .transition(
                     Transition::offset(session_sidenav::WIDTH + session_sidenav::INSET, 0.0)
                         .combined(Transition::opacity()),
@@ -6958,7 +7013,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                         .label("Canvas")
                         .w(width)
                         .h(canvas_height)
-                        .fill(color(CONTENT_SURFACE_COLOR))
+                        .fill(content_background)
                         .child(canvas_content),
                 ),
         );
@@ -7057,7 +7112,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             .w(navigation_shell_width(state))
             .corners([18.0, 18.0, 0.0, 18.0])
             .continuous_corners()
-            .fill(color(CONTENT_SURFACE_COLOR))
+            .fill(content_background)
             .inert(),
     );
     let surface = if macos_controls_visible && !state.sidenav_visible {
@@ -7070,7 +7125,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                 )
                 .corners([18.0, 18.0, 0.0, 0.0])
                 .continuous_corners()
-                .fill(color(CONTENT_SURFACE_COLOR))
+                .fill(content_background)
                 .inert(),
         )
     } else {
@@ -7090,7 +7145,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     [
                         (0.0, Color::TRANSPARENT),
                         (0.98, Color::TRANSPARENT),
-                        (1.0, color(CONTENT_SURFACE_COLOR)),
+                        (1.0, content_background),
                     ],
                 )
                 .inert(),
@@ -7138,7 +7193,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         surface.child(
             el().key("navigation-rail-divider")
                 .pin(
-                    Some(body_prefix_width - 1.0),
+                    Some(body_prefix_width),
                     Some(NAVIGATION_HEADER_HEIGHT + COLLAPSED_DIVIDER_TOP_GAP),
                     None,
                     Some(NAVIGATION_SHELL_INSET + COLLAPSED_DIVIDER_BOTTOM_GAP),
@@ -7203,6 +7258,19 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
     }
     if state.primary_view == PrimaryView::Automations
+        && let Some(layers) = automations_view::setup_dialog(state, theme)
+    {
+        for layer in layers {
+            window = window.child(layer);
+        }
+        if let Some(menu) = automations_view::setup_workspace_menu(state, theme) {
+            window = window.child(menu);
+        }
+        if let Some(menu) = automations_view::setup_model_menu(state, theme) {
+            window = window.child(menu);
+        }
+    }
+    if state.primary_view == PrimaryView::Automations
         && let Some(layers) = automations_view::confirmation(state, theme)
     {
         for layer in layers {
@@ -7257,8 +7325,9 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             window = window.child(layer);
         }
     }
-    if state.primary_view == PrimaryView::Workspace
-        && state.workspace_tab == workspace_view::WorkspaceTab::Findings
+    if ((state.primary_view == PrimaryView::Workspace
+        && state.workspace_tab == workspace_view::WorkspaceTab::Findings)
+        || (in_session(state) && findings_view::session_dialog_open(state)))
         && let Some(layers) = findings_view::dialog(state, theme)
     {
         for layer in layers {
@@ -7567,6 +7636,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if in_session(state) && state.orchestrator_activity.history_open {
         for item in session_sidenav::history_dialog(state, theme, window_height) {
             window = window.child(item);
+        }
+    }
+    if state.header_quick_access_open {
+        window = window.child(research_header::quick_access_menu(state, theme));
+        if let Some(history) = research_header::quick_access_history_menu(state, theme) {
+            window = window.child(history);
         }
     }
     window

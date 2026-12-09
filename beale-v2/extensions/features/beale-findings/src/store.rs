@@ -6,10 +6,11 @@
 
 use anyhow::{Context, Result, ensure};
 use beale_contracts::findings::{
-    EvidenceDigest, EvidenceRef, Finding, GetResponse, QueryPage, QueryRequest, Revision, Status,
-    Summary,
+    EvidenceDigest, EvidenceRef, Finding, GetResponse, QueryPage, QueryRequest, Rating, Revision,
+    SessionFinding, SessionPage, Status, Summary,
 };
 use beale_contracts::tool_error::ToolError;
+use beale_contracts::workspace_mode::WorkspaceMode;
 use beale_storage::{
     HostDatabase,
     rusqlite::{Connection, OptionalExtension, params},
@@ -108,6 +109,93 @@ pub fn session_score(db: &HostDatabase, workspace: &str, session: &str) -> Resul
             |row| row.get(0),
         )?;
         Ok(highest.or(research.then_some(0)))
+    })
+}
+
+/// Active findings first created by a session, in most-recently-updated order.
+pub fn session_page(
+    db: &HostDatabase,
+    workspace: &str,
+    session: &str,
+    offset: u32,
+    limit: u32,
+) -> Result<SessionPage> {
+    ensure!(
+        !workspace.is_empty()
+            && !session.is_empty()
+            && session.len() <= 128
+            && offset <= 100_000
+            && (1..=50).contains(&limit),
+        ToolError::invalid("invalid session findings query")
+    );
+    let mode = db.workspace_mode(workspace)?;
+    db.with_connection(|connection| {
+        let mut records = Vec::new();
+        if mode == WorkspaceMode::Security {
+            let mut query = connection.prepare(
+                "SELECT f.record_json FROM findings f JOIN finding_revisions r
+                 ON r.workspace_id=f.workspace_id AND r.id=f.id AND r.number=1
+                 WHERE r.workspace_id=?1 AND r.session_id=?2",
+            )?;
+            for document in
+                query.query_map(params![workspace, session], |row| row.get::<_, String>(0))?
+            {
+                let finding: Finding = serde_json::from_str(&document?)?;
+                if finding.status() == Status::Rejected {
+                    continue;
+                }
+                let summary = Summary::from(&finding);
+                let rating = summary.rating().unwrap_or(Rating::Low);
+                records.push((
+                    finding.updated_at_ms,
+                    SessionFinding {
+                        id: summary.id,
+                        title: summary.title,
+                        rating,
+                    },
+                ));
+            }
+        } else {
+            let mut query = connection.prepare(
+                "SELECT f.record_json FROM research_findings f JOIN research_finding_revisions r
+                 ON r.workspace_id=f.workspace_id AND r.id=f.id AND r.number=1
+                 WHERE r.workspace_id=?1 AND json_extract(r.record_json,'$.session_id')=?2",
+            )?;
+            for document in
+                query.query_map(params![workspace, session], |row| row.get::<_, String>(0))?
+            {
+                let finding: beale_contracts::research::Record = serde_json::from_str(&document?)?;
+                records.push((
+                    finding.updated_at_ms,
+                    SessionFinding {
+                        id: finding.id,
+                        title: finding.title,
+                        rating: Rating::Low,
+                    },
+                ));
+            }
+        }
+        ensure!(
+            records.len() <= 10_000,
+            ToolError::rejected("too many session findings")
+        );
+        records.sort_by(|left, right| {
+            right
+                .0
+                .cmp(&left.0)
+                .then_with(|| right.1.id.cmp(&left.1.id))
+        });
+        let total = records.len();
+        let end = (offset as usize).saturating_add(limit as usize).min(total);
+        Ok(SessionPage {
+            records: records
+                .into_iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .map(|(_, record)| record)
+                .collect(),
+            next_offset: (end < total).then_some(end as u32),
+        })
     })
 }
 

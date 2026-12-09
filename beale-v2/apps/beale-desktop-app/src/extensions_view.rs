@@ -10,6 +10,7 @@ use beale_contracts::{
         SetExtensionWorkspaceScopeRequest, SetFeatureEnabledRequest, SetResearchKitEnabledRequest,
         UninstallPluginRequest,
     },
+    workspace_mode::WorkspaceMode,
 };
 use prost::Message;
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
@@ -145,6 +146,8 @@ pub(crate) struct FeatureEntry {
     pub(crate) enabled: bool,
     pub(crate) has_prompt_extension: bool,
     pub(crate) tool_count: usize,
+    pub(crate) min_tool_count: usize,
+    pub(crate) max_tool_count: usize,
     pub(crate) workspace_ids: Vec<String>,
     pub(crate) all_workspaces: bool,
 }
@@ -158,6 +161,8 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             enabled: true,
             has_prompt_extension: beale_agent_feedback::HAS_PROMPT_EXTENSION,
             tool_count: beale_agent_feedback::TOOL_COUNT as usize,
+            min_tool_count: beale_agent_feedback::TOOL_COUNT as usize,
+            max_tool_count: beale_agent_feedback::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
             all_workspaces: true,
         },
@@ -168,6 +173,8 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             enabled: true,
             has_prompt_extension: beale_webfetch::HAS_PROMPT_EXTENSION,
             tool_count: beale_webfetch::TOOL_COUNT as usize,
+            min_tool_count: beale_webfetch::TOOL_COUNT as usize,
+            max_tool_count: beale_webfetch::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
             all_workspaces: true,
         },
@@ -178,6 +185,8 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             enabled: true,
             has_prompt_extension: beale_findings::HAS_PROMPT_EXTENSION,
             tool_count: beale_findings::TOOL_COUNT as usize,
+            min_tool_count: beale_findings::research::definitions(WorkspaceMode::Mathematics).len(),
+            max_tool_count: beale_findings::definitions().len(),
             workspace_ids: Vec::new(),
             all_workspaces: true,
         },
@@ -188,6 +197,10 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             enabled: true,
             has_prompt_extension: false,
             tool_count: beale_surfaces::TOOL_COUNT as usize,
+            min_tool_count: beale_surfaces::for_mode(WorkspaceMode::Mathematics)
+                .definitions
+                .len(),
+            max_tool_count: beale_surfaces::definitions().len(),
             workspace_ids: Vec::new(),
             all_workspaces: true,
         },
@@ -442,6 +455,12 @@ async fn load(client: &Client, addr: SocketAddr) -> Result<Vec<PluginEntry>, Str
 }
 
 fn feature_from_wire(feature: FeatureSummary) -> Result<FeatureEntry, String> {
+    let (min_tool_count, max_tool_count) =
+        if feature.min_tool_count == 0 && feature.max_tool_count == 0 && feature.tool_count > 0 {
+            (feature.tool_count, feature.tool_count)
+        } else {
+            (feature.min_tool_count, feature.max_tool_count)
+        };
     if feature.id.is_empty()
         || feature.id.len() > 64
         || !feature
@@ -452,6 +471,8 @@ fn feature_from_wire(feature: FeatureSummary) -> Result<FeatureEntry, String> {
         || feature.name.len() > 80
         || feature.description.len() > 2_000
         || feature.tool_count > 128
+        || min_tool_count > max_tool_count
+        || max_tool_count > feature.tool_count
         || !valid_workspace_ids(&feature.workspace_ids)
         || (feature.all_workspaces && !feature.workspace_ids.is_empty())
     {
@@ -464,6 +485,8 @@ fn feature_from_wire(feature: FeatureSummary) -> Result<FeatureEntry, String> {
         enabled: feature.enabled,
         has_prompt_extension: feature.has_prompt_extension,
         tool_count: feature.tool_count as usize,
+        min_tool_count: min_tool_count as usize,
+        max_tool_count: max_tool_count as usize,
         workspace_ids: feature.workspace_ids,
         all_workspaces: feature.all_workspaces,
     })
@@ -1893,7 +1916,7 @@ fn feature_card(
                     .font(ui_font(13.0, 500.0))
                     .color(theme.color("#f2f2f2")),
                 ),
-            stat_row("Tools", feature.tool_count, theme)
+            stat_row("Tools", feature_tool_count_label(feature), theme)
                 .key(format!("feature-tools-{}", feature.id)),
         ],
         theme,
@@ -1994,6 +2017,14 @@ fn feature_card(
                 })
                 .child(el().grow(1.0)),
         )
+}
+
+fn feature_tool_count_label(feature: &FeatureEntry) -> String {
+    if feature.min_tool_count == feature.max_tool_count {
+        feature.max_tool_count.to_string()
+    } else {
+        format!("{}-{}", feature.min_tool_count, feature.max_tool_count)
+    }
 }
 
 fn features(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> Vec<El> {
@@ -2320,6 +2351,21 @@ pub(crate) fn feature_details_dialog(state: &State, theme: ThemeStyle<'_>) -> [E
     let id = state.feature_details_id.as_deref().unwrap_or_default();
     let feature = state.features.iter().find(|item| item.id == id);
     let details = state.feature_details.as_ref();
+    let selected_mode = details.and_then(|details| {
+        details
+            .modes
+            .iter()
+            .find(|mode| mode.mode == state.feature_details_mode as i32)
+            .or_else(|| details.modes.first())
+    });
+    let tool_names = selected_mode.map_or_else(
+        || details.map_or(&[][..], |details| details.tool_names.as_slice()),
+        |mode| mode.tool_names.as_slice(),
+    );
+    let prompt_extension = selected_mode.map_or_else(
+        || details.map_or("", |details| details.prompt_extension.as_str()),
+        |mode| mode.prompt_extension.as_str(),
+    );
     let name = details.map_or_else(
         || feature.map_or("Feature", |item| item.name.as_str()),
         |item| item.name.as_str(),
@@ -2342,6 +2388,24 @@ pub(crate) fn feature_details_dialog(state: &State, theme: ThemeStyle<'_>) -> [E
                 .color(theme.color("#bdbdbd"))
                 .wrap(),
         );
+    if details.is_some_and(|details| !details.modes.is_empty()) {
+        let mut tabs = crate::design::segmented_control(theme).key("feature-mode-tabs");
+        for mode in WorkspaceMode::ALL {
+            let label = mode.label().trim_end_matches(" Mode");
+            tabs = tabs.child(
+                crate::design::segmented_tab(
+                    label,
+                    None,
+                    state.feature_details_mode == mode,
+                    true,
+                    theme,
+                )
+                .key(format!("feature-mode-{}", mode as i32))
+                .on_press(move |state: &mut State| state.feature_details_mode = mode),
+            );
+        }
+        body = body.child(tabs);
+    }
     if !state.feature_details_error.is_empty() {
         body = body.child(
             text(state.feature_details_error.clone())
@@ -2357,46 +2421,60 @@ pub(crate) fn feature_details_dialog(state: &State, theme: ThemeStyle<'_>) -> [E
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#a8a8a8")),
             );
-        } else if let Some(details) = details {
-            if details.tool_names.is_empty() {
+        } else if details.is_some() {
+            if tool_names.is_empty() {
                 tools = tools.child(
                     text("No tools")
                         .font(ui_font(13.0, 400.0))
                         .color(theme.color("#a8a8a8")),
                 );
             } else {
-                for name in &details.tool_names {
-                    tools = tools.child(
-                        text(name.clone())
+                for (row_index, names) in tool_names.chunks(2).enumerate() {
+                    let mut tool_row = row().w_full().gap(12.0).child(
+                        text(names[0].clone())
+                            .key(format!("feature-details-tool-{}", row_index * 2))
+                            .grow(1.0)
+                            .min_w(0.0)
                             .selectable(true)
+                            .wrap()
                             .font(ui_font(13.0, 400.0))
                             .color(theme.color("#c8c8c8")),
                     );
+                    tool_row = tool_row.child(if let Some(name) = names.get(1) {
+                        text(name.clone())
+                            .key(format!("feature-details-tool-{}", row_index * 2 + 1))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .selectable(true)
+                            .wrap()
+                            .font(ui_font(13.0, 400.0))
+                            .color(theme.color("#c8c8c8"))
+                    } else {
+                        el().grow(1.0)
+                    });
+                    tools = tools.child(tool_row);
                 }
             }
         }
         body = body
             .child(
-                text("Tools")
-                    .font(ui_font(14.0, 550.0))
-                    .color(theme.color("#e2e2e2")),
+                text(details.map_or_else(
+                    || "Tools".to_owned(),
+                    |_| format!("Tools ({})", tool_names.len()),
+                ))
+                .font(ui_font(14.0, 550.0))
+                .color(theme.color("#e2e2e2")),
             )
-            .child(
-                tools
-                    .key("feature-details-tools")
-                    .max_h(150.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    }),
-            );
+            .child(tools.key("feature-details-tools"));
     }
     if state.feature_details_error.is_empty()
-        && feature.is_some_and(|item| item.has_prompt_extension)
+        && (state.feature_details_loading && feature.is_some_and(|item| item.has_prompt_extension)
+            || !prompt_extension.is_empty())
     {
         let content = if state.feature_details_loading {
             "Loading prompt extension…"
         } else {
-            details.map_or("", |item| item.prompt_extension.as_str())
+            prompt_extension
         };
         body = body
             .child(
@@ -2444,6 +2522,89 @@ pub(crate) fn feature_details_dialog(state: &State, theme: ThemeStyle<'_>) -> [E
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn feature_details_shows_all_counted_tools_without_an_inner_scroll_cap() {
+        let mut state = crate::visual_preview::fixture("features");
+        let id = beale_findings::FEATURE_ID.to_owned();
+        state.feature_details_id = Some(id.clone());
+        state.feature_details = Some(FeatureDetailsResponse {
+            id,
+            name: "Example feature".into(),
+            description: "Synthetic tool catalog".into(),
+            tool_names: (1..=19)
+                .map(|number| format!("example_tool_{number:02}"))
+                .collect(),
+            ..Default::default()
+        });
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (list, _) = runtime.presented("feature-details-tools").unwrap();
+        let (last, _) = runtime.presented("feature-details-tool-18").unwrap();
+        assert!(list[3] > 150.0);
+        assert!(last[1] + last[3] <= list[1] + list[3] + 1.0);
+        assert!((0..19).all(|index| {
+            runtime
+                .find(&format!("feature-details-tool-{index}"))
+                .is_some()
+        }));
+        let last_visible = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("feature-details-tool-18"))
+            .unwrap()
+            .visible;
+        assert!(last_visible[3] > 0.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Tools (19)"))
+        );
+    }
+
+    #[test]
+    fn feature_details_tabs_show_only_the_selected_research_mode() {
+        let mut state = crate::visual_preview::fixture("features");
+        state.feature_details_id = Some(beale_findings::FEATURE_ID.to_owned());
+        state.feature_details_mode = WorkspaceMode::Mathematics;
+        state.feature_details = Some(FeatureDetailsResponse {
+            id: beale_findings::FEATURE_ID.to_owned(),
+            name: "Example feature".into(),
+            description: "Synthetic tool catalog".into(),
+            modes: vec![
+                beale_contracts::v1::FeatureModeDetails {
+                    mode: WorkspaceMode::Security as i32,
+                    prompt_extension: "Security guidance".into(),
+                    tool_names: vec!["findings_verify".into()],
+                },
+                beale_contracts::v1::FeatureModeDetails {
+                    mode: WorkspaceMode::Mathematics as i32,
+                    prompt_extension: "Mathematics guidance".into(),
+                    tool_names: vec!["research_findings_assess".into()],
+                },
+            ],
+            ..Default::default()
+        });
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("feature-mode-tabs").is_some());
+        assert!(runtime.find("feature-mode-1").is_some());
+        let (first_tab, _) = runtime.presented("feature-mode-0").unwrap();
+        let (last_tab, _) = runtime.presented("feature-mode-5").unwrap();
+        assert!((first_tab[1] - last_tab[1]).abs() < 1.0);
+        let text = runtime
+            .elements()
+            .into_iter()
+            .filter_map(|element| element.text)
+            .collect::<Vec<_>>();
+        assert!(text.iter().any(|value| value == "Mathematics"));
+        assert!(text.iter().any(|value| value == "research_findings_assess"));
+        assert!(text.iter().any(|value| value == "Mathematics guidance"));
+        assert!(!text.iter().any(|value| value == "findings_verify"));
+        assert!(!text.iter().any(|value| value == "Security guidance"));
+    }
 
     #[test]
     fn four_bundled_plugins_are_available_and_uninstalled() {
@@ -2558,9 +2719,25 @@ mod tests {
             .unwrap();
         assert_eq!(feature.name, "Webfetch");
         assert_eq!(feature.tool_count, 2);
+        assert_eq!(feature_tool_count_label(feature), "2");
         assert!(feature.enabled);
         assert!(feature.has_prompt_extension);
         assert!(feature.all_workspaces);
+    }
+
+    #[test]
+    fn mode_specific_feature_cards_show_tool_ranges() {
+        let features = bundled_features();
+        let findings = features
+            .iter()
+            .find(|feature| feature.id == beale_findings::FEATURE_ID)
+            .unwrap();
+        let surfaces = features
+            .iter()
+            .find(|feature| feature.id == beale_surfaces::FEATURE_ID)
+            .unwrap();
+        assert_eq!(feature_tool_count_label(findings), "6-13");
+        assert_eq!(feature_tool_count_label(surfaces), "4-7");
     }
 
     #[test]

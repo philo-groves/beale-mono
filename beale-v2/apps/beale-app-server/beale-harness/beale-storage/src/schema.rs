@@ -15,8 +15,43 @@ pub const HOST_OWNER: &str = "host";
 
 /// Ordered host migrations; version N is `HOST_MIGRATIONS[N - 1]`.
 pub const HOST_MIGRATIONS: &[&str] = &[
-    HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5, HOST_V6, HOST_V7, HOST_V8,
+    HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5, HOST_V6, HOST_V7, HOST_V8, HOST_V9,
 ];
+
+const HOST_V9: &str = "
+CREATE TABLE automation_definitions (
+ id TEXT PRIMARY KEY,
+ workspace_id TEXT NOT NULL,
+ title TEXT NOT NULL,
+ kind TEXT NOT NULL CHECK(kind IN ('schedule','event')),
+ schedule TEXT NOT NULL DEFAULT '',
+ listener_spec TEXT NOT NULL DEFAULT '',
+ listener_value TEXT NOT NULL DEFAULT '',
+ listener_matched INTEGER NOT NULL DEFAULT 0 CHECK(listener_matched IN (0,1)),
+ provider INTEGER NOT NULL,
+ method INTEGER NOT NULL,
+ model TEXT NOT NULL,
+ prompt TEXT NOT NULL,
+ time_limit_minutes INTEGER NOT NULL DEFAULT 0,
+ next_run_at_ms INTEGER NOT NULL,
+ last_run_at_ms INTEGER NOT NULL DEFAULT 0,
+ canceled INTEGER NOT NULL DEFAULT 0 CHECK(canceled IN (0,1)),
+ last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX automation_definitions_due ON automation_definitions(canceled,kind,next_run_at_ms);
+CREATE TABLE automation_definition_runs (
+ id TEXT PRIMARY KEY,
+ job_id TEXT NOT NULL REFERENCES automation_definitions(id) ON DELETE CASCADE,
+ session_id TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+ title TEXT NOT NULL,
+ started_at_ms INTEGER NOT NULL,
+ completed_at_ms INTEGER,
+ status INTEGER NOT NULL CHECK(status IN (1,2,3,4)),
+ lease_expires_at_ms INTEGER NOT NULL DEFAULT 0,
+ error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX automation_definition_runs_job_status ON automation_definition_runs(job_id,status);
+";
 
 const HOST_V8: &str = "
 ALTER TABLE session_child_turns ADD COLUMN status TEXT NOT NULL DEFAULT 'failed'

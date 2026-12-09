@@ -9,6 +9,8 @@ use std::{
 };
 
 pub mod compute;
+pub mod automation_definitions;
+pub mod automation_schedule;
 pub mod fleet_coordination;
 pub mod fleet_pairing;
 pub mod metrics;
@@ -99,6 +101,8 @@ pub struct AutomationClaim {
     pub model: String,
     pub prompt: String,
     pub options: AutomationOptions,
+    pub time_limit_minutes: u64,
+    pub independent: bool,
 }
 
 pub fn automation_next_run(preset: &str, anchor_ms: i64, occurrence: u32) -> Result<i64> {
@@ -983,6 +987,8 @@ impl HostDatabase {
             Ok(Some(AutomationClaim {
                 compute,
                 run_id, job_id, workspace_id, provider, method, model, prompt,
+                time_limit_minutes: 0,
+                independent: false,
                 options: AutomationOptions {
                     reasoning_effort: effort, goal_mode,
                     goal_max_turns,

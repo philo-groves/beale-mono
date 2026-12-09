@@ -40,22 +40,6 @@ impl GraphLayout {
     }
 }
 
-fn grid_guard(width: f32, page_height: f32, top: f32, height: f32, theme: ThemeStyle<'_>) -> El {
-    el().absolute(0.0, top)
-        .size(width, height)
-        .clip_rounded(0.0)
-        .fill(theme.color("#0d0d0d"))
-        .child(
-            canvas(crate::grid_background::dots(
-                width,
-                page_height,
-                theme.color("#303030"),
-            ))
-            .absolute(0.0, -top)
-            .size(width, page_height),
-        )
-}
-
 fn detail(surface: &WorkspaceSurface) -> String {
     let Some(definition) = surface.definition.as_ref() else {
         return surface.id.clone();
@@ -410,14 +394,6 @@ pub(super) fn render(
                 })
                 .child(stage),
         )
-        .child(grid_guard(width, height, 0.0, CONTENT_TOP_PADDING, theme))
-        .child(grid_guard(
-            width,
-            height,
-            height - CONTENT_BOTTOM_PADDING,
-            CONTENT_BOTTOM_PADDING,
-            theme,
-        ))
         .child(scroll_bar.bar(theme));
     let mut page_el = el()
         .key("workspace-view-page")

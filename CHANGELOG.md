@@ -6,6 +6,14 @@
 
 #### Added
 
+- V2 header quick access includes Automations with job and event-listener setup, plus Future jobs and Active and Past runs in third-tier lists.
+
+- V2 Automations can schedule independent local single-agent jobs with UTC cron expressions or one-time ISO dates and optional time limits. A model can build and test a web/API event listener from a prompt; the app server polls its saved rule and starts a local session on a new matching event. Host migration 9 stores independent automation definitions and runs. Protocol 3.43 requires updating Desktop and app servers together.
+
+- V2 session sidenav shows active findings created by the session with a compact rating breakdown; hovering opens their titles and ratings in a popout beside the sidenav.
+
+- V2 header quick access opens Workspaces, Hive, and Settings menus with matching navigation icons. Workspaces includes creation, research, chat, and a third tier of session titles for each workspace; hover panels remain stable while the pointer rests on the trigger.
+
 - V2 OpenAI subscription model picker includes GPT-6.1 Sol, GPT-6.1 Terra, GPT-6.2 Sol, and GPT-6.2 Astra when the selected Daybreak mode permits them. GPT-6 Astra is also available in Blue mode for approved Codex alpha accounts.
 
 - V2 session sidenav shows a separate Orchestrator activity card for orchestrated Swarms, with live spawn, cancellation, messaging, steering, and completion events.
@@ -20,11 +28,33 @@
 
 #### Changed
 
-- V2 session and Orchestrator sidenav cards and sent session messages use transparent surfaces with thin rounded borders.
+- V2 Automation setup dialogs use the standard form card controls and a two-tier provider and model picker; workspace selection opens a compact menu instead of expanding the form.
+
+- V2 Orchestrator activity uses distinct icons for each event kind and compact single-line sidenav rows; message details remain in full history.
+
+- V2 default Dark theme uses subtler surfaces for forms and the session composer against the black content background; custom palette colors remain in effect.
+
+- V2 workspace Findings moves rejected findings from the bottom of Ledger and Plot to a muted header count beside Add Finding. The count opens a scrollable rejected-findings dialog; Ledger and Plot use the freed vertical space.
+
+- V2 workspace Findings ledger shows lane scrollbars only while their lane is hovered, keeping the bottom edge fade as the overflow cue.
+
+- V2 Feature Details shows research-mode tabs with only the selected mode's tools and prompt guidance; feature cards show a minimum-to-maximum tool range across modes.
+
+- V2 research Canvas tab bars use the main content background, and their tabs use transparent surfaces with 1px borders.
+
+- V2 Orchestrator sidenav opens the orchestrator session in Canvas from its header and matches the Session card's status typography.
+
+- V2 Feature Details shows the full tool list in two columns with its count, using the modal's main scroll area.
+
+- V2 header tabs share a default width, and the quick access divider hides when the final tab is active or hovered without shifting the icon. The per-view sidenav starts collapsed, and its rail divider aligns with the flyout edge.
+
+- V2 Dark theme uses black behind the main content and inset, rounded sidenav shell, including its header controls; session heat remains visible around the shell and across the rest of the header. Custom panel colors remain available.
+
+- V2 session and Orchestrator sidenav cards use transparent surfaces with thin rounded borders; sent user messages have no outline.
 
 - V2 Orchestrator activity shows the latest five events in a content-sized sidenav card, with timestamp tooltips and a window-bounded, scrollable full-history dialog above the composer. The session composer mutes the Max Agents value.
 
-- V2 session composer labels the live Swarm ceiling Max Agents, toggles Goal Mode directly, and removes its turn and duration inputs and Repeat setup. Scheduling setup is temporarily absent from Automations until its dedicated flow is added.
+- V2 session composer labels the live Swarm ceiling Max Agents, toggles Goal Mode directly, and removes its turn and duration inputs and Repeat setup.
 
 - V2 Home uses a static Workspaces label and no Tasks sidenav. Swarm sessions delegate work directly through agent lineage; retired task tools, operator task routes, and task assessment scheduling no longer run. Historical Swarm schema steps remain for existing databases. Protocol 3.42 requires updating Desktop and app servers together.
 
@@ -249,6 +279,14 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 workspace Findings Ledger and Plot fit the main content height without a persistent outer scrollbar; Plot also accounts for wrapped legend rows and the collapsed unrated section.
+
+- V2 workspace Surfaces graph keeps its dot grid and graph content visible behind the top and bottom controls on the main content background.
+
+- V2 session sidenav findings popout opens the same Finding Details modal as the workspace ledger, using the session's workspace to load the selected finding.
+
+- V2 Hive keeps verified app-server health visible during virtual machine inventory refreshes and treats unverified connections as neutral in its sidenav indicator.
 
 - V2 Orchestrator sidenav keeps its empty-state message stable during activity refreshes.
 
@@ -703,6 +741,10 @@
 ### app-server
 
 #### Added
+
+- Feature Details responses include separate workspace-mode tool names and guidance; feature summaries include tool-count ranges. Update the app server to use mode tabs and card ranges.
+
+- The Findings feature exposes an authenticated, workspace-scoped, paged read of a session's active findings and current ratings. Update app servers for the Desktop sidenav count and popout.
 
 - OpenAI model routing recognizes the newer GPT-6.1 and GPT-6.2 Daybreak access rules and GPT-6 Cyber's Red program. Codex subscription requests can use GPT-6 Astra with Blue alpha access; API-key requests retain the published API approval rule. API-key catalogs remain provider supplied.
 

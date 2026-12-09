@@ -633,7 +633,7 @@ pub(crate) fn render(state: &State) -> El {
                 .gap(12.0)
                 .padding(16.0)
                 .radius(12.0)
-                .fill(color("#191919"))
+                .fill(theme.form_surface())
                 .child(
                     text(if state.custom_edit_id.is_some() {
                         "Edit Provider"

@@ -793,6 +793,27 @@ mod tests {
             created_at_ms: 0,
         }
     }
+
+    #[test]
+    fn domain_session_findings_are_counted_as_low_for_heat() {
+        let (root, db) = setup(WorkspaceMode::Mathematics);
+        let created = create(&db);
+        let page = crate::session_page(&db, "workspace-example", "session-example", 0, 50).unwrap();
+        assert_eq!(page.records.len(), 1);
+        assert_eq!(page.records[0].id, created.id);
+        assert_eq!(
+            page.records[0].rating,
+            beale_contracts::findings::Rating::Low
+        );
+        assert!(
+            crate::session_page(&db, "workspace-example", "session-other", 0, 50)
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn modes_enforce_distinct_contracts_and_assessment_requirements() {
         for mode in WorkspaceMode::ALL

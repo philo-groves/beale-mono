@@ -840,6 +840,7 @@ mod tests {
     #[test]
     fn session_activity_pills_sit_right_of_title_and_open_independent_views() {
         let mut state = crate::visual_preview::fixture("home");
+        state.sidenav_visible = true;
         let session_id = state.session_summaries[0].id.clone();
         state.session_summaries[0].finding_creations = 1;
         state.session_summaries[0].surface_creations = 2;
@@ -902,6 +903,7 @@ mod tests {
     fn session_activity_pills_respect_each_optional_feature() {
         let render_keys = |findings_enabled: bool, surfaces_enabled: bool| {
             let mut state = crate::visual_preview::fixture("home");
+            state.sidenav_visible = true;
             let session_id = state.session_summaries[0].id.clone();
             state.session_summaries[0].finding_creations = 1;
             state.session_summaries[0].surface_creations = 1;

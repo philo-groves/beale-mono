@@ -27,6 +27,8 @@ static TRIANGLE_DOWN: Icon = Icon {
 #[derive(Clone)]
 pub(crate) struct SettingsScroll {
     scroll_key: &'static str,
+    hover_only: bool,
+    hovered: Rc<Cell<bool>>,
     position: Rc<Cell<ScrollPos>>,
     track_height: Rc<Cell<f32>>,
     thumb_rect: Live<[f32; 4]>,
@@ -45,12 +47,21 @@ impl SettingsScroll {
     pub(crate) fn for_key(scroll_key: &'static str) -> Self {
         Self {
             scroll_key,
+            hover_only: false,
+            hovered: Rc::new(Cell::new(false)),
             position: Rc::new(Cell::new(ScrollPos::default())),
             track_height: Rc::new(Cell::new(0.0)),
             thumb_rect: Live::new([3.0, 0.0, THUMB_WIDTH, MIN_THUMB_HEIGHT]),
             opacity: Live::new(0.0),
             wheel_target: Rc::new(Cell::new(None)),
             drag_start_offset: Rc::new(Cell::new(0.0)),
+        }
+    }
+
+    pub(crate) fn for_hover_key(scroll_key: &'static str) -> Self {
+        Self {
+            hover_only: true,
+            ..Self::for_key(scroll_key)
         }
     }
 
@@ -87,7 +98,18 @@ impl SettingsScroll {
             THUMB_WIDTH,
             thumb_height,
         ]);
-        self.opacity.set(1.0);
+        self.opacity.set(if self.hover_only && !self.hovered.get() {
+            0.0
+        } else {
+            1.0
+        });
+    }
+
+    pub(crate) fn set_hovered(&self, hovered: bool) {
+        if self.hover_only {
+            self.hovered.set(hovered);
+            self.update_thumb();
+        }
     }
 
     pub(crate) fn watch_scroll(&self, position: ScrollPos) {

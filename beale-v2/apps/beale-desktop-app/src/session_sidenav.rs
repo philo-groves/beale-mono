@@ -1,4 +1,5 @@
 use crate::design::FadeText;
+use beale_contracts::findings::{self, Rating, SessionFinding, SessionPage, SessionRequest};
 use beale_contracts::swarm::{activity, execution};
 use beale_contracts::v1::{
     SessionDetail, SessionStreamEvent, SessionStreamKind, SessionSubagentSummary,
@@ -12,12 +13,147 @@ use std::time::{Duration, Instant};
 
 use crate::{
     State, ThemeStyle,
-    icons::{ARROW_LEFT, ARROW_RIGHT, SESSION_CACHE_RATE, SESSION_TOKENS, TRACKING},
+    icons::{
+        AGENT, ARROW_LEFT, ARROW_RIGHT, CHAT_BUBBLE, CHECK, CLOCK, CLOSE, FINDINGS,
+        SESSION_CACHE_RATE, SESSION_TOKENS, STOP, TRACKING, VIEW,
+    },
     in_place_menu, ui_font,
 };
 
 pub(crate) const WIDTH: f32 = 292.0;
 pub(crate) const INSET: f32 = 12.0;
+
+#[derive(Default)]
+pub(crate) struct FindingsViewer {
+    session_id: Option<String>,
+    pub(crate) records: Vec<SessionFinding>,
+    loading: bool,
+    requested_at: Option<Instant>,
+    generation: u64,
+    error: String,
+}
+
+async fn query_session_findings(
+    workspace_id: &str,
+    session_id: &str,
+) -> Result<Vec<SessionFinding>, String> {
+    let addr = crate::connection::configured_addr()
+        .map_err(|_| "Invalid local app-server address".to_owned())?;
+    let client = crate::workspaces::client()?;
+    let token = crate::provider_auth::authenticated_token(&client, addr).await?;
+    let mut records = Vec::new();
+    let mut offset = 0_u32;
+    loop {
+        let response = client
+            .post(format!("http://{addr}{}", findings::SESSION_PATH))
+            .bearer_auth(&token)
+            .json(&SessionRequest {
+                workspace_id: workspace_id.to_owned(),
+                session_id: session_id.to_owned(),
+                offset,
+                limit: 50,
+            })
+            .send()
+            .await
+            .map_err(|_| "Could not load session findings.".to_owned())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "Could not load session findings ({}).",
+                response.status()
+            ));
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| "Could not read session findings.".to_owned())?;
+        if bytes.len() > 1_000_000 {
+            return Err("Session findings response is too large.".to_owned());
+        }
+        let page: SessionPage = serde_json::from_slice(&bytes)
+            .map_err(|_| "Invalid session findings response.".to_owned())?;
+        records.extend(page.records);
+        if records.len() > 10_000 {
+            return Err("Session findings exceed the display limit.".to_owned());
+        }
+        match page.next_offset {
+            Some(next) if next > offset => offset = next,
+            Some(_) => return Err("Invalid session findings pagination.".to_owned()),
+            None => return Ok(records),
+        }
+    }
+}
+
+fn start_findings_load(state: &mut State) {
+    if !state.session_sidenav_visible || state.canvas_open {
+        return;
+    }
+    let Some(summary) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+    else {
+        return;
+    };
+    if !crate::extensions_view::findings_enabled(state, &summary.workspace_id) {
+        return;
+    }
+    let session_id = summary.id.clone();
+    let workspace_id = summary.workspace_id.clone();
+    if state.session_findings.session_id.as_deref() != Some(session_id.as_str()) {
+        let generation = state.session_findings.generation.wrapping_add(1);
+        state.session_findings = FindingsViewer {
+            session_id: Some(session_id.clone()),
+            generation,
+            ..Default::default()
+        };
+    }
+    let viewer = &mut state.session_findings;
+    if viewer.loading
+        || viewer
+            .requested_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+    {
+        return;
+    }
+    let Some(handle) = crate::AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    let generation = viewer.generation;
+    viewer.loading = true;
+    viewer.requested_at = Some(Instant::now());
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Session findings runtime unavailable".to_owned())
+            .and_then(|runtime| {
+                runtime.block_on(query_session_findings(&workspace_id, &session_id))
+            });
+        handle.update_if(move |state, _| {
+            let viewer = &mut state.session_findings;
+            if viewer.generation != generation
+                || viewer.session_id.as_deref() != Some(session_id.as_str())
+            {
+                return false;
+            }
+            viewer.loading = false;
+            match result {
+                Ok(records) => {
+                    viewer.records = records;
+                    viewer.error.clear();
+                }
+                Err(error) => viewer.error = error,
+            }
+            if viewer.records.is_empty()
+                && viewer.error.is_empty()
+                && state.session_usage_menu == Some(UsageMenu::Findings)
+            {
+                state.session_usage_menu = None;
+            }
+            true
+        });
+    });
+}
 
 pub(crate) struct ActivityViewer {
     pub(crate) session_id: Option<String>,
@@ -54,6 +190,7 @@ impl Default for ActivityViewer {
 }
 
 pub(crate) fn start_activity_load(state: &mut State) {
+    start_findings_load(state);
     if !state.session_sidenav_visible || state.canvas_open || !execution_enabled(state) {
         return;
     }
@@ -319,6 +456,7 @@ pub(crate) enum UsageMenu {
     Tokens,
     Cache,
     Subagents,
+    Findings,
 }
 
 impl UsageMenu {
@@ -327,8 +465,48 @@ impl UsageMenu {
             Self::Tokens => "session-sidenav-token-row",
             Self::Cache => "session-sidenav-cache-row",
             Self::Subagents => "session-sidenav-subagents-row",
+            Self::Findings => "session-sidenav-findings-row",
         }
     }
+}
+
+fn finding_rating_summary(records: &[SessionFinding]) -> String {
+    let mut critical = 0;
+    let mut high = 0;
+    let mut medium = 0;
+    let mut low = 0;
+    for record in records {
+        match record.rating {
+            Rating::Critical => critical += 1,
+            Rating::High => high += 1,
+            Rating::Medium => medium += 1,
+            Rating::Low => low += 1,
+        }
+    }
+    let medium_or_lower = medium + low;
+    let compact = critical > 0 && high > 0 && medium_or_lower > 0;
+    let mut parts = Vec::new();
+    if critical > 0 {
+        parts.push(format!(
+            "{critical} {}",
+            if compact { "Crit" } else { "Critical" }
+        ));
+    }
+    if high > 0 {
+        parts.push(format!("{high} High"));
+    }
+    if medium_or_lower > 0 {
+        let label = if medium > 0 {
+            if compact { "Med" } else { "Medium" }
+        } else {
+            "Low"
+        };
+        parts.push(format!(
+            "{medium_or_lower} {label}{}",
+            if medium > 0 && low > 0 { "-" } else { "" }
+        ));
+    }
+    parts.join(", ")
 }
 
 fn open_menu(state: &mut State, menu: UsageMenu) {
@@ -608,6 +786,14 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
         .filter(|item| matches!(item.status.as_str(), "stopping" | "uncertain"))
         .count();
     let show_subagents = !subagents.is_empty();
+    let findings = &state.session_findings;
+    let show_findings = detail
+        .and_then(|detail| detail.summary.as_ref())
+        .is_some_and(|summary| {
+            findings.session_id.as_deref() == Some(summary.id.as_str())
+                && crate::extensions_view::findings_enabled(state, &summary.workspace_id)
+                && (!findings.records.is_empty() || !findings.error.is_empty())
+        });
     let mut sidebar = col()
         .key("session-sidenav")
         .role("complementary")
@@ -686,7 +872,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     theme,
                 )),
         );
-    if show_subagents {
+    if show_subagents || show_findings {
         sidebar = sidebar.child(
             el().key("session-sidenav-feature-divider")
                 .role("separator")
@@ -735,6 +921,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     }
                 })
                 .hover_delays(Duration::ZERO, Duration::from_millis(250))
+                .child(icon(&AGENT, 15.0).color(theme.color("#aaaaaa")))
                 .child(
                     text(format!("{count} Subagents"))
                         .key("session-sidenav-subagents")
@@ -751,6 +938,75 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                         format!("{active_subagents} Active")
                     })
                         .key("session-sidenav-subagents-active")
+                        .font(ui_font(11.0, 400.0))
+                        .color(theme.color("#929292")),
+                ),
+        );
+    }
+    if show_findings {
+        let count = findings.records.len();
+        let breakdown = finding_rating_summary(&findings.records);
+        let rating_display = if findings.error.is_empty() {
+            breakdown.clone()
+        } else {
+            "Unavailable".to_owned()
+        };
+        sidebar = sidebar.child(
+            row()
+                .key("session-sidenav-findings-row")
+                .w_full()
+                .h(30.0)
+                .px(2.0)
+                .center_y()
+                .gap(8.0)
+                .role("group")
+                .label(if findings.error.is_empty() {
+                    format!("{count} findings. {breakdown}")
+                } else {
+                    "Session findings unavailable".to_owned()
+                })
+                .radius(8.0)
+                .fill(if active_menu == Some(UsageMenu::Findings) {
+                    theme.color("#303030")
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(theme.color("#303030"))
+                .on_hover(|state: &mut State| {
+                    state.session_usage_row_hovered = Some(UsageMenu::Findings);
+                    open_menu(state, UsageMenu::Findings);
+                })
+                .on_hover_change(|state: &mut State, inside, _| {
+                    if inside {
+                        state.session_usage_row_hovered = Some(UsageMenu::Findings);
+                        open_menu(state, UsageMenu::Findings);
+                    } else if state.session_usage_row_hovered == Some(UsageMenu::Findings) {
+                        state.session_usage_row_hovered = None;
+                        if !state.session_usage_popup_hovered {
+                            state.session_usage_menu = None;
+                        }
+                    }
+                })
+                .hover_delays(Duration::ZERO, Duration::from_millis(250))
+                .child(icon(&FINDINGS, 15.0).color(theme.color("#aaaaaa")))
+                .child(
+                    text(if findings.error.is_empty() {
+                        format!("{count} Findings")
+                    } else {
+                        "— Findings".to_owned()
+                    })
+                    .key("session-sidenav-findings")
+                    .font(ui_font(12.0, 400.0))
+                    .color(theme.color("#e7e7e7")),
+                )
+                .child(row().grow(1.0))
+                .child(
+                    text(rating_display.clone())
+                        .key("session-sidenav-findings-ratings")
+                        .min_w(0.0)
+                        .shrink()
+                        .fade_truncate()
+                        .help_when_truncated(rating_display)
                         .font(ui_font(11.0, 400.0))
                         .color(theme.color("#929292")),
                 ),
@@ -773,6 +1029,18 @@ fn activity_agent_label(id: &str, agents: &[SessionSubagentSummary]) -> String {
             }
         },
     )
+}
+
+fn activity_kind_icon(kind: activity::Kind) -> &'static Icon {
+    match kind {
+        activity::Kind::Spawned => &AGENT,
+        activity::Kind::CancellationRequested => &CLOCK,
+        activity::Kind::Message => &CHAT_BUBBLE,
+        activity::Kind::Steered => &ARROW_RIGHT,
+        activity::Kind::Completed => &CHECK,
+        activity::Kind::Failed => &CLOSE,
+        activity::Kind::Cancelled => &STOP,
+    }
 }
 
 fn activity_row(
@@ -804,6 +1072,23 @@ fn activity_row(
         entry.kind,
         activity::Kind::Message | activity::Kind::Steered
     );
+    let title = text(title)
+        .min_w(0.0)
+        .font(ui_font(12.0, 400.0))
+        .color(theme.color("#e7e7e7"));
+    let title = if in_card {
+        title.fade_truncate()
+    } else {
+        title.wrap()
+    };
+    let heading = row()
+        .w_full()
+        .min_h(30.0)
+        .px(if in_card { 2.0 } else { 0.0 })
+        .center_y()
+        .gap(8.0)
+        .child(icon(activity_kind_icon(entry.kind), 15.0).color(theme.color("#aaaaaa")))
+        .child(title.grow(1.0));
     let mut line = col()
         .key(format!(
             "orchestrator-{}-{}",
@@ -811,20 +1096,22 @@ fn activity_row(
             entry.sequence
         ))
         .w_full()
-        .py(9.0)
+        .py(if in_card { 0.0 } else { 9.0 })
         .gap(4.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.color("#303030"))
-        .child(
-            text(title)
-                .w_full()
-                .wrap()
-                .font(ui_font(12.0, 500.0))
-                .color(theme.color("#e4e4e4")),
-        );
-    if show_detail {
+        .border_sides(
+            if in_card {
+                [0.0; 4]
+            } else {
+                [0.0, 0.0, 1.0, 0.0]
+            },
+            theme.color("#303030"),
+        )
+        .child(heading);
+    if show_detail && !in_card {
         line = line.child(
             text(entry.detail.clone())
                 .w_full()
+                .pl(23.0)
                 .wrap()
                 .font(ui_font(12.0, 400.0))
                 .color(theme.color("#a6a6a6")),
@@ -951,7 +1238,7 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
     let session_id = state.active_session.as_ref()?.summary.as_ref()?.id.as_str();
     let viewer = &state.orchestrator_activity;
     let current = viewer.session_id.as_deref() == Some(session_id);
-    let mut rows = col().w_full();
+    let mut rows = col().w_full().gap(2.0);
     if current {
         for entry in viewer.entries.iter().rev().take(5) {
             rows = rows.child(activity_row(entry, &agents, theme, true));
@@ -991,8 +1278,8 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
                 })
                 .child(
                     text("Show more")
-                        .font(ui_font(12.0, 500.0))
-                        .color(theme.color("#b8b8b8")),
+                        .font(ui_font(12.0, 400.0))
+                        .color(theme.color("#929292")),
                 ),
         );
     }
@@ -1000,6 +1287,7 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
     let status = status.next().map_or_else(String::new, |first| {
         first.to_uppercase().chain(status).collect()
     });
+    let selected_orchestrator = orchestrator.clone();
     Some(
         col()
             .key("session-orchestrator-card")
@@ -1017,17 +1305,34 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
             .child(
                 row()
                     .w_full()
+                    .h(24.0)
                     .center_y()
+                    .gap(3.0)
                     .child(
                         text("Orchestrator")
                             .key("session-orchestrator-title")
                             .font(ui_font(14.0, 400.0))
                             .color(theme.color("#aaaaaa")),
                     )
+                    .child(
+                        el().key("session-orchestrator-view")
+                            .role("button")
+                            .label("View orchestrator session in Canvas")
+                            .help("View orchestrator session in Canvas")
+                            .size(24.0, 24.0)
+                            .center()
+                            .radius(6.0)
+                            .hover(theme.color("#303030"))
+                            .on_press(move |state: &mut State| {
+                                crate::subagent_canvas::open(state, selected_orchestrator.clone())
+                            })
+                            .child(icon(&VIEW, 15.0).color(theme.color("#aaaaaa"))),
+                    )
                     .child(el().grow(1.0))
                     .child(
                         text(status)
-                            .font(ui_font(11.0, 400.0))
+                            .key("session-orchestrator-status")
+                            .font(ui_font(12.0, 400.0))
                             .color(theme.color("#969696")),
                     ),
             )
@@ -1470,6 +1775,80 @@ fn subagent_popup(
         .hover_delays(Duration::ZERO, Duration::from_millis(250))
 }
 
+fn findings_popup(state: &State, theme: ThemeStyle<'_>) -> El {
+    let viewer = &state.session_findings;
+    let mut content = col().w_full().gap(2.0);
+    for record in &viewer.records {
+        let id = record.id.clone();
+        content = content.child(
+            row()
+                .key(format!("session-finding-{}", record.id))
+                .role("button")
+                .label(format!("Open finding: {}", record.title))
+                .w_full()
+                .h(34.0)
+                .px(6.0)
+                .center_y()
+                .gap(8.0)
+                .radius(7.0)
+                .hover(theme.color("#3b3b3b"))
+                .on_press(move |state: &mut State| {
+                    state.session_usage_menu = None;
+                    state.session_usage_row_hovered = None;
+                    state.session_usage_popup_hovered = false;
+                    crate::findings_view::open_session_record(state, id.clone());
+                })
+                .child(
+                    text(record.title.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .fade_truncate()
+                        .help_when_truncated(record.title.clone())
+                        .font(ui_font(12.0, 400.0))
+                        .color(theme.color("#eeeeee")),
+                )
+                .child(
+                    text(record.rating.name())
+                        .font(ui_font(11.0, 400.0))
+                        .color(theme.color("#929292")),
+                ),
+        );
+    }
+    if !viewer.error.is_empty() {
+        content = content.child(
+            text(viewer.error.clone())
+                .w_full()
+                .wrap()
+                .font(ui_font(12.0, 400.0))
+                .color(theme.color("#db8b8b")),
+        );
+    }
+    let panel = col()
+        .key("session-findings-popup")
+        .role("dialog")
+        .label("Session findings")
+        .w(350.0)
+        .padding(14.0)
+        .gap(10.0)
+        .child(
+            text("Findings")
+                .font(ui_font(14.0, 550.0))
+                .color(theme.color("#eeeeee")),
+        )
+        .child(content.max_h(480.0).scroll(ScrollSpec {
+            stick_bottom: false,
+        }));
+    in_place_menu::popup_surface(panel, theme.color("#242424"))
+        .anchored_fit(UsageMenu::Findings.anchor(), Side::Left, Align::Start, 24.0)
+        .on_hover_change(|state: &mut State, inside, _| {
+            state.session_usage_popup_hovered = inside;
+            if !inside && state.session_usage_row_hovered.is_none() {
+                state.session_usage_menu = None;
+            }
+        })
+        .hover_delays(Duration::ZERO, Duration::from_millis(250))
+}
+
 pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El {
     let detail = state.active_session.as_ref();
     let live_events = &state.session_live_events;
@@ -1480,6 +1859,9 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
     if menu == UsageMenu::Subagents {
         return subagent_popup(detail, live_events, subagent_expanded, theme);
     }
+    if menu == UsageMenu::Findings {
+        return findings_popup(state, theme);
+    }
     let scoped = crate::sessions::detail_for_agent(detail, live_events, agent_role, elapsed_ms);
     let detail = scoped.as_ref();
     let points = detail.map_or(&[][..], |detail| detail.usage_snapshots.as_slice());
@@ -1488,6 +1870,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
         UsageMenu::Tokens => "Session tokens",
         UsageMenu::Cache => "Cache usage",
         UsageMenu::Subagents => unreachable!(),
+        UsageMenu::Findings => unreachable!(),
     };
     let mut panel = col()
         .key("session-usage-popup")
@@ -1601,6 +1984,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
                     ));
             }
             UsageMenu::Subagents => unreachable!(),
+            UsageMenu::Findings => unreachable!(),
         }
         let current = &points[selected];
         let detail = match menu {
@@ -1622,6 +2006,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
                 }
             }
             UsageMenu::Subagents => unreachable!(),
+            UsageMenu::Findings => unreachable!(),
         };
         panel = panel
             .child(
@@ -1709,6 +2094,65 @@ mod tests {
     use rune::{Env, Runtime, WheelEvent};
 
     #[test]
+    fn session_findings_show_slim_ratings_and_open_a_sidenav_popup() {
+        let mut state = crate::visual_preview::fixture("session");
+        state.features.push(crate::extensions_view::FeatureEntry {
+            id: beale_findings::FEATURE_ID.into(),
+            name: "Findings".into(),
+            description: String::new(),
+            enabled: true,
+            has_prompt_extension: true,
+            tool_count: 0,
+            min_tool_count: 0,
+            max_tool_count: 0,
+            workspace_ids: vec![],
+            all_workspaces: true,
+        });
+        state.session_findings.session_id = state
+            .active_session
+            .as_ref()
+            .unwrap()
+            .summary
+            .as_ref()
+            .map(|s| s.id.clone());
+        state.session_findings.records =
+            [Rating::Critical, Rating::High, Rating::Medium, Rating::Low]
+                .into_iter()
+                .enumerate()
+                .map(|(index, rating)| SessionFinding {
+                    id: format!("F{}", index + 1),
+                    title: format!("Synthetic finding {}", index + 1),
+                    rating,
+                })
+                .collect();
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let elements = runtime.elements();
+        let ratings = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("session-sidenav-findings-ratings"))
+            .unwrap();
+        assert_eq!(ratings.text.as_deref(), Some("1 Crit, 1 High, 2 Med-"));
+        let (x, y) = runtime.find("session-sidenav-findings-row").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(0.2);
+        assert!(runtime.find("session-findings-popup").is_some());
+        assert!(runtime.find("session-finding-F1").is_some());
+        assert!(!runtime.state.canvas_open);
+
+        let (x, y) = runtime.find("session-finding-F1").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(0.25);
+        assert!(runtime.find("session-findings-popup").is_some());
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.3);
+        assert!(crate::findings_view::session_dialog_open(&runtime.state));
+        assert!(runtime.find("session-findings-popup").is_none());
+        assert!(runtime.find("finding-detail-dialog").is_some());
+    }
+
+    #[test]
     fn orchestrator_activity_is_a_separate_session_card() {
         let state = crate::visual_preview::fixture("session-orchestrator-activity");
         let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
@@ -1719,6 +2163,9 @@ mod tests {
         let session = runtime.find("session-sidenav").unwrap();
         let activity = runtime.find("session-orchestrator-card").unwrap();
         assert!(activity.1 > session.1);
+        assert!(!runtime.elements().iter().any(|element| {
+            element.text.as_deref() == Some("I am reviewing the synthetic parser boundary.")
+        }));
 
         let mut classic = Runtime::new(
             crate::visual_preview::fixture("session"),
@@ -1728,6 +2175,45 @@ mod tests {
         );
         classic.frame(0.0);
         assert!(classic.find("session-orchestrator-card").is_none());
+    }
+
+    #[test]
+    fn orchestrator_event_kinds_have_distinct_visible_icons() {
+        let kinds = [
+            activity::Kind::Spawned,
+            activity::Kind::CancellationRequested,
+            activity::Kind::Message,
+            activity::Kind::Steered,
+            activity::Kind::Completed,
+            activity::Kind::Failed,
+            activity::Kind::Cancelled,
+        ];
+        let names = kinds
+            .into_iter()
+            .map(|kind| activity_kind_icon(kind).name)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(names.len(), kinds.len());
+        for kind in kinds {
+            let coverage = rune::text::icon_coverage(activity_kind_icon(kind), 15);
+            assert!(coverage.iter().filter(|&&pixel| pixel > 0).count() > 8);
+        }
+    }
+
+    #[test]
+    fn orchestrator_card_opens_its_session_in_canvas() {
+        let state = crate::visual_preview::fixture("session-orchestrator-activity");
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("session-orchestrator-status").is_some());
+        let (x, y) = runtime.find("session-orchestrator-view").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert!(runtime.state.canvas_open);
+        let canvas = runtime.state.canvas_subagent.as_ref().unwrap();
+        assert_eq!(canvas.summary.role, "orchestrator");
+        assert_eq!(canvas.summary.id, "agent-orchestrator-example");
     }
 
     #[test]
@@ -2027,6 +2513,8 @@ mod tests {
             enabled: true,
             has_prompt_extension: true,
             tool_count: 0,
+            min_tool_count: 0,
+            max_tool_count: 0,
             workspace_ids: vec![],
             all_workspaces: true,
         });

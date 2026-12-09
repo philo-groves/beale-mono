@@ -233,7 +233,7 @@ impl FleetSection {
         }
     }
 
-    fn glyph(self) -> &'static Icon {
+    pub(crate) fn glyph(self) -> &'static Icon {
         match self {
             Self::AppServers => &FLEET,
             Self::VirtualMachines => &FLEET_VIRTUAL_MACHINE,
@@ -372,9 +372,42 @@ impl FleetState {
     }
 
     pub(crate) fn has_remote_issue(&self) -> bool {
-        self.servers
-            .iter()
-            .any(|server| server.enabled && server.condition != "Online")
+        self.servers.iter().any(|server| {
+            server.enabled
+                && matches!(
+                    server.condition.as_str(),
+                    "Offline" | "Issue" | "Incompatible"
+                )
+        })
+    }
+
+    fn apply_virtual_machine_snapshot(
+        &mut self,
+        snapshot: fleet_connection::VirtualMachineSnapshot,
+    ) {
+        self.virtual_machines = snapshot.items;
+        self.servers = snapshot
+            .servers
+            .into_iter()
+            .map(|mut server| {
+                if let Some(current) = self.servers.iter().find(|current| {
+                    current.id == server.id
+                        && current.endpoint == server.endpoint
+                        && current.enabled == server.enabled
+                }) {
+                    server.condition.clone_from(&current.condition);
+                    server
+                        .condition_detail
+                        .clone_from(&current.condition_detail);
+                    server.resources.clone_from(&current.resources);
+                }
+                if server.condition.is_empty() {
+                    server.condition = "Checking".to_owned();
+                }
+                server
+            })
+            .collect();
+        self.vm_error = snapshot.error;
     }
 
     pub(crate) fn preview_fixture(&mut self) {
@@ -578,9 +611,7 @@ fn start_virtual_machine_load(state: &mut State) {
             state.fleet.vm_loading = false;
             match result {
                 Ok(snapshot) => {
-                    state.fleet.virtual_machines = snapshot.items;
-                    state.fleet.servers = snapshot.servers;
-                    state.fleet.vm_error = snapshot.error;
+                    state.fleet.apply_virtual_machine_snapshot(snapshot);
                 }
                 Err(_) => state.fleet.vm_error = "Could not initialize VM inventory.".to_owned(),
             }
@@ -2812,6 +2843,43 @@ mod tests {
     use super::*;
     use crate::{view, visual_preview};
     use rune::{Env, Runtime};
+
+    #[test]
+    fn vm_inventory_refresh_keeps_verified_server_health() {
+        let mut fleet = FleetState::default();
+        let mut remote = fleet.local.clone();
+        remote.id = "example-remote".into();
+        remote.endpoint = "https://example.test".into();
+        remote.condition = "Online".into();
+        remote.condition_detail = "Connected.".into();
+        fleet.servers.push(remote.clone());
+
+        let mut saved = remote.clone();
+        saved.condition.clear();
+        saved.condition_detail.clear();
+        fleet.apply_virtual_machine_snapshot(fleet_connection::VirtualMachineSnapshot {
+            items: Vec::new(),
+            servers: vec![saved.clone()],
+            error: String::new(),
+        });
+        assert_eq!(fleet.servers[0].condition, "Online");
+        assert_eq!(fleet.servers[0].condition_detail, "Connected.");
+        assert!(!fleet.has_remote_issue());
+
+        saved.endpoint = "https://other.example.test".into();
+        fleet.apply_virtual_machine_snapshot(fleet_connection::VirtualMachineSnapshot {
+            items: Vec::new(),
+            servers: vec![saved],
+            error: String::new(),
+        });
+        assert_eq!(fleet.servers[0].condition, "Checking");
+        assert!(!fleet.has_remote_issue());
+
+        fleet.servers[0].condition = "Offline".into();
+        assert!(fleet.has_remote_issue());
+        fleet.servers[0].enabled = false;
+        assert!(!fleet.has_remote_issue());
+    }
 
     #[test]
     fn server_card_opens_header_edit_for_local_and_remote_servers() {

@@ -1,9 +1,9 @@
-pub(crate) const TAB_BAR_HEIGHT: f32 = 42.0;
+pub(crate) const TAB_BAR_HEIGHT: f32 = 58.0;
 use beale_contracts::v1::WorkspaceSurface;
 use rune::{El, ScrollSpec, col, el, icon, row, text};
 
 use crate::{
-    CONTENT_SURFACE_COLOR, State, ThemeStyle,
+    State, ThemeStyle,
     design::FadeText,
     icons::{CLOSE, WORKSPACE_SURFACES},
     ui_font, workspace_view,
@@ -163,7 +163,6 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
                 .center_y()
                 .gap(5.0)
                 .radius(11.0)
-                .fill(theme.color(if active { "#303030" } else { "#242424" }))
                 .border(1.0, theme.color(if active { "#555555" } else { "#383838" }))
                 .child(
                     row()
@@ -208,7 +207,6 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
             .key("surface-canvas-tab-bar")
             .w_full()
             .h(TAB_BAR_HEIGHT)
-            .fill(theme.color(CONTENT_SURFACE_COLOR))
             .child(tabs),
     )
 }

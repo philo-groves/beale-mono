@@ -9,8 +9,8 @@ use beale_contracts::{
     FEATURE_DETAILS_PATH, FEATURE_SCOPE_PATH, FEATURE_SET_ENABLED_PATH, FEATURES_PATH,
     PROTOBUF_CONTENT_TYPE,
     v1::{
-        FeatureDetailsResponse, FeatureSummary, GetFeatureDetailsRequest, ListFeaturesResponse,
-        SetExtensionWorkspaceScopeRequest, SetFeatureEnabledRequest,
+        FeatureDetailsResponse, FeatureModeDetails, FeatureSummary, GetFeatureDetailsRequest,
+        ListFeaturesResponse, SetExtensionWorkspaceScopeRequest, SetFeatureEnabledRequest,
     },
 };
 use beale_storage::HostDatabase;
@@ -22,8 +22,11 @@ struct FeatureSpec {
     description: &'static str,
     has_prompt_extension: bool,
     tool_count: u32,
+    min_tool_count: u32,
+    max_tool_count: u32,
     prompt_extension: String,
     tool_names: Vec<String>,
+    modes: Vec<FeatureModeDetails>,
 }
 
 /// Catalog display order; features missing from this build are skipped.
@@ -50,6 +53,7 @@ fn feature_specs() -> Vec<FeatureSpec> {
         .map(|feature| {
             let mut tool_names = Vec::new();
             let mut prompt_extension = String::new();
+            let mut mode_details = Vec::new();
             let modes = if feature.profile.is_some() {
                 beale_contracts::workspace_mode::WorkspaceMode::ALL.as_slice()
             } else {
@@ -62,22 +66,43 @@ fn feature_specs() -> Vec<FeatureSpec> {
                 }
                 prompt_extension.push_str(profile.guidance);
                 prompt_extension.push_str("\n\n");
+                let mut mode_tool_names = Vec::new();
                 for definition in profile.definitions {
-                    if let Some(name) = definition["name"].as_str()
-                        && !tool_names.iter().any(|existing| existing == name)
-                    {
-                        tool_names.push(name.to_owned());
+                    if let Some(name) = definition["name"].as_str() {
+                        mode_tool_names.push(name.to_owned());
+                        if !tool_names.iter().any(|existing| existing == name) {
+                            tool_names.push(name.to_owned());
+                        }
                     }
                 }
+                if feature.profile.is_some() {
+                    mode_details.push(FeatureModeDetails {
+                        mode: *mode as i32,
+                        prompt_extension: profile.guidance.to_owned(),
+                        tool_names: mode_tool_names,
+                    });
+                }
             }
+            let (min_tool_count, max_tool_count) = if mode_details.is_empty() {
+                let count = tool_names.len() as u32;
+                (count, count)
+            } else {
+                let counts = mode_details
+                    .iter()
+                    .map(|mode: &FeatureModeDetails| mode.tool_names.len() as u32);
+                (counts.clone().min().unwrap_or(0), counts.max().unwrap_or(0))
+            };
             FeatureSpec {
                 id: feature.id,
                 name: feature.name,
                 description: feature.description,
                 has_prompt_extension: !prompt_extension.trim().is_empty(),
                 tool_count: tool_names.len() as u32,
+                min_tool_count,
+                max_tool_count,
                 prompt_extension,
                 tool_names,
+                modes: mode_details,
             }
         })
         .collect()
@@ -134,6 +159,8 @@ fn summary(
         enabled,
         has_prompt_extension: spec.has_prompt_extension,
         tool_count: spec.tool_count,
+        min_tool_count: spec.min_tool_count,
+        max_tool_count: spec.max_tool_count,
         workspace_ids: scope.workspace_ids,
         all_workspaces: scope.all_workspaces,
     }
@@ -191,6 +218,7 @@ async fn details(
             description: spec.description.to_owned(),
             prompt_extension: spec.prompt_extension.to_owned(),
             tool_names: spec.tool_names,
+            modes: spec.modes,
         }
         .encode_to_vec(),
     ))
@@ -342,6 +370,63 @@ mod tests {
                 spec.id
             );
         }
+    }
+
+    #[cfg(feature = "findings")]
+    #[test]
+    fn findings_details_keep_mode_prompts_and_tools_separate() {
+        use beale_contracts::workspace_mode::WorkspaceMode;
+
+        let spec = feature_spec(beale_findings::FEATURE_ID).unwrap();
+        assert_eq!((spec.min_tool_count, spec.max_tool_count), (6, 13));
+        assert_eq!(spec.modes.len(), WorkspaceMode::ALL.len());
+        let security = spec
+            .modes
+            .iter()
+            .find(|item| item.mode == WorkspaceMode::Security as i32)
+            .unwrap();
+        let mathematics = spec
+            .modes
+            .iter()
+            .find(|item| item.mode == WorkspaceMode::Mathematics as i32)
+            .unwrap();
+        assert!(
+            security
+                .tool_names
+                .iter()
+                .any(|name| name == "findings_verify")
+        );
+        assert!(
+            !security
+                .tool_names
+                .iter()
+                .any(|name| name == "research_findings_assess")
+        );
+        assert!(
+            mathematics
+                .tool_names
+                .iter()
+                .any(|name| name == "research_findings_assess")
+        );
+        assert!(
+            !mathematics
+                .tool_names
+                .iter()
+                .any(|name| name == "findings_verify")
+        );
+        assert!(
+            !security
+                .prompt_extension
+                .contains("research_findings_assess")
+        );
+        assert!(!mathematics.prompt_extension.contains("findings_verify"));
+    }
+
+    #[cfg(feature = "surfaces")]
+    #[test]
+    fn surfaces_tool_range_tracks_mode_profiles() {
+        let spec = feature_spec(beale_surfaces::FEATURE_ID).unwrap();
+        assert_eq!((spec.min_tool_count, spec.max_tool_count), (4, 7));
     }
 
     #[cfg(feature = "webfetch")]

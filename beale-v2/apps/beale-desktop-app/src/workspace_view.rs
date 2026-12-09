@@ -35,6 +35,8 @@ use crate::{
     },
 };
 
+pub(crate) const FINDINGS_BOTTOM_INSET: f32 = 8.0;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum WorkspaceTab {
     Campaign,
@@ -1984,9 +1986,37 @@ pub(crate) fn render(
         }
         _ => 0.0,
     };
-    let labeled =
-        page_width - labeled_width - secondary_toggle_width - add_action_width - header_gaps
-            >= TITLE_MIN_WIDTH_BESIDE_LABELS;
+    let rejected_count = if state.workspace_tab == WorkspaceTab::Findings
+        && state.workspace_mode() == beale_contracts::workspace_mode::WorkspaceMode::Security
+        && state.workspace_findings.loaded
+    {
+        state
+            .workspace_findings
+            .records
+            .iter()
+            .filter(|record| record.status == beale_contracts::findings::Status::Rejected)
+            .count()
+    } else {
+        0
+    };
+    let rejected_label = format!("{rejected_count} Rejected");
+    let rejected_button_width = if rejected_count > 0 {
+        rune::text::measure(&rejected_label, &[], ui_font(12.0, 500.0), None).0 + 20.0
+    } else {
+        0.0
+    };
+    let rejected_action_width = if rejected_count > 0 {
+        rejected_button_width + 12.0
+    } else {
+        0.0
+    };
+    let labeled = page_width
+        - labeled_width
+        - secondary_toggle_width
+        - add_action_width
+        - rejected_action_width
+        - header_gaps
+        >= TITLE_MIN_WIDTH_BESIDE_LABELS;
     let tabs_width = if labeled {
         labeled_width
     } else {
@@ -2067,6 +2097,32 @@ pub(crate) fn render(
             crate::findings_view::open_create,
             true,
         ));
+        if rejected_count > 0 {
+            header = header.child(
+                el().size(rejected_button_width, 40.0)
+                    .self_start()
+                    .center()
+                    .child(
+                        row()
+                            .key("workspace-rejected-findings")
+                            .role("button")
+                            .label(format!("Show {rejected_count} rejected findings"))
+                            .help("Show rejected findings")
+                            .size(rejected_button_width, 36.0)
+                            .px(10.0)
+                            .center_y()
+                            .radius(8.0)
+                            .continuous_corners()
+                            .hover(theme.color("#222222"))
+                            .child(
+                                text(rejected_label)
+                                    .font(ui_font(12.0, 500.0))
+                                    .color(theme.color("#999999")),
+                            )
+                            .on_press(crate::findings_view::open_rejected),
+                    ),
+            );
+        }
     } else if state.workspace_tab == WorkspaceTab::Rules {
         header = header.child(guidance_toggle(state, labeled, theme));
         if state.workspace_guidance_view == GuidanceView::Rules {
@@ -2102,11 +2158,14 @@ pub(crate) fn render(
         );
     }
     if state.workspace_tab == WorkspaceTab::Findings {
+        // The scroll surface also contains the workspace header and its insets.
+        let findings_body_height =
+            (resource_height - 25.0 - FINDINGS_BOTTOM_INSET - 56.0 - 14.0).max(0.0);
         return page.child(crate::findings_view::render(
             state,
             theme,
             page_width,
-            resource_height,
+            findings_body_height,
         ));
     }
     let details = state.workspace_details.as_ref().filter(|details| {
