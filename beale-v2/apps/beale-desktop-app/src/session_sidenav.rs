@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::{
-    SettingsScroll, State, ThemeStyle,
+    State, ThemeStyle,
     icons::{ARROW_LEFT, ARROW_RIGHT, SESSION_CACHE_RATE, SESSION_TOKENS, TRACKING},
     in_place_menu, ui_font,
 };
@@ -23,10 +23,15 @@ pub(crate) struct ActivityViewer {
     pub(crate) session_id: Option<String>,
     pub(crate) entries: Vec<activity::Entry>,
     loading: bool,
+    initial_load_finished: bool,
     error: String,
     requested_at: Option<Instant>,
     generation: u64,
-    scroll: SettingsScroll,
+    pub(crate) history_open: bool,
+    history_entries: Option<Vec<activity::Entry>>,
+    history_loading: bool,
+    history_error: String,
+    hovered_sequence: Option<u64>,
 }
 
 impl Default for ActivityViewer {
@@ -35,10 +40,15 @@ impl Default for ActivityViewer {
             session_id: None,
             entries: Vec::new(),
             loading: false,
+            initial_load_finished: false,
             error: String::new(),
             requested_at: None,
             generation: 0,
-            scroll: SettingsScroll::for_key("session-orchestrator-events"),
+            history_open: false,
+            history_entries: None,
+            history_loading: false,
+            history_error: String::new(),
+            hovered_sequence: None,
         }
     }
 }
@@ -103,9 +113,19 @@ pub(crate) fn start_activity_load(state: &mut State) {
                 return false;
             }
             viewer.loading = false;
+            viewer.initial_load_finished = true;
             match result {
                 Ok(page) => {
                     viewer.error.clear();
+                    if let Some(history) = viewer.history_entries.as_mut() {
+                        let last_sequence = history.last().map_or(0, |entry| entry.sequence);
+                        history.extend(
+                            page.entries
+                                .iter()
+                                .filter(|entry| entry.sequence > last_sequence)
+                                .cloned(),
+                        );
+                    }
                     viewer.entries.extend(page.entries);
                     if viewer.entries.len() > 50 {
                         viewer.entries.drain(..viewer.entries.len() - 50);
@@ -115,6 +135,89 @@ pub(crate) fn start_activity_load(state: &mut State) {
                     }
                 }
                 Err(error) => viewer.error = error,
+            }
+            true
+        });
+    });
+}
+
+fn start_history_load(state: &mut State) {
+    let Some(summary) = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+    else {
+        return;
+    };
+    let viewer = &mut state.orchestrator_activity;
+    if viewer.session_id.as_deref() != Some(summary.id.as_str())
+        || viewer.history_loading
+        || viewer.history_entries.is_some()
+    {
+        return;
+    }
+    let Some(handle) = crate::AUTH_HANDLE.get().cloned() else {
+        return;
+    };
+    let session_id = summary.id.clone();
+    let workspace_id = summary.workspace_id.clone();
+    let generation = viewer.generation;
+    viewer.history_loading = true;
+    viewer.history_error.clear();
+    std::thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "Activity runtime unavailable".to_owned())
+            .and_then(|runtime| {
+                runtime.block_on(async {
+                    let mut entries = Vec::new();
+                    let mut after_sequence = 0;
+                    loop {
+                        let request = activity::Request {
+                            version: activity::VERSION,
+                            workspace_id: workspace_id.clone(),
+                            session_id: session_id.clone(),
+                            after_sequence: Some(after_sequence),
+                            limit: beale_contracts::swarm::MAX_BOARD_PAGE,
+                        };
+                        let page = crate::swarm_client::activity(&request).await?;
+                        if page.has_more && page.entries.is_empty() {
+                            return Err("Orchestrator history did not advance".into());
+                        }
+                        if let Some(last) = page.entries.last() {
+                            after_sequence = last.sequence;
+                        }
+                        entries.extend(page.entries);
+                        if !page.has_more {
+                            break;
+                        }
+                    }
+                    Ok::<_, String>(entries)
+                })
+            });
+        handle.update_if(move |state, _| {
+            let viewer = &mut state.orchestrator_activity;
+            if viewer.generation != generation
+                || viewer.session_id.as_deref() != Some(session_id.as_str())
+            {
+                return false;
+            }
+            viewer.history_loading = false;
+            match result {
+                Ok(mut entries) => {
+                    let last_sequence = entries.last().map_or(0, |entry| entry.sequence);
+                    entries.extend(
+                        viewer
+                            .entries
+                            .iter()
+                            .filter(|entry| entry.sequence > last_sequence)
+                            .cloned(),
+                    );
+                    viewer.history_entries = Some(entries);
+                    viewer.history_error.clear();
+                }
+                Err(error) => viewer.history_error = error,
             }
             true
         });
@@ -515,13 +618,8 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
         .pb(14.0)
         .radius(18.0)
         .continuous_corners()
-        .fill(theme.color("#1b1b1b"))
+        .fill(Color::TRANSPARENT)
         .border(1.0, theme.color("#303030"))
-        .shadow(
-            2.0,
-            12.0,
-            Color::BLACK.alpha(if theme.is_dark() { 0.24 } else { 0.12 }),
-        )
         .gap(6.0)
         .child(
             row()
@@ -681,6 +779,7 @@ fn activity_row(
     entry: &activity::Entry,
     agents: &[SessionSubagentSummary],
     theme: ThemeStyle<'_>,
+    in_card: bool,
 ) -> El {
     let actor = activity_agent_label(&entry.actor_id, agents);
     let target = entry
@@ -706,7 +805,11 @@ fn activity_row(
         activity::Kind::Message | activity::Kind::Steered
     );
     let mut line = col()
-        .key(format!("orchestrator-activity-{}", entry.sequence))
+        .key(format!(
+            "orchestrator-{}-{}",
+            if in_card { "activity" } else { "history" },
+            entry.sequence
+        ))
         .w_full()
         .py(9.0)
         .gap(4.0)
@@ -727,7 +830,119 @@ fn activity_row(
                 .color(theme.color("#a6a6a6")),
         );
     }
+    if in_card {
+        let sequence = entry.sequence;
+        line = line.on_hover_change(move |state: &mut State, inside, _| {
+            if inside {
+                state.orchestrator_activity.hovered_sequence = Some(sequence);
+            } else if state.orchestrator_activity.hovered_sequence == Some(sequence) {
+                state.orchestrator_activity.hovered_sequence = None;
+            }
+        });
+    }
     line
+}
+
+fn activity_time(at_ms: u64) -> String {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms.min(i64::MAX as u64) as i64)
+        .map_or_else(
+            || "Time unavailable".into(),
+            |time| {
+                time.with_timezone(&chrono::Local)
+                    .format("%b %-d, %Y · %-I:%M:%S %p")
+                    .to_string()
+            },
+        )
+}
+
+pub(crate) fn activity_tooltip(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    if state.orchestrator_activity.history_open {
+        return None;
+    }
+    let sequence = state.orchestrator_activity.hovered_sequence?;
+    let entry = state
+        .orchestrator_activity
+        .entries
+        .iter()
+        .find(|entry| entry.sequence == sequence)?;
+    Some(
+        el().key("orchestrator-activity-tooltip")
+            .inert()
+            .px(10.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(theme.color("#292929"))
+            .shadow(5.0, 16.0, Color::BLACK.alpha(0.45))
+            .child(
+                text(activity_time(entry.at_ms))
+                    .font(ui_font(11.0, 400.0))
+                    .color(theme.color("#dddddd")),
+            )
+            .anchored_fit(
+                format!("orchestrator-activity-{sequence}"),
+                Side::Left,
+                Align::Start,
+                12.0,
+            ),
+    )
+}
+
+pub(crate) fn close_history(state: &mut State) {
+    state.orchestrator_activity.history_open = false;
+}
+
+pub(crate) fn history_dialog(state: &State, theme: ThemeStyle<'_>, window_height: f32) -> [El; 2] {
+    let agents = subagent_entries(state.active_session.as_ref(), &state.session_live_events);
+    let viewer = &state.orchestrator_activity;
+    let entries = viewer.history_entries.as_ref().unwrap_or(&viewer.entries);
+    let mut body = col().key("orchestrator-history-events").w_full();
+    for entry in entries.iter().rev() {
+        body = body.child(activity_row(entry, &agents, theme, false));
+    }
+    if entries.is_empty() {
+        body = body.child(
+            text(if viewer.history_loading || viewer.loading {
+                "Loading activity…"
+            } else {
+                "No recorded events yet."
+            })
+            .font(ui_font(12.0, 400.0))
+            .color(theme.color("#969696")),
+        );
+    }
+    if viewer.history_loading {
+        body = body.child(
+            text("Loading full history…")
+                .font(ui_font(12.0, 400.0))
+                .color(theme.color("#969696")),
+        );
+    }
+    if !viewer.history_error.is_empty() {
+        body = body.child(
+            text(viewer.history_error.clone())
+                .w_full()
+                .wrap()
+                .font(ui_font(12.0, 400.0))
+                .color(theme.color("#db8b8b")),
+        );
+    }
+    crate::modal_dialog::render(
+        crate::modal_dialog::DialogSpec {
+            key: "orchestrator-history-dialog",
+            title: "Orchestrator activity",
+            width: 620.0,
+            focus_return: "orchestrator-show-more",
+        },
+        body.max_h((window_height - 220.0).clamp(180.0, 700.0)),
+        row().w_full().child(el().grow(1.0)).child(
+            crate::form_button("Done", theme)
+                .key("orchestrator-history-done")
+                .on_press(close_history),
+        ),
+        theme,
+        close_history,
+    )
+    .map(El::raise)
 }
 
 pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
@@ -736,22 +951,20 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
     let session_id = state.active_session.as_ref()?.summary.as_ref()?.id.as_str();
     let viewer = &state.orchestrator_activity;
     let current = viewer.session_id.as_deref() == Some(session_id);
-    let scroll_watch = viewer.scroll.clone();
-    let scroll_bar = scroll_watch.clone();
-    let list_height = (viewer.entries.len().min(4) as f32 * 54.0 + 28.0).clamp(56.0, 240.0);
-    let mut rows = col().w_full().pr(5.0);
+    let mut rows = col().w_full();
     if current {
-        for entry in viewer.entries.iter().rev() {
-            rows = rows.child(activity_row(entry, &agents, theme));
+        for entry in viewer.entries.iter().rev().take(5) {
+            rows = rows.child(activity_row(entry, &agents, theme, true));
         }
     }
     if !current || viewer.entries.is_empty() {
         rows = rows.child(
-            text(if viewer.loading {
+            text(if viewer.loading && !viewer.initial_load_finished {
                 "Loading activity…"
             } else {
                 "No recorded events yet."
             })
+            .key("session-orchestrator-empty")
             .font(ui_font(12.0, 400.0))
             .color(theme.color("#969696")),
         );
@@ -765,6 +978,28 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
                 .color(theme.color("#db8b8b")),
         );
     }
+    if current && viewer.entries.len() > 5 {
+        rows = rows.child(
+            el().key("orchestrator-show-more")
+                .role("button")
+                .label("Show full orchestrator activity")
+                .py(8.0)
+                .on_press(|state: &mut State| {
+                    state.orchestrator_activity.history_open = true;
+                    state.orchestrator_activity.hovered_sequence = None;
+                    start_history_load(state);
+                })
+                .child(
+                    text("Show more")
+                        .font(ui_font(12.0, 500.0))
+                        .color(theme.color("#b8b8b8")),
+                ),
+        );
+    }
+    let mut status = orchestrator.status.chars();
+    let status = status.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(status).collect()
+    });
     Some(
         col()
             .key("session-orchestrator-card")
@@ -777,7 +1012,7 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
             .gap(8.0)
             .radius(18.0)
             .continuous_corners()
-            .fill(theme.color("#1b1b1b"))
+            .fill(Color::TRANSPARENT)
             .border(1.0, theme.color("#303030"))
             .child(
                 row()
@@ -786,35 +1021,17 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
                     .child(
                         text("Orchestrator")
                             .key("session-orchestrator-title")
-                            .font(ui_font(14.0, 500.0))
-                            .color(theme.color("#e7e7e7")),
+                            .font(ui_font(14.0, 400.0))
+                            .color(theme.color("#aaaaaa")),
                     )
                     .child(el().grow(1.0))
                     .child(
-                        text(orchestrator.status.clone())
+                        text(status)
                             .font(ui_font(11.0, 400.0))
                             .color(theme.color("#969696")),
                     ),
             )
-            .child(
-                el().w_full()
-                    .h(list_height)
-                    .child(
-                        col()
-                            .key("session-orchestrator-events")
-                            .w_full()
-                            .h(list_height)
-                            .scroll(ScrollSpec {
-                                stick_bottom: false,
-                            })
-                            .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
-                            .on_wheel(|state: &mut State, event, tx| {
-                                state.orchestrator_activity.scroll.wheel(event, tx)
-                            })
-                            .child(rows),
-                    )
-                    .child(scroll_bar.bar(theme)),
-            ),
+            .child(rows.key("session-orchestrator-events")),
     )
 }
 
@@ -1489,7 +1706,7 @@ fn chart_legend(label: &'static str, color: &'static str, theme: ThemeStyle<'_>)
 mod tests {
     use super::*;
     use beale_contracts::v1::SessionModelUsage;
-    use rune::{Env, Runtime};
+    use rune::{Env, Runtime, WheelEvent};
 
     #[test]
     fn orchestrator_activity_is_a_separate_session_card() {
@@ -1511,6 +1728,121 @@ mod tests {
         );
         classic.frame(0.0);
         assert!(classic.find("session-orchestrator-card").is_none());
+    }
+
+    #[test]
+    fn empty_orchestrator_activity_stays_stable_during_refresh() {
+        let mut state = crate::visual_preview::fixture("session-orchestrator-activity");
+        state.orchestrator_activity.entries.clear();
+        state.orchestrator_activity.loading = true;
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Loading activity…"))
+        );
+
+        runtime.state.orchestrator_activity.loading = false;
+        runtime.state.orchestrator_activity.initial_load_finished = true;
+        runtime.frame(0.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("No recorded events yet."))
+        );
+
+        runtime.state.orchestrator_activity.loading = true;
+        runtime.frame(0.0);
+        assert!(
+            runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("No recorded events yet."))
+        );
+        assert!(
+            !runtime
+                .elements()
+                .iter()
+                .any(|element| element.text.as_deref() == Some("Loading activity…"))
+        );
+    }
+
+    #[test]
+    fn orchestrator_card_shows_five_events_with_full_history_dialog_and_time_tooltip() {
+        let mut state = crate::visual_preview::fixture("session-orchestrator-activity");
+        let example = state.orchestrator_activity.entries.last().unwrap().clone();
+        for sequence in 4..=7 {
+            state.orchestrator_activity.entries.push(activity::Entry {
+                sequence,
+                at_ms: 1_800_000_000_000 + sequence * 1_000,
+                ..example.clone()
+            });
+        }
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("orchestrator-activity-7").is_some());
+        assert!(runtime.find("orchestrator-activity-3").is_some());
+        assert!(runtime.find("orchestrator-activity-2").is_none());
+        assert!(runtime.find("orchestrator-show-more").is_some());
+
+        let (x, y) = runtime.find("orchestrator-activity-7").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(0.0);
+        assert!(runtime.find("orchestrator-activity-tooltip").is_some());
+
+        let (x, y) = runtime.find("orchestrator-show-more").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        let full_history = runtime.state.orchestrator_activity.entries.clone();
+        runtime.state.orchestrator_activity.entries.drain(..2);
+        runtime.state.orchestrator_activity.history_entries = Some(full_history);
+        runtime.frame(0.0);
+        assert!(runtime.find("orchestrator-history-dialog").is_some());
+        assert!(runtime.find("orchestrator-history-1").is_some());
+        assert!(runtime.find("orchestrator-history-7").is_some());
+        assert!(runtime.find("orchestrator-activity-tooltip").is_none());
+    }
+
+    #[test]
+    fn long_orchestrator_history_keeps_dialog_actions_inside_a_short_window() {
+        let mut state = crate::visual_preview::fixture("session-orchestrator-activity");
+        let example = state.orchestrator_activity.entries.last().unwrap().clone();
+        for sequence in 4..=40 {
+            state.orchestrator_activity.entries.push(activity::Entry {
+                sequence,
+                at_ms: 1_800_000_000_000 + sequence * 1_000,
+                ..example.clone()
+            });
+        }
+        state.orchestrator_activity.history_entries =
+            Some(state.orchestrator_activity.entries.clone());
+        state.orchestrator_activity.history_open = true;
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 600.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(0.0);
+        let (dialog, _) = runtime.presented("orchestrator-history-dialog").unwrap();
+        assert!(
+            dialog[1] >= 16.0 && dialog[1] + dialog[3] <= 584.0,
+            "{dialog:?}"
+        );
+        let (body, _) = runtime.presented("orchestrator-history-events").unwrap();
+        let (x, y) = runtime.find("orchestrator-history-done").unwrap();
+        assert!(y > 0.0 && y < 600.0);
+        runtime.wheel_event(
+            WheelEvent::new(0.0, -5_000.0)
+                .at(body[0] + body[2] / 2.0, body[1] + body[3] / 2.0)
+                .precise(true),
+        );
+        runtime.frame(0.0);
+        let (oldest, _) = runtime.presented("orchestrator-history-1").unwrap();
+        assert!(oldest[1] >= body[1] && oldest[1] + oldest[3] <= body[1] + body[3]);
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+        assert!(runtime.find("orchestrator-history-dialog").is_none());
     }
 
     #[test]

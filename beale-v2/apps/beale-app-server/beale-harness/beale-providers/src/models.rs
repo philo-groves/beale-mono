@@ -88,6 +88,7 @@ impl ProviderClient {
         let models = filter_for_daybreak(
             parse_models(provider, mode, &value)?,
             provider,
+            mode,
             if provider == Provider::OpenAi {
                 Some(store.daybreak_mode()?)
             } else {
@@ -146,7 +147,12 @@ fn codex_catalog(store: &CredentialStore) -> Result<ModelCatalog> {
         name: name.to_owned(),
     })
     .collect::<Vec<_>>();
-    models = filter_for_daybreak(models, Provider::OpenAi, Some(store.daybreak_mode()?));
+    models = filter_for_daybreak(
+        models,
+        Provider::OpenAi,
+        AuthMode::Subscription,
+        Some(store.daybreak_mode()?),
+    );
     let saved = store.load_model_defaults("openai", "subscription")?;
     let selected = |id: Option<&str>, small| {
         id.filter(|id| models.iter().any(|model| model.id == *id))
@@ -163,12 +169,18 @@ fn codex_catalog(store: &CredentialStore) -> Result<ModelCatalog> {
 fn filter_for_daybreak(
     models: Vec<ModelEntry>,
     provider: Provider,
+    auth_mode: AuthMode,
     daybreak_mode: Option<&str>,
 ) -> Vec<ModelEntry> {
     if provider == Provider::OpenAi && daybreak_mode == Some("blue") {
         models
             .into_iter()
-            .filter(|model| !crate::wire::openai_requires_daybreak_red(&model.id))
+            .filter(|model| {
+                // Codex subscription accounts can have the Astra Blue alpha
+                // even though API-key projects follow the Red approval table.
+                (auth_mode == AuthMode::Subscription && model.id == "gpt-6-astra")
+                    || !crate::wire::openai_requires_daybreak_red(&model.id)
+            })
             .collect()
     } else {
         models
@@ -380,6 +392,7 @@ mod tests {
                 .iter()
                 .any(|model| model.id == "gpt-daybreak-blue-latest")
         );
+        assert!(blue.models.iter().any(|model| model.id == "gpt-6-astra"));
         assert!(
             !blue
                 .models
@@ -405,6 +418,27 @@ mod tests {
         }
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn astra_blue_alpha_is_subscription_only() {
+        let models = vec![ModelEntry {
+            id: "gpt-6-astra".into(),
+            name: "GPT-6 Astra".into(),
+        }];
+        assert_eq!(
+            filter_for_daybreak(
+                models.clone(),
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                Some("blue")
+            ),
+            models
+        );
+        assert!(
+            filter_for_daybreak(models, Provider::OpenAi, AuthMode::ApiKey, Some("blue"))
+                .is_empty()
+        );
     }
 
     #[test]

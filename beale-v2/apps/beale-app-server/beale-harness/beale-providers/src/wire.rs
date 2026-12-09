@@ -537,11 +537,19 @@ fn openai_cyber_program(model: &str, mode: &str) -> Result<&'static str> {
 
 fn request_cyber_program(
     provider: Provider,
+    auth_mode: AuthMode,
     model: &str,
     store: &CredentialStore,
 ) -> Result<Option<&'static str>> {
     if provider == Provider::OpenAi {
-        Ok(Some(openai_cyber_program(model, store.daybreak_mode()?)?))
+        let daybreak_mode = store.daybreak_mode()?;
+        // Codex grants GPT-6 Astra Daybreak Blue to selected individual accounts.
+        // API-key projects still follow the API organization approval table.
+        if auth_mode == AuthMode::Subscription && daybreak_mode == "blue" && model == "gpt-6-astra"
+        {
+            return Ok(Some("daybreak_blue"));
+        }
+        Ok(Some(openai_cyber_program(model, daybreak_mode)?))
     } else {
         Ok(None)
     }
@@ -1024,7 +1032,7 @@ impl ProviderClient {
         if mode == AuthMode::Subscription {
             return self.codex_tool_step(request, store, progress).await;
         }
-        let cyber_program = request_cyber_program(Provider::OpenAi, request.model, store)?;
+        let cyber_program = request_cyber_program(Provider::OpenAi, mode, request.model, store)?;
         for attempt in 0..2 {
             let step = async {
                 let token = self.token(Provider::OpenAi, mode, store).await?;
@@ -1117,7 +1125,8 @@ impl ProviderClient {
         async {
             let credential = crate::codex::credential()?;
             let model = request.model;
-            let cyber_program = request_cyber_program(Provider::OpenAi, model, store)?;
+            let cyber_program =
+                request_cyber_program(Provider::OpenAi, AuthMode::Subscription, model, store)?;
             let body = codex_request_body(request, cyber_program);
             let client_request_id = uuid::Uuid::new_v4().to_string();
             let response = self
@@ -1344,7 +1353,7 @@ impl ProviderClient {
                     Some(self.token(provider, mode, store).await?),
                 )
             };
-            let cyber_program = request_cyber_program(provider, request.model, store)?;
+            let cyber_program = request_cyber_program(provider, mode, request.model, store)?;
             let custom_reasoning = if provider == Provider::Custom {
                 let (id, _) = crate::split_qualified_model(request.model)?;
                 store
@@ -2963,16 +2972,42 @@ mod tests {
         ));
         let store = CredentialStore::at(root.clone());
         assert_eq!(
-            request_cyber_program(Provider::OpenAi, "gpt-5.6-sol", &store).unwrap(),
+            request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                "gpt-5.6-sol",
+                &store
+            )
+            .unwrap(),
             Some("daybreak_blue")
+        );
+        assert_eq!(
+            request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                "gpt-6-astra",
+                &store
+            )
+            .unwrap(),
+            Some("daybreak_blue")
+        );
+        assert!(
+            request_cyber_program(Provider::OpenAi, AuthMode::ApiKey, "gpt-6-astra", &store)
+                .is_err()
         );
         store.save_daybreak_mode("red").unwrap();
         assert_eq!(
-            request_cyber_program(Provider::OpenAi, "gpt-5.6-cyber", &store).unwrap(),
+            request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                "gpt-5.6-cyber",
+                &store
+            )
+            .unwrap(),
             Some("daybreak_red")
         );
         assert_eq!(
-            request_cyber_program(Provider::Xai, "grok-4.7", &store).unwrap(),
+            request_cyber_program(Provider::Xai, AuthMode::ApiKey, "grok-4.7", &store).unwrap(),
             None
         );
         drop(store);

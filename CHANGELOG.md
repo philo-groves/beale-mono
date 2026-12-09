@@ -6,7 +6,7 @@
 
 #### Added
 
-- V2 OpenAI subscription model picker includes GPT-6.1 Sol, GPT-6.1 Terra, GPT-6.2 Sol, and GPT-6.2 Astra when the selected Daybreak mode permits them.
+- V2 OpenAI subscription model picker includes GPT-6.1 Sol, GPT-6.1 Terra, GPT-6.2 Sol, and GPT-6.2 Astra when the selected Daybreak mode permits them. GPT-6 Astra is also available in Blue mode for approved Codex alpha accounts.
 
 - V2 session sidenav shows a separate Orchestrator activity card for orchestrated Swarms, with live spawn, cancellation, messaging, steering, and completion events.
 
@@ -19,6 +19,10 @@
 - V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Its live topology groups agent placement and resource capacity by app server, with surrounding Inference and enabled feature storage cards.
 
 #### Changed
+
+- V2 session and Orchestrator sidenav cards and sent session messages use transparent surfaces with thin rounded borders.
+
+- V2 Orchestrator activity shows the latest five events in a content-sized sidenav card, with timestamp tooltips and a window-bounded, scrollable full-history dialog above the composer. The session composer mutes the Max Agents value.
 
 - V2 session composer labels the live Swarm ceiling Max Agents, toggles Goal Mode directly, and removes its turn and duration inputs and Repeat setup. Scheduling setup is temporarily absent from Automations until its dedicated flow is added.
 
@@ -245,6 +249,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Orchestrator sidenav keeps its empty-state message stable during activity refreshes.
 
 - V2 session sidenav counts all Swarm descendants, including orchestrator workers, and the Swarm graph header matches placed agents instead of counting a queued lead.
 
@@ -698,7 +704,7 @@
 
 #### Added
 
-- OpenAI model routing recognizes the newer GPT-6.1 and GPT-6.2 Daybreak access rules and GPT-6 Cyber's Red program. API-key catalogs remain provider supplied.
+- OpenAI model routing recognizes the newer GPT-6.1 and GPT-6.2 Daybreak access rules and GPT-6 Cyber's Red program. Codex subscription requests can use GPT-6 Astra with Blue alpha access; API-key requests retain the published API approval rule. API-key catalogs remain provider supplied.
 
 - Swarm schema 20 records durable coordination activity and exposes a session-scoped, authenticated read-only activity feed for the Desktop sidenav. Update participating app servers.
 

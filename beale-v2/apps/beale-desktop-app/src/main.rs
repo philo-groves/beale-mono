@@ -6691,6 +6691,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     let color = |value| theme.color(value);
     let macos_controls_visible = cfg!(target_os = "macos") && cx.titlebar_inset() > 0.0;
     let window_width = cx.layout_size("app-surface").map_or(1040.0, |size| size[0]);
+    let window_height = cx.layout_size("window").map_or(720.0, |size| size[1]);
     let available_width = (window_width - navigation_content_offset(state) - 8.0).max(0.0);
     let compact_auxiliary = available_width < 680.0;
     let mut content = col()
@@ -7173,6 +7174,13 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     {
         window = window.child(tooltip);
     }
+    if in_session(state)
+        && state.session_sidenav_visible
+        && !state.canvas_open
+        && let Some(tooltip) = session_sidenav::activity_tooltip(state, theme)
+    {
+        window = window.child(tooltip);
+    }
     if state.primary_view == PrimaryView::WorkspaceCreation
         && let Some(edit) = state.workspace_draft.basic_dialog
     {
@@ -7553,6 +7561,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if in_session(state) && state.session_insights_open {
         for item in session_insights::dialog(state, theme, window_width) {
+            window = window.child(item);
+        }
+    }
+    if in_session(state) && state.orchestrator_activity.history_open {
+        for item in session_sidenav::history_dialog(state, theme, window_height) {
             window = window.child(item);
         }
     }

@@ -1180,7 +1180,8 @@ fn transcript_message_sized(
                 .py(if compact { 8.0 } else { 10.0 })
                 .radius(if compact { 12.0 } else { 14.0 })
                 .continuous_corners()
-                .fill(theme.color("#202020"))
+                .fill(Color::TRANSPARENT)
+                .border(1.0, theme.color("#303030"))
                 .child(message),
         )
     } else {
@@ -2100,7 +2101,7 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
             .child(
                 text(value.to_string())
                     .font(ui_font(13.0, 450.0))
-                    .color(theme.color("#b8b8b8")),
+                    .color(theme.color("#888888")),
             )
             .child(
                 icon(
