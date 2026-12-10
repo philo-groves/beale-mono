@@ -822,15 +822,6 @@ fn status_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32)
     let mut stage = el()
         .key("session-swarm-graph-stage")
         .size(width, content_height)
-        .child(
-            canvas(crate::grid_background::dots(
-                width,
-                content_height,
-                theme.color("#303030"),
-            ))
-            .absolute(0.0, 0.0)
-            .size(width, content_height),
-        )
         .child(canvas(lines).absolute(0.0, 0.0).size(width, content_height))
         .child(inference_card(state, left_x, secondary_width, p));
     for server in &servers {

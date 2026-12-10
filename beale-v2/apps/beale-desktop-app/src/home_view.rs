@@ -115,8 +115,6 @@ fn session_row(
         .py(11.0)
         .gap(12.0)
         .center_y()
-        .radius(10.0)
-        .continuous_corners()
         .hover(theme.color("#242424"))
         .child(
             el().size(32.0, 32.0)

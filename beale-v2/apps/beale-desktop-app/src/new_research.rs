@@ -11,8 +11,8 @@ use rune_kit::{Markdown, MarkdownStyle};
 use crate::{
     Provider, SelectionMenu, State, ThemeStyle, catalog_index, effective_model_method,
     icons::{
-        ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, STOP, TARGET, TERMINAL,
-        WRENCH,
+        ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, HEXAGON_FILLED, STOP,
+        TARGET, TERMINAL, WRENCH,
     },
     in_place_menu, input_history, load_tool_detail_page, start_session_turn, toggle_selection_menu,
     toggle_tool_detail, ui_font, update_session_swarm_limit,
@@ -2068,12 +2068,11 @@ fn normalize_positive_limit(edit: &mut TextEdit, max: u64) {
     }
 }
 
-fn ribbon_status_dot(key: &'static str, theme: ThemeStyle<'_>) -> El {
-    el().key(key)
+fn ribbon_status_hexagon(key: &'static str, theme: ThemeStyle<'_>) -> El {
+    icon(&HEXAGON_FILLED, 7.0)
+        .key(key)
         .absolute(20.0, 1.0)
-        .size(7.0, 7.0)
-        .radius(3.5)
-        .fill(theme.color("#72b783"))
+        .color(theme.color("#72b783"))
 }
 
 pub(crate) fn show_composer_model_selector(_state: &State) -> bool {
@@ -2578,7 +2577,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                     })),
                 )
                 .child(if state.new_research_goal_mode {
-                    ribbon_status_dot("new-research-goal-indicator", theme)
+                    ribbon_status_hexagon("new-research-goal-indicator", theme)
                 } else {
                     el().size(0.0, 0.0)
                 }),

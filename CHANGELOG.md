@@ -28,6 +28,10 @@
 
 #### Changed
 
+- V2 Surfaces and Swarm graphs no longer draw a dot-grid background.
+
+- V2 desktop status markers, finding ledger and plot markers, and surface graph nodes use hexagons in place of dots, diamonds, and circles. Surface hexagon edges animate while subagents are active.
+
 - V2 Automation setup dialogs use the standard form card controls and a two-tier provider and model picker; workspace selection opens a compact menu instead of expanding the form.
 
 - V2 Orchestrator activity uses distinct icons for each event kind and compact single-line sidenav rows; message details remain in full history.
@@ -131,6 +135,8 @@
 - V2 Findings shows reference applicability separately from historical lifecycle status, preserves target snapshots during surface edits, and supports audited reopening of rejected findings. Protocol 3.24 requires updating Desktop and app servers together.
 
 #### Removed
+
+- V2 header no longer shows the manual Open Canvas / Close Canvas button; opening a subagent or surface still opens its canvas.
 
 - Removed the obsolete Sidebar View metric from v2 feature cards.
 
@@ -942,6 +948,8 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 stopped guest assignments no longer renew their leases through background heartbeats. Cancelled Swarm workers can expire for interrupted-outcome reconciliation, and replacing a stopped runner settles its cancelled assignments instead of restarting them.
 
 - V2 Swarm Docker runner liveness checks request PID and command columns; Docker rejects a command-only process table, which left healthy runners unconfirmed and workers dispatching.
 

@@ -3,7 +3,7 @@ mod plot;
 #[path = "research_findings_view.rs"]
 mod research;
 
-use crate::icons::{EVIDENCE, SESSION_SIDENAV, TRACKING, WORKSPACE_SURFACES};
+use crate::icons::{EVIDENCE, HEXAGON_FILLED, SESSION_SIDENAV, TRACKING, WORKSPACE_SURFACES};
 use crate::settings_scroll::SettingsScroll;
 use beale_contracts::findings::{
     self, CreateRequest, CreateResponse, Finding, GetRequest, GetResponse, QueryPage, QueryRequest,
@@ -16,12 +16,6 @@ use std::net::SocketAddr;
 use crate::{
     State, ThemeStyle, form_button, settings_form_card, ui_font,
     workspace_creation::{field, row_with_control},
-};
-
-static FINDING_DIAMOND: rune::Icon = rune::Icon {
-    name: "finding-diamond",
-    view: 24.0,
-    body: r#"<path d="M12 1 23 12 12 23 1 12Z" fill="currentColor"/>"#,
 };
 
 pub(crate) fn lane_scrolls() -> [SettingsScroll; 4] {
@@ -589,7 +583,7 @@ fn rating_chip(record: &Summary, theme: ThemeStyle<'_>) -> El {
         .radius(6.0)
         .continuous_corners()
         .fill(color.alpha(0.12))
-        .child(el().size(6.0, 6.0).radius(3.0).fill(color))
+        .child(icon(&HEXAGON_FILLED, 6.0).color(color))
         .child(text(label).font(ui_font(11.0, 600.0)).color(color))
 }
 
@@ -782,8 +776,8 @@ fn lane(
                 .center_y()
                 .gap(8.0)
                 .child(
-                    icon(&FINDING_DIAMOND, 9.0)
-                        .key(format!("findings-lane-{}-diamond", label.to_lowercase()))
+                    icon(&HEXAGON_FILLED, 9.0)
+                        .key(format!("findings-lane-{}-hexagon", label.to_lowercase()))
                         .color(theme.color(accent)),
                 )
                 .child(
@@ -1626,7 +1620,7 @@ mod tests {
             assert!(runtime.find(&format!("findings-lane-{lane}")).is_some());
             assert!(
                 runtime
-                    .find(&format!("findings-lane-{lane}-diamond"))
+                    .find(&format!("findings-lane-{lane}-hexagon"))
                     .is_some()
             );
             assert!(
@@ -1927,15 +1921,15 @@ mod tests {
             .into_iter()
             .filter(|el| {
                 el.key.as_deref().is_some_and(|key| {
-                    key.starts_with("finding-point-") && !key.ends_with("-diamond")
+                    key.starts_with("finding-point-") && !key.ends_with("-hexagon")
                 })
             })
             .count();
         assert_eq!(points, 7);
-        assert!(runtime.find("finding-point-88-86-diamond").is_some());
+        assert!(runtime.find("finding-point-88-86-hexagon").is_some());
         assert!(
             runtime
-                .find("findings-plot-stage-candidate-diamond")
+                .find("findings-plot-stage-candidate-hexagon")
                 .is_some()
         );
         assert!(runtime.find("finding-point-0-0").is_some());

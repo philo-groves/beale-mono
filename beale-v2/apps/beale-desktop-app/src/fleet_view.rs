@@ -17,7 +17,7 @@ use crate::{
     hive_inventory_view::{self, InventoryView},
     icons::{
         CHEVRON_DOWN, CHEVRON_UP, DOCKER, FLEET, FLEET_APPLE, FLEET_LINUX, FLEET_QR,
-        FLEET_VIRTUAL_MACHINE, FLEET_WINDOWS, PEN, PLUS, PODMAN,
+        FLEET_VIRTUAL_MACHINE, FLEET_WINDOWS, HEXAGON_FILLED, PEN, PLUS, PODMAN,
     },
     modal_dialog, ui_font,
     workspace_creation::{field, row_with_control},
@@ -1303,10 +1303,9 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
                                 .center_y()
                                 .gap(6.0)
                                 .child(
-                                    el().size(8.0, 8.0)
+                                    icon(&HEXAGON_FILLED, 8.0)
                                         .min_w(8.0)
-                                        .radius(4.0)
-                                        .fill(theme.color(status_color))
+                                        .color(theme.color(status_color))
                                         .role("img")
                                         .label(server.condition.clone())
                                         .help(server.condition.clone()),

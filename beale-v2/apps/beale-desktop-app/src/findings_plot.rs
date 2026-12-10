@@ -232,14 +232,14 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
                     .center()
                     .child(
                         icon(
-                            &FINDING_DIAMOND,
+                            &HEXAGON_FILLED,
                             if count > 1 {
-                                if selected { 26.0 } else { 23.0 }
+                                if selected { 24.0 } else { 21.0 }
                             } else {
-                                15.0
+                                13.0
                             },
                         )
-                        .key(format!("finding-point-{impact}-{reachability}-diamond"))
+                        .key(format!("finding-point-{impact}-{reachability}-hexagon"))
                         .color(color),
                     )
                     .child(if count > 1 {
@@ -371,9 +371,9 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
                 .center_y()
                 .radius(8.0)
                 .child(
-                    icon(&FINDING_DIAMOND, 9.0)
+                    icon(&HEXAGON_FILLED, 9.0)
                         .key(format!(
-                            "findings-plot-stage-{}-diamond",
+                            "findings-plot-stage-{}-hexagon",
                             label.to_lowercase()
                         ))
                         .color(if visible {

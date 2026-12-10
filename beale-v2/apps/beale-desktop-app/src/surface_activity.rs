@@ -16,6 +16,14 @@ pub(crate) struct Cache {
     counts: HashMap<String, SurfaceActivity>,
 }
 impl Cache {
+    pub fn has_active_subagents(&self, workspace: Option<Uuid>) -> bool {
+        self.workspace == workspace
+            && self
+                .updated
+                .is_some_and(|at| at.elapsed() <= Duration::from_secs(10))
+            && self.counts.values().any(|item| item.active_subagents > 0)
+    }
+
     pub fn count(&self, workspace: Option<Uuid>, surface: &str) -> (u32, u32) {
         if self.workspace != workspace
             || self
@@ -193,6 +201,12 @@ mod tests {
         assert_eq!(state.workspace_surface_edits.len(), 1);
         assert_eq!(state.workspace_surfaces_revision, 2);
         assert_eq!(state.surface_activity.count(Some(id), "S1"), (3, 2));
+        assert!(state.surface_activity.has_active_subagents(Some(id)));
+        assert!(
+            !state
+                .surface_activity
+                .has_active_subagents(Some(Uuid::new_v4()))
+        );
         assert_eq!(
             state.surface_activity.count(Some(Uuid::new_v4()), "S1"),
             (0, 0)
@@ -206,6 +220,7 @@ mod tests {
         assert!(state.workspace_surface_edits.is_empty());
         state.surface_activity.updated = Some(Instant::now() - Duration::from_secs(11));
         assert_eq!(state.surface_activity.count(Some(id), "S1"), (0, 0));
+        assert!(!state.surface_activity.has_active_subagents(Some(id)));
         let mut bad = snapshot(id);
         bad.activity[0].active_subagents = 4;
         assert!(apply(&mut state, id, bad).is_err());

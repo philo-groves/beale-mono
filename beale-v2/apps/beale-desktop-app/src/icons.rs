@@ -3,6 +3,12 @@
 // See LUCIDE-LICENSE in this directory.
 use rune::Icon;
 
+pub(crate) static HEXAGON_FILLED: Icon = Icon {
+    name: "beale-hexagon-filled",
+    view: 24.0,
+    body: r#"<path d="M12 0 22.392 6v12L12 24 1.608 18V6Z" fill="currentColor"/>"#,
+};
+
 pub(crate) static HOME: Icon = Icon {
     name: "lucide-house",
     view: 24.0,
@@ -237,12 +243,6 @@ pub(crate) static SIDEBAR: Icon = Icon {
     body: r#"<rect fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="18" height="18" x="3" y="3" rx="2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 3v18"/>"#,
 };
 
-pub(crate) static CANVAS: Icon = Icon {
-    name: "beale-canvas",
-    view: 24.0,
-    body: r#"<rect x="2" y="2" width="20" height="20" rx="4" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v10M7 12h10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
 pub(crate) static VIEW: Icon = Icon {
     name: "beale-open-in-canvas",
     view: 24.0,
@@ -289,12 +289,6 @@ pub(crate) static SESSION_CACHE_RATE: Icon = Icon {
     name: "beale-session-cache-rate",
     view: 24.0,
     body: r#"<path d="m12 2 2.2 1.4 2.6-.2 1 2.4 2.4 1-.2 2.6L21.4 12 20 14.2l.2 2.6-2.4 1-1 2.4-2.6-.2L12 21.4 9.8 20l-2.6.2-1-2.4-2.4-1 .2-2.6L2.6 12 4 9.8l-.2-2.6 2.4-1 1-2.4 2.6.2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9 15 6-6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="9" cy="9" r="1" fill="currentColor"/><circle cx="15" cy="15" r="1" fill="currentColor"/>"#,
-};
-
-pub(crate) static CANVAS_FILLED: Icon = Icon {
-    name: "beale-canvas-filled",
-    view: 24.0,
-    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M6 2h12a4 4 0 0 1 4 4v12a4 4 0 0 1-4 4H6a4 4 0 0 1-4-4V6a4 4 0 0 1 4-4Zm5 4h2v5h5v2h-5v5h-2v-5H6v-2h5V6Z"/>"#,
 };
 
 pub(crate) static ARROW_LEFT: Icon = Icon {
@@ -434,8 +428,8 @@ pub(crate) static PODMAN: Icon = Icon {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, CANVAS, CANVAS_FILLED, DOCKER, FILTER, FINDINGS,
-        FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HIVE, HOME_FILLED, PLUGIN_META, PODMAN, RUNBOOK,
+        AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, DOCKER, FILTER, FINDINGS, FLEET_APPLE, FLEET_LINUX,
+        FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED, PLUGIN_META, PODMAN, RUNBOOK,
         SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING, VIEW,
         WORKSPACE_SURFACES,
     };
@@ -488,6 +482,7 @@ mod tests {
         for mark in [
             &WORKSPACE_SURFACES,
             &FINDINGS,
+            &HEXAGON_FILLED,
             &SESSION_SIDENAV,
             &TRACKING,
             &VIEW,
@@ -499,12 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_icons_have_distinct_outline_and_filled_states() {
-        let outline = rune::text::icon_coverage(&CANVAS, 17);
-        let filled = rune::text::icon_coverage(&CANVAS_FILLED, 17);
-        assert!(outline.iter().filter(|&&pixel| pixel > 0).count() > 20);
-        assert!(filled.iter().filter(|&&pixel| pixel > 0).count() > 20);
-        assert_ne!(outline, filled);
+    fn runbook_icon_rasterizes_at_button_size() {
         assert!(
             rune::text::icon_coverage(&RUNBOOK, 15)
                 .iter()

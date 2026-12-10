@@ -54,6 +54,42 @@ fn detail(surface: &WorkspaceSurface) -> String {
     )
 }
 
+fn hexagon_vertices(size: f32) -> [[f32; 2]; 6] {
+    let center = size / 2.0;
+    let side = size * 10.392 / 24.0;
+    [
+        [center, 0.0],
+        [center + side, size / 4.0],
+        [center + side, size * 3.0 / 4.0],
+        [center, size],
+        [center - side, size * 3.0 / 4.0],
+        [center - side, size / 4.0],
+    ]
+}
+
+fn hexagon_edge_point(vertices: &[[f32; 2]; 6], position: f32) -> [f32; 2] {
+    let position = position.rem_euclid(6.0);
+    let edge = position.floor() as usize;
+    let fraction = position.fract();
+    let from = vertices[edge];
+    let to = vertices[(edge + 1) % 6];
+    [
+        from[0] + (to[0] - from[0]) * fraction,
+        from[1] + (to[1] - from[1]) * fraction,
+    ]
+}
+
+fn activity_edge(size: f32, phase: f32, track: Color, highlight: Color) -> Shape {
+    let vertices = hexagon_vertices(size);
+    let start = phase * 6.0;
+    let glint = (0..=8)
+        .map(|step| hexagon_edge_point(&vertices, start + step as f32 * 0.1))
+        .collect::<Vec<_>>();
+    Shape::new()
+        .stroke_with(vertices.to_vec(), true, 1.0, LineCap::Butt, track)
+        .stroke(glint, 1.8, highlight)
+}
+
 fn marker(
     state: &State,
     theme: ThemeStyle<'_>,
@@ -62,7 +98,7 @@ fn marker(
     is_center: bool,
 ) -> El {
     let surface = &state.workspace_surface_edits[index];
-    let radius = if is_center { 8.0 } else { 6.0 };
+    let marker_size = if is_center { 18.0 } else { 14.0 };
     let excluded = atlas::out_of_scope(surface);
     let (agents, subagents) = state
         .surface_activity
@@ -94,10 +130,9 @@ fn marker(
         .size(24.0, 24.0)
         .center()
         .child(
-            el().key(format!("workspace-surface-web-dot-{index}"))
-                .size(radius * 2.0, radius * 2.0)
-                .radius(radius)
-                .fill(dot_color.alpha(if agents > 0 {
+            icon(&crate::icons::HEXAGON_FILLED, marker_size)
+                .key(format!("workspace-surface-web-hexagon-{index}"))
+                .color(dot_color.alpha(if agents > 0 {
                     1.0
                 } else if is_center {
                     0.85
@@ -105,8 +140,7 @@ fn marker(
                     0.8
                 } else {
                     0.62
-                }))
-                .border(1.0, dot_color.alpha(if excluded { 0.7 } else { 0.6 })),
+                })),
         )
         .on_press_tx(move |state: &mut State, tx| {
             if let Some(source) = state.workspace_surface_connecting.take() {
@@ -134,6 +168,22 @@ fn marker(
             }
         });
     if subagents > 0 {
+        let highlight = theme.color(if matches!(theme.name(), "Light" | "Cream") {
+            "#174a82"
+        } else {
+            "#e0f1ff"
+        });
+        marker = marker.child(
+            canvas(activity_edge(
+                marker_size,
+                state.surface_hexagon_phase,
+                blue.alpha(0.7),
+                highlight,
+            ))
+            .key(format!("workspace-surface-activity-edge-{index}"))
+            .absolute(12.0 - marker_size / 2.0, 12.0 - marker_size / 2.0)
+            .size(marker_size, marker_size),
+        );
         marker = marker.child(
             el().key(format!("workspace-surface-agent-count-{index}"))
                 .label(format!("{subagents} active subagents"))
@@ -372,15 +422,6 @@ pub(super) fn render(
         .size(viewport[0], viewport[1])
         .clip_rounded(0.0)
         .child(
-            canvas(crate::grid_background::dots(
-                viewport[0],
-                viewport[1],
-                theme.color("#303030"),
-            ))
-            .absolute(0.0, 0.0)
-            .size(viewport[0], viewport[1]),
-        )
-        .child(
             col()
                 .key(SCROLL_KEY)
                 .absolute(0.0, 0.0)
@@ -546,10 +587,70 @@ pub(super) fn render(
 
 #[cfg(test)]
 mod tests {
-    use super::GraphLayout;
+    use super::{GraphLayout, hexagon_edge_point, hexagon_vertices};
 
     #[test]
-    fn active_subagent_badge_is_above_and_right_of_the_circle() {
+    fn activity_glint_stays_on_hexagon_edges_and_wraps() {
+        let vertices = hexagon_vertices(18.0);
+        for (edge, vertex) in vertices.into_iter().enumerate() {
+            assert_eq!(hexagon_edge_point(&vertices, edge as f32), vertex);
+        }
+        assert_eq!(hexagon_edge_point(&vertices, 6.0), vertices[0]);
+        assert_ne!(
+            hexagon_edge_point(&vertices, 0.35),
+            hexagon_edge_point(&vertices, 3.35)
+        );
+    }
+
+    #[test]
+    fn activity_edge_advances_only_while_subagents_are_active() {
+        use super::*;
+        use beale_contracts::v1::{SurfaceActivity, WorkspaceSurfaceActivity, WorkspaceSurfaces};
+        let mut state = crate::visual_preview::fixture("surfaces-web");
+        assert!(crate::workspace_view::graph_open(&state));
+        let id = state.workspace_id.unwrap();
+        let surfaces = state.workspace_surface_edits.clone();
+        state.workspace_surfaces_revision = 1;
+        state.workspace_details.as_mut().unwrap().surfaces = surfaces.clone();
+        crate::surface_activity::apply(
+            &mut state,
+            id,
+            WorkspaceSurfaceActivity {
+                revision: 1,
+                workspace_id: id.to_string(),
+                surfaces: Some(WorkspaceSurfaces {
+                    surfaces,
+                    revision: 1,
+                }),
+                activity: vec![SurfaceActivity {
+                    surface_id: "S1".into(),
+                    active_agents: 1,
+                    active_subagents: 1,
+                }],
+            },
+        )
+        .unwrap();
+        let mut runtime = rune::Runtime::new(
+            state,
+            |_, _| el().w_full().h_full(),
+            (300.0, 200.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.poll = Some(crate::poll_surface_hexagons);
+        runtime.frame(0.0);
+        let initial = runtime.state.surface_hexagon_phase;
+        runtime.frame(1.0);
+        let advanced = runtime.state.surface_hexagon_phase;
+        assert_ne!(initial, advanced);
+        runtime.update(|state, _| {
+            state.surface_activity = crate::surface_activity::Cache::default();
+        });
+        runtime.frame(1.0);
+        assert_eq!(runtime.state.surface_hexagon_phase, advanced);
+    }
+
+    #[test]
+    fn active_subagent_badge_is_above_and_right_of_the_hexagon() {
         use super::*;
         use beale_contracts::v1::{SurfaceActivity, WorkspaceSurfaceActivity, WorkspaceSurfaces};
         let id = uuid::Uuid::new_v4();
@@ -595,15 +696,18 @@ mod tests {
             rune::Env::new(true, 1.0),
         );
         runtime.frame(0.0);
-        let (dot, _) = runtime.presented("workspace-surface-web-dot-0").unwrap();
+        let (hexagon, _) = runtime
+            .presented("workspace-surface-web-hexagon-0")
+            .unwrap();
+        assert!(runtime.find("workspace-surface-activity-edge-0").is_some());
         let (badge, _) = runtime
             .presented("workspace-surface-agent-count-0")
             .unwrap();
         assert!(
-            badge[0] > dot[0] + dot[2] / 2.0,
-            "dot {dot:?}; badge {badge:?}"
+            badge[0] > hexagon[0] + hexagon[2] / 2.0,
+            "hexagon {hexagon:?}; badge {badge:?}"
         );
-        assert!(badge[1] + badge[3] <= dot[1]);
+        assert!(badge[1] + badge[3] <= hexagon[1]);
         assert!(
             runtime
                 .elements()
@@ -614,6 +718,7 @@ mod tests {
             .update(|state, _| state.surface_activity = crate::surface_activity::Cache::default());
         runtime.frame(1.0);
         assert!(runtime.find("workspace-surface-agent-count-0").is_none());
+        assert!(runtime.find("workspace-surface-activity-edge-0").is_none());
     }
     #[test]
     fn columns_fit_the_content_width_without_a_fixed_cap() {

@@ -253,6 +253,102 @@ fn host_controls_survive_restart_and_do_not_cross_lease_fences() {
     f.cleanup();
 }
 
+#[test]
+fn stopped_assignment_heartbeats_cannot_extend_its_lease() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let first_expiry = f.assignment.lease_expires_at_ms;
+    let heartbeat_at = first_expiry - 1_000;
+    let Response::LeaseRenewed { expires_at_ms, .. } = f
+        .proxy
+        .journal
+        .heartbeat(
+            &f.principal.runner_id,
+            &f.context("heartbeat-before-stop"),
+            heartbeat_at,
+        )
+        .unwrap()
+    else {
+        panic!("expected lease renewal");
+    };
+    assert_eq!(expires_at_ms, heartbeat_at + LEASE_MS);
+    f.proxy
+        .journal
+        .control(&f.assignment.lease, Control::Stop)
+        .unwrap();
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    let Response::LeaseRenewed {
+        expires_at_ms: stopped_expiry,
+        ..
+    } = f
+        .proxy
+        .journal
+        .heartbeat(
+            &f.principal.runner_id,
+            &f.context("heartbeat-after-stop"),
+            heartbeat_at + 1_000,
+        )
+        .unwrap()
+    else {
+        panic!("expected stopped lease response");
+    };
+    assert_eq!(stopped_expiry, expires_at_ms);
+    assert!(
+        f.proxy
+            .journal
+            .db
+            .with_connection(|db| {
+                Journal::unfinished_on(db, &f.assignment.lease.assignment_id, stopped_expiry + 1)
+            })
+            .unwrap()
+            .unwrap()
+    );
+    f.cleanup();
+}
+
+#[test]
+fn replacing_runner_settles_stopped_assignment_without_restarting_it() {
+    let f = Fixture::new(FakeBackend::default());
+    f.proxy
+        .journal
+        .control(&f.assignment.lease, Control::Stop)
+        .unwrap();
+    f.proxy
+        .journal
+        .replace_process(
+            ProcessReplacement {
+                runner_id: &f.principal.runner_id,
+                resource_id: "resource-example",
+                previous_instance: "instance-example",
+                replacement_instance: "instance-next",
+                endpoint: "ws://runner.example.test/v1/runners/connect",
+            },
+            now(),
+        )
+        .unwrap();
+    let observation = f
+        .proxy
+        .journal
+        .observation(&f.assignment.lease.assignment_id, now())
+        .unwrap()
+        .unwrap();
+    assert!(observation.completed);
+    assert!(matches!(
+        observation.assignment.checkpoint.state.phase,
+        Phase::Done {
+            ending: beale_contracts::agent_state::Ending::Interrupted,
+            ..
+        }
+    ));
+    assert!(
+        f.proxy
+            .journal
+            .assignments(&f.principal.runner_id, now())
+            .unwrap()
+            .is_empty()
+    );
+    f.cleanup();
+}
+
 #[tokio::test]
 async fn checkpoint_intent_interrupted_before_commit_can_be_reconciled() {
     let mut f = Fixture::new(FakeBackend::default());

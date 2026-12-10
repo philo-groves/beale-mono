@@ -545,6 +545,17 @@ impl Journal {
             drop(query);
             for document in documents {
                 let mut assignment:Assignment=serde_json::from_str(&document)?;
+                let control: Option<String> = tx.query_row(
+                    "SELECT command FROM runner_controls WHERE assignment_id=?1 AND epoch=?2",
+                    params![assignment.lease.assignment_id, i64::try_from(assignment.lease.epoch)?],
+                    |row| row.get(0),
+                ).optional()?;
+                if control.as_deref().map(serde_json::from_str::<Control>).transpose()? == Some(Control::Stop) {
+                    // The old process is gone. A replacement must not restart stopped work.
+                    Self::abandon_on(&tx, &assignment.lease.assignment_id, now,
+                        "A stopped guest runner was replaced before cancellation was confirmed.")?;
+                    continue;
+                }
                 assignment.lease.epoch=assignment.lease.epoch.checked_add(1).ok_or_else(||fault(ErrorCode::Invalid))?;
                 assignment.lease_expires_at_ms=now.checked_add(LEASE_MS).ok_or_else(||fault(ErrorCode::Invalid))?;
                 tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1",params![assignment.lease.assignment_id,encode(&assignment)?])?;
@@ -1260,7 +1271,26 @@ impl Journal {
         self.db.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (mut assignment, _) = check_assignment(&tx, runner, context, now)?;
-            assignment.lease_expires_at_ms = now + LEASE_MS;
+            let control: Option<String> = tx
+                .query_row(
+                    "SELECT command FROM runner_controls WHERE assignment_id=?1 AND epoch=?2",
+                    params![
+                        context.lease.assignment_id,
+                        i64::try_from(context.lease.epoch)?
+                    ],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            // Heartbeats run independently of the guest's agent task. A stuck task
+            // must not keep a stopped assignment alive indefinitely.
+            if control
+                .as_deref()
+                .map(serde_json::from_str::<Control>)
+                .transpose()?
+                != Some(Control::Stop)
+            {
+                assignment.lease_expires_at_ms = now + LEASE_MS;
+            }
             tx.execute(
                 "UPDATE runner_assignments SET document=?2 WHERE id=?1",
                 params![context.lease.assignment_id, encode(&assignment)?],

@@ -282,11 +282,11 @@ pub(crate) fn sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                         .center_y()
                         .gap(6.0)
                         .mt(8.0)
-                        .child(
-                            el().size(6.0, 6.0)
-                                .radius(3.0)
-                                .fill(theme.color(if connected { "#8fd0a8" } else { "#969696" })),
-                        )
+                        .child(icon(&HEXAGON_FILLED, 6.0).color(theme.color(if connected {
+                            "#8fd0a8"
+                        } else {
+                            "#969696"
+                        })))
                         .child(muted(
                             if connected {
                                 "Connected"

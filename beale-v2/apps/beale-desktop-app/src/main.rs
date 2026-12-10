@@ -18,7 +18,6 @@ mod findings_view;
 mod fleet_connection;
 mod fleet_view;
 mod form_controls;
-mod grid_background;
 mod hive_inventory;
 mod hive_inventory_view;
 mod home_activity;
@@ -775,6 +774,7 @@ struct State {
     workspace_guidance_view: workspace_view::GuidanceView,
     workspace_details: Option<WorkspaceDetails>,
     surface_activity: surface_activity::Cache,
+    surface_hexagon_phase: f32,
     workspace_details_loading: bool,
     workspace_details_error: String,
     workspace_findings: findings_view::FindingsBoard,
@@ -1112,6 +1112,7 @@ impl Default for State {
             workspace_guidance_view: workspace_view::GuidanceView::default(),
             workspace_details: None,
             surface_activity: surface_activity::Cache::default(),
+            surface_hexagon_phase: 0.0,
             workspace_details_loading: false,
             workspace_details_error: String::new(),
             workspace_findings: findings_view::FindingsBoard::default(),
@@ -4645,28 +4646,6 @@ fn window_control(
     }
 }
 
-fn canvas_toggle(open: bool, theme: ThemeStyle<'_>) -> El {
-    let color = |value| theme.color(value);
-    let label = if open { "Close Canvas" } else { "Open Canvas" };
-    el().key("header-canvas-toggle")
-        .role("button")
-        .label(label)
-        .help(label)
-        .size(44.0, 38.0)
-        .center()
-        .hover(color("#303030"))
-        .child(icon(if open { &CANVAS_FILLED } else { &CANVAS }, 17.0).color(color("#c8c8c8")))
-        .on_press(|state: &mut State| {
-            state.canvas_open = !state.canvas_open;
-            if state.canvas_open {
-                state.session_sidenav_visible = false;
-                state.session_usage_menu = None;
-                state.session_usage_row_hovered = None;
-                state.session_usage_popup_hovered = false;
-            }
-        })
-}
-
 fn in_session(state: &State) -> bool {
     state.primary_view == PrimaryView::NewResearch
         && (state.active_session.is_some() || state.session_pending_prompt.is_some())
@@ -4981,7 +4960,6 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
     if in_session(state) {
         bar = bar.child(session_sidenav_toggle(state.session_sidenav_visible, theme));
     }
-    bar = bar.child(canvas_toggle(state.canvas_open, theme));
     if cfg!(target_os = "windows") {
         bar = bar.child(
             row()
@@ -5146,11 +5124,10 @@ fn hive_button(state: &State, theme: ThemeStyle<'_>) -> El {
         nav_button(state, PrimaryView::Fleet, "nav-hive", "Hive", &HIVE, theme).label(label);
     if let Some((_, color)) = issue {
         button = button.child(
-            el().key("hive-issue-dot")
+            icon(&HEXAGON_FILLED, 8.0)
+                .key("hive-issue-hexagon")
                 .absolute(28.0, 3.0)
-                .size(8.0, 8.0)
-                .radius(4.0)
-                .fill(theme.color(color)),
+                .color(theme.color(color)),
         );
     }
     button
@@ -5402,10 +5379,9 @@ fn provider_tab(provider: Provider, selected: bool, configured: bool, theme: The
                 .pr(1.0)
                 .child(el().grow(1.0))
                 .child(
-                    el().key(format!("provider-configured-{}", provider.key()))
-                        .size(7.0, 7.0)
-                        .radius(3.5)
-                        .fill(theme.color(HEALTHY_RING_COLOR)),
+                    icon(&HEXAGON_FILLED, 7.0)
+                        .key(format!("provider-configured-{}", provider.key()))
+                        .color(theme.color(HEALTHY_RING_COLOR)),
                 ),
         );
     }
@@ -6729,6 +6705,21 @@ fn safety_settings_view(state: &State, _cx: &mut Cx<State>) -> Vec<El> {
     permission_settings::render(state, state.appearance.style())
 }
 
+fn poll_surface_hexagons(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    if state.canvas_open
+        || !workspace_view::graph_open(state)
+        || state.workspace_surface_explorer.view() != workspace_surface_layout::View::Graph
+        || !state
+            .surface_activity
+            .has_active_subagents(state.workspace_id)
+    {
+        return false;
+    }
+    state.surface_hexagon_phase = (now / 2.4).rem_euclid(1.0) as f32;
+    tx.wake_after(Duration::from_millis(33));
+    true
+}
+
 fn view(state: &State, cx: &mut Cx<State>) -> El {
     let _text_size_scope = RenderTextSizeScope::enter(state.appearance.text_size);
     let theme = state.appearance.style();
@@ -7788,6 +7779,7 @@ fn main() -> std::process::ExitCode {
         min_size: Some((840.0, 600.0)),
         fonts: font_spec.fonts,
         families: desktop_fonts::families(saved_font),
+        poll: Some(poll_surface_hexagons),
         on_key: Some(selection_menu_key),
         ..AppSpec::new(
             "Beale",
