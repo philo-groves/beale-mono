@@ -1641,6 +1641,25 @@ pub(crate) async fn container_sync_client(
         .map(|(client, base, token)| (client, base, token, false))
 }
 
+/// Include both Desktop connections and app servers introduced through the
+/// local Hive roster. The latter may have only a peer control token.
+pub(crate) async fn container_host_ids() -> Result<Vec<String>, String> {
+    let mut servers = read_saved()?.servers;
+    if let Ok((client, base, token)) = local_fleet_client().await
+        && let Ok(roster) = hive_peers(&client, &base, &token).await
+    {
+        merge_roster(&mut servers, roster.peers);
+    }
+    let mut ids = servers
+        .into_iter()
+        .filter(|server| server.enabled)
+        .map(|server| server.id)
+        .collect::<Vec<_>>();
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
 async fn fetch_virtual_machines(
     client: &Client,
     base: &str,

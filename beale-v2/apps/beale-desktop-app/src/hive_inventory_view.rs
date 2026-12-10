@@ -56,7 +56,7 @@ enum Draft {
     },
     Container {
         engine: ContainerEngine,
-        host: Vec<String>,
+        host: String,
         image: Box<TextEdit>,
         dockerfile: Box<TextEdit>,
         dockerfile_instructions: Box<TextEdit>,
@@ -260,16 +260,23 @@ impl InventoryView {
                         }
                         // The owning app server accepts the definition before
                         // this inventory refers to it.
-                        for step in &owner_steps {
-                            let applied = crate::hive_inventory::apply_on_owner(step).await;
-                            if step.required {
-                                applied.map_err(|message| (message, None))?;
-                            }
+                        for step in owner_steps.iter().filter(|step| step.required) {
+                            crate::hive_inventory::apply_on_owner(step)
+                                .await
+                                .map_err(|message| (message, None))?;
                         }
-                        crate::hive_inventory::request(mutation)
+                        let snapshot = crate::hive_inventory::request(mutation)
                             .await
-                            .map(Ok)
-                            .map_err(|message| (message, None))
+                            .map_err(|message| (message, None))?;
+                        for step in owner_steps.iter().filter(|step| !step.required) {
+                            let _ = crate::hive_inventory::apply_on_owner(step).await;
+                        }
+                        let snapshot = if editing {
+                            snapshot
+                        } else {
+                            crate::hive_inventory::refresh_catalog(snapshot).await
+                        };
+                        Ok(Ok(snapshot))
                     })
                 });
             handle.update(move |state, _| {
@@ -364,10 +371,7 @@ impl InventoryView {
         let value = Draft::Container {
             engine,
             image_preset,
-            host: existing.map_or_else(
-                || vec![LOCAL_HOST.to_owned()],
-                |item| item.host_ids().into_iter().map(str::to_owned).collect(),
-            ),
+            host: existing.map_or_else(|| LOCAL_HOST.to_owned(), |item| item.host.clone()),
             image: Box::new(TextEdit::new(
                 existing.map_or("", |item| item.image.as_str()),
             )),
@@ -522,15 +526,8 @@ impl Editor {
                 id: self.id,
                 name,
                 engine: *engine,
-                host: host
-                    .first()
-                    .cloned()
-                    .ok_or("Choose at least one app server.")?,
-                hosts: if host.len() > 1 {
-                    host.clone()
-                } else {
-                    Vec::new()
-                },
+                host: host.clone(),
+                hosts: Vec::new(),
                 image: if *image_preset == ContainerImage::Dockerfile {
                     beale_contracts::compute::dockerfile_image(self.id, dockerfile.text.trim())
                 } else {
@@ -1150,7 +1147,7 @@ pub(crate) fn container_menu_items(state: &State, field: ContainerField) -> Vec<
                     return None;
                 };
                 Some(MenuItem {
-                    selected: host.contains(&id),
+                    selected: host == &id,
                     value: id,
                     label: member.label,
                     detail: None,
@@ -1198,13 +1195,7 @@ pub(crate) fn select_container_field(state: &mut State, field: ContainerField, v
             }
         }
         ContainerField::Host => {
-            if host.contains(&value) {
-                if host.len() > 1 {
-                    host.retain(|selected| selected != &value);
-                }
-            } else if host.len() < 32 {
-                host.push(value);
-            }
+            *host = value;
         }
     }
 }
@@ -1328,16 +1319,11 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 ),
                 row_with_control(
                     ContainerField::Host.label(),
-                    "Select the Hive app servers that will carry this container definition.",
+                    "Choose the app server that owns and runs this container.",
                     container_selector(
                         state,
                         ContainerField::Host,
-                        if host.len() == 1 {
-                            state.fleet.container_host_name(&host[0]).to_owned()
-                        } else {
-                            format!("{} app servers", host.len())
-                        }
-                        .as_str(),
+                        state.fleet.container_host_name(host),
                         theme,
                     ),
                     theme,
@@ -1438,7 +1424,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 );
                 rows.insert(5, row_with_control(
                     "Dockerfile",
-                    "Builds on every selected app server before saving. No local files are included in the build context; multi-stage COPY --from works.",
+                    "Builds on the chosen app server before saving. No local files are included in the build context; multi-stage COPY --from works.",
                     el().w_full().h(220.0).clip_rounded(8.0)
                         .fill(theme.color("#282828"))
                         .scroll(ScrollSpec { stick_bottom: false })
@@ -1599,23 +1585,23 @@ mod tests {
     }
 
     #[test]
-    fn container_editor_selects_multiple_app_servers() {
+    fn container_editor_selects_one_app_server() {
         let mut state = visual_preview::fixture("containers");
         state.fleet.inventory_view.start_container(None);
         select_container_field(&mut state, ContainerField::Host, "server-example".into());
         let Draft::Container { host, .. } = &editor(&mut state).value else {
             panic!("container draft")
         };
-        assert_eq!(host, &[LOCAL_HOST, "server-example"]);
-        let Ok(Edit::SaveContainer(container)) = editor(&mut state).save() else {
-            panic!("container edit")
-        };
-        assert_eq!(container.host_ids(), [LOCAL_HOST, "server-example"]);
-        select_container_field(&mut state, ContainerField::Host, LOCAL_HOST.into());
+        assert_eq!(host, "server-example");
         let Ok(Edit::SaveContainer(container)) = editor(&mut state).save() else {
             panic!("container edit")
         };
         assert_eq!(container.host_ids(), ["server-example"]);
+        select_container_field(&mut state, ContainerField::Host, LOCAL_HOST.into());
+        let Ok(Edit::SaveContainer(container)) = editor(&mut state).save() else {
+            panic!("container edit")
+        };
+        assert_eq!(container.host_ids(), [LOCAL_HOST]);
     }
 
     #[test]

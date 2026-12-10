@@ -326,7 +326,7 @@ impl FleetState {
                 .iter()
                 .map(|item| Member {
                     id: MemberId::Container { id: item.id },
-                    label: item.name.clone(),
+                    label: format!("{} · {}", item.name, self.container_host_name(&item.host)),
                 }),
         );
         members
@@ -1479,12 +1479,8 @@ fn container_card(item: &Container, state: &State, text_width: f32, theme: Theme
         .child(icon(glyph, 40.0).color(theme.color(color)));
     let stats = [
         stat_row(
-            "App Servers",
-            if item.host_ids().len() == 1 {
-                state.fleet.container_host_name(&item.host).to_owned()
-            } else {
-                format!("{} selected", item.host_ids().len())
-            },
+            "App Server",
+            state.fleet.container_host_name(&item.host).to_owned(),
             theme,
         ),
         stat_row("Engine", item.engine.label().to_owned(), theme),

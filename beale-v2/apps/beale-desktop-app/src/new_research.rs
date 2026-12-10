@@ -62,6 +62,10 @@ pub(crate) fn swarm_enabled(state: &State) -> bool {
     })
 }
 
+pub(crate) fn subagents_selected(state: &State) -> bool {
+    swarm_enabled(state) && state.new_research_swarm == SwarmConfiguration::Subagents
+}
+
 pub(crate) fn swarm_menu_items(state: &State) -> Vec<in_place_menu::MenuItem> {
     if !swarm_enabled(state) {
         return Vec::new();
@@ -101,7 +105,7 @@ impl ComputePurpose {
     const ALL: [Self; 4] = [Self::Agent, Self::Lead, Self::Discovery, Self::Validation];
 
     fn visible(state: &State) -> &'static [Self] {
-        if swarm_enabled(state) && state.new_research_swarm == SwarmConfiguration::Subagents {
+        if subagents_selected(state) {
             &[Self::Lead, Self::Discovery, Self::Validation]
         } else {
             &[Self::Agent]
@@ -1086,7 +1090,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
     let limit_font = ui_font(13.0, 400.0);
     let limit_padding_y = ((32.0 - limit_font.line_px()) * 0.5).max(0.0);
     let time_limit = crate::workspace_creation::row_with_control(
-        "Time Limit",
+        "Max Time Limit",
         "Minutes before wind-down; up to 10 more to finish.",
         text_input(&state.new_research_time_limit_minutes, limit_font)
             .key("new-research-time-limit")
@@ -1135,7 +1139,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
     let compute = crate::settings_form_card(
         std::iter::once(swarm_row)
             .chain(compute_rows)
-            .chain(std::iter::once(swarm_max))
+            .chain(subagents_selected(state).then_some(swarm_max))
             .chain(std::iter::once(time_limit)),
         theme,
     )
@@ -2364,10 +2368,9 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
         .active_session
         .as_ref()
         .and_then(|detail| detail.compute.as_ref())
-        .map_or(
-            state.new_research_swarm == SwarmConfiguration::Subagents,
-            |compute| compute.swarm_configuration == "subagents",
-        );
+        .map_or(subagents_selected(state), |compute| {
+            compute.swarm_configuration == "subagents"
+        });
     if state.session_busy && state.session_stop_id.is_some() && has_text && orchestrated {
         let steering = el()
             .key("new-research-steer")
@@ -3068,12 +3071,8 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
-        assert!(runtime.find("new-research-swarm-max").is_some());
+        assert!(runtime.find("new-research-swarm-max").is_none());
         assert!(runtime.find("new-research-time-limit").is_some());
-        assert!(
-            runtime.find("new-research-swarm-max").unwrap().1
-                < runtime.find("new-research-time-limit").unwrap().1
-        );
         assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
         assert!(runtime.find(ComputePurpose::Discovery.key()).is_none());
         assert!(runtime.find(ComputePurpose::Validation.key()).is_none());
@@ -3082,6 +3081,11 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_none());
+        assert!(runtime.find("new-research-swarm-max").is_some());
+        assert!(
+            runtime.find("new-research-swarm-max").unwrap().1
+                < runtime.find("new-research-time-limit").unwrap().1
+        );
         for purpose in [
             ComputePurpose::Lead,
             ComputePurpose::Discovery,
@@ -3096,6 +3100,8 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
         assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
+        assert!(runtime.find("new-research-swarm-max").is_none());
+        assert!(runtime.find("new-research-time-limit").is_some());
     }
 
     #[test]

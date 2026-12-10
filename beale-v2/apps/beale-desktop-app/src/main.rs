@@ -2666,7 +2666,7 @@ fn start_session_turn(state: &mut State) {
         0
     };
 
-    let swarm_max_agents = if session_id.is_empty() {
+    let swarm_max_agents = if session_id.is_empty() && new_research::subagents_selected(state) {
         let Some(value) = state
             .new_research_swarm_max_agents
             .text
@@ -2686,9 +2686,7 @@ fn start_session_turn(state: &mut State) {
         time_limit_minutes,
         swarm_max_agents,
         compute: session_id.is_empty().then(|| {
-            if new_research::swarm_enabled(state)
-                && state.new_research_swarm == new_research::SwarmConfiguration::Subagents
-            {
+            if new_research::subagents_selected(state) {
                 beale_contracts::compute::Selection {
                     lead: state.new_research_compute[1],
                     discovery: state.new_research_compute[2],

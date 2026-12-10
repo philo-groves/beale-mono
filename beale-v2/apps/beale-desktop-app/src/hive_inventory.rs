@@ -46,8 +46,114 @@ pub(crate) async fn request(
     .map_err(|_| "Invalid Hive inventory response.".into())
 }
 
-/// Build the exact submitted Dockerfile on every selected owner before any
-/// inventory copy is changed. Each owner repeats this check at its write route.
+async fn remote_containers(host: &str) -> Result<Vec<Container>, String> {
+    use beale_contracts::compute::{
+        INVENTORY_PATH, MAX_INVENTORY_BYTES, PEER_CONTAINER_LIST_PATH, Snapshot,
+    };
+    let (client, base, token, peer) = crate::fleet_connection::container_sync_client(host).await?;
+    let path = if peer {
+        PEER_CONTAINER_LIST_PATH
+    } else {
+        INVENTORY_PATH
+    };
+    let response = client
+        .get(format!("{base}{path}"))
+        .bearer_auth(token)
+        .timeout(std::time::Duration::from_secs(5))
+        .send()
+        .await
+        .map_err(|_| "Could not load remote containers.".to_owned())?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("Remote container inventory is unavailable.".into());
+    }
+    let bytes = crate::fleet_connection::read_limited(response, MAX_INVENTORY_BYTES + 1024).await?;
+    let containers: Vec<Container> = if peer {
+        serde_json::from_slice(&bytes)
+            .map_err(|_| "Invalid remote container inventory.".to_owned())?
+    } else {
+        serde_json::from_slice::<Snapshot>(&bytes)
+            .map_err(|_| "Invalid remote container inventory.".to_owned())?
+            .inventory
+            .containers
+    };
+    Ok(containers
+        .into_iter()
+        .filter(|container| container.host_ids().contains(&LOCAL_HOST))
+        .map(|mut container| {
+            container.host = host.to_owned();
+            container.hosts.clear();
+            container
+        })
+        .collect())
+}
+
+/// Keep the origin's cluster catalog aligned with definitions owned by Hive
+/// peers. A failed peer read leaves its last known references in place.
+pub(crate) async fn refresh_catalog(
+    mut snapshot: beale_contracts::compute::Snapshot,
+) -> beale_contracts::compute::Snapshot {
+    use beale_contracts::compute::Mutation;
+    let hosts = crate::fleet_connection::container_host_ids()
+        .await
+        .unwrap_or_default();
+    let reads =
+        futures_util::future::join_all(hosts.iter().map(|host| remote_containers(host))).await;
+    for (host, result) in hosts.iter().zip(reads) {
+        let Ok(containers) = result else { continue };
+        for edit in catalog_edits(&snapshot.inventory, host, &containers) {
+            for _ in 0..2 {
+                let mutation = Mutation {
+                    expected_revision: snapshot.revision,
+                    edit: edit.clone(),
+                };
+                match request(Some(mutation)).await {
+                    Ok(updated) => {
+                        snapshot = updated;
+                        break;
+                    }
+                    Err(_) => {
+                        if let Ok(current) = request(None).await {
+                            snapshot = current;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    snapshot
+}
+
+fn catalog_edits(inventory: &Inventory, host: &str, containers: &[Container]) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    for container in containers {
+        match inventory
+            .containers
+            .iter()
+            .find(|item| item.id == container.id)
+        {
+            None => edits.push(Edit::SaveContainer(container.clone())),
+            Some(existing)
+                if existing.host == host && existing.hosts.is_empty() && existing != container =>
+            {
+                edits.push(Edit::SaveContainer(container.clone()));
+            }
+            _ => {}
+        }
+    }
+    for existing in &inventory.containers {
+        if existing.host == host
+            && existing.hosts.is_empty()
+            && !containers.iter().any(|item| item.id == existing.id)
+        {
+            edits.push(Edit::RemoveContainer(existing.id));
+        }
+    }
+    edits
+}
+
+/// Build the submitted Dockerfile on its owning app server before saving.
 pub(crate) struct DockerfileBuildFailure {
     pub(crate) message: String,
     pub(crate) diagnostic: String,
@@ -497,6 +603,39 @@ mod tests {
             allow_auto_scaling: false,
             max_concurrent_agents: 1,
         }
+    }
+
+    #[test]
+    fn remote_catalog_adds_updates_and_prunes_only_that_hosts_references() {
+        let mut inventory = Inventory {
+            clusters: Vec::new(),
+            containers: vec![
+                container(1, LOCAL_HOST),
+                container(2, "server-example"),
+                container(3, "server-example"),
+                container(4, "other-example"),
+            ],
+        };
+        let mut updated = container(2, "server-example");
+        updated.name = "Updated example container".into();
+        let discovered = container(5, "server-example");
+        assert_eq!(
+            catalog_edits(
+                &inventory,
+                "server-example",
+                &[updated.clone(), discovered.clone()]
+            ),
+            vec![
+                Edit::SaveContainer(updated),
+                Edit::SaveContainer(discovered),
+                Edit::RemoveContainer(uuid::Uuid::from_u128(3)),
+            ]
+        );
+        inventory.containers[2].hosts = vec!["server-example".into()];
+        assert!(
+            !catalog_edits(&inventory, "server-example", &[])
+                .contains(&Edit::RemoveContainer(uuid::Uuid::from_u128(3)))
+        );
     }
 
     #[tokio::test]

@@ -93,6 +93,39 @@ fn invalid_import_never_commits_partial_configuration() {
     std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
+fn new_multi_host_container_edits_are_rejected() {
+    let root = root();
+    let db = HostDatabase::open(&root).unwrap();
+    let container = Container {
+        id: Uuid::new_v4(),
+        name: "Example container".into(),
+        engine: ContainerEngine::Docker,
+        host: LOCAL_HOST.into(),
+        hosts: vec![LOCAL_HOST.into(), "server-example".into()],
+        image: "registry.example.test/os:stable".into(),
+        dockerfile: None,
+        allow_auto_scaling: false,
+        max_concurrent_agents: 1,
+    };
+    let revision = db.compute_inventory().unwrap().revision;
+    assert!(
+        db.edit_compute_inventory(Mutation {
+            expected_revision: revision,
+            edit: Edit::SaveContainer(container),
+        })
+        .is_err()
+    );
+    assert!(
+        db.compute_inventory()
+            .unwrap()
+            .inventory
+            .containers
+            .is_empty()
+    );
+    drop(db);
+    std::fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn session_and_automation_selections_commit_atomically_and_survive_restart() {
     let root = root();
     let db = HostDatabase::open(&root).unwrap();

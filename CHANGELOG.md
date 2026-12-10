@@ -28,7 +28,9 @@
 
 #### Changed
 
-- V2 New Research shortens the Time Limit and Max Concurrent Agents field guidance and centers both inputs' text vertically.
+- V2 Hive container setup selects one owning app server. Hive discovers containers from connected app servers and catalogs them for cross-host cluster membership and Swarm placement. Existing multi-host definitions remain readable. Protocol 3.44 adds peer container inventory reads; update Desktop and app servers together.
+
+- V2 New Research labels the time field Max Time Limit, shortens field guidance, and centers limit inputs vertically. Max Concurrent Agents appears only with an enabled, selected Swarm; hidden values are not submitted.
 
 - V2 Findings ledger rating chips omit their hexagon, and score pairs show Impact and Reach labels.
 

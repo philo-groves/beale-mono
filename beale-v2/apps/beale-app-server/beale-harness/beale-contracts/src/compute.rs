@@ -98,8 +98,7 @@ pub struct Container {
     pub name: String,
     pub engine: ContainerEngine,
     pub host: String,
-    /// Additional Hive app servers carrying the same definition. Empty keeps
-    /// the legacy single-host record unchanged.
+    /// Legacy multi-host definitions remain readable; new edits use one owner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hosts: Vec<String>,
     pub image: String,
@@ -327,6 +326,8 @@ pub const INVENTORY_PATH: &str = "/v1/hive/inventory";
 pub const INVENTORY_EDIT_PATH: &str = "/v1/hive/inventory/edit";
 /// A container-only edit admitted from an enabled Hive peer.
 pub const PEER_CONTAINER_SYNC_PATH: &str = "/v1/hive/containers/sync";
+/// Lists definitions owned by this app server for a paired Hive peer.
+pub const PEER_CONTAINER_LIST_PATH: &str = "/v1/hive/containers";
 pub const DOCKERFILE_VALIDATE_PATH: &str = "/v1/hive/containers/dockerfile/validate";
 pub const PEER_DOCKERFILE_VALIDATE_PATH: &str = "/v1/hive/containers/dockerfile/validate-peer";
 pub const DOCKERFILE_DRAFT_PATH: &str = "/v1/hive/containers/dockerfile/draft";

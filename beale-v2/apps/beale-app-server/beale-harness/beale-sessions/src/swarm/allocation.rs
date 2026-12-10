@@ -197,6 +197,91 @@ pub fn candidates(
     Ok(result)
 }
 
+#[cfg(test)]
+mod cluster_container_tests {
+    use super::*;
+    use beale_contracts::compute::{Cluster, Container, ContainerEngine, Member, WorkspaceScope};
+
+    #[test]
+    fn cluster_places_distinct_containers_on_three_app_servers() {
+        let hosts = [LOCAL_HOST, "server-linux", "server-macos"];
+        let containers = hosts
+            .iter()
+            .enumerate()
+            .map(|(index, host)| Container {
+                id: uuid::Uuid::from_u128(index as u128 + 1),
+                name: format!("Example container {index}"),
+                engine: ContainerEngine::Docker,
+                host: (*host).into(),
+                hosts: Vec::new(),
+                image: "example.test/research:1".into(),
+                dockerfile: None,
+                allow_auto_scaling: false,
+                max_concurrent_agents: 1,
+            })
+            .collect::<Vec<_>>();
+        let cluster = Cluster {
+            id: uuid::Uuid::from_u128(10),
+            name: "Example cross-host cluster".into(),
+            members: containers
+                .iter()
+                .map(|container| Member {
+                    id: MemberId::Container { id: container.id },
+                    label: container.name.clone(),
+                })
+                .collect(),
+            workspace_scope: WorkspaceScope::default(),
+        };
+        let inventory = Inventory {
+            clusters: vec![cluster.clone()],
+            containers,
+        };
+        let selection = Selection {
+            discovery: Some(cluster.id),
+            ..Selection::default()
+        };
+        assert_eq!(
+            eligible_hosts(
+                &inventory,
+                &selection,
+                "workspace-example",
+                Purpose::Discovery
+            )
+            .unwrap(),
+            hosts
+        );
+        let snapshots = hosts
+            .iter()
+            .map(|host| {
+                (
+                    (*host).to_owned(),
+                    Snapshot {
+                        memory_available: 1_000_000,
+                        disk_available: 1_000_000,
+                        machines: Vec::new(),
+                        warm_resources: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+        let result = candidates(
+            &inventory,
+            &selection,
+            "workspace-example",
+            Purpose::Discovery,
+            snapshots,
+        )
+        .unwrap();
+        assert_eq!(result.len(), 3);
+        for candidate in result {
+            let Resource::Container { definition } = candidate.resource else {
+                panic!("expected container candidate")
+            };
+            assert_eq!(candidate.host, definition.host);
+        }
+    }
+}
+
 pub const MIGRATION: &str = "
 CREATE TABLE swarm_compute_placements(assignment_id TEXT PRIMARY KEY, candidate TEXT NOT NULL, runtime_id TEXT, runner_id TEXT, released INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE swarm_compute_runners(host TEXT NOT NULL,runtime_id TEXT NOT NULL,runner_id TEXT NOT NULL,PRIMARY KEY(host,runtime_id));

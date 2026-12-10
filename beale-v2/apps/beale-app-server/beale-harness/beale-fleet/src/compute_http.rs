@@ -20,6 +20,7 @@ pub(super) fn router(token: String, db: HostDatabase) -> Router {
         .route(compute::INVENTORY_PATH, get(read))
         .route(compute::INVENTORY_EDIT_PATH, post(edit))
         .route(compute::PEER_CONTAINER_SYNC_PATH, post(sync_container))
+        .route(compute::PEER_CONTAINER_LIST_PATH, get(list_peer_containers))
         .route(compute::DOCKERFILE_VALIDATE_PATH, post(validate_dockerfile))
         .route(
             compute::PEER_DOCKERFILE_VALIDATE_PATH,
@@ -35,6 +36,24 @@ async fn read(State(s): State<Service>, headers: HeaderMap) -> Result<Json<Snaps
     authorize(&s, &headers)?;
     s.db.compute_inventory()
         .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+async fn list_peer_containers(
+    State(s): State<Service>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Container>>, StatusCode> {
+    authorize_peer(&s, &headers)?;
+    s.db.compute_inventory()
+        .map(|snapshot| {
+            Json(
+                snapshot
+                    .inventory
+                    .containers
+                    .into_iter()
+                    .filter(|container| container.host_ids().contains(&compute::LOCAL_HOST))
+                    .collect(),
+            )
+        })
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 async fn edit(
@@ -284,7 +303,27 @@ mod tests {
         );
         assert_eq!(
             db.compute_inventory().unwrap().inventory.containers,
-            vec![container]
+            vec![container.clone()]
+        );
+        let list = |token: &str| {
+            Request::builder()
+                .uri(compute::PEER_CONTAINER_LIST_PATH)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        let listed = app.clone().oneshot(list(&peer_token)).await.unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed: Vec<Container> =
+            serde_json::from_slice(&to_bytes(listed.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(listed, vec![container.clone()]);
+        assert_eq!(
+            app.clone()
+                .oneshot(list("invalid-token"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
         );
         let mut invalid = db.compute_inventory().unwrap().inventory.containers[0].clone();
         let source = "RUN echo example";

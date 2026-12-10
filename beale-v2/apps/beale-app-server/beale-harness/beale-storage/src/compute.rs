@@ -106,6 +106,13 @@ impl HostDatabase {
         self.with_connection(|db| snapshot(db))
     }
     pub fn edit_compute_inventory(&self, mutation: Mutation) -> Result<Snapshot> {
+        if matches!(&mutation.edit, Edit::SaveContainer(container) if !container.hosts.is_empty()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Choose one owning app server for a container.",
+            )
+            .into());
+        }
         self.with_connection(|db| {
             let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let mut saved = snapshot(&tx)?;
