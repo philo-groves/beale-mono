@@ -96,7 +96,7 @@ impl QuickAccessGroup {
         match self {
             Self::Workspaces => &[D::NewWorkspace, D::NewResearch, D::QuickChat],
             Self::Automations => &[D::ScheduleJob, D::ListenForEvent],
-            Self::Hive => &[D::Clusters, D::AppServers, D::Virtualization],
+            Self::Hive => &[D::AppServers, D::Clusters, D::Virtualization],
             Self::Settings => &[
                 D::Safety,
                 D::Appearance,

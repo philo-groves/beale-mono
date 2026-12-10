@@ -1083,15 +1083,18 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 theme,
             )
         });
+    let limit_font = ui_font(13.0, 400.0);
+    let limit_padding_y = ((32.0 - limit_font.line_px()) * 0.5).max(0.0);
     let time_limit = crate::workspace_creation::row_with_control(
-        "Time Limit (min)",
-        "Optional session and Swarm limit. Work winds down at the limit, with up to 10 minutes to finish.",
-        text_input(&state.new_research_time_limit_minutes, ui_font(13.0, 400.0))
+        "Time Limit",
+        "Minutes before wind-down; up to 10 more to finish.",
+        text_input(&state.new_research_time_limit_minutes, limit_font)
             .key("new-research-time-limit")
             .single_line()
             .w(106.0)
             .h(32.0)
-            .padding(7.0)
+            .px(7.0)
+            .py(limit_padding_y)
             .placeholder("No limit", theme.color("#888888"))
             .radius(8.0)
             .continuous_corners()
@@ -1107,14 +1110,15 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
         theme,
     );
     let swarm_max = crate::workspace_creation::row_with_control(
-        "Swarm Max Agents",
-        "Maximum concurrent agents in this session, including the lead. Queued work waits for capacity.",
-        text_input(&state.new_research_swarm_max_agents, ui_font(13.0, 400.0))
+        "Max Concurrent Agents",
+        "Concurrent agent cap, including the lead.",
+        text_input(&state.new_research_swarm_max_agents, limit_font)
             .key("new-research-swarm-max")
             .single_line()
             .w(106.0)
             .h(32.0)
-            .padding(7.0)
+            .px(7.0)
+            .py(limit_padding_y)
             .radius(8.0)
             .continuous_corners()
             .fill(theme.color("#303030"))

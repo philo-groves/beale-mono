@@ -25,9 +25,9 @@ use crate::{
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum FleetSection {
+    #[default]
     AppServers,
     VirtualMachines,
-    #[default]
     Clusters,
 }
 
@@ -207,7 +207,7 @@ impl Default for FleetState {
 }
 
 impl FleetSection {
-    const ALL: [Self; 3] = [Self::Clusters, Self::AppServers, Self::VirtualMachines];
+    const ALL: [Self; 3] = [Self::AppServers, Self::Clusters, Self::VirtualMachines];
 
     fn index(self) -> usize {
         match self {

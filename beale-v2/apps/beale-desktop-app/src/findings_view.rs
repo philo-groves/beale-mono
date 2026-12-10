@@ -568,7 +568,7 @@ fn rating_chip(record: &Summary, theme: ThemeStyle<'_>) -> El {
     row()
         .key(format!("finding-row-{}-impact", record.id))
         .help(format!(
-            "Impact {} + reachability {}",
+            "Impact: {}; Reach: {}",
             record
                 .impact_score
                 .map_or("unrated".into(), |v| v.to_string()),
@@ -578,12 +578,10 @@ fn rating_chip(record: &Summary, theme: ThemeStyle<'_>) -> El {
         ))
         .h(20.0)
         .px(7.0)
-        .gap(5.0)
         .center_y()
         .radius(6.0)
         .continuous_corners()
         .fill(color.alpha(0.12))
-        .child(icon(&HEXAGON_FILLED, 6.0).color(color))
         .child(text(label).font(ui_font(11.0, 600.0)).color(color))
 }
 
@@ -617,9 +615,19 @@ fn finding_row(record: &Summary, theme: ThemeStyle<'_>) -> El {
         .child(rating_chip(record, theme));
     if let (Some(impact), Some(reachability)) = (record.impact_score, record.reachability_score) {
         header = header.child(
-            text(format!("{impact} + {reachability}"))
-                .font(ui_font(11.0, 500.0))
-                .color(theme.color("#999999")),
+            row()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(format!("{impact} Impact"))
+                        .font(ui_font(11.0, 500.0))
+                        .color(theme.color("#999999")),
+                )
+                .child(
+                    text(format!("{reachability} Reach"))
+                        .font(ui_font(11.0, 500.0))
+                        .color(theme.color("#999999")),
+                ),
         );
     }
     header = header.child(el().grow(1.0)).child(

@@ -28,6 +28,12 @@
 
 #### Changed
 
+- V2 New Research shortens the Time Limit and Max Concurrent Agents field guidance and centers both inputs' text vertically.
+
+- V2 Findings ledger rating chips omit their hexagon, and score pairs show Impact and Reach labels.
+
+- V2 Hive opens on App Servers by default and lists it first in Hive navigation.
+
 - V2 Surfaces and Swarm graphs no longer draw a dot-grid background.
 
 - V2 desktop status markers, finding ledger and plot markers, and surface graph nodes use hexagons in place of dots, diamonds, and circles. Surface hexagon edges animate while subagents are active.

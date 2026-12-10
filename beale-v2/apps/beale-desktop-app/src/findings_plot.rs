@@ -80,6 +80,8 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
     let bottom = top + h;
     let plot_height = bottom + 85.0;
     let middle = [left + w / 2.0, top + h / 2.0];
+    let reach_label = "Reach →";
+    let reach_label_width = rune::text::measure(reach_label, &[], ui_font(13.0, 600.0), None).0;
     let mut graph = el()
         .key("findings-plot")
         .size(width, plot_height)
@@ -169,8 +171,8 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
     graph = graph
         .child(canvas(grid).absolute(0.0, 0.0).size(width, plot_height))
         .child(
-            text("Reachability →")
-                .absolute((right - 130.0).max(left), bottom + 36.0)
+            text(reach_label)
+                .absolute((right - reach_label_width).max(left), bottom + 36.0)
                 .font(ui_font(13.0, 600.0))
                 .color(theme.color("#dddddd")),
         )
