@@ -183,12 +183,6 @@ pub(crate) static FLEET_WINDOWS: Icon = Icon {
     body: include_str!("../assets/fleet-logos/windows.svg"),
 };
 
-pub(crate) static PLUGIN_META: Icon = Icon {
-    name: "tabler-brand-meta",
-    view: 24.0,
-    body: include_str!("../assets/plugin-logos/meta.svg"),
-};
-
 pub(crate) static FLEET_QR: Icon = Icon {
     name: "beale-fleet-qr",
     view: 24.0,
@@ -205,18 +199,6 @@ pub(crate) static FEATURES: Icon = Icon {
     name: "beale-features",
     view: 24.0,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 3 2.8 8 12 13l9.2-5L12 3ZM2.8 12 12 17l9.2-5M2.8 16 12 21l9.2-5"/>"#,
-};
-
-pub(crate) static EXTENSION_DEVICE: Icon = Icon {
-    name: "beale-extension-device",
-    view: 24.0,
-    body: r#"<rect x="6" y="2" width="12" height="20" rx="2.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 18h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
-};
-
-pub(crate) static EXTENSION_FLAG: Icon = Icon {
-    name: "beale-extension-flag",
-    view: 24.0,
-    body: r#"<path d="M5 21V4m0 1c3-2 5 2 8 0s5 1 7 0v11c-2 1-4-2-7 0s-5-2-8 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 pub(crate) static RESEARCH_KITS: Icon = Icon {
@@ -429,21 +411,13 @@ pub(crate) static PODMAN: Icon = Icon {
 mod tests {
     use super::{
         AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, DOCKER, FILTER, FINDINGS, FLEET_APPLE, FLEET_LINUX,
-        FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED, PLUGIN_META, PODMAN, RUNBOOK,
-        SESSION_CACHE_RATE, SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING, VIEW,
-        WORKSPACE_SURFACES,
+        FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED, PODMAN, RUNBOOK, SESSION_CACHE_RATE,
+        SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING, VIEW, WORKSPACE_SURFACES,
     };
 
     #[test]
     fn vendor_svgs_rasterize_in_rune() {
-        for mark in [
-            &FLEET_APPLE,
-            &FLEET_WINDOWS,
-            &FLEET_LINUX,
-            &PLUGIN_META,
-            &DOCKER,
-            &PODMAN,
-        ] {
+        for mark in [&FLEET_APPLE, &FLEET_WINDOWS, &FLEET_LINUX, &DOCKER, &PODMAN] {
             let coverage = rune::text::icon_coverage(mark, 32);
             assert!(
                 coverage.iter().filter(|&&pixel| pixel > 0).count() > 40,

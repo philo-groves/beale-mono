@@ -271,23 +271,27 @@ impl InventoryView {
                         for step in owner_steps.iter().filter(|step| !step.required) {
                             let _ = crate::hive_inventory::apply_on_owner(step).await;
                         }
-                        let snapshot = if editing {
-                            snapshot
+                        let (snapshot, unavailable_hosts) = if editing {
+                            (snapshot, 0)
                         } else {
                             crate::hive_inventory::refresh_catalog(snapshot).await
                         };
-                        Ok(Ok(snapshot))
+                        Ok(Ok((snapshot, unavailable_hosts)))
                     })
                 });
             handle.update(move |state, _| {
                 let view = &mut state.fleet.inventory_view;
                 view.busy = false;
                 match result {
-                    Ok(Ok(snapshot)) => {
+                    Ok(Ok((snapshot, unavailable_hosts))) => {
                         view.inventory = snapshot.inventory;
                         view.revision = snapshot.revision;
                         view.load_error = false;
-                        view.scope_error.clear();
+                        view.scope_error = match unavailable_hosts {
+                            0 => String::new(),
+                            1 => "Containers could not be loaded from one app server.".into(),
+                            count => format!("Containers could not be loaded from {count} app servers."),
+                        };
                         if editing && view.editor.as_ref().map(|e| e.id) == editor_id {
                             view.editor = None;
                         }
@@ -827,6 +831,11 @@ pub(crate) fn load_error(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
         .then(|| note("Could not load saved Hive inventory.", theme))
 }
 
+pub(crate) fn inventory_notice(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    let message = &state.fleet.inventory_view.scope_error;
+    (!message.is_empty()).then(|| note(message, theme))
+}
+
 fn cluster_card(
     mark: &'static Icon,
     name: &str,
@@ -1043,9 +1052,7 @@ pub(crate) fn clusters(state: &State, theme: ThemeStyle<'_>, columns: usize) -> 
     }
     let mut content = vec![header];
     content.extend(load_error(state, theme));
-    if !state.fleet.inventory_view.scope_error.is_empty() {
-        content.push(note(&state.fleet.inventory_view.scope_error, theme));
-    }
+    content.extend(inventory_notice(state, theme));
     content.push(cards);
     content
 }
@@ -1772,7 +1779,10 @@ mod tests {
     #[test]
     fn cluster_member_fields_filter_choices_and_keep_multiple_selections() {
         let mut state = visual_preview::fixture("clusters");
-        for name in ["Example Container A", "Example Container B"] {
+        for (name, host) in [
+            ("Example Container A", LOCAL_HOST),
+            ("Example Container B", "server-example"),
+        ] {
             state
                 .fleet
                 .inventory_view
@@ -1782,7 +1792,7 @@ mod tests {
                     id: Uuid::new_v4(),
                     name: name.to_owned(),
                     engine: ContainerEngine::Docker,
-                    host: LOCAL_HOST.to_owned(),
+                    host: host.to_owned(),
                     hosts: Vec::new(),
                     image: "example/image".to_owned(),
                     dockerfile: None,
@@ -1817,6 +1827,7 @@ mod tests {
         }
         let members = cluster_member_items(&runtime.state, field);
         assert_eq!(members.len(), 2);
+        assert!(members[1].label.contains("Example Container B"));
         assert!(!members[0].selected);
         assert!(members[1].selected);
     }

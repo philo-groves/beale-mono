@@ -144,6 +144,8 @@
 
 #### Removed
 
+- V2 no longer bundles Apple Security Devices, Apple Target Flags, Meta Skills, or Microsoft Security Devices. Plugin support and user-installed packages remain available.
+
 - V2 header no longer shows the manual Open Canvas / Close Canvas button; opening a subagent or surface still opens its canvas.
 
 - Removed the obsolete Sidebar View metric from v2 feature cards.
@@ -293,6 +295,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Hive refreshes containers from connected app servers under their canonical host IDs, so they appear in Virtualization and cluster member choices. Failed remote reads are reported in those views.
 
 - V2 workspace Findings Ledger and Plot fit the main content height without a persistent outer scrollbar; Plot also accounts for wrapped legend rows and the collapsed unrated section.
 

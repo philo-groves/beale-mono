@@ -1324,6 +1324,8 @@ fn merge_roster(servers: &mut Vec<FleetServer>, peers: Vec<Peer>) {
             if !saved.operator {
                 saved.token = rostered.token;
             }
+            // Cluster members and container owners use the app-server's Hive ID.
+            saved.id = rostered.id;
             saved.enabled = rostered.enabled;
         } else if servers.len() < MAX_CONNECTIONS {
             servers.push(rostered);
@@ -1633,8 +1635,9 @@ pub(crate) async fn container_sync_client(
             .find(|peer| peer.host_id == host_id && peer.enabled && !peer.control_token.is_empty())
     {
         let status = tailnet_status().await?;
-        let client = remote_client(&peer.endpoint, &status)?;
-        return Ok((client, peer.endpoint, peer.control_token, true));
+        let (base, _, _) = normalize_endpoint(&peer.endpoint)?;
+        let client = remote_client(&base, &status)?;
+        return Ok((client, base, peer.control_token, true));
     }
     fleet_client(host_id)
         .await
@@ -2124,6 +2127,7 @@ mod tests {
             protocol_major: PROTOCOL_MAJOR,
         };
         let mut saved = server_from_peer(first.clone()).unwrap();
+        let first_id = first.host_id.clone();
         saved.id = uuid::Uuid::new_v4().to_string();
         saved.display_name = "Example workstation".to_owned();
         let mut servers = vec![saved];
@@ -2136,6 +2140,7 @@ mod tests {
             }],
         );
         assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].id, first_id);
         assert_eq!(servers[0].display_name, "Example workstation");
         assert_eq!(servers[0].token, "b".repeat(64));
         assert!(!servers[0].enabled);

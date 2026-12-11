@@ -47,10 +47,31 @@ pub(crate) async fn request(
 }
 
 async fn remote_containers(host: &str) -> Result<Vec<Container>, String> {
+    let (client, base, token, peer) = crate::fleet_connection::container_sync_client(host).await?;
+    let containers = match read_remote_containers(&client, &base, &token, peer).await {
+        Ok(containers) => containers,
+        Err(peer_error) if peer => {
+            // A paired Desktop can still read a host whose peer route is unavailable.
+            let Ok((client, base, token)) = crate::fleet_connection::fleet_client(host).await
+            else {
+                return Err(peer_error);
+            };
+            read_remote_containers(&client, &base, &token, false).await?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(normalize_remote_containers(host, containers))
+}
+
+async fn read_remote_containers(
+    client: &reqwest::Client,
+    base: &str,
+    token: &str,
+    peer: bool,
+) -> Result<Vec<Container>, String> {
     use beale_contracts::compute::{
         INVENTORY_PATH, MAX_INVENTORY_BYTES, PEER_CONTAINER_LIST_PATH, Snapshot,
     };
-    let (client, base, token, peer) = crate::fleet_connection::container_sync_client(host).await?;
     let path = if peer {
         PEER_CONTAINER_LIST_PATH
     } else {
@@ -76,7 +97,11 @@ async fn remote_containers(host: &str) -> Result<Vec<Container>, String> {
             .inventory
             .containers
     };
-    Ok(containers
+    Ok(containers)
+}
+
+fn normalize_remote_containers(host: &str, containers: Vec<Container>) -> Vec<Container> {
+    containers
         .into_iter()
         .filter(|container| container.host_ids().contains(&LOCAL_HOST))
         .map(|mut container| {
@@ -84,23 +109,29 @@ async fn remote_containers(host: &str) -> Result<Vec<Container>, String> {
             container.hosts.clear();
             container
         })
-        .collect())
+        .collect()
 }
 
 /// Keep the origin's cluster catalog aligned with definitions owned by Hive
 /// peers. A failed peer read leaves its last known references in place.
 pub(crate) async fn refresh_catalog(
     mut snapshot: beale_contracts::compute::Snapshot,
-) -> beale_contracts::compute::Snapshot {
+) -> (beale_contracts::compute::Snapshot, usize) {
     use beale_contracts::compute::Mutation;
     let hosts = crate::fleet_connection::container_host_ids()
         .await
         .unwrap_or_default();
     let reads =
         futures_util::future::join_all(hosts.iter().map(|host| remote_containers(host))).await;
+    let mut unavailable_hosts = 0;
     for (host, result) in hosts.iter().zip(reads) {
-        let Ok(containers) = result else { continue };
+        let Ok(containers) = result else {
+            unavailable_hosts += 1;
+            continue;
+        };
+        let mut host_failed = false;
         for edit in catalog_edits(&snapshot.inventory, host, &containers) {
+            let mut applied = false;
             for _ in 0..2 {
                 let mutation = Mutation {
                     expected_revision: snapshot.revision,
@@ -109,6 +140,7 @@ pub(crate) async fn refresh_catalog(
                 match request(Some(mutation)).await {
                     Ok(updated) => {
                         snapshot = updated;
+                        applied = true;
                         break;
                     }
                     Err(_) => {
@@ -120,9 +152,11 @@ pub(crate) async fn refresh_catalog(
                     }
                 }
             }
+            host_failed |= !applied;
         }
+        unavailable_hosts += usize::from(host_failed);
     }
-    snapshot
+    (snapshot, unavailable_hosts)
 }
 
 fn catalog_edits(inventory: &Inventory, host: &str, containers: &[Container]) -> Vec<Edit> {
@@ -635,6 +669,16 @@ mod tests {
         assert!(
             !catalog_edits(&inventory, "server-example", &[])
                 .contains(&Edit::RemoveContainer(uuid::Uuid::from_u128(3)))
+        );
+    }
+
+    #[test]
+    fn remote_owned_containers_use_the_hive_host_id() {
+        let owned = container(1, LOCAL_HOST);
+        let foreign = container(2, "other-example");
+        assert_eq!(
+            normalize_remote_containers("server-example", vec![owned, foreign]),
+            vec![container(1, "server-example")]
         );
     }
 

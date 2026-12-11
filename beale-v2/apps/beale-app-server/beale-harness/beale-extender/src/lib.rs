@@ -42,15 +42,6 @@ use tokio::{
     time::{Duration, timeout},
 };
 
-const BUNDLES: [(&str, &str); 4] = [
-    ("apple-security-devices", "apple-security-device-plugin"),
-    ("apple-target-flags", "apple-target-flags-plugin"),
-    ("meta-skills", "meta-skills-plugin"),
-    (
-        "microsoft-security-devices",
-        "microsoft-security-devices-plugin",
-    ),
-];
 const MANIFEST_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json";
 const MCP_SCHEMA: &str = "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json";
 
@@ -200,9 +191,6 @@ impl Catalog {
             data_root,
             active: Arc::default(),
         };
-        for (name, directory) in BUNDLES {
-            catalog.scan(name, &catalog.root.join(directory))?;
-        }
         Ok(catalog)
     }
 
@@ -211,17 +199,14 @@ impl Catalog {
     }
 
     fn entries(&self) -> Result<Vec<(String, PathBuf)>> {
-        let mut entries = BUNDLES
-            .iter()
-            .map(|(name, directory)| ((*name).to_owned(), self.root.join(directory)))
-            .collect::<Vec<_>>();
+        let mut entries = Vec::new();
         let packages = self.packages_root();
         if packages.exists() {
             let packages = packages.canonicalize()?;
             for entry in std::fs::read_dir(&packages)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !valid_name(&name) || BUNDLES.iter().any(|(bundled, _)| *bundled == name) {
+                if !valid_name(&name) {
                     continue;
                 }
                 let Ok(path) = entry.path().canonicalize() else {
@@ -311,39 +296,7 @@ impl Catalog {
         let mcp_server_count = mcp_runtime::configurations(&root)
             .map(|servers| servers.len() as u32)
             .unwrap_or(0);
-        let mut mcp_tool_count = 0_u32;
-        let inventory_path = self
-            .root
-            .parent()
-            .context("locate extension inventory")?
-            .join("apple-security-device-tools.json");
-        if expected_name == "apple-security-devices" && inventory_path.exists() {
-            let inventory_path = contained_file(
-                self.root.parent().context("locate extension inventory")?,
-                &inventory_path,
-            )?;
-            ensure!(
-                inventory_path.metadata()?.len() <= 64_000,
-                "MCP tool inventory is too large"
-            );
-            let names: Vec<String> = serde_json::from_slice(&std::fs::read(inventory_path)?)?;
-            ensure!(names.len() <= 128, "too many MCP tools");
-            let mut unique = HashSet::new();
-            for name in &names {
-                ensure!(
-                    !name.trim().is_empty()
-                        && name.len() <= 128
-                        && !name.chars().any(char::is_control)
-                        && unique.insert(name),
-                    "invalid MCP tool inventory"
-                );
-            }
-            ensure!(
-                mcp_server_count > 0 || names.is_empty(),
-                "MCP tools require a server"
-            );
-            mcp_tool_count = u32::try_from(names.len()).context("too many MCP tools")?;
-        }
+        let mcp_tool_count = 0_u32;
         Ok(PluginSummary {
             name: manifest.name,
             description: manifest.description,
@@ -507,17 +460,6 @@ impl Catalog {
                 .collect::<Vec<_>>();
             names.sort_unstable();
             return names;
-        }
-        if name == "apple-security-devices" {
-            let Some(parent) = self.root.parent() else {
-                return Vec::new();
-            };
-            let path = parent.join("apple-security-device-tools.json");
-            if let Ok(bytes) = std::fs::read(path)
-                && let Ok(names) = serde_json::from_slice::<Vec<String>>(&bytes)
-            {
-                return names;
-            }
         }
         Vec::new()
     }
@@ -886,92 +828,17 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn bundled_catalog_installs_idempotently_and_persists() {
+    fn bundled_catalog_starts_empty() {
         let catalog = Catalog::bundled(std::env::temp_dir()).unwrap();
-        let root =
-            std::env::temp_dir().join(format!("beale-extender-example-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!(
+            "beale-extender-empty-example-{}",
+            std::process::id()
+        ));
         let db = HostDatabase::open(&root).unwrap();
-        let available = catalog.list(&db).unwrap();
-        assert_eq!(available.len(), 4);
-        assert!(
-            available
-                .iter()
-                .all(|plugin| !plugin.installed && plugin.skill_count == 1)
-        );
-        assert!(available[0].has_mcp_server);
-        assert!(!available[1].has_mcp_server);
-        assert_eq!(
-            available
-                .iter()
-                .map(|plugin| plugin.script_count)
-                .collect::<Vec<_>>(),
-            [0, 0, 2, 1]
-        );
-        assert_eq!(
-            available
-                .iter()
-                .map(|plugin| plugin.reference_count)
-                .collect::<Vec<_>>(),
-            [3, 1, 0, 2]
-        );
-        assert!(available.iter().all(|plugin| plugin.asset_count == 0));
-        assert_eq!(available[0].mcp_server_count, 1);
-        assert_eq!(available[1].mcp_server_count, 0);
-        assert_eq!(available[0].mcp_tool_count, 19);
-        assert!(
-            available[1..]
-                .iter()
-                .all(|plugin| plugin.mcp_tool_count == 0)
-        );
-        assert!(
-            catalog
-                .manifest("apple-security-devices")
-                .unwrap()
-                .unwrap()
-                .contains("\"version\"")
-        );
+        assert!(catalog.list(&db).unwrap().is_empty());
         assert!(catalog.manifest("unknown-plugin").unwrap().is_none());
         assert!(catalog.install(&db, "unknown-plugin").unwrap().is_none());
-        assert!(
-            catalog
-                .install(&db, "meta-skills")
-                .unwrap()
-                .unwrap()
-                .installed
-        );
-        assert!(
-            !catalog
-                .uninstall(&db, "meta-skills")
-                .unwrap()
-                .unwrap()
-                .installed
-        );
-        assert!(
-            !catalog
-                .uninstall(&db, "meta-skills")
-                .unwrap()
-                .unwrap()
-                .installed
-        );
-        assert!(db.installed_plugin_names().unwrap().is_empty());
-        assert!(
-            catalog
-                .install(&db, "meta-skills")
-                .unwrap()
-                .unwrap()
-                .installed
-        );
-        assert!(
-            catalog
-                .install(&db, "meta-skills")
-                .unwrap()
-                .unwrap()
-                .installed
-        );
         drop(db);
-        let reopened = HostDatabase::open(&root).unwrap();
-        assert_eq!(reopened.installed_plugin_names().unwrap(), ["meta-skills"]);
-        drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1044,7 +911,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         let catalog = Catalog::bundled(root.clone()).unwrap();
         let db = HostDatabase::open(&root).unwrap();
         let available = catalog.list(&db).unwrap();
-        assert_eq!(available.len(), 5);
+        assert_eq!(available.len(), 1);
         assert!(
             available
                 .iter()
@@ -1177,12 +1044,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
             ["example_read", "example_write"]
         );
         assert_eq!(catalog.activate("example-tools").await.unwrap(), 2);
-        assert_eq!(
-            catalog.activate("apple-security-devices").await.unwrap(),
-            19
-        );
         catalog.deactivate("example-tools").await;
-        catalog.deactivate("apple-security-devices").await;
         std::fs::remove_dir_all(files.root()).unwrap();
         drop(runtime);
         drop(db);
@@ -1190,11 +1052,18 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     }
 
     #[tokio::test]
-    async fn authenticated_protocol_lists_installs_and_uninstalls_bundled_plugin() {
+    async fn authenticated_protocol_lists_installs_and_uninstalls_external_plugin() {
         let root = std::env::temp_dir().join(format!(
             "beale-extender-http-example-{}",
             std::process::id()
         ));
+        let package = root.join("plugins/packages/example-tools");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            format!(r#"{{"$schema":"{MANIFEST_SCHEMA}","name":"example-tools","description":"Example tools"}}"#),
+        )
+        .unwrap();
         let db = HostDatabase::open(&root).unwrap();
         let app = router("example-token".to_owned(), db.clone(), root.clone()).unwrap();
         let unauthorized = app
@@ -1223,22 +1092,8 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(listed.status(), StatusCode::OK);
         let body = to_bytes(listed.into_body(), 64_000).await.unwrap();
         let catalog = ListPluginsResponse::decode(body).unwrap();
-        assert_eq!(catalog.plugins.len(), 4);
+        assert_eq!(catalog.plugins.len(), 1);
         assert!(catalog.plugins.iter().all(|plugin| !plugin.installed));
-        let apple = catalog
-            .plugins
-            .iter()
-            .find(|plugin| plugin.name == "apple-security-devices")
-            .unwrap();
-        assert_eq!(
-            (
-                apple.skill_count,
-                apple.script_count,
-                apple.reference_count,
-                apple.asset_count
-            ),
-            (1, 0, 3, 0)
-        );
         let manifest = app
             .clone()
             .oneshot(
@@ -1249,7 +1104,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
                     .header(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
                     .body(Body::from(
                         GetPluginManifestRequest {
-                            name: "meta-skills".to_owned(),
+                            name: "example-tools".to_owned(),
                         }
                         .encode_to_vec(),
                     ))
@@ -1260,34 +1115,12 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(manifest.status(), StatusCode::OK);
         let bytes = to_bytes(manifest.into_body(), 64_000).await.unwrap();
         let manifest = PluginManifestResponse::decode(bytes).unwrap();
-        assert_eq!(manifest.name, "meta-skills");
+        assert_eq!(manifest.name, "example-tools");
         assert!(manifest.tool_names.is_empty());
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&manifest.manifest_json).unwrap()["name"],
-            "meta-skills"
+            "example-tools"
         );
-        let inventory = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri(PLUGIN_MANIFEST_PATH)
-                    .header(header::AUTHORIZATION, "Bearer example-token")
-                    .header(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
-                    .body(Body::from(
-                        GetPluginManifestRequest {
-                            name: "apple-security-devices".to_owned(),
-                        }
-                        .encode_to_vec(),
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let bytes = to_bytes(inventory.into_body(), 70_000).await.unwrap();
-        let inventory = PluginManifestResponse::decode(bytes).unwrap();
-        assert_eq!(inventory.tool_names.len(), 19);
-
         let installed = app
             .clone()
             .oneshot(
@@ -1298,7 +1131,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
                     .header(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
                     .body(Body::from(
                         InstallPluginRequest {
-                            name: "meta-skills".to_owned(),
+                            name: "example-tools".to_owned(),
                         }
                         .encode_to_vec(),
                     ))
@@ -1309,9 +1142,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(installed.status(), StatusCode::OK);
         let body = to_bytes(installed.into_body(), 64_000).await.unwrap();
         let plugin = PluginSummary::decode(body).unwrap();
-        assert_eq!(plugin.name, "meta-skills");
+        assert_eq!(plugin.name, "example-tools");
         assert!(plugin.installed);
-        assert_eq!(db.installed_plugin_names().unwrap(), ["meta-skills"]);
+        assert_eq!(db.installed_plugin_names().unwrap(), ["example-tools"]);
 
         db.replace_workspaces(&[WorkspaceRow {
             mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
@@ -1321,7 +1154,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         }])
         .unwrap();
         let scope = SetExtensionWorkspaceScopeRequest {
-            id: "meta-skills".to_owned(),
+            id: "example-tools".to_owned(),
             workspace_ids: vec!["workspace-example".to_owned()],
             all_workspaces: false,
         };
@@ -1353,7 +1186,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
             .unwrap();
         assert_eq!(saved.status(), StatusCode::OK);
         assert_eq!(
-            db.extension_scope("plugin", "meta-skills")
+            db.extension_scope("plugin", "example-tools")
                 .unwrap()
                 .workspace_ids,
             ["workspace-example"]
@@ -1368,7 +1201,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
                     .header(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
                     .body(Body::from(
                         UninstallPluginRequest {
-                            name: "meta-skills".to_owned(),
+                            name: "example-tools".to_owned(),
                         }
                         .encode_to_vec(),
                     ))
@@ -1377,7 +1210,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
             .await
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(db.installed_plugin_names().unwrap(), ["meta-skills"]);
+        assert_eq!(db.installed_plugin_names().unwrap(), ["example-tools"]);
 
         let uninstalled = app
             .clone()
@@ -1389,7 +1222,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
                     .header(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
                     .body(Body::from(
                         UninstallPluginRequest {
-                            name: "meta-skills".to_owned(),
+                            name: "example-tools".to_owned(),
                         }
                         .encode_to_vec(),
                     ))
@@ -1400,7 +1233,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(uninstalled.status(), StatusCode::OK);
         let body = to_bytes(uninstalled.into_body(), 64_000).await.unwrap();
         let plugin = PluginSummary::decode(body).unwrap();
-        assert_eq!(plugin.name, "meta-skills");
+        assert_eq!(plugin.name, "example-tools");
         assert!(!plugin.installed);
         assert!(db.installed_plugin_names().unwrap().is_empty());
         drop(app);

@@ -2134,6 +2134,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, page_width: f32) -> V
 
     if section == FleetSection::VirtualMachines {
         content.extend(hive_inventory_view::load_error(state, theme));
+        content.extend(hive_inventory_view::inventory_notice(state, theme));
     }
     if !state.fleet.error.is_empty() {
         content.push(
@@ -3097,7 +3098,8 @@ mod tests {
 
     #[test]
     fn virtualization_cards_align_their_actions_and_keep_container_editing() {
-        let state = visual_preview::fixture("vms");
+        let mut state = visual_preview::fixture("vms");
+        state.fleet.inventory_view.inventory.containers[0].host = "server-example".into();
         let id = state.fleet.inventory_view.inventory.containers[0].id;
         let edit_key = format!("hive-container-edit-{id}");
         let vm = &state.fleet.virtual_machines[0];
@@ -3106,6 +3108,7 @@ mod tests {
         runtime.frame(0.0);
         let (_, vm_y) = runtime.find(&vm_edit_key).unwrap();
         let (edit_x, edit_y) = runtime.find(&edit_key).unwrap();
+        assert!(runtime.find(&format!("hive-container-{id}")).is_some());
         assert!(
             (vm_y - edit_y).abs() < 1.0,
             "header edit centers differ: {vm_y} and {edit_y}"

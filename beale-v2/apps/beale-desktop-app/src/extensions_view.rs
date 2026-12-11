@@ -15,18 +15,13 @@ use beale_contracts::{
 use prost::Message;
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
-use serde::Deserialize;
 use std::{collections::HashSet, net::SocketAddr};
 
 use crate::{
     AUTH_HANDLE, ConnectionStatus, PrimaryView, SelectionMenu, State, ThemeStyle, ViewLocation,
     connection, form_button,
     form_controls::{icon_action_button, toggle_button},
-    icons::{
-        CHEVRON_DOWN, CHEVRON_UP, EXTENSION_DEVICE, EXTENSION_FLAG, FEATURES, FLEET_APPLE,
-        FLEET_VIRTUAL_MACHINE, FLEET_WINDOWS, INFO, PLUGIN_META, PLUGINS, PLUS, RESEARCH_KITS,
-        WRENCH,
-    },
+    icons::{CHEVRON_DOWN, CHEVRON_UP, FEATURES, INFO, PLUGINS, PLUS, RESEARCH_KITS},
     in_place_menu, modal_dialog, ui_font,
     workspace_creation::field,
 };
@@ -248,119 +243,8 @@ impl PluginEntry {
     }
 }
 
-#[derive(Deserialize)]
-struct PluginManifest {
-    #[serde(rename = "$schema")]
-    schema: String,
-    name: String,
-    description: String,
-}
-
-const BUNDLED_PACKAGES: [(&str, &str, Option<&str>, Option<&str>); 4] = [
-    (
-        include_str!("../../../extensions/plugins/apple-security-device-plugin/plugin.json"),
-        include_str!(
-            "../../../extensions/plugins/apple-security-device-plugin/skills/apple-security-devices/SKILL.md"
-        ),
-        Some(include_str!(
-            "../../../extensions/plugins/apple-security-device-plugin/mcp.json"
-        )),
-        Some(include_str!(
-            "../../../extensions/apple-security-device-tools.json"
-        )),
-    ),
-    (
-        include_str!("../../../extensions/plugins/apple-target-flags-plugin/plugin.json"),
-        include_str!(
-            "../../../extensions/plugins/apple-target-flags-plugin/skills/apple-target-flags/SKILL.md"
-        ),
-        None,
-        None,
-    ),
-    (
-        include_str!("../../../extensions/plugins/meta-skills-plugin/plugin.json"),
-        include_str!(
-            "../../../extensions/plugins/meta-skills-plugin/skills/meta-bug-bounty-tools/SKILL.md"
-        ),
-        None,
-        None,
-    ),
-    (
-        include_str!("../../../extensions/plugins/microsoft-security-devices-plugin/plugin.json"),
-        include_str!(
-            "../../../extensions/plugins/microsoft-security-devices-plugin/skills/microsoft-security-devices/SKILL.md"
-        ),
-        Some(include_str!(
-            "../../../extensions/plugins/microsoft-security-devices-plugin/mcp.json"
-        )),
-        None,
-    ),
-];
-
 pub(crate) fn bundled_plugins() -> Vec<PluginEntry> {
-    BUNDLED_PACKAGES
-        .into_iter()
-        .map(|(source, skill, mcp, inventory)| {
-            let manifest: PluginManifest =
-                serde_json::from_str(source).expect("bundled plugin manifest is valid JSON");
-            assert_eq!(
-                manifest.schema, "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-                "bundled plugin must use Agent Plugins 1.0"
-            );
-            assert!(
-                skill
-                    .lines()
-                    .next()
-                    .is_some_and(|line| line.trim() == "---"),
-                "bundled skill needs frontmatter"
-            );
-            let mcp_servers = mcp.map_or(0, |source| {
-                let config: serde_json::Value =
-                    serde_json::from_str(source).expect("bundled MCP configuration is valid JSON");
-                assert_eq!(
-                    config["$schema"].as_str(),
-                    Some("https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"),
-                    "bundled MCP configuration must use Agent Plugins 1.0"
-                );
-                config["mcpServers"]
-                    .as_object()
-                    .expect("bundled MCP servers must be an object")
-                    .len()
-            });
-            let mcp_tools = inventory.map_or(0, |source| {
-                let names: Vec<String> =
-                    serde_json::from_str(source).expect("bundled MCP tool inventory is valid JSON");
-                assert!(mcp_servers > 0, "MCP tools require a server");
-                names.len()
-            });
-            let scripts = match manifest.name.as_str() {
-                "meta-skills" => 2,
-                "microsoft-security-devices" => 1,
-                _ => 0,
-            };
-            let references = match manifest.name.as_str() {
-                "apple-security-devices" => 3,
-                "apple-target-flags" => 1,
-                "microsoft-security-devices" => 2,
-                _ => 0,
-            };
-            PluginEntry {
-                name: manifest.name,
-                description: manifest.description,
-                installed: false,
-                skills: 1,
-                scripts,
-                references,
-                assets: 0,
-                mcp_servers,
-                mcp_tools,
-                mcp_prompts: 0,
-                mcp_resources: 0,
-                workspace_ids: Vec::new(),
-                all_workspaces: true,
-            }
-        })
-        .collect()
+    Vec::new()
 }
 
 fn from_wire(plugin: PluginSummary) -> Result<PluginEntry, String> {
@@ -786,18 +670,7 @@ fn start_manifest(state: &mut State, name: String) {
     state.plugin_manifest_error.clear();
     state.plugin_manifest_loading = true;
     if !matches!(state.connection, ConnectionStatus::Connected { .. }) {
-        let source = BUNDLED_PACKAGES.iter().find_map(|(source, _, _, _)| {
-            let value: serde_json::Value = serde_json::from_str(source).ok()?;
-            (value.get("name")?.as_str()? == name).then_some(*source)
-        });
-        match source.map(|source| format_manifest(source, &name)) {
-            Some(Ok(text)) => state.plugin_manifest_text = text,
-            Some(Err(error)) => state.plugin_manifest_error = error,
-            None => {
-                state.plugin_manifest_error =
-                    "Connect to the app-server to view this manifest.".to_owned()
-            }
-        }
+        state.plugin_manifest_error = "Connect to the app-server to view this manifest.".to_owned();
         state.plugin_manifest_loading = false;
         return;
     }
@@ -1614,29 +1487,8 @@ fn extension_mark(
         .child(icon(glyph, 23.0).color(theme.color(foreground)))
 }
 
-fn plugin_mark(name: &str, theme: ThemeStyle<'_>) -> El {
-    let (logo, badge, foreground, size) = match name {
-        "apple-security-devices" => (&FLEET_APPLE, &EXTENSION_DEVICE, "#f2f2f2", 29.0),
-        "apple-target-flags" => (&FLEET_APPLE, &EXTENSION_FLAG, "#f2f2f2", 29.0),
-        "microsoft-security-devices" => (&FLEET_WINDOWS, &FLEET_VIRTUAL_MACHINE, "#0078d4", 29.0),
-        "meta-skills" => (&PLUGIN_META, &WRENCH, "#0866ff", 31.0),
-        _ => return extension_mark(&PLUGINS, "#303030", "#e2e2e2", theme),
-    };
-    el().size(40.0, 40.0)
-        .center()
-        .child(icon(logo, size).color(theme.color(foreground)))
-        .child(
-            el().key(format!("plugin-mark-badge-{name}"))
-                .absolute(22.0, 22.0)
-                .size(18.0, 18.0)
-                .center()
-                .radius(6.0)
-                .continuous_corners()
-                .fill(theme.color("#242424"))
-                .fill(theme.color("#191919"))
-                .border(1.0, theme.color("#2a2a2a"))
-                .child(icon(badge, 12.0).color(theme.color("#f2f2f2"))),
-        )
+fn plugin_mark(_name: &str, theme: ThemeStyle<'_>) -> El {
+    extension_mark(&PLUGINS, "#303030", "#e2e2e2", theme)
 }
 
 fn feature_mark(id: &str, theme: ThemeStyle<'_>) -> El {
@@ -2607,52 +2459,8 @@ mod tests {
     }
 
     #[test]
-    fn four_bundled_plugins_are_available_and_uninstalled() {
-        let plugins = bundled_plugins();
-        assert_eq!(plugins.len(), 4);
-        assert_eq!(
-            plugins
-                .iter()
-                .map(|plugin| plugin.name.as_str())
-                .collect::<Vec<_>>(),
-            [
-                "apple-security-devices",
-                "apple-target-flags",
-                "meta-skills",
-                "microsoft-security-devices",
-            ]
-        );
-        assert!(plugins.iter().all(|plugin| !plugin.installed));
-        assert!(plugins.iter().all(|plugin| plugin.skills == 1));
-        assert_eq!(
-            plugins
-                .iter()
-                .map(|plugin| plugin.scripts)
-                .collect::<Vec<_>>(),
-            [0, 0, 2, 1]
-        );
-        assert_eq!(
-            plugins
-                .iter()
-                .map(|plugin| plugin.references)
-                .collect::<Vec<_>>(),
-            [3, 1, 0, 2]
-        );
-        assert!(plugins.iter().all(|plugin| plugin.assets == 0));
-        assert_eq!(
-            plugins
-                .iter()
-                .map(|plugin| plugin.mcp_servers)
-                .collect::<Vec<_>>(),
-            [1, 0, 0, 0]
-        );
-        assert_eq!(
-            plugins
-                .iter()
-                .map(|plugin| plugin.mcp_tools)
-                .collect::<Vec<_>>(),
-            [19, 0, 0, 0]
-        );
+    fn no_plugins_are_bundled() {
+        assert!(bundled_plugins().is_empty());
     }
 
     #[test]
@@ -2775,7 +2583,21 @@ mod tests {
         let first = uuid::Uuid::from_u128(1).to_string();
         let second = uuid::Uuid::from_u128(2).to_string();
         let mut state = State::default();
-        state.plugins[0].installed = true;
+        state.plugins.push(PluginEntry {
+            name: "example-plugin".to_owned(),
+            description: "Example plugin".to_owned(),
+            installed: true,
+            skills: 0,
+            scripts: 0,
+            references: 0,
+            assets: 0,
+            mcp_servers: 0,
+            mcp_tools: 0,
+            mcp_prompts: 0,
+            mcp_resources: 0,
+            workspace_ids: Vec::new(),
+            all_workspaces: true,
+        });
         state.features[0].enabled = true;
         state.workspaces = [(&first, "Example A"), (&second, "Example B")]
             .into_iter()
