@@ -16,6 +16,7 @@ pub(super) struct EnginePorts<'a> {
     pub mode: AuthMode,
     pub active_model: &'a SessionModel,
     pub definitions: &'a [Value],
+    pub catalog: &'a crate::catalog::Catalog,
     pub system: &'a str,
     pub reasoning_effort: Option<&'static str>,
     pub workspace: &'a Path,
@@ -133,7 +134,6 @@ impl EnginePorts<'_> {
         SessionStreamEvent {
             finding_score: None,
             turn_number: self.next_turn_number as u64,
-            runbook_progress: None,
             kind: kind as i32,
             text: String::new(),
             tool: None,
@@ -205,7 +205,6 @@ impl AgentPorts for EnginePorts<'_> {
                         .send(SessionStreamEvent {
                             finding_score: None,
                             turn_number,
-                            runbook_progress: None,
                             kind: kind as i32,
                             text,
                             tool: None,
@@ -251,10 +250,17 @@ impl AgentPorts for EnginePorts<'_> {
             }
             updated_input = Some(value);
         }
+        let loaded = crate::catalog::loaded(
+            self.tool_rows
+                .iter()
+                .filter(|row| !row.is_error)
+                .map(|row| (row.name.as_str(), row.output.as_str())),
+        );
+        let definitions = self.catalog.visible(self.definitions, &loaded);
         let step_request = ToolStepRequest {
             model: &self.active_model.model,
             input: updated_input.as_deref().unwrap_or(input),
-            tools: self.definitions,
+            tools: &definitions,
             instructions: (provider == Provider::OpenAi)
                 .then_some(instructions.as_deref().unwrap_or(self.system)),
             reasoning_effort: self.reasoning_effort,
@@ -465,6 +471,12 @@ impl AgentPorts for EnginePorts<'_> {
         let mut review_unavailable = false;
         let (output, is_error) = match gate {
             tool_runtime::Gate::Run(approval) => match args {
+                Ok(args) if call.name == crate::catalog::LOAD => {
+                    match self.catalog.load(self.state, self.workspace_id, self.session_id, false, args).await {
+                        Ok(output) => (output, false),
+                        Err(_) => ("Unable to load the selected plugin or feature. Check the catalog ID and availability.".into(), true),
+                    }
+                }
                 Ok(args) if call.name == beale_goals::TOOL_NAME && self.goal_active => {
                     if self.goal_signal.is_some() {
                         (

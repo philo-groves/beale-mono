@@ -12,8 +12,6 @@ default = []
 agent-feedback = ["dep:beale-agent-feedback"]
 surfaces = ["dep:beale-surfaces"]
 findings = ["dep:beale-findings"]
-memories = ["dep:beale-memories"]
-runbooks = ["dep:beale-runbooks"]
 
 [dependencies]
 beale-artifact-io = { path = "../beale-artifact-io", optional = true }
@@ -31,8 +29,6 @@ beale-agent-feedback = { path = "../../../../extensions/features/beale-agent-fee
 beale-extender = { path = "../beale-extender" }
 beale-goals = { path = "../beale-goals" }
 beale-findings = { path = "../../../../extensions/features/beale-findings", optional = true }
-beale-memories = { path = "../../../../extensions/features/beale-memories", optional = true }
-beale-runbooks = { path = "../../../../extensions/features/beale-runbooks", optional = true }
 beale-surfaces = { path = "../../../../extensions/features/beale-surfaces", optional = true }
 beale-providers = { path = "../beale-providers" }
 beale-safety = { path = "../beale-safety" }

@@ -514,8 +514,7 @@ impl Backend for FakeBackend {
             ExecutionOutcome::Interrupted { output } => (output.clone(), true),
             ExecutionOutcome::Indeterminate
             | ExecutionOutcome::Process { .. }
-            | ExecutionOutcome::VerificationBatch { .. }
-            | ExecutionOutcome::RunbookDocument { .. } => {
+            | ExecutionOutcome::VerificationBatch { .. } => {
                 return error_response(ErrorCode::Indeterminate);
             }
         };

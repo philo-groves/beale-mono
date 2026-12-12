@@ -14,7 +14,7 @@ scale containers, enforce Max Concurrent Agents or configure providers.
 
 ## Launch and compatibility
 
-On Unix, shell discovery detects installed POSIX `sh`, Bash, zsh, fish, and PowerShell 7. Worker catalogs expose the available shells through the `shell` base tool. The native command tool follows the guest's Bash, sh, or zsh login shell; macOS prefers zsh when no login preference is reported. Native CI includes the guest probe/enrollment regression. Worker catalogs include `findings_verify` and `runbook_run` when their features are enabled. The guest runs verifier processes and Runbook cells; the app server evaluates the oracle and records canonical results. Protocol 1.9 requires matching guest and app-server builds.
+On Unix, shell discovery detects installed POSIX `sh`, Bash, zsh, fish, and PowerShell 7. Worker catalogs expose the available shells through the `shell` base tool. The native command tool follows the guest's Bash, sh, or zsh login shell; macOS prefers zsh when no login preference is reported. Native CI includes the guest probe/enrollment regression. Worker catalogs include `findings_verify` when Findings is enabled. The guest runs verifier processes; the app server evaluates the oracle and records canonical results. Protocol 1.10 requires matching guest and app-server builds.
 
 Run `beale-guest-runner --probe` inside the selected immutable image before
 launch. `--check-image <manifest.json> <image-inspect.json>` additionally checks the selected Docker/Podman image inspection, shell availability, exact versions and this executable's digest, and returns its immutable image ID. Run this preflight inside the same selected image. The JSON probe reports protocol/binary version, OS, architecture and
@@ -102,7 +102,7 @@ reconciliation. Recovery never kills a remembered PID that may have been reused.
 Only host-redacted ToolResult output enters the model conversation. Explicit
 candidate publication is available through `files::publish_candidate`; writing a
 guest file does not automatically accept it into canonical artifact storage.
-Runbook and verifier guest tasks are advertised when their features are enabled. Their canonical records and oracle decisions remain on the app server.
+Verifier guest tasks are advertised when Findings is enabled. Canonical records and oracle decisions remain on the app server.
 
 ## Packages and tests
 
@@ -129,9 +129,7 @@ at-most-once dispatch, result acknowledgement recovery, prepared versus uncertai
 restart states, cancellation of descendants, and host reconciliation. No live
 provider, VM, container image or research workspace is used.
 
-
 The shared loop retains its conversation through transient provider outages and retries with exponential backoff capped at 30 seconds. Stop is checked during backoff. After an app-server restart, an interrupted inference receives a retryable result; completed responses still replay from the host journal. This does not authorize repeating a tool with an unknown outcome or continuing under an expired lease. Rebuild guest packages to include updated shared-loop behavior.
-
 
 Swarm filesystem tools use `swarm-artifacts.v1`, introduced with guest protocol 1.6.
 The runner streams explicit files/directories through the owning app server,

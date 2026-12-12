@@ -1,6 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use beale_tools::AgentFiles;
-use serde_json::json;
 use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
@@ -12,12 +10,14 @@ const NAME: &str = "SYSTEM.md";
 const DEFAULT: &str = include_str!("../SYSTEM.windows.md");
 #[cfg(not(windows))]
 const DEFAULT: &str = include_str!("../SYSTEM.default.md");
-#[cfg(windows)]
-const WINDOWS_COMMAND_GUIDANCE: &str = "On this Windows host, use the `powershell` base tool for PowerShell commands; `bash` is not a base tool.";
 const COMMENTARY_GUIDANCE: &str = "While working, write brief, user-visible progress commentary before tool work and when results change your plan. Keep it separate from private reasoning. Give a final answer when the task is complete.";
 const CLI_GUIDANCE: &str = "CLI programs depend on the machine running your shell. Check availability there before relying on one. When the user permits tool installation or use in the session prompt or workspace AGENTS.md, set up and use the tools needed for research in the actual execution environment. Shell calls include the workspace's .beale/tools/bin on PATH across calls; a package manager is also an option. For reusable shared container tools, prefer an operator-approved Dockerfile. An explicit Hive VM command has its own environment. Verify the executable and version after setup. Follow configured Auto-Review and Guardian rules; no separate tool-install list is required. Do not silently retry a failed research command or assume host tools exist in a guest. If setup cannot work, explain the missing capability.";
 // Migration-only snapshots; never included in model prompts.
 const LEGACY_DEFAULTS: &[&str] = &[
+    include_str!("../SYSTEM.default.execution.legacy.md"),
+    include_str!("../SYSTEM.windows.execution.legacy.md"),
+    include_str!("../SYSTEM.default.catalog.legacy.md"),
+    include_str!("../SYSTEM.windows.catalog.legacy.md"),
     include_str!("../SYSTEM.default.scope.legacy.md"),
     include_str!("../SYSTEM.windows.scope.legacy.md"),
     include_str!("../SYSTEM.legacy.md"),
@@ -27,6 +27,24 @@ const LEGACY_DEFAULTS: &[&str] = &[
 const MAX_FILE_BYTES: usize = 65_536;
 const MAX_COMPOSED_BYTES: usize = 96_000;
 
+/// Describe the final tool bindings after host/guest shell retargeting.
+pub(crate) fn execution_tools(definitions: &[serde_json::Value]) -> String {
+    let commands: Vec<_> = definitions
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| matches!(*name, "bash" | "sh" | "zsh" | "powershell"))
+        .collect();
+    let shells = definitions
+        .iter()
+        .find(|tool| tool["name"] == "shell")
+        .and_then(|tool| tool.pointer("/parameters/properties/shell/enum"));
+    format!(
+        "## Execution tools\n\nNative command tools assigned here: {}. Shell interpreter choices: {}. Use these advertised tools and their syntax for this execution environment.",
+        serde_json::json!(commands),
+        shells.unwrap_or(&serde_json::Value::Null)
+    )
+}
+
 pub(crate) fn workspace_mode(details: &beale_contracts::v1::WorkspaceDetails) -> Result<String> {
     let summary = details
         .summary
@@ -35,26 +53,6 @@ pub(crate) fn workspace_mode(details: &beale_contracts::v1::WorkspaceDetails) ->
     let mode = beale_contracts::workspace_mode::WorkspaceMode::try_from(summary.mode)
         .context("unknown workspace mode")?;
     Ok(beale_workspaces::mode_guidance(mode))
-}
-
-/// Keep extension discovery in a file; only its location belongs in the prompt.
-pub(crate) fn extension_catalog(
-    files: &AgentFiles,
-    relative: &str,
-    entries: &str,
-) -> Result<String> {
-    let entries = if entries.is_empty() {
-        "None available.\n"
-    } else {
-        entries
-    };
-    let content =
-        format!("# Extensions\n\nAvailable for this agent in this workspace:\n\n{entries}");
-    let path = files.write(relative, content.as_bytes())?;
-    Ok(format!(
-        "Extension catalog: {}",
-        json!(path.to_string_lossy())
-    ))
 }
 
 /// Create the editable host prompt once. Existing user content is never replaced.
@@ -134,11 +132,6 @@ pub(crate) fn load(root: &Path, runtime_sections: &[&str]) -> Result<String> {
         prompt.push_str("\n\n");
         prompt.push_str(CLI_GUIDANCE);
     }
-    #[cfg(windows)]
-    if !prompt.contains(WINDOWS_COMMAND_GUIDANCE) {
-        prompt.push_str("\n\n");
-        prompt.push_str(WINDOWS_COMMAND_GUIDANCE);
-    }
 
     for section in runtime_sections {
         if section.trim().is_empty() {
@@ -160,6 +153,7 @@ pub(crate) fn load(root: &Path, runtime_sections: &[&str]) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use beale_tools::AgentFiles;
     use uuid::Uuid;
 
     #[test]
@@ -227,56 +221,12 @@ mod tests {
     }
 
     #[test]
-    fn prompt_points_to_catalog_without_inlining_or_repeating_guidance() {
-        let files = AgentFiles::new().unwrap();
-        let entries = "- Feature `example-feature`: Example extension instructions.\n";
-        let section = extension_catalog(&files, "EXTENSIONS.md", entries).unwrap();
-        let path: String =
-            serde_json::from_str(section.strip_prefix("Extension catalog: ").unwrap()).unwrap();
-        assert!(fs::read_to_string(path).unwrap().contains(entries));
-        let prompt = load(files.root(), &[&section]).unwrap();
-        assert!(!prompt.contains("example-feature"));
-        assert_eq!(prompt.matches("RULES.md").count(), 1);
-        assert_eq!(prompt.matches("AGENTS.md").count(), 2);
-        assert_eq!(prompt.matches("Base tools include").count(), 1);
-        assert_eq!(prompt.matches(COMMENTARY_GUIDANCE).count(), 1);
-        for removed in [
-            "get_scope",
-            "tool_result_page",
-            "load_plugin_or_feature",
-            "webfetch",
-            "Before target operations",
-            "Surfaces tools for current scope",
-        ] {
-            assert!(
-                !prompt.contains(removed),
-                "unexpected base prompt tool: {removed}"
-            );
-        }
-        fs::remove_dir_all(files.root()).unwrap();
-    }
-
-    #[test]
-    fn empty_extension_catalog_is_explicit() {
-        let files = AgentFiles::new().unwrap();
-        extension_catalog(&files, "subagents/EXTENSIONS.md", "").unwrap();
-        assert!(
-            fs::read_to_string(files.root().join("subagents/EXTENSIONS.md"))
-                .unwrap()
-                .ends_with("None available.\n")
-        );
-        fs::remove_dir_all(files.root()).unwrap();
-    }
-
-    #[test]
     fn existing_custom_prompt_gets_commentary_guidance_once() {
         let files = AgentFiles::new().unwrap();
         fs::write(files.root().join(NAME), "# Example custom prompt\n").unwrap();
         let prompt = load(files.root(), &[]).unwrap();
         assert!(prompt.starts_with("# Example custom prompt"));
         assert_eq!(prompt.matches(COMMENTARY_GUIDANCE).count(), 1);
-        #[cfg(windows)]
-        assert_eq!(prompt.matches(WINDOWS_COMMAND_GUIDANCE).count(), 1);
         assert_eq!(load(files.root(), &[]).unwrap(), prompt);
         fs::remove_dir_all(files.root()).unwrap();
     }
@@ -305,10 +255,6 @@ mod tests {
 
     #[test]
     fn initializes_once_and_reloads_user_edits_without_substitution() {
-        #[cfg(windows)]
-        let command_guidance = format!("\n\n{WINDOWS_COMMAND_GUIDANCE}");
-        #[cfg(not(windows))]
-        let command_guidance = "";
         let root = std::env::temp_dir().join(format!("beale-system-example-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         ensure_file(&root).unwrap();
@@ -318,7 +264,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}{command_guidance}\n\n## Active tools\n\nRead files."
+                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n## Active tools\n\nRead files."
             )
         );
         assert_eq!(
@@ -328,7 +274,7 @@ mod tests {
         fs::write(root.join(NAME), "# Updated").unwrap();
         assert_eq!(
             load(&root, &[]).unwrap(),
-            format!("# Updated\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}{command_guidance}")
+            format!("# Updated\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}")
         );
         fs::remove_dir_all(root).unwrap();
     }

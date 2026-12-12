@@ -43,7 +43,6 @@ Each row identifies a screenshot scene; all four themes were visually reviewed. 
 | Research desk / no workspaces | `empty` | 8.0 | 8.0 | 8.0 | 8.0 |
 | New Research / graph | `research` | 8.5 | 8.5 | 8.5 | 8.5 |
 | Research transcript / telemetry | `session` | 8.5 | 8.5 | 8.5 | 8.5 |
-| Runbook Canvas | `canvas` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Quick Chat / transcript | `chat` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Workspace settings | `workspace` | 8.0 | 8.0 | 8.0 | 8.0 |
 | Workspace rules | `rules` | 8.0 | 8.0 | 8.0 | 8.0 |

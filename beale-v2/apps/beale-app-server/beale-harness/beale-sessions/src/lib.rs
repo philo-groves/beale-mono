@@ -11,7 +11,7 @@ pub mod swarm;
 mod swarm_limit;
 mod time_limit;
 
-#[cfg(any(feature = "runbooks", feature = "swarm"))]
+#[cfg(feature = "swarm")]
 use axum::Json;
 use axum::{
     Router,
@@ -20,8 +20,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     routing::{get, post},
 };
-#[cfg(feature = "runbooks")]
-use beale_contracts::runbooks::{self, CellRunRequest, CellRunResponse};
+
 use beale_contracts::{
     ARCHIVE_PATH, AUTOMATIONS_BUILD_LISTENER_PATH, AUTOMATIONS_CANCEL_PATH,
     AUTOMATIONS_CREATE_PATH, AUTOMATIONS_PATH, PROTOBUF_STREAM_CONTENT_TYPE,
@@ -49,10 +48,7 @@ use beale_providers::{
     TextMessage, TextRole, ToolStepRequest, input_messages, provider_error_message,
     provider_error_retryable,
 };
-#[cfg(feature = "runbooks")]
-use beale_runbooks::RunbookStore;
-#[cfg(feature = "runbooks")]
-use beale_safety::ReviewRequest;
+
 use beale_storage::{
     AutomationOptions, ChildTurnRow, CommentaryRow, HostDatabase, ModelUsageRow,
     ReasoningSummaryRow, SessionChildSummaryRow, SessionRow, ToolCallRow, TurnActivity,
@@ -75,77 +71,15 @@ use std::{
 use tokio::sync::{Mutex, mpsc, watch};
 use uuid::Uuid;
 
-#[cfg(feature = "runbooks")]
-struct ActiveRunbookRun {
-    db: HostDatabase,
-    id: String,
-    finished: bool,
-}
-
-#[cfg(feature = "runbooks")]
-impl ActiveRunbookRun {
-    fn finish(&mut self, success: bool, output: &str) -> anyhow::Result<()> {
-        self.db.runbook_run_finish(&self.id, success, output)?;
-        self.finished = true;
-        Ok(())
-    }
-}
-
-#[cfg(feature = "runbooks")]
-impl Drop for ActiveRunbookRun {
-    fn drop(&mut self) {
-        if !self.finished {
-            let _ = self.db.runbook_run_interrupt(&self.id);
-        }
-    }
-}
-
 use beale_workspaces::WorkspaceStore;
 mod automations;
 
 pub mod features;
 pub mod references;
 
-#[cfg(feature = "memories")]
-mod memory_worker;
-
 /// Goal Mode state saved for a session; always empty without Goal Mode.
 fn saved_goal(db: &HostDatabase, session_id: &str) -> anyhow::Result<Option<GoalRow>> {
     db.goal(session_id)
-}
-
-/// Runbook counts and summaries for session detail; empty without Runbooks.
-#[cfg(feature = "runbooks")]
-fn session_runbook_summary(
-    db: &HostDatabase,
-    session: &StoredSession,
-) -> Result<(u64, u64, Vec<beale_contracts::v1::SessionRunbook>), StatusCode> {
-    let (count, active) = db
-        .session_runbook_counts(&session.id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let runbooks = db
-        .session_runbooks(&session.workspace_id, &session.id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_iter()
-        .map(|book| beale_contracts::v1::SessionRunbook {
-            id: book.id,
-            title: book.title,
-            status: book.status,
-            updated_at_ms: book.updated_at_ms,
-            completed_at_ms: book.completed_at_ms,
-            current_cell_number: book.current_cell_number,
-            current_cell_name: book.current_cell_name,
-        })
-        .collect();
-    Ok((count, active, runbooks))
-}
-
-#[cfg(not(feature = "runbooks"))]
-fn session_runbook_summary(
-    _db: &HostDatabase,
-    _session: &StoredSession,
-) -> Result<(u64, u64, Vec<beale_contracts::v1::SessionRunbook>), StatusCode> {
-    Ok((0, 0, Vec::new()))
 }
 
 fn feature_applies(db: &HostDatabase, id: &str, workspace_id: &str) -> Result<bool, StatusCode> {
@@ -159,16 +93,6 @@ fn surface_feature_enabled(db: &HostDatabase, workspace_id: &str) -> Result<bool
 
 #[cfg(not(feature = "surfaces"))]
 fn surface_feature_enabled(_db: &HostDatabase, _workspace_id: &str) -> Result<bool, StatusCode> {
-    Ok(false)
-}
-
-#[cfg(feature = "memories")]
-fn memories_feature_enabled(db: &HostDatabase, workspace_id: &str) -> Result<bool, StatusCode> {
-    feature_applies(db, beale_memories::FEATURE_ID, workspace_id)
-}
-
-#[cfg(not(feature = "memories"))]
-fn memories_feature_enabled(_db: &HostDatabase, _workspace_id: &str) -> Result<bool, StatusCode> {
     Ok(false)
 }
 
@@ -220,14 +144,7 @@ fn tool_summary(
     if name.starts_with("findings_") {
         return beale_findings::summary(&_state.db, _workspace_id, name, arguments);
     }
-    #[cfg(feature = "memories")]
-    if name.starts_with("memory_") {
-        return beale_memories::summary(_state.workspaces.root(), _workspace_id, name, arguments);
-    }
-    #[cfg(feature = "runbooks")]
-    if name.starts_with("runbook_") {
-        return beale_runbooks::summary(&_state.db, _workspace_id, _session_id, name, arguments);
-    }
+
     #[cfg(feature = "webfetch")]
     if beale_webfetch::is_tool(name) {
         return beale_webfetch::summary(arguments);
@@ -243,11 +160,6 @@ fn goal_status_summary(arguments: &Value) -> String {
         }
         _ => "Record Goal Mode status".to_owned(),
     }
-}
-
-#[cfg(feature = "runbooks")]
-fn runbook_feature_enabled(db: &HostDatabase, workspace_id: &str) -> Result<bool, StatusCode> {
-    feature_applies(db, beale_runbooks::FEATURE_ID, workspace_id)
 }
 
 fn surface_relationship_lines(surfaces: &[WorkspaceSurface]) -> Vec<String> {
@@ -408,28 +320,12 @@ fn scope_state_name(value: i32) -> &'static str {
     }
 }
 
-#[cfg(feature = "runbooks")]
-fn runbook_review_context(
-    state: &SessionState,
-    workspace_id: &str,
-    session_id: &str,
-) -> Result<String, StatusCode> {
-    let details = state.workspaces.details_for_host(workspace_id)?;
-    let mut context = review_workspace_context(
-        &details.guidance,
-        &details.rules,
-        &details.surfaces,
-        surface_feature_enabled(&state.db, workspace_id)?,
-    );
-    tool_runtime::append_operator_prompts(state, session_id, None, &mut context)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(context)
-}
 mod engine;
 mod inference_routing;
 
 mod http;
 
+mod catalog;
 mod finding_heat;
 mod quick_chat;
 #[cfg(feature = "surfaces")]
@@ -489,7 +385,11 @@ fn model_tool_preview(
     is_error: bool,
     files: &AgentFiles,
 ) -> String {
-    let preview = model_preview(output, files);
+    let preview = if name == catalog::LOAD {
+        output.to_owned()
+    } else {
+        model_preview(output, files)
+    };
     #[cfg(feature = "findings")]
     let evidence = beale_findings::EVIDENCE_TOOLS.contains(&name);
     #[cfg(not(feature = "findings"))]
@@ -898,15 +798,6 @@ fn sweep_agent_files_once() {
     });
 }
 
-#[cfg(feature = "memories")]
-pub fn start_memory_worker(
-    workspaces: WorkspaceStore,
-    plugins: PluginRuntime,
-) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let state = build_state_with_runtime(String::new(), workspaces, plugins)?;
-    Ok(tokio::spawn(memory_worker::run(state)))
-}
-
 fn parse_id(value: &str) -> Result<Uuid, StatusCode> {
     let id = Uuid::parse_str(value).map_err(|_| StatusCode::BAD_REQUEST)?;
     if id.to_string() != value {
@@ -1263,7 +1154,6 @@ fn detail(
             })
         })
         .collect::<Result<Vec<_>, StatusCode>>()?;
-    let (runbook_count, active_runbook_count, runbooks) = session_runbook_summary(db, session)?;
     #[allow(unused_mut)]
     let mut result = SessionDetail {
         time_limit_soft_ms: time_limit::get(db, &session.id)
@@ -1329,9 +1219,6 @@ fn detail(
                 })
             })
             .collect::<Result<_, StatusCode>>()?,
-        runbook_count,
-        active_runbook_count,
-        runbooks,
     };
 
     Ok(result)
@@ -1650,158 +1537,6 @@ async fn subagent_details(
         next_offset: next_offset as u64,
         total_items: total_items as u64,
         task: child.turn.task,
-    }))
-}
-
-#[cfg(feature = "runbooks")]
-async fn run_runbook_cell(
-    State(state): State<SessionState>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Json<CellRunResponse>, StatusCode> {
-    if !authorized(&headers, &state.token) {
-        return Err(StatusCode::UNAUTHORIZED);
-    }
-    if headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        != Some("application/json")
-    {
-        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
-    let request: CellRunRequest =
-        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    if request.cell_id.is_empty() || request.cell_id.len() > 128 || request.expected_revision == 0 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let session_id = parse_id(&request.session_id)?.to_string();
-    let lock = session_lock(&state, &session_id).await;
-    let _guard = lock.try_lock().map_err(|_| StatusCode::CONFLICT)?;
-    let (session, turns) = load_persisted(&state.db, parse_id(&session_id)?)?;
-    if session.workspace_id != request.workspace_id
-        || !state.workspaces.contains(&request.workspace_id)?
-    {
-        return Err(StatusCode::NOT_FOUND);
-    }
-    if !runbook_feature_enabled(&state.db, &request.workspace_id)? {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let document = state
-        .db
-        .runbook_get(&request.workspace_id, &request.id)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .ok_or(StatusCode::NOT_FOUND)?;
-    if document.revision != request.expected_revision {
-        return Err(StatusCode::CONFLICT);
-    }
-    let (index, language, source) = document
-        .cells
-        .iter()
-        .enumerate()
-        .find_map(|(index, cell)| match cell {
-            beale_contracts::runbooks::Cell::Code {
-                id,
-                language,
-                source,
-                ..
-            } if id == &request.cell_id => Some((index, language, source)),
-            _ => None,
-        })
-        .ok_or(StatusCode::BAD_REQUEST)?;
-    let latest = turns.last().ok_or(StatusCode::CONFLICT)?;
-    let provider = match ProviderId::try_from(latest.provider) {
-        Ok(ProviderId::Openai) => Provider::OpenAi,
-        Ok(ProviderId::Xai) => Provider::Xai,
-        Ok(ProviderId::Anthropic) => Provider::Anthropic,
-        Ok(ProviderId::Zai) => Provider::Zai,
-        Ok(ProviderId::Openrouter) => Provider::OpenRouter,
-        Ok(ProviderId::Custom) => Provider::Custom,
-        _ => return Err(StatusCode::BAD_REQUEST),
-    };
-    let mode = match AuthMethod::try_from(latest.method) {
-        Ok(AuthMethod::Subscription) => AuthMode::Subscription,
-        Ok(AuthMethod::ApiKey) => AuthMode::ApiKey,
-        _ => return Err(StatusCode::BAD_REQUEST),
-    };
-    let review_context = runbook_review_context(&state, &request.workspace_id, &session_id)?;
-    let review_args = serde_json::json!({"command":format!("# {language} runbook cell\n{source}")});
-    let decision = beale_safety::review(
-        &state.db,
-        &state.provider,
-        &state.credentials,
-        ReviewRequest {
-            provider,
-            mode,
-            model: &latest.model,
-            name: beale_tools::COMMAND_TOOL_NAME,
-            arguments: &review_args,
-            workspace_context: &review_context,
-        },
-    )
-    .await;
-    if !decision.approved {
-        return Err(StatusCode::FORBIDDEN);
-    }
-    let workspace = state.workspaces.directory(&request.workspace_id)?;
-    let run = state
-        .db
-        .runbook_run_start(
-            &request.workspace_id,
-            &session_id,
-            &request.id,
-            document.revision,
-        )
-        .map_err(|_| StatusCode::CONFLICT)?;
-    let mut active = ActiveRunbookRun {
-        db: state.db.clone(),
-        id: run.id.clone(),
-        finished: false,
-    };
-    state
-        .db
-        .runbook_run_cell(
-            &run.id,
-            u32::try_from(index + 1).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            document.cells[index].name(),
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let result = beale_runbooks::run_selected_cell(&document, &request.cell_id, &workspace).await;
-    let (success, output, exit_code, stdout, stderr) = match result {
-        Ok(output) => (
-            output.success,
-            output.output,
-            output.exit_code,
-            output.stdout,
-            output.stderr,
-        ),
-        Err(error) => {
-            let error = format!("Runbook execution error: {error}");
-            (false, error.clone(), None, String::new(), error)
-        }
-    };
-    let redactor = tool_runtime::host_redactor(&state);
-    let (output, stdout, stderr) = (
-        redactor.redact(&output).into_owned(),
-        redactor.redact(&stdout).into_owned(),
-        redactor.redact(&stderr).into_owned(),
-    );
-    state
-        .db
-        .runbook_run_cell_result(
-            &run.id,
-            &request.cell_id,
-            success,
-            exit_code,
-            &stdout,
-            &stderr,
-        )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    active
-        .finish(success, &output)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(CellRunResponse {
-        run_id: run.id,
-        status: if success { "completed" } else { "failed" }.to_owned(),
     }))
 }
 
@@ -2502,14 +2237,7 @@ mod tests {
                 tool["name"].as_str().unwrap()
             ));
         }
-        #[cfg(feature = "memories")]
-        for tool in beale_memories::definitions() {
-            assert!(tool_runtime::requires_call_review(
-                tool["name"].as_str().unwrap()
-            ));
-        }
-        #[cfg(feature = "runbooks")]
-        assert!(tool_runtime::requires_call_review(beale_runbooks::RUN));
+
         assert!(tool_runtime::requires_call_review(beale_goals::TOOL_NAME));
         let unreviewed: Vec<&str> = vec![
             #[cfg(feature = "agent-feedback")]
@@ -2525,25 +2253,23 @@ mod tests {
         feature = "agent-feedback",
         feature = "webfetch",
         feature = "surfaces",
-        feature = "findings",
-        feature = "memories",
-        feature = "runbooks",
-        feature = "webfetch"
+        feature = "findings"
     ))]
     #[test]
     fn built_in_tool_counts_include_optional_features() {
         let base = beale_tools::definitions().len();
-        assert_eq!(base, 4);
+        assert_eq!(
+            base,
+            4 + usize::from(!beale_tools::available_shells().is_empty())
+        );
         let all = base
             + beale_surfaces::definitions().len()
             + beale_findings::definitions().len()
-            + beale_runbooks::definitions().len()
-            + beale_memories::definitions().len()
             + beale_agent_feedback::TOOL_COUNT as usize
             + beale_webfetch::TOOL_COUNT as usize
             + beale_fleet::TOOL_COUNT as usize
             + beale_goals::TOOL_COUNT as usize;
-        assert_eq!(all, 38);
+        assert_eq!(all, base + 24);
     }
 
     #[test]
@@ -2796,80 +2522,6 @@ mod tests {
             transcript.messages.last().unwrap().text,
             "Example observation 70"
         );
-        drop(db);
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(feature = "runbooks")]
-    #[test]
-    fn session_detail_includes_runbook_activity_counts() {
-        let root =
-            std::env::temp_dir().join(format!("beale-session-runbook-example-{}", Uuid::new_v4()));
-        let db = HostDatabase::open(&root).unwrap();
-        crate::features::migrate(&db).unwrap();
-        let workspace_id = Uuid::new_v4().to_string();
-        db.replace_workspaces(&[beale_storage::WorkspaceRow {
-            mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
-            id: workspace_id.clone(),
-            name: "Example Workspace".into(),
-            directory: "example-directory".into(),
-        }])
-        .unwrap();
-        let session = SessionRow {
-            agent_name: String::new(),
-            id: Uuid::new_v4().to_string(),
-            workspace_id: workspace_id.clone(),
-            title: "Example objective".into(),
-            created_at_ms: 1,
-            last_message_at_ms: 1,
-        };
-        let turn = TurnRow {
-            number: 1,
-            provider: ProviderId::Openai as i32,
-            method: AuthMethod::ApiKey as i32,
-            model: "model-example".into(),
-            prompt: "Example objective".into(),
-            answer: "Example answer".into(),
-            duration_ms: 1,
-            internal_prompt: false,
-        };
-        db.append_turn_with_tools(&session, &turn, true, &[])
-            .unwrap();
-        let book = db
-            .runbook_create(
-                beale_contracts::runbooks::Document {
-                    id: String::new(),
-                    workspace_id: workspace_id.clone(),
-                    title: "Example runbook".into(),
-                    purpose: "Synthetic check".into(),
-                    cells: vec![],
-                    next_cell_number: 1,
-                    created_at_ms: 0,
-                    updated_at_ms: 0,
-                    revision: 0,
-                },
-                "agent",
-                &session.id,
-            )
-            .unwrap();
-        let run = db
-            .runbook_run_start(&workspace_id, &session.id, &book.id, book.revision)
-            .unwrap();
-        let (loaded, turns) = load_persisted(&db, Uuid::parse_str(&session.id).unwrap()).unwrap();
-        let active = detail(&db, &loaded, &turns).unwrap();
-        assert_eq!((active.runbook_count, active.active_runbook_count), (1, 1));
-        assert_eq!(active.runbooks.len(), 1);
-        assert_eq!(active.runbooks[0].title, "Example runbook");
-        assert_eq!(active.runbooks[0].status, "running");
-        db.runbook_run_cell(&run.id, 1, "Example check").unwrap();
-        let progressing = detail(&db, &loaded, &turns).unwrap();
-        assert_eq!(progressing.runbooks[0].current_cell_number, 1);
-        assert_eq!(progressing.runbooks[0].current_cell_name, "Example check");
-        db.runbook_run_finish(&run.id, true, "Example result")
-            .unwrap();
-        let done = detail(&db, &loaded, &turns).unwrap();
-        assert_eq!((done.runbook_count, done.active_runbook_count), (1, 0));
-        assert_eq!(done.runbooks[0].status, "done");
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -3200,51 +2852,6 @@ mod tests {
             StatusCode::OK
         );
 
-        #[cfg(feature = "runbooks")]
-        {
-            let cell_request = |token: &str, session_id: String| {
-                Request::builder()
-                    .method("POST")
-                    .uri(runbooks::CELL_RUN_PATH)
-                    .header("authorization", format!("Bearer {token}"))
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "workspace_id": "workspace-example",
-                            "session_id": session_id,
-                            "id": "R1",
-                            "cell_id": "L1",
-                            "expected_revision": 1,
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap()
-            };
-            assert_eq!(
-                app.clone()
-                    .oneshot(cell_request("wrong", Uuid::new_v4().to_string()))
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::UNAUTHORIZED,
-            );
-            assert_eq!(
-                app.clone()
-                    .oneshot(cell_request("example-token", "invalid".into()))
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::BAD_REQUEST,
-            );
-            assert_eq!(
-                app.clone()
-                    .oneshot(cell_request("example-token", Uuid::new_v4().to_string()))
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::NOT_FOUND,
-            );
-        }
         let archive_path = format!("/v1/sessions/{}/archive", Uuid::new_v4());
         let request = Request::builder()
             .method("POST")

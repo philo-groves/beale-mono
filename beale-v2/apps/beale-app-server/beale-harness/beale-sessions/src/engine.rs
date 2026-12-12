@@ -305,7 +305,6 @@ pub(crate) async fn run_recoverable(
                 let _ = tx
                     .send(SessionStreamEvent {
                         finding_score: None,
-                        runbook_progress: None,
                         kind: SessionStreamKind::TurnCompleted as i32,
                         text: String::new(),
                         tool: None,
@@ -444,35 +443,31 @@ fn require_top_level_compute_route(
 struct DynamicFeatures<'a> {
     fleet_note: Option<&'a str>,
     goal_active: bool,
-    goal_section: Option<&'a str>,
-
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
-/// Model tools and extension catalog entries published for one turn.
-struct Extensions {
+/// Scoped tool definitions and compact catalogs for one turn.
+struct TurnCatalog {
     definitions: Vec<Value>,
-    entries: String,
+    catalog: crate::catalog::Catalog,
 
     callable_plugins: HashSet<String>,
 }
 
-/// Publishes enabled feature guidance and installed plugin instructions for a
-/// turn and returns the tool definitions offered to the main agent and the
-/// installed extensions.
-async fn assemble_extensions(
+/// Builds the available catalogs; model-facing tool schemas are selected from
+/// this scoped inventory after successful loader calls.
+async fn assemble_catalog(
     state: &SessionState,
     workspace_id: &str,
-    agent_files: &AgentFiles,
     dynamic: &DynamicFeatures<'_>,
-) -> Result<Extensions, TurnError> {
+) -> Result<TurnCatalog, TurnError> {
     let _ = dynamic;
     let workspace_mode = state
         .db
         .registered_workspace_mode(workspace_id)
         .map_err(|_| TurnError::Internal)?;
     let mut definitions = definitions();
-    let mut entries = String::new();
+    definitions.push(crate::catalog::definition());
+    let mut catalog = crate::catalog::Catalog::default();
 
     for feature in features::native_features() {
         let profile = feature.for_mode(workspace_mode);
@@ -486,13 +481,7 @@ async fn assemble_extensions(
                 Vec::new(),
                 dynamic.fleet_note.unwrap_or(""),
             ),
-            beale_goals::FEATURE_ID => (
-                dynamic.goal_active,
-                vec![beale_goals::definition()],
-                dynamic
-                    .goal_section
-                    .unwrap_or(beale_goals::PROMPT_EXTENSION),
-            ),
+            beale_goals::FEATURE_ID => (dynamic.goal_active, vec![beale_goals::definition()], ""),
 
             _ => (
                 feature_applies(&state.db, feature.id, workspace_id)?,
@@ -504,15 +493,22 @@ async fn assemble_extensions(
             continue;
         }
         let id = feature.id;
-        let path = agent_files
-            .write(&format!("features/{id}/FEATURE.md"), guidance.as_bytes())
-            .map_err(|_| TurnError::Internal)?;
-        let entry = format!(
-            "- Feature `{id}`: {} Read {}.\n",
-            profile.use_case,
-            json!(path.to_string_lossy())
-        );
-        entries.push_str(&entry);
+        catalog.entries.push(crate::catalog::Entry {
+            kind: crate::catalog::Kind::Feature,
+            plugin_manifest: None,
+            id: id.into(),
+            name: profile.name.into(),
+            use_case: profile.use_case.into(),
+            guidance: if id == beale_goals::FEATURE_ID {
+                "Follow the active Goal Mode instructions in the system prompt.".into()
+            } else {
+                guidance.into()
+            },
+            tools: tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect(),
+        });
 
         definitions.extend(tools);
     }
@@ -522,25 +518,28 @@ async fn assemble_extensions(
     })?;
     let mut callable_plugins = HashSet::new();
     for plugin in &available_plugins {
-        match state
-            .plugins
-            .publish(&plugin.name, workspace_id, agent_files)
-            .await
-        {
-            Ok((path, has_tools)) => {
-                entries.push_str(&format!(
-                    "- Plugin `{}`: {} Read {}.\n",
-                    plugin.name,
-                    plugin.description,
-                    json!(path.to_string_lossy())
-                ));
+        match state.plugins.snapshot(&plugin.name, workspace_id).await {
+            Ok(snapshot) => {
+                let has_tools = snapshot.manifest.has_tools;
+                catalog.entries.push(crate::catalog::Entry {
+                    kind: crate::catalog::Kind::Plugin,
+                    plugin_manifest: Some(snapshot.manifest),
+                    id: plugin.name.clone(),
+                    name: plugin.name.clone(),
+                    use_case: plugin.description.clone(),
+                    guidance: String::new(),
+                    tools: if has_tools {
+                        vec!["plugin_call".into()]
+                    } else {
+                        Vec::new()
+                    },
+                });
                 if has_tools {
                     callable_plugins.insert(plugin.name.clone());
                 }
             }
             Err(error) => {
                 beale_host_log::error!("plugin preparation failed: {error:#}");
-                entries.push_str(&format!("- Plugin `{}` is unavailable this turn because its files or servers could not be prepared.\n", plugin.name));
             }
         }
     }
@@ -548,9 +547,9 @@ async fn assemble_extensions(
         definitions.push(plugin_call_definition());
     }
 
-    Ok(Extensions {
+    Ok(TurnCatalog {
         definitions,
-        entries,
+        catalog,
 
         callable_plugins,
     })
@@ -817,9 +816,6 @@ pub(crate) async fn run_one_turn(
     } else {
         None
     };
-    let memories_tools_enabled = memories_feature_enabled(&state.db, &request.workspace_id)?;
-    #[cfg(not(feature = "memories"))]
-    let _ = memories_tools_enabled;
 
     let mut input = input_messages(&messages);
     let reuse_prior_context = turns.last().is_some_and(|turn| {
@@ -864,49 +860,30 @@ pub(crate) async fn run_one_turn(
         TurnError::Internal
     })?);
     let redactor = Arc::new(tool_runtime::host_redactor(state));
-    let Extensions {
+    let TurnCatalog {
         definitions,
-        entries: extension_entries,
+        catalog,
 
         callable_plugins,
-    } = assemble_extensions(
+    } = assemble_catalog(
         state,
         &request.workspace_id,
-        &agent_files,
         &DynamicFeatures {
             fleet_note: fleet_prompt_note.as_deref(),
             goal_active,
-            goal_section: goal_section.as_deref(),
-
-            _marker: std::marker::PhantomData,
         },
     )
     .await?;
-    let catalog_section =
-        system_prompt::extension_catalog(&agent_files, "EXTENSIONS.md", &extension_entries)
-            .map_err(|_| TurnError::Internal)?;
-    #[cfg(feature = "memories")]
-    let memory_section = if memories_tools_enabled {
-        match beale_memories::MemoryStore::open(state.workspaces.root())
-            .and_then(|store| store.recall(&request.workspace_id, &request.prompt))
-        {
-            Ok(value) => value,
-            Err(error) => {
-                beale_host_log::error!("memory recall failed: {error:#}");
-                String::new()
-            }
-        }
-    } else {
-        String::new()
-    };
-    #[cfg(not(feature = "memories"))]
-    let memory_section = String::new();
+    let catalog_section = catalog.prompt();
+
     let mode_section =
         system_prompt::workspace_mode(&workspace_details).map_err(|_| TurnError::Internal)?;
+    let execution_tools = system_prompt::execution_tools(&definitions);
     let sections = [
+        execution_tools.as_str(),
         catalog_section.as_str(),
-        memory_section.as_str(),
         mode_section.as_str(),
+        goal_section.as_deref().unwrap_or_default(),
     ];
     let system = system_prompt::load(state.workspaces.root(), &sections).map_err(|error| {
         beale_host_log::error!("session system prompt failed: {error:#}");
@@ -972,6 +949,7 @@ pub(crate) async fn run_one_turn(
         mode,
         active_model: &active_model,
         definitions: &definitions,
+        catalog: &catalog,
         system: &system,
         reasoning_effort,
         workspace: &workspace,
@@ -1085,7 +1063,6 @@ pub(crate) async fn run_one_turn(
                     .send(SessionStreamEvent {
                         finding_score: None,
                         turn_number: 0,
-                        runbook_progress: None,
                         kind: SessionStreamKind::Failed as i32,
                         text: "The provider answer exceeded this session's history limit."
                             .to_owned(),
@@ -1187,8 +1164,6 @@ pub(crate) async fn run_one_turn(
     };
     let goal_commit = goal.as_ref().map(beale_goals::GoalCommit);
 
-    #[cfg(feature = "memories")]
-    let memory_commit = memories_tools_enabled.then_some(beale_memories::QueueMemoryJobs);
     let agent_role = None;
 
     save_checkpoint(|| {
@@ -1197,10 +1172,6 @@ pub(crate) async fn run_one_turn(
             Some(&compute_commit),
             Some(recovery),
             goal_commit
-                .as_ref()
-                .map(|commit| commit as &dyn beale_storage::TurnExtension),
-            #[cfg(feature = "memories")]
-            memory_commit
                 .as_ref()
                 .map(|commit| commit as &dyn beale_storage::TurnExtension),
         ];
@@ -1294,6 +1265,106 @@ struct SessionModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ordinary_catalog_respects_scope_and_defers_feature_schemas() {
+        let root =
+            std::env::temp_dir().join(format!("beale-catalog-turn-example-{}", Uuid::new_v4()));
+        let state = build_state(
+            "example-token".into(),
+            WorkspaceStore::at(root.clone()).unwrap(),
+        )
+        .unwrap();
+        state
+            .db
+            .replace_workspaces(&[beale_storage::WorkspaceRow {
+                id: "workspace-example".into(),
+                name: "Example".into(),
+                directory: "example-directory".into(),
+                mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),
+            }])
+            .unwrap();
+        for active in [false, true] {
+            let turn = assemble_catalog(
+                &state,
+                "workspace-example",
+                &DynamicFeatures {
+                    fleet_note: None,
+                    goal_active: active,
+                },
+            )
+            .await
+            .unwrap();
+            let initial = turn.catalog.visible(&turn.definitions, &HashSet::new());
+            assert!(
+                initial
+                    .iter()
+                    .any(|tool| tool["name"] == crate::catalog::LOAD)
+            );
+            assert!(
+                !initial
+                    .iter()
+                    .any(|tool| tool["name"] == beale_goals::TOOL_NAME)
+            );
+            assert_eq!(
+                turn.catalog
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == beale_goals::FEATURE_ID),
+                active
+            );
+            assert!(
+                !turn
+                    .catalog
+                    .prompt()
+                    .contains(beale_goals::PROMPT_EXTENSION)
+            );
+        }
+        #[cfg(feature = "webfetch")]
+        {
+            state
+                .db
+                .set_extension_scope("feature", beale_webfetch::FEATURE_ID, false, &[])
+                .unwrap();
+            let turn = assemble_catalog(
+                &state,
+                "workspace-example",
+                &DynamicFeatures {
+                    fleet_note: None,
+                    goal_active: false,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                !turn
+                    .catalog
+                    .entries
+                    .iter()
+                    .any(|entry| entry.id == beale_webfetch::FEATURE_ID)
+            );
+            assert!(
+                !turn
+                    .definitions
+                    .iter()
+                    .any(|tool| tool["name"] == "web_search")
+            );
+            assert!(
+                turn.catalog
+                    .load(
+                        &state,
+                        "workspace-example",
+                        "session-example",
+                        false,
+                        json!({"kind":"feature","id":beale_webfetch::FEATURE_ID})
+                    )
+                    .await
+                    .is_err()
+            );
+        }
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn guest_setup_errors_are_terminal_and_keep_their_messages() {

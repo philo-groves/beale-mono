@@ -91,6 +91,11 @@ Worker assignment catalogs retain enabled feature tools, including `findings_ver
 
 The default build includes Hive, Tracking, Goal Mode, Surfaces, Findings, Webfetch, and Agent Feedback. Optional features expose tools only when enabled and in scope for the workspace. Their contracts and boundaries live in their crates and tests.
 
+Ordinary, Local Only, and guest-assigned research agents receive separate plugin and feature catalogs in the system prompt. Each entry includes an ID and use case. Initial inference exposes base tools and `load_plugin_or_feature`; loading an entry supplies its guidance and exposes only its scoped tools on subsequent calls in the turn. Successful loader receipts survive checkpoint recovery. New turns load needed entries again. Plugin resources remain portable and skill files are read on demand. Active Goal Mode policy and limits are included once on the main agent, independently of feature loading; delegated agents report results to their parent and do not control the session goal.
+
+Execution guidance names the command tools and interpreters assigned to the agent's actual host or guest. Delegated agents receive their own identity and role. Swarm role instructions supplement shared feature guidance, including messaging and artifact exchange. Each assigned inference refreshes the effective system instructions for its provider transport, preserving conversation and tool history. Exact stock `SYSTEM.md` versions upgrade automatically; operator edits remain intact.
+
+
 ## Checks
 
 From `beale-v2/`:
@@ -113,7 +118,6 @@ Guest runner contracts are defined in `beale-contracts::runner`, with shared che
 Completed guest inference receipts publish token and cache deltas to the live session stream, including for active subagents. Recovery replays each delta once after a host restart; final turn persistence records the same receipts as durable session usage.
 
 Hive inventory is stored by app-server compute schema 1. Startup imports `desktop-hive-inventory.json` once, retaining the source file but never using it as a fallback. Authenticated JSON `GET /v1/hive/inventory` and `POST /v1/hive/inventory/edit` expose shared contracts and revision-checked edits. Protocol 3.30 carries compute selections in session submission/detail; sessions retain their selection and recurring jobs inherit it. Local Only remains available in both purposes. Standalone Agent Compute and Subagents Lead Compute select the main agent route; Discovery and Validation Compute independently select child routes. Local Only uses host execution; explicit VM/container members use guest loops.
-
 
 The runner journal keeps a fingerprint and cached response for every operation, but not every request body. Once a checkpoint commits, the inference requests it incorporated and all committed checkpoint requests lose their stored bodies, as do both kinds when an assignment completes; each repeats the whole conversation or state, so retaining them grew the database quadratically with turn length. Replays and conflicting retries are still decided by fingerprint. The latest attempt of a retryable inference keeps its body until it is superseded. Guest-runner schema 7 applies the same rule to existing rows; SQLite reuses the freed pages without shrinking the file. Across all guest runners 64 inference and host tool calls run at once, 16 per runner connection; further ones wait in arrival order. Heartbeats, checkpoints and other brief journal operations are not queued behind them. A connection is closed only when it has 256 unanswered requests.
 
@@ -186,7 +190,6 @@ remain intact. Swarm schema 11 adds artifact metadata/receipts. Protocol 3.17 an
 guest protocol 1.7 require updating clients, app servers and packaged runners
 together; transfer bindings require `swarm-artifacts.v1`.
 
-
 All compiled features now default to enabled for unconfigured installations and
 features without a stored toggle. Explicit disables and workspace scopes survive
 restart and upgrade. Features absent from a build remain unavailable. Standard
@@ -196,7 +199,8 @@ assignment and do not implicitly turn ordinary sessions into Swarm runs.
 Feature tool catalogs use enabled, workspace-scoped descriptors. Findings and
 Surfaces keep their separate read and mutation tools; Swarm exposes delegation,
 status, steering, cancellation, and shared artifact tools for assigned agents.
-Memories, Runbooks, and the former Swarm task planner are no longer registered.
+Session detail and stream fields expose only current features. Desktop and app servers
+use protocol 3.48; workspace object counts use API version 3.
 
 ### Candidate ratings and session heat
 
@@ -290,7 +294,6 @@ is activity telemetry, not surface assignment, ownership, scope approval, or a
 change to workspace records. No persistence migration or new model tool is added.
 The snapshot returns counts and the graph revision; clients can supply `revision`
 to omit unchanged graph records. Update Desktop and app-server together.
-
 
 ## Research identity and optional references
 

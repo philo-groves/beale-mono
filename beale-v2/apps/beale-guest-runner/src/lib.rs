@@ -72,7 +72,6 @@ pub fn hello(instance: String, environment: Environment) -> anyhow::Result<Hello
         TOOLS_CAPABILITY.into(),
         beale_contracts::swarm::artifacts::CAPABILITY.into(),
         VERIFIER_CAPABILITY.into(),
-        RUNBOOK_CAPABILITY.into(),
         SHELL_CAPABILITY.into(),
     ];
     capabilities.extend(

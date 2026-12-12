@@ -50,9 +50,6 @@ pub async fn execute(
         }
         return ExecutionOutcome::VerificationBatch { runs };
     }
-    if let GuestTask::RunbookDocument { document } = task {
-        return runbook(document, workspace, assignment, state).await;
-    }
     let GuestTask::Tool { call } = task else {
         return ExecutionOutcome::Completed {
             output: "Guest task capability is unavailable.".into(),
@@ -110,92 +107,6 @@ pub async fn execute(
         is_error: true,
         exit_code: None,
     })
-}
-
-async fn runbook(
-    document: &beale_contracts::runbooks::Document,
-    workspace: &Path,
-    assignment: &Assignment,
-    state: watch::Receiver<LiveState>,
-) -> ExecutionOutcome {
-    let run = async {
-        let mut cells = Vec::new();
-        let mut output = String::new();
-        for (index, cell) in document.cells.iter().enumerate() {
-            if !matches!(cell, beale_contracts::runbooks::Cell::Code { .. }) {
-                continue;
-            }
-            let value =
-                match beale_runbook_execution::run_selected_cell(document, cell.id(), workspace)
-                    .await
-                {
-                    Ok(value) => value,
-                    Err(error) => {
-                        let message = format!("Runbook execution error: {error}");
-                        cells.push(RunbookCellOutcome {
-                            cell_id: cell.id().to_owned(),
-                            cell_number: u32::try_from(index + 1).unwrap_or(0),
-                            success: false,
-                            exit_code: None,
-                            stdout: String::new(),
-                            stderr: message.chars().take(512).collect(),
-                        });
-                        if output.len().saturating_add(message.len()) <= 64_000 {
-                            output.push_str(&message);
-                        } else {
-                            output = "Runbook execution error: output limit".into();
-                        }
-                        return ExecutionOutcome::RunbookDocument {
-                            cells,
-                            output,
-                            success: false,
-                        };
-                    }
-                };
-            let success = value.success;
-            let mut stdout = value.stdout;
-            let mut stderr = value.stderr;
-            truncate(&mut stdout, 20_000);
-            truncate(&mut stderr, 20_000 - stdout.len());
-            cells.push(RunbookCellOutcome {
-                cell_id: cell.id().to_owned(),
-                cell_number: u32::try_from(index + 1).unwrap_or(0),
-                success,
-                exit_code: value.exit_code,
-                stdout,
-                stderr,
-            });
-            if output.len().saturating_add(value.output.len()) > 64_000 {
-                return ExecutionOutcome::RunbookDocument {
-                    cells,
-                    output: "Runbook output is too large".into(),
-                    success: false,
-                };
-            }
-            output.push_str(&value.output);
-            if !success {
-                return ExecutionOutcome::RunbookDocument {
-                    cells,
-                    output,
-                    success: false,
-                };
-            }
-        }
-        if cells.is_empty() {
-            output = "No executable code cells.".into();
-        }
-        ExecutionOutcome::RunbookDocument {
-            cells,
-            output,
-            success: true,
-        }
-    };
-    tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(300), run) =>
-            result.unwrap_or_else(|_| ExecutionOutcome::Interrupted {output:"Runbook timed out.".into()}),
-        _ = cancelled(state, assignment) =>
-            ExecutionOutcome::Interrupted {output:"Runbook stopped before completion.".into()},
-    }
 }
 
 async fn cancelled(mut state: watch::Receiver<LiveState>, assignment: &Assignment) {

@@ -442,16 +442,6 @@ pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
                 && (goal.status == GoalStatus::Waiting as i32) != goal.required_state.is_empty()
                 && goal.required_state.len() <= 1_024
         })
-        && detail.runbooks.len() <= 1_024
-        && detail.runbooks.iter().all(|book| {
-            !book.id.is_empty()
-                && book.id.len() <= 128
-                && !book.title.is_empty()
-                && book.title.len() <= 200
-                && matches!(book.status.as_str(), "running" | "prepared" | "done")
-                && book.current_cell_number <= 64
-                && book.current_cell_name.chars().count() <= 40
-        })
         && detail.messages.iter().all(|message| {
             matches!(
                 SessionRole::try_from(message.role),
@@ -548,9 +538,7 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
     if event.kind != SessionStreamKind::UsageUpdated as i32 && event.usage_delta.is_some() {
         return false;
     }
-    if event.kind != SessionStreamKind::RunbookProgress as i32 && event.runbook_progress.is_some() {
-        return false;
-    }
+
     match SessionStreamKind::try_from(event.kind) {
         Ok(SessionStreamKind::FindingRatingUpdated) => {
             event.text.is_empty()
@@ -610,19 +598,6 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
                                 item.status.as_str(),
                                 "queued" | "dispatching" | "active" | "stopping" | "uncertain"
                             )
-                })
-        }
-        Ok(SessionStreamKind::RunbookProgress) => {
-            event.text.is_empty()
-                && event.tool.is_none()
-                && event.detail.is_none()
-                && event.runbook_progress.as_ref().is_some_and(|progress| {
-                    !progress.runbook_id.is_empty()
-                        && progress.runbook_id.len() <= 128
-                        && !progress.title.is_empty()
-                        && progress.title.len() <= 200
-                        && progress.cell_number <= 64
-                        && progress.cell_name.chars().count() <= 40
                 })
         }
         Ok(SessionStreamKind::UsageUpdated) => {

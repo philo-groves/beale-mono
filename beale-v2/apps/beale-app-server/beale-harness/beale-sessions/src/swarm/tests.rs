@@ -435,7 +435,6 @@ impl host::Launcher for FakeLauncher {
                     TOOLS_CAPABILITY.into(),
                     SHELL_CAPABILITY.into(),
                     VERIFIER_CAPABILITY.into(),
-                    RUNBOOK_CAPABILITY.into(),
                     beale_contracts::swarm::artifacts::CAPABILITY.into(),
                 ],
             };
@@ -484,7 +483,6 @@ impl Fixture {
                 TOOLS_CAPABILITY.into(),
                 SHELL_CAPABILITY.into(),
                 VERIFIER_CAPABILITY.into(),
-                RUNBOOK_CAPABILITY.into(),
                 beale_contracts::swarm::artifacts::CAPABILITY.into(),
             ],
         };
@@ -1121,6 +1119,18 @@ async fn children_inherit_scope_and_all_enabled_feature_tools() {
     let f = Fixture::new().await;
     let mut template = f.root.clone();
     template.features.push(FeatureBinding {
+        id: beale_goals::FEATURE_ID.into(),
+        guidance: beale_goals::system_section(Default::default(), 1, 100),
+        subagents: false,
+    });
+    template.tools.push(ToolBinding {
+        name: beale_goals::TOOL_NAME.into(),
+        owner: ToolOwner::Feature(beale_goals::FEATURE_ID.into()),
+        definition: beale_goals::definition(),
+        location: ToolLocation::AppServer,
+        review: Review::Required,
+    });
+    template.features.push(FeatureBinding {
         id: "example-feature".into(),
         guidance: "Example guidance".into(),
         subagents: false,
@@ -1139,6 +1149,24 @@ async fn children_inherit_scope_and_all_enabled_feature_tools() {
     assert_eq!(assignment.runner_id, f.root.runner_id);
     assert_eq!(assignment.inference_profile_id, f.root.inference_profile_id);
     assert!(assignment.tools.iter().any(|t| t.name == "example_tool"));
+    assert!(
+        !assignment
+            .tools
+            .iter()
+            .any(|tool| tool.name == beale_goals::TOOL_NAME)
+    );
+    assert!(
+        !assignment
+            .features
+            .iter()
+            .any(|feature| feature.id == beale_goals::FEATURE_ID)
+    );
+    assert!(
+        template
+            .features
+            .iter()
+            .any(|feature| feature.id == beale_goals::FEATURE_ID)
+    );
     assert!(
         assignment
             .features
@@ -1178,6 +1206,20 @@ async fn direct_report_children_cannot_delegate() {
             .instructions
             .contains("Report proposed follow-up work")
     );
+    let mut saved = assignment.clone();
+    saved.checkpoint.revision = 7;
+    saved.checkpoint.state.input.push(json!({
+        "role":"assistant", "content":"Saved synthetic progress"
+    }));
+    let resumed = super::assignment(&f.root, &child, Some(&saved), false);
+    assert_eq!(resumed.checkpoint, saved.checkpoint);
+    assert_eq!(
+        resumed
+            .instructions
+            .matches("Report proposed follow-up work")
+            .count(),
+        1
+    );
     assert!(
         f.service
             .tool(
@@ -1210,7 +1252,6 @@ async fn main_runs_with_orchestrator_and_exclusively_steers_it() {
     root.agent_id = "orchestrated-lead-example".into();
     root.role = "main".into();
     root.checkpoint.revision = 0;
-    root.instructions.push_str("\n\nMain research agent name: Example lead. Session identity: session-example. Use this stable name when identifying yourself as an author.\n\nYou are the lead agent for this Subagents session.");
     let request = format!(
         "Inspect synthetic coverage in this session. {} Final example constraint.",
         "Review the example repository carefully. ".repeat(12)
@@ -1257,6 +1298,18 @@ async fn main_runs_with_orchestrator_and_exclusively_steers_it() {
     );
     f.service.tick().await.unwrap();
     let lead = f.assignment(&root.lease.assignment_id);
+    for role in [&lead, &f.assignment(&coordinator.assignment_id)] {
+        let guidance = &role
+            .features
+            .iter()
+            .find(|feature| feature.id == beale_swarm::FEATURE_ID)
+            .unwrap()
+            .guidance;
+        assert!(guidance.contains(beale_swarm::GUIDANCE));
+        assert!(guidance.contains("swarm_artifact_fetch"));
+        assert!(!guidance.contains("You are the user-facing lead"));
+        assert!(!guidance.contains("You are the sole model-driven coordinator"));
+    }
     assert!(
         lead.tools
             .iter()

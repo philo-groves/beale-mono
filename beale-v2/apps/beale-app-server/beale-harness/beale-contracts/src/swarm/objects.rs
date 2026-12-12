@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "/v1/swarm/objects";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_BYTES: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,9 +32,7 @@ pub struct Response {
     pub workspace_id: String,
     pub session_id: String,
     pub findings: Option<u64>,
-    pub memories: Option<u64>,
     pub surfaces: Option<u64>,
-    pub runbooks: Option<u64>,
     pub artifacts: Option<u64>,
     pub session_findings: Option<u64>,
     pub session_surfaces: Option<u64>,
@@ -70,9 +68,7 @@ mod tests {
             workspace_id: request.workspace_id.clone(),
             session_id: request.session_id.clone(),
             findings: Some(2),
-            memories: Some(4),
             surfaces: Some(1),
-            runbooks: Some(3),
             artifacts: Some(0),
             session_findings: Some(1),
             session_surfaces: Some(0),

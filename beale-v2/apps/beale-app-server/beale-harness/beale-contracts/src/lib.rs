@@ -7,10 +7,8 @@ pub mod findings;
 pub mod hive;
 pub mod inference;
 pub mod inference_route;
-pub mod memories;
 pub mod plugins;
 pub mod research;
-pub mod runbooks;
 pub mod runner;
 pub mod runner_package;
 pub mod swarm;
@@ -846,7 +844,6 @@ pub mod v1 {
         Failed = 6,
         TurnCompleted = 7,
         SubagentsSpawned = 8,
-        RunbookProgress = 9,
         SessionStarted = 10,
         AgentTurnCompleted = 11,
         AgentStarted = 12,
@@ -874,8 +871,7 @@ pub mod v1 {
         pub detail: Option<SessionDetail>,
         #[prost(uint32, tag = "5")]
         pub segment_index: u32,
-        #[prost(message, optional, tag = "6")]
-        pub runbook_progress: Option<RunbookProgress>,
+
         #[prost(string, tag = "7")]
         pub agent_role: String,
         #[prost(message, optional, tag = "8")]
@@ -886,18 +882,6 @@ pub mod v1 {
         pub subagent_id: String,
         #[prost(message, optional, tag = "11")]
         pub subagent: Option<SessionSubagentSummary>,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct RunbookProgress {
-        #[prost(string, tag = "1")]
-        pub runbook_id: String,
-        #[prost(string, tag = "2")]
-        pub title: String,
-        #[prost(uint32, tag = "3")]
-        pub cell_number: u32,
-        #[prost(string, tag = "4")]
-        pub cell_name: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1054,12 +1038,7 @@ pub mod v1 {
         pub token_usage: Option<SessionTokenUsage>,
         #[prost(message, repeated, tag = "14")]
         pub usage_snapshots: Vec<SessionUsageSnapshot>,
-        #[prost(uint64, tag = "15")]
-        pub runbook_count: u64,
-        #[prost(uint64, tag = "16")]
-        pub active_runbook_count: u64,
-        #[prost(message, repeated, tag = "17")]
-        pub runbooks: Vec<SessionRunbook>,
+
         /// All recorded calls in this session, independent of transcript pagination.
         #[prost(message, repeated, tag = "18")]
         pub model_usage: Vec<SessionModelUsage>,
@@ -1229,24 +1208,6 @@ pub mod v1 {
         pub role: String,
         #[prost(message, optional, tag = "5")]
         pub usage: Option<SessionTokenUsage>,
-    }
-
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SessionRunbook {
-        #[prost(string, tag = "1")]
-        pub id: String,
-        #[prost(string, tag = "2")]
-        pub title: String,
-        #[prost(string, tag = "3")]
-        pub status: String,
-        #[prost(uint64, tag = "4")]
-        pub updated_at_ms: u64,
-        #[prost(uint64, tag = "5")]
-        pub completed_at_ms: u64,
-        #[prost(uint32, tag = "6")]
-        pub current_cell_number: u32,
-        #[prost(string, tag = "7")]
-        pub current_cell_name: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1993,7 +1954,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 47;
+pub const PROTOCOL_MINOR: u32 = 48;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;

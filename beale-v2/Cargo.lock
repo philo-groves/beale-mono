@@ -276,9 +276,7 @@ dependencies = [
  "beale-fleet",
  "beale-goals",
  "beale-host-log",
- "beale-memories",
  "beale-providers",
- "beale-runbooks",
  "beale-safety",
  "beale-sessions",
  "beale-storage",
@@ -422,7 +420,6 @@ dependencies = [
  "beale-contracts",
  "beale-extender",
  "beale-providers",
- "beale-runbook-execution",
  "beale-safety",
  "beale-sessions",
  "beale-storage",
@@ -450,24 +447,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "beale-memories"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "beale-contracts",
- "beale-feature-api",
- "beale-providers",
- "beale-storage",
- "rusqlite",
- "serde",
- "serde_json",
- "tokio",
- "tower",
- "uuid",
-]
-
-[[package]]
 name = "beale-providers"
 version = "0.1.0"
 dependencies = [
@@ -487,34 +466,6 @@ dependencies = [
  "url",
  "uuid",
  "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "beale-runbook-execution"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "beale-contracts",
- "beale-tools",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "beale-runbooks"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "beale-contracts",
- "beale-feature-api",
- "beale-runbook-execution",
- "beale-storage",
- "serde",
- "serde_json",
- "tokio",
- "tower",
- "uuid",
 ]
 
 [[package]]
@@ -552,9 +503,7 @@ dependencies = [
  "beale-fleet",
  "beale-goals",
  "beale-host-log",
- "beale-memories",
  "beale-providers",
- "beale-runbooks",
  "beale-safety",
  "beale-storage",
  "beale-surfaces",

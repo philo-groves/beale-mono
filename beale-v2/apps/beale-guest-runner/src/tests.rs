@@ -134,68 +134,6 @@ async fn guest_verification_runs_twice_and_returns_process_facts() {
     );
 }
 
-#[tokio::test]
-async fn guest_runbook_returns_ordered_cell_results() {
-    use beale_contracts::runbooks::{Cell, Document};
-    let root = Temp::new();
-    let assignment = assignment("runner-example".into());
-    let (_state, receiver) = live(&assignment);
-    let language = if cfg!(windows) { "powershell" } else { "bash" };
-    let source = if cfg!(windows) {
-        "Write-Output example"
-    } else {
-        "printf example"
-    };
-    let document = Document {
-        id: "R1".into(),
-        workspace_id: assignment.workspace_id.clone(),
-        title: "Example".into(),
-        purpose: "Synthetic test".into(),
-        cells: vec![
-            Cell::Markdown {
-                id: "L1".into(),
-                name: String::new(),
-                source: "Example".into(),
-            },
-            Cell::Code {
-                id: "L2".into(),
-                name: "First".into(),
-                language: language.into(),
-                source: source.into(),
-            },
-            Cell::Code {
-                id: "L3".into(),
-                name: "Second".into(),
-                language: language.into(),
-                source: source.into(),
-            },
-        ],
-        next_cell_number: 4,
-        created_at_ms: 1,
-        updated_at_ms: 1,
-        revision: 1,
-    };
-    let outcome = executor::execute(
-        &GuestTask::RunbookDocument { document },
-        &root.0,
-        &root.0,
-        &assignment,
-        receiver,
-    )
-    .await;
-    let ExecutionOutcome::RunbookDocument { cells, success, .. } = outcome else {
-        panic!("expected Runbook cell facts");
-    };
-    assert!(success);
-    assert_eq!(
-        cells
-            .iter()
-            .map(|cell| cell.cell_number)
-            .collect::<Vec<_>>(),
-        vec![2, 3]
-    );
-    assert!(cells.iter().all(|cell| cell.stdout.contains("example")));
-}
 struct Fake {
     infer: AtomicUsize,
     tools: AtomicUsize,

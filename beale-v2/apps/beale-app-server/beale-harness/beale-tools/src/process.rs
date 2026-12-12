@@ -199,7 +199,7 @@ static SUPERVISED_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// A command or interpreter cell stopped at its time or output limit.
 ///
-/// Used by host commands and Runbook cells when their execution limits are reached.
+/// Used by host commands when their execution limits are reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LimitExceeded {
     pub subject: &'static str,

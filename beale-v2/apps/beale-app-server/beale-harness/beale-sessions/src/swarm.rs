@@ -1282,11 +1282,9 @@ impl Service {
                     template.continuations.get(&agent.id),
                     run.flow == FlowId::orchestrated(),
                 );
-                assignment.tools.retain(|tool| {
-                    !tool.name.starts_with("swarm_task_")
-                        && !tool.name.starts_with("memory_")
-                        && !tool.name.starts_with("runbook_")
-                });
+                assignment
+                    .tools
+                    .retain(|tool| !tool.name.starts_with("swarm_task_"));
                 if run.flow != FlowId::orchestrated() || agent.role != "main" {
                     assignment
                         .tools
@@ -1304,12 +1302,6 @@ impl Service {
                             );
                         }
                         "orchestrator" => {
-                            if let Some(index) = assignment
-                                .instructions
-                                .find("\n\nMain research agent name:")
-                            {
-                                assignment.instructions.truncate(index);
-                            }
                             let guidance = format!(
                                 "{} The current session limit is {} concurrent agents, including you. If only one slot is available, do the work directly; workers cannot start while you occupy it.",
                                 beale_swarm::ORCHESTRATOR_GUIDANCE,
@@ -1498,13 +1490,6 @@ fn bounded_task(mut task: String) -> String {
 fn orchestrated_guidance(value: &mut Assignment, guidance: &str) {
     value.instructions.push('\n');
     value.instructions.push_str(guidance);
-    if let Some(feature) = value
-        .features
-        .iter_mut()
-        .find(|feature| feature.id == beale_swarm::FEATURE_ID)
-    {
-        feature.guidance = guidance.into();
-    }
 }
 fn assignment(
     template: &Assignment,
@@ -1512,7 +1497,9 @@ fn assignment(
     continuation: Option<&Assignment>,
     orchestrated: bool,
 ) -> Assignment {
-    let mut value = template.clone();
+    let mut value = continuation.unwrap_or(template).clone();
+    // Rebuild role guidance from the shared template on each dispatch.
+    value.instructions = template.instructions.clone();
     value.lease.assignment_id = agent.assignment_id.clone();
     value.lease.epoch = 1;
     value.lease_expires_at_ms = crate::runner::now() + 300_000;
@@ -1520,7 +1507,7 @@ fn assignment(
     value.parent_agent_id = agent.parent_id.clone();
     value.role = agent.role.clone();
     value.purpose = agent.purpose;
-    if agent.parent_id.is_some() {
+    if agent.parent_id.is_some() && continuation.is_none() {
         value.checkpoint.revision = 0;
         value.checkpoint.state = LoopState::new(
             template.checkpoint.state.format,
@@ -1541,22 +1528,15 @@ fn assignment(
         };
         value.instructions.push('\n');
         value.instructions.push_str(guidance);
-        if let Some(feature) = value
-            .features
-            .iter_mut()
-            .find(|feature| feature.id == beale_swarm::FEATURE_ID)
-        {
-            feature.guidance.push('\n');
-            feature.guidance.push_str(guidance);
-        }
     }
-    if let Some(saved) = continuation {
-        value = saved.clone();
-        value.lease.assignment_id = agent.assignment_id.clone();
-        value.lease.epoch = 1;
-        value.lease_expires_at_ms = crate::runner::now() + 300_000;
-        value.agent_id = agent.id.clone();
-        value.parent_agent_id = agent.parent_id.clone();
+    if agent.parent_id.is_some() {
+        // Goal continuation belongs to the user-facing root turn, not its workers.
+        value
+            .features
+            .retain(|feature| feature.id != beale_goals::FEATURE_ID);
+        value
+            .tools
+            .retain(|tool| tool.name != beale_goals::TOOL_NAME);
     }
     value
 }

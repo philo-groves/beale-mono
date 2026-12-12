@@ -9,7 +9,6 @@ fn table_count(state: &SessionState, table: &str, workspace_id: &str) -> Result<
     let statement = match table {
         "findings" => "SELECT COUNT(*) FROM findings WHERE workspace_id=?1",
         "research_findings" => "SELECT COUNT(*) FROM research_findings WHERE workspace_id=?1",
-        "runbook_documents" => "SELECT COUNT(*) FROM runbook_documents WHERE workspace_id=?1",
         "swarm_artifact_catalog" => {
             "SELECT COUNT(*) FROM swarm_artifact_catalog WHERE workspace_id=?1"
         }
@@ -205,18 +204,7 @@ pub(super) async fn get(
     };
     #[cfg(not(feature = "findings"))]
     let session_findings = None;
-    #[cfg(feature = "memories")]
-    let memories = if feature_applies(&state.db, beale_memories::FEATURE_ID, &request.workspace_id)?
-    {
-        let (entities, assertions, _) = beale_memories::MemoryStore::open(state.workspaces.root())
-            .and_then(|store| store.counts(&request.workspace_id))
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        Some(entities.saturating_add(assertions))
-    } else {
-        None
-    };
-    #[cfg(not(feature = "memories"))]
-    let memories = None;
+
     #[cfg(feature = "surfaces")]
     let surfaces = feature_applies(&state.db, beale_surfaces::FEATURE_ID, &request.workspace_id)?
         .then_some(_surfaces.surfaces.len() as u64);
@@ -235,19 +223,7 @@ pub(super) async fn get(
     };
     #[cfg(not(feature = "surfaces"))]
     let session_surfaces = None;
-    #[cfg(feature = "runbooks")]
-    let runbooks = if feature_applies(&state.db, beale_runbooks::FEATURE_ID, &request.workspace_id)?
-    {
-        Some(table_count(
-            &state,
-            "runbook_documents",
-            &request.workspace_id,
-        )?)
-    } else {
-        None
-    };
-    #[cfg(not(feature = "runbooks"))]
-    let runbooks = None;
+
     let artifacts = if feature_applies(
         &state.db,
         beale_contracts::swarm::FEATURE_ID,
@@ -276,9 +252,7 @@ pub(super) async fn get(
         workspace_id: request.workspace_id,
         session_id: request.session_id,
         findings,
-        memories,
         surfaces,
-        runbooks,
         artifacts,
         session_findings,
         session_surfaces,

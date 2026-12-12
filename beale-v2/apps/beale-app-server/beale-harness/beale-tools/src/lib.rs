@@ -352,7 +352,7 @@ pub struct PluginCallArgs {
 }
 
 pub fn plugin_call_definition() -> Value {
-    json!({"type":"function","name":"plugin_call","description":"Call an available plugin tool. Read its PLUGIN.md for discovered server names, tool names, and argument schemas.","parameters":{"type":"object","properties":{"plugin":{"type":"string"},"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["plugin","server","tool","arguments"],"additionalProperties":false}})
+    json!({"type":"function","name":"plugin_call","description":"Call a loaded plugin tool using the server names, tool names, and argument schemas returned by load_plugin_or_feature. Read linked skill instructions before applying a skill.","parameters":{"type":"object","properties":{"plugin":{"type":"string"},"server":{"type":"string"},"tool":{"type":"string"},"arguments":{"type":"object"}},"required":["plugin","server","tool","arguments"],"additionalProperties":false}})
 }
 
 pub struct ToolOutcome {

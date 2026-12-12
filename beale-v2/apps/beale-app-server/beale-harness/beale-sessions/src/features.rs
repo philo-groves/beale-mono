@@ -6,7 +6,7 @@
 use beale_feature_api::Feature;
 use beale_storage::HostDatabase;
 
-/// Session-capable native features in this build, in extension-catalog order.
+/// Session-capable native features in this build, in feature-catalog order.
 pub fn native_features() -> Vec<&'static Feature> {
     vec![
         #[cfg(feature = "swarm")]
@@ -223,16 +223,6 @@ mod tests {
         }
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn retired_features_are_not_registered() {
-        let features = native_features();
-        assert!(
-            !features
-                .iter()
-                .any(|feature| matches!(feature.id, "beale-memories" | "beale-runbooks"))
-        );
     }
 
     #[test]

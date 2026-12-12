@@ -52,9 +52,9 @@ pub struct Feature {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
-    /// Guidance published to sessions as `FEATURE.md`; empty when none.
+    /// Guidance returned when the agent loads this feature; empty when none.
     pub prompt_extension: &'static str,
-    /// One-line use case listed in the session extension catalog.
+    /// One-line use case listed in the system prompt feature catalog.
     pub use_case: &'static str,
     /// Default model tool names; mode profiles can offer additional names.
     pub tool_names: &'static [&'static str],

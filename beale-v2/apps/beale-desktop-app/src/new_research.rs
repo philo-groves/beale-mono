@@ -1261,16 +1261,6 @@ fn tool_series_kind(tool: &SessionToolSummary) -> Option<&str> {
         | "findings_update_report" => Some("findings_update"),
         "findings_complete_state" => Some("findings_complete_state"),
         "findings_reject" => Some("findings_reject"),
-        "memory_session_query" => Some("memory_session_query"),
-        "memory_query" => Some("memory_query"),
-        "memory_read" => Some("memory_read"),
-        "memory_graph" => Some("memory_graph"),
-        "runbook_query" => Some("runbook_query"),
-        "runbook_get" => Some("runbook_get"),
-        "runbook_create" => Some("runbook_create"),
-        "runbook_edit" => Some("runbook_edit"),
-        "runbook_run" => Some("runbook_run"),
-        "runbook_status" => Some("runbook_status"),
         "agent_feedback" => Some("agent_feedback"),
         "goal_status" => Some("goal_status"),
         name if swarm_tool_label(name, true).is_some() => Some(name),
@@ -1384,61 +1374,6 @@ fn tool_single_label(tool: &SessionToolSummary, active: bool) -> String {
             |title| format!("{verb} finding of {title}"),
         );
     }
-    if matches!(tool.name.as_str(), "memory_session_query" | "memory_query") {
-        let (subject, prefix) = if tool.name == "memory_session_query" {
-            ("session", "Memory session query: ")
-        } else {
-            ("memory", "Memory query: ")
-        };
-        let verb = if active { "Searching" } else { "Searched" };
-        return summary_detail_value(&tool.summary, prefix).map_or_else(
-            || format!("{verb} {subject}"),
-            |query| format!("{verb} {subject} for \"{query}\""),
-        );
-    }
-    let memory_verb = match (tool.name.as_str(), active) {
-        ("memory_read", true) => Some("Reading"),
-        ("memory_read", false) => Some("Read"),
-        ("memory_graph", true) => Some("Graphing"),
-        ("memory_graph", false) => Some("Graphed"),
-        _ => None,
-    };
-    if let Some(verb) = memory_verb {
-        return summary_detail_value(&tool.summary, "Memory name: ").map_or_else(
-            || format!("{verb} a memory"),
-            |name| format!("{verb} memory of {name}"),
-        );
-    }
-    if tool.name == "runbook_query" {
-        let verb = if active {
-            "Searching runbooks"
-        } else {
-            "Searched runbooks"
-        };
-        return summary_detail_value(&tool.summary, "Runbook query: ").map_or_else(
-            || verb.to_owned(),
-            |query| format!("{verb} for \"{query}\""),
-        );
-    }
-    let runbook_verb = match (tool.name.as_str(), active) {
-        ("runbook_get", true) => Some("Reading"),
-        ("runbook_get", false) => Some("Read"),
-        ("runbook_create", true) => Some("Creating"),
-        ("runbook_create", false) => Some("Created"),
-        ("runbook_edit", true) => Some("Editing"),
-        ("runbook_edit", false) => Some("Edited"),
-        ("runbook_run", true) => Some("Running"),
-        ("runbook_run", false) => Some("Ran"),
-        ("runbook_status", true) => Some("Checking"),
-        ("runbook_status", false) => Some("Checked"),
-        _ => None,
-    };
-    if let Some(verb) = runbook_verb {
-        return summary_detail_value(&tool.summary, "Runbook title: ").map_or_else(
-            || format!("{verb} a runbook"),
-            |title| format!("{verb} runbook of {title}"),
-        );
-    }
     let (present, past, prefix) = match tool.name.as_str() {
         "read" => ("Reading", "Read", "Read "),
         "write" => ("Writing", "Wrote", "Write "),
@@ -1523,31 +1458,6 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                     ("Transitioning", "Transitioned", "finding", "findings")
                 }
                 "findings_reject" => ("Rejecting", "Rejected", "finding", "findings"),
-                "memory_session_query" => (
-                    "Searching session for",
-                    "Searched session for",
-                    "query",
-                    "queries",
-                ),
-                "memory_query" => (
-                    "Searching memory for",
-                    "Searched memory for",
-                    "query",
-                    "queries",
-                ),
-                "memory_read" => ("Reading", "Read", "memory", "memories"),
-                "memory_graph" => ("Graphing", "Graphed", "memory", "memories"),
-                "runbook_query" => (
-                    "Searching runbooks for",
-                    "Searched runbooks for",
-                    "query",
-                    "queries",
-                ),
-                "runbook_get" => ("Reading", "Read", "runbook", "runbooks"),
-                "runbook_create" => ("Creating", "Created", "runbook", "runbooks"),
-                "runbook_edit" => ("Editing", "Edited", "runbook", "runbooks"),
-                "runbook_run" => ("Running", "Ran", "runbook", "runbooks"),
-                "runbook_status" => ("Checking", "Checked", "runbook", "runbooks"),
                 "agent_feedback" => ("Providing", "Provided", "feedback", "feedback"),
                 "goal_status" => ("Marking", "Marked", "status", "times"),
                 _ => unreachable!("only supported tools can form a series"),
@@ -1575,16 +1485,7 @@ fn combined_tool_series_label(tools: &[&SessionToolSummary], active: bool) -> St
                 } else {
                     format!("{verb} goal status {count} times")
                 }
-            } else if count == 1
-                && matches!(
-                    name,
-                    "surface_query"
-                        | "findings_query"
-                        | "memory_session_query"
-                        | "memory_query"
-                        | "runbook_query"
-                )
-            {
+            } else if count == 1 && matches!(name, "surface_query" | "findings_query") {
                 verb.trim_end_matches(" for").to_owned()
             } else if count == 1 {
                 let article = if noun.starts_with(['a', 'e', 'i', 'o', 'u']) {
@@ -3769,180 +3670,6 @@ mod tests {
             ..prefixed
         };
         assert_eq!(tool_single_label(&old, false), "Inspected a finding");
-    }
-
-    #[test]
-    fn memory_series_labels_use_queries_and_record_names() {
-        let edit = SessionToolSummary {
-            name: "edit".to_owned(),
-            summary: "Edit example.txt".to_owned(),
-            ..Default::default()
-        };
-        for (name, summary, active, past, active_plural, past_plural, joined) in [
-            (
-                "memory_session_query",
-                "Memory session query: parser",
-                "Searching session for \"parser\"",
-                "Searched session for \"parser\"",
-                "Searching session for 2 queries",
-                "Searched session for 2 queries",
-                "Searched session, edited a file",
-            ),
-            (
-                "memory_query",
-                "Memory query: boundary",
-                "Searching memory for \"boundary\"",
-                "Searched memory for \"boundary\"",
-                "Searching memory for 2 queries",
-                "Searched memory for 2 queries",
-                "Searched memory, edited a file",
-            ),
-            (
-                "memory_read",
-                "Memory name: Example service",
-                "Reading memory of Example service",
-                "Read memory of Example service",
-                "Reading 2 memories",
-                "Read 2 memories",
-                "Read a memory, edited a file",
-            ),
-            (
-                "memory_graph",
-                "Memory name: Example service",
-                "Graphing memory of Example service",
-                "Graphed memory of Example service",
-                "Graphing 2 memories",
-                "Graphed 2 memories",
-                "Graphed a memory, edited a file",
-            ),
-        ] {
-            let tool = SessionToolSummary {
-                name: name.to_owned(),
-                summary: summary.to_owned(),
-                ..Default::default()
-            };
-            assert_eq!(tool_single_label(&tool, true), active);
-            assert_eq!(tool_single_label(&tool, false), past);
-            assert_eq!(
-                combined_tool_series_label(&[&tool, &tool], true),
-                active_plural
-            );
-            assert_eq!(
-                combined_tool_series_label(&[&tool, &tool], false),
-                past_plural
-            );
-            assert_eq!(combined_tool_series_label(&[&tool, &edit], false), joined);
-        }
-        let prefixed = SessionToolSummary {
-            name: "memory_read".to_owned(),
-            summary: "Discovery: Memory name: Example service".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(
-            tool_single_label(&prefixed, false),
-            "Read memory of Example service"
-        );
-        let old = SessionToolSummary {
-            summary: "read memory".to_owned(),
-            ..prefixed
-        };
-        assert_eq!(tool_single_label(&old, false), "Read a memory");
-    }
-
-    #[test]
-    fn runbook_series_labels_use_queries_and_titles() {
-        let edit = SessionToolSummary {
-            name: "edit".to_owned(),
-            summary: "Edit example.txt".to_owned(),
-            ..Default::default()
-        };
-        for (name, summary, active, past, active_plural, past_plural, joined) in [
-            (
-                "runbook_query",
-                "Runbook query: parser",
-                "Searching runbooks for \"parser\"",
-                "Searched runbooks for \"parser\"",
-                "Searching runbooks for 2 queries",
-                "Searched runbooks for 2 queries",
-                "Searched runbooks, edited a file",
-            ),
-            (
-                "runbook_get",
-                "Runbook title: Example procedure",
-                "Reading runbook of Example procedure",
-                "Read runbook of Example procedure",
-                "Reading 2 runbooks",
-                "Read 2 runbooks",
-                "Read a runbook, edited a file",
-            ),
-            (
-                "runbook_create",
-                "Runbook title: Example procedure",
-                "Creating runbook of Example procedure",
-                "Created runbook of Example procedure",
-                "Creating 2 runbooks",
-                "Created 2 runbooks",
-                "Created a runbook, edited a file",
-            ),
-            (
-                "runbook_edit",
-                "Runbook title: Example procedure",
-                "Editing runbook of Example procedure",
-                "Edited runbook of Example procedure",
-                "Editing 2 runbooks",
-                "Edited 2 runbooks",
-                "Edited a runbook, edited a file",
-            ),
-            (
-                "runbook_run",
-                "Runbook title: Example procedure",
-                "Running runbook of Example procedure",
-                "Ran runbook of Example procedure",
-                "Running 2 runbooks",
-                "Ran 2 runbooks",
-                "Ran a runbook, edited a file",
-            ),
-            (
-                "runbook_status",
-                "Runbook title: Example procedure",
-                "Checking runbook of Example procedure",
-                "Checked runbook of Example procedure",
-                "Checking 2 runbooks",
-                "Checked 2 runbooks",
-                "Checked a runbook, edited a file",
-            ),
-        ] {
-            let tool = SessionToolSummary {
-                name: name.to_owned(),
-                summary: summary.to_owned(),
-                ..Default::default()
-            };
-            assert_eq!(tool_single_label(&tool, true), active);
-            assert_eq!(tool_single_label(&tool, false), past);
-            assert_eq!(
-                combined_tool_series_label(&[&tool, &tool], true),
-                active_plural
-            );
-            assert_eq!(
-                combined_tool_series_label(&[&tool, &tool], false),
-                past_plural
-            );
-            assert_eq!(combined_tool_series_label(&[&tool, &edit], false), joined);
-        }
-        let prefixed = SessionToolSummary {
-            name: "runbook_get".to_owned(),
-            summary: "Discovery: Runbook title: Example procedure".to_owned(),
-            ..Default::default()
-        };
-        assert_eq!(
-            tool_single_label(&prefixed, false),
-            "Read runbook of Example procedure"
-        );
-        let old = SessionToolSummary {
-            summary: "get runbook".to_owned(),
-            ..prefixed
-        };
-        assert_eq!(tool_single_label(&old, false), "Read a runbook");
     }
 
     #[test]

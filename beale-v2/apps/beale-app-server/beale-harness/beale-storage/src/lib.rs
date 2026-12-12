@@ -423,8 +423,8 @@ pub struct CommittedTurn<'a> {
     pub child_turns: &'a [ChildTurnRow],
 }
 
-/// Feature-owned rows saved atomically with a turn, such as Goal Mode state,
-/// graph configuration, or a memory extraction job. Extensions run after the
+/// Feature-owned rows saved atomically with a turn, such as Goal Mode state
+/// or graph configuration. Extensions run after the
 /// host rows are written and before the transaction commits; an error rolls
 /// back the whole turn.
 pub trait TurnExtension {
@@ -1417,10 +1417,9 @@ impl HostDatabase {
             connection
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM session_tool_calls
-                 WHERE session_id = ?1 AND (name = 'runbook_run'
-                 OR (is_error = 0 AND name IN ('memory_create', 'memory_save', 'lead_create',
-                     'finding_create', 'findings_create', 'claim_create', 'runbook_create', 'runbook_edit', 'surface_add', 'surface_save', 'surface_edit', 'surface_threat_model_remove',
-                     'surface_threat_model_edit'))))",
+                 WHERE session_id = ?1 AND is_error = 0 AND name IN ('lead_create',
+                     'finding_create', 'findings_create', 'claim_create', 'surface_add', 'surface_save', 'surface_edit', 'surface_threat_model_remove',
+                     'surface_threat_model_edit'))",
                     [id],
                     |row| row.get(0),
                 )
@@ -2514,10 +2513,8 @@ mod tests {
         for prefix in [
             "knowledge_",
             "finding",
-            "runbook_",
             "fleet_",
             "manual_browsers",
-            "memory_",
             "session_goals",
             "session_graph",
             "subscription_usage",
@@ -3006,8 +3003,8 @@ mod tests {
                 id: "tool-example".to_owned(),
                 turn_number: number,
                 ordinal: 0,
-                name: "memory_save".to_owned(),
-                summary: "Saved example memory".to_owned(),
+                name: "findings_create".to_owned(),
+                summary: "Created example finding".to_owned(),
                 arguments: "{}".to_owned(),
                 output: "{}".to_owned(),
                 is_error: false,

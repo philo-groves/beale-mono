@@ -79,7 +79,7 @@ pub(crate) fn prepare(assignment: &mut Assignment) -> Result<()> {
                 }
             }
             tool.location = ToolLocation::AppServer;
-        } else if matches!(tool.name.as_str(), "findings_verify" | "runbook_run") {
+        } else if tool.name == "findings_verify" {
             tool.location = ToolLocation::AppServer;
         }
     }

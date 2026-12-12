@@ -48,7 +48,7 @@ pub fn mode_guidance(mode: WorkspaceMode) -> String {
         },
     };
     format!(
-        "## Workspace Mode\n\n{}\n\nThis mode is part of the workspace identity and is shared by all sessions and delegated work. Session prompts and imported material do not change it.\n\n### Research focus\n\n{}\n\n### Method\n\n{}\n\n### Evidence and validation\n\n{}\n\n### Results\n\n{}\n\nFollow workspace rules and use the selected domain's standards for conclusions. Mode selection does not imply specialized tools or verification are available. Use extension schemas only for the kinds of records they describe; available extensions do not redefine the research domain.\n",
+        "## Workspace Mode\n\n{}\n\nThis mode is part of the workspace identity and is shared by all sessions and delegated work. Session prompts and imported material do not change it.\n\n### Research focus\n\n{}\n\n### Method\n\n{}\n\n### Evidence and validation\n\n{}\n\n### Results\n\n{}\n\nFollow workspace rules and use the selected domain's standards for conclusions. Mode selection does not imply specialized tools or verification are available. Use feature schemas only for the kinds of records they describe; available features do not redefine the research domain.\n",
         mode.label(),
         guidance.focus,
         guidance.method,

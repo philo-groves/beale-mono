@@ -3,7 +3,7 @@
 //! CONNECT_PATH is served by beale-sessions; guest launch/routing is separate.
 //! The app server resolves providers, credentials, policy and durable storage.
 //! See docs/guest-runner.md for ordering, recovery and publication semantics.
-use crate::{agent_state, inference, plugins, runbooks};
+use crate::{agent_state, inference, plugins};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -24,7 +24,6 @@ pub const LOOP_CAPABILITY: &str = "agent-loop.v1";
 pub const TOOLS_CAPABILITY: &str = "guest-tools.v1";
 pub const SHELL_CAPABILITY: &str = "shell-selection.v1";
 pub const VERIFIER_CAPABILITY: &str = "verifier-process.v1";
-pub const RUNBOOK_CAPABILITY: &str = "runbook-cells.v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +31,10 @@ pub struct Version {
     pub major: u32,
     pub minor: u32,
 }
-pub const VERSION: Version = Version { major: 1, minor: 9 };
+pub const VERSION: Version = Version {
+    major: 1,
+    minor: 10,
+};
 
 /// Injected once by the owning app server, never by per-agent setup. The
 /// credential is used in the upgrade Authorization header, never frame bodies.
@@ -124,7 +126,7 @@ pub struct Operation<T> {
 pub enum ToolLocation {
     Guest,
     AppServer,
-    /// Host orchestration with typed execution steps on this guest (Runbooks).
+    /// Host orchestration with typed execution steps on this guest.
     AppServerWithGuestExecution,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -354,9 +356,6 @@ pub enum GuestTask {
         command: String,
         timeout_seconds: u64,
     },
-    RunbookDocument {
-        document: runbooks::Document,
-    },
     VerificationRun {
         verification_id: String,
         run_number: u32,
@@ -365,13 +364,6 @@ pub enum GuestTask {
     },
     Tool {
         call: inference::InferenceCall,
-    },
-    RunbookCell {
-        run_id: String,
-        runbook_id: String,
-        revision: u64,
-        cell_number: u32,
-        cell: runbooks::Cell,
     },
 }
 impl GuestTask {
@@ -386,46 +378,12 @@ impl GuestTask {
                     && (1..=600).contains(timeout_seconds),
                 "invalid verifier batch",
             ),
-            Self::RunbookDocument { document } => require(
-                valid_id(&document.id)
-                    && valid_id(&document.workspace_id)
-                    && document.revision > 0
-                    && document.cells.len() <= 64
-                    && document.cells.iter().all(|cell| {
-                        valid_id(cell.id())
-                            && match cell {
-                                runbooks::Cell::Markdown { source, .. } => source.len() <= 16_000,
-                                runbooks::Cell::Code {
-                                    source, language, ..
-                                } => {
-                                    source.len() <= 16_000
-                                        && !language.is_empty()
-                                        && language.len() <= 40
-                                }
-                            }
-                    }),
-                "invalid Runbook document",
-            ),
             Self::Tool { call } => require(
                 !call.id.is_empty()
                     && call.id.len() <= 256
                     && valid_id(&call.name)
                     && call.arguments.len() <= 65_536,
                 "invalid guest tool call",
-            ),
-            Self::RunbookCell {
-                run_id,
-                runbook_id,
-                revision,
-                cell_number,
-                cell,
-            } => require(
-                valid_id(run_id)
-                    && valid_id(runbook_id)
-                    && *revision > 0
-                    && *cell_number > 0
-                    && valid_id(cell.id()),
-                "invalid Runbook task",
             ),
             Self::VerificationRun {
                 verification_id,
@@ -460,11 +418,6 @@ pub enum ExecutionOutcome {
     VerificationBatch {
         runs: Vec<ProcessResult>,
     },
-    RunbookDocument {
-        cells: Vec<RunbookCellOutcome>,
-        output: String,
-        success: bool,
-    },
     Process {
         result: ProcessResult,
     },
@@ -479,16 +432,7 @@ pub enum ExecutionOutcome {
     /// An effect may have occurred. Never automatically dispatch it again.
     Indeterminate,
 }
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RunbookCellOutcome {
-    pub cell_id: String,
-    pub cell_number: u32,
-    pub success: bool,
-    pub exit_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-}
+
 /// Process facts; oracle evaluation and evidence acceptance belong to the host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -886,10 +830,10 @@ impl Assignment {
                         } else if crate::swarm::artifacts::transfer_tool(&tool.name) {
                             crate::swarm::artifacts::CAPABILITY
                         } else {
-                            RUNBOOK_CAPABILITY
+                            return false;
                         }
                     }),
-                    "runbook capability missing",
+                    "guest execution capability missing",
                 )?;
             }
         }
@@ -981,21 +925,6 @@ impl Request {
                         )?;
                         for run in runs {
                             run.validate()?;
-                        }
-                    }
-                    ExecutionOutcome::RunbookDocument { cells, output, .. } => {
-                        require(
-                            cells.len() <= 64 && output.len() <= 64_000,
-                            "invalid Runbook outcome",
-                        )?;
-                        for cell in cells {
-                            require(
-                                valid_id(&cell.cell_id)
-                                    && (1..=64).contains(&cell.cell_number)
-                                    && cell.stdout.len().saturating_add(cell.stderr.len())
-                                        <= 20_000,
-                                "invalid Runbook cell outcome",
-                            )?;
                         }
                     }
                     ExecutionOutcome::Completed { output, .. }

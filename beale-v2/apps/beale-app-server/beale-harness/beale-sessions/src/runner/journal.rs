@@ -91,7 +91,6 @@ fn record_evidence(
             "powershell",
             "shell",
             "web_fetch",
-            "runbook_status",
             "findings_verify",
         ]
         .contains(&call.payload.call.name.as_str())

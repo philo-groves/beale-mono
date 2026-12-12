@@ -514,7 +514,6 @@ enum SessionStreamKind {
   SESSION_STREAM_KIND_FAILED = 6;
   SESSION_STREAM_KIND_TURN_COMPLETED = 7;
   SESSION_STREAM_KIND_SUBAGENTS_SPAWNED = 8;
-  SESSION_STREAM_KIND_RUNBOOK_PROGRESS = 9;
   SESSION_STREAM_KIND_SESSION_STARTED = 10;
   SESSION_STREAM_KIND_AGENT_TURN_COMPLETED = 11;
   SESSION_STREAM_KIND_AGENT_STARTED = 12;
@@ -534,19 +533,11 @@ message SessionStreamEvent {
   SessionToolSummary tool = 3;
   SessionDetail detail = 4;
   uint32 segment_index = 5;
-  RunbookProgress runbook_progress = 6;
   string agent_role = 7;
   SessionToolDetailPage tool_detail = 8;
   SessionModelUsage usage_delta = 9; // One completed model call; not yet in saved session detail.
   string subagent_id = 10; // Present for a child agent's own activity.
   SessionSubagentSummary subagent = 11; // Lifecycle update for a child agent.
-}
-
-message RunbookProgress {
-  string runbook_id = 1;
-  string title = 2;
-  uint32 cell_number = 3;
-  string cell_name = 4;
 }
 
 message SessionToolSummary {
@@ -628,9 +619,6 @@ message SessionDetail {
   bool has_campaign_activity = 12; // A successful campaign creation call occurred in any saved turn.
   SessionTokenUsage token_usage = 13; // All saved main and subagent model calls, including turns outside the recent transcript.
   repeated SessionUsageSnapshot usage_snapshots = 14; // Cumulative usage at five-minute active-work intervals, plus the latest partial interval.
-  uint64 runbook_count = 15; // Distinct runbooks created, edited, or run in this session.
-  uint64 active_runbook_count = 16; // Runbooks with an execution currently in progress.
-  repeated SessionRunbook runbooks = 17; // Runbooks created, edited, or run in this session.
   // All recorded calls in this session, independent of transcript pagination.
   repeated SessionModelUsage model_usage = 18;
   reserved 19;
@@ -734,16 +722,6 @@ message SessionModelUsage {
   string model = 3;
   string role = 4;
   SessionTokenUsage usage = 5;
-}
-
-message SessionRunbook {
-  string id = 1;
-  string title = 2;
-  string status = 3; // running, prepared, or done.
-  uint64 updated_at_ms = 4;
-  uint64 completed_at_ms = 5;
-  uint32 current_cell_number = 6;
-  string current_cell_name = 7;
 }
 
 message SessionTokenUsage {
@@ -1047,7 +1025,6 @@ enum FleetCpuArchitecture {
   FLEET_CPU_ARCHITECTURE_AMD64 = 1;
   FLEET_CPU_ARCHITECTURE_ARM64 = 2;
 }
-
 
 message FleetSystemResources {
   uint32 cpu_logical_cores = 1;

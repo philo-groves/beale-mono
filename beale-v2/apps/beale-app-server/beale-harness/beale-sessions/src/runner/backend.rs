@@ -10,6 +10,7 @@ use beale_contracts::{
 use beale_providers::{AuthMode, Provider, ToolStepRequest};
 use beale_storage::rusqlite::OptionalExtension;
 use prost::Message;
+use serde_json::Value;
 use std::collections::HashSet;
 
 #[cfg(feature = "findings")]
@@ -79,7 +80,7 @@ fn result(output: String, is_error: bool, review_unavailable: bool) -> Response 
     })
 }
 
-#[cfg(any(feature = "findings", feature = "runbooks"))]
+#[cfg(feature = "findings")]
 fn redact_execution_output(
     redactor: &beale_tools::Redactor,
     runner_credential: &str,
@@ -258,124 +259,8 @@ impl Backend for HostBackend {
             )?;
             return Ok(result(output, !verified, false));
         }
-        #[cfg(feature = "runbooks")]
-        if let (
-            GuestTask::RunbookDocument { document },
-            ExecutionOutcome::RunbookDocument {
-                cells,
-                output,
-                success,
-            },
-        ) = (task, &report.outcome)
-        {
-            use beale_runbooks::RunbookStore;
-            ensure_code(
-                call.call.name == beale_runbooks::RUN
-                    && serde_json::from_str::<serde_json::Value>(&call.call.arguments)?["id"]
-                        == document.id
-                    && document.workspace_id == assignment.workspace_id,
-                ErrorCode::OperationConflict,
-            )?;
-            let expected = document
-                .cells
-                .iter()
-                .enumerate()
-                .filter_map(|(index, cell)| {
-                    matches!(cell, beale_contracts::runbooks::Cell::Code { .. })
-                        .then_some((u32::try_from(index + 1).ok()?, cell))
-                })
-                .collect::<Vec<_>>();
-            ensure_code(
-                cells.len() <= expected.len()
-                    && (!success || cells.len() == expected.len())
-                    && (!success || cells.iter().all(|cell| cell.success))
-                    && cells.iter().enumerate().all(|(index, cell)| {
-                        expected.get(index).is_some_and(|(number, source)| {
-                            cell.cell_number == *number
-                                && cell.cell_id == source.id()
-                                && (cell.success || index + 1 == cells.len())
-                        })
-                    }),
-                ErrorCode::OperationConflict,
-            )?;
-            let store = beale_runbooks::transaction_store(tx);
-            if !store
-                .runbook_get(&assignment.workspace_id, &document.id)?
-                .is_some_and(|current| current.revision == document.revision)
-            {
-                return Ok(result(
-                    "Runbook changed before the guest result could be recorded.".into(),
-                    true,
-                    false,
-                ));
-            }
-            let run = store.runbook_run_start(
-                &assignment.workspace_id,
-                &assignment.session_id,
-                &document.id,
-                document.revision,
-            )?;
-            let redactor = host_redactor(&self.0);
-            for cell in cells {
-                let name = document.cells[(cell.cell_number - 1) as usize].name();
-                store.runbook_run_cell(&run.id, cell.cell_number, name)?;
-                store.runbook_run_cell_result(
-                    &run.id,
-                    &cell.cell_id,
-                    cell.success,
-                    cell.exit_code,
-                    &redact_execution_output(&redactor, runner_credential, &cell.stdout),
-                    &redact_execution_output(&redactor, runner_credential, &cell.stderr),
-                )?;
-            }
-            let output = redact_execution_output(&redactor, runner_credential, output);
-            store.runbook_run_finish(&run.id, *success, &output)?;
-            return Ok(result(
-                serde_json::json!({"run_id":run.id,"runbook_id":document.id,
-                "status":if *success {"completed"} else {"failed"}})
-                .to_string(),
-                !success,
-                false,
-            ));
-        }
-        #[cfg(feature = "runbooks")]
-        if let (GuestTask::RunbookDocument { document }, ExecutionOutcome::Interrupted { .. }) =
-            (task, &report.outcome)
-        {
-            use beale_runbooks::RunbookStore;
-            ensure_code(
-                call.call.name == beale_runbooks::RUN,
-                ErrorCode::OperationConflict,
-            )?;
-            let store = beale_runbooks::transaction_store(tx);
-            if !store
-                .runbook_get(&assignment.workspace_id, &document.id)?
-                .is_some_and(|current| current.revision == document.revision)
-            {
-                return Ok(result(
-                    "Runbook changed before the guest result could be recorded.".into(),
-                    true,
-                    false,
-                ));
-            }
-            let run = store.runbook_run_start(
-                &assignment.workspace_id,
-                &assignment.session_id,
-                &document.id,
-                document.revision,
-            )?;
-            store.runbook_run_interrupt(&run.id)?;
-            return Ok(result(
-                serde_json::json!({"run_id":run.id,"runbook_id":document.id,"status":"interrupted"})
-                    .to_string(),
-                true,
-                false,
-            ));
-        }
-        if matches!(
-            report.outcome,
-            ExecutionOutcome::VerificationBatch { .. } | ExecutionOutcome::RunbookDocument { .. }
-        ) {
+
+        if matches!(report.outcome, ExecutionOutcome::VerificationBatch { .. }) {
             return Err(fault(ErrorCode::OperationConflict));
         }
         Ok(self.output(report))
@@ -432,29 +317,32 @@ impl Backend for HostBackend {
                 .directory(&assignment.workspace_id)
                 .map_err(|_| fault(ErrorCode::StaleLease))?;
             let model = model(profile, provider)?;
-            let definitions: Vec<_> = assignment
+            let catalog = crate::catalog::assigned(&self.0, assignment)?;
+            let loaded = crate::catalog::loaded(
+                assignment
+                    .checkpoint
+                    .state
+                    .completed
+                    .values()
+                    .map(|call| (call.name.as_str(), call.output.as_str())),
+            );
+            let all_definitions: Vec<_> = assignment
                 .tools
                 .iter()
                 .map(|tool| tool.definition.clone())
                 .collect();
+            let definitions = catalog.visible(&all_definitions, &loaded);
             let reasoning = crate::engine::reasoning_effort_name(profile.reasoning_effort)
                 .map_err(|_| fault(ErrorCode::ConfigChanged))?;
-            let mut instructions = guest_instructions(assignment);
-            if assignment.runner_id == HOST_RUNNER && !assignment.plugins.is_empty() {
-                let files = crate::AgentFiles::for_session(&assignment.session_id)?;
-                for plugin in &assignment.plugins {
-                    let (path, _) = self
-                        .0
-                        .plugins
-                        .publish(&plugin.plugin, &assignment.workspace_id, &files)
-                        .await?;
-                    instructions.push_str(&format!(
-                        "\nPlugin {} instructions: {}",
-                        plugin.plugin,
-                        serde_json::json!(path.to_string_lossy())
-                    ));
-                }
-            }
+            let session = self.0.db.session(&assignment.session_id)?;
+            let mut instructions = guest_instructions(
+                assignment,
+                session
+                    .as_ref()
+                    .map(|saved| saved.session.agent_name.as_str()),
+            );
+            instructions.push_str("\n\n");
+            instructions.push_str(&catalog.prompt());
             if limit.is_some_and(|limit| limit.soft(crate::time_limit::now_ms())) {
                 instructions.push_str("\n\n");
                 instructions.push_str(crate::time_limit::SOFT_NOTICE);
@@ -492,6 +380,11 @@ impl Backend for HostBackend {
                     instructions.push_str(&serde_json::to_string(&shouts)?);
                 }
             }
+            let current_request = Infer {
+                input: inference_input(&request.input, provider, &instructions),
+                attempt: request.attempt,
+            };
+            let request = &current_request;
             #[cfg(feature = "swarm")]
             let monitor = super::local::monitor_stop(self.0.db.clone(), assignment);
             #[cfg(feature = "swarm")]
@@ -634,7 +527,7 @@ impl Backend for HostBackend {
                     )));
                 };
                 if assignment.runner_id != HOST_RUNNER
-                    && matches!(call.name.as_str(), "findings_verify" | "runbook_run")
+                    && call.name == "findings_verify"
                     && binding.location != ToolLocation::AppServerWithGuestExecution
                 {
                     return Err(fault(ErrorCode::UnsupportedCapability));
@@ -654,6 +547,13 @@ impl Backend for HostBackend {
                         )));
                     }
                 };
+                if call.name == crate::catalog::LOAD {
+                    let catalog = crate::catalog::assigned(&self.0, assignment)?;
+                    return Ok(Action::Reply(match catalog.load(&self.0, &assignment.workspace_id, &assignment.session_id, assignment.runner_id != HOST_RUNNER, arguments).await {
+                        Ok(output) => result(output, false, false),
+                        Err(_) => result("Unable to load the selected plugin or feature. Check the catalog ID and availability.".into(), true, false),
+                    }));
+                }
                 if let ToolOwner::Feature(id) = &binding.owner {
                     ensure_code(
                         crate::features::applies(&self.0.db, id, &assignment.workspace_id)?,
@@ -905,45 +805,7 @@ impl Backend for HostBackend {
                             timeout_seconds: request.timeout_seconds,
                         }));
                     }
-                    #[cfg(feature = "runbooks")]
-                    if call.name == beale_runbooks::RUN {
-                        use beale_runbooks::RunbookStore;
-                        let Some(id) = arguments.get("id").and_then(serde_json::Value::as_str)
-                        else {
-                            return Ok(Action::Reply(result(
-                                "Runbook tool error: id is required".into(),
-                                true,
-                                false,
-                            )));
-                        };
-                        let Some(document) = self.0.db.runbook_get(&assignment.workspace_id, id)?
-                        else {
-                            return Ok(Action::Reply(result(
-                                "Runbook tool error: runbook not found".into(),
-                                true,
-                                false,
-                            )));
-                        };
-                        for cell in &document.cells {
-                            if let beale_contracts::runbooks::Cell::Code {
-                                language, source, ..
-                            } = cell
-                            {
-                                let review_args = serde_json::json!({"command":format!("# {language} runbook cell\n{source}")});
-                                let decision = runtime
-                                    .review_call(beale_tools::COMMAND_TOOL_NAME, &review_args)
-                                    .await;
-                                if !decision.approved {
-                                    return Ok(Action::Reply(result(
-                                        redactor.redact(&decision.reason).into_owned(),
-                                        true,
-                                        crate::review_failed(&decision),
-                                    )));
-                                }
-                            }
-                        }
-                        return Ok(Action::Execute(GuestTask::RunbookDocument { document }));
-                    }
+
                     return Ok(Action::Reply(error_response(
                         ErrorCode::UnsupportedCapability,
                     )));
@@ -1000,8 +862,7 @@ impl Backend for HostBackend {
             ExecutionOutcome::Interrupted { output } => (output.as_str(), true),
             ExecutionOutcome::Indeterminate
             | ExecutionOutcome::Process { .. }
-            | ExecutionOutcome::VerificationBatch { .. }
-            | ExecutionOutcome::RunbookDocument { .. } => {
+            | ExecutionOutcome::VerificationBatch { .. } => {
                 return error_response(ErrorCode::Indeterminate);
             }
         };
@@ -1013,23 +874,64 @@ impl Backend for HostBackend {
     }
 }
 
-fn guest_instructions(assignment: &Assignment) -> String {
-    if assignment.runner_id == HOST_RUNNER {
-        return format!(
-            "{}\n\nYou execute on the app-server host with the current user privileges. Relative paths resolve in the research workspace. Guest runners and guest setup are not required for this agent.",
-            assignment.instructions
+/// OpenAI uses a separate instructions field; other adapters consume a
+/// system message. Replace stale saved system text without changing tool turns.
+fn inference_input(input: &[Value], provider: Provider, instructions: &str) -> Vec<Value> {
+    let mut current: Vec<_> = input
+        .iter()
+        .filter(|item| item["role"] != "system")
+        .cloned()
+        .collect();
+    if provider != Provider::OpenAi {
+        current.insert(
+            0,
+            serde_json::json!({"role":"system","content":instructions}),
         );
     }
-    let mut instructions = format!(
-        "{}\n\nBase tools assigned to the guest execute in its working directory. Relative workspace paths refer to that directory. Provider configuration and durable feature storage remain on the app server.",
-        assignment.instructions
-    );
-    for plugin in &assignment.plugins {
+    current
+}
+
+fn guest_instructions(assignment: &Assignment, main_name: Option<&str>) -> String {
+    let mut instructions = assignment.instructions.clone();
+    if let Some(parent) = &assignment.parent_agent_id {
         instructions.push_str(&format!(
-            "\nPortable resources for plugin {}: {GUEST_PLUGIN_DIRECTORY}/{}/PLUGIN.md",
-            plugin.plugin, plugin.plugin
+            "\n\nYou are a delegated agent. Agent identity: {}. Assigned role: {}. Parent agent: {}. Complete your assigned task and return evidence, limitations, and results to your parent. The main agent owns the user's overall objective and Goal Mode status.",
+            serde_json::json!(assignment.agent_id), serde_json::json!(assignment.role), serde_json::json!(parent),
         ));
+    } else {
+        instructions.push_str(&format!(
+            "\n\nMain research agent name: {}. Session identity: {}. Use this stable name when identifying yourself as an author.",
+            serde_json::json!(main_name.filter(|name| !name.is_empty()).unwrap_or(&assignment.agent_id)), serde_json::json!(assignment.session_id),
+        ));
+        if assignment
+            .tools
+            .iter()
+            .any(|tool| tool.name == "swarm_delegate")
+        {
+            instructions.push_str("\n\nYou are the lead agent for this Subagents session. Delegate only when it helps complete the user's research request.");
+        }
+        if let Some(goal) = assignment
+            .features
+            .iter()
+            .find(|feature| feature.id == beale_goals::FEATURE_ID)
+        {
+            instructions.push_str("\n\n");
+            instructions.push_str(&goal.guidance);
+        }
     }
+    instructions.push_str(if assignment.runner_id == HOST_RUNNER {
+        "\n\nYou execute on the app-server host with the current user privileges. Relative paths resolve in the research workspace. Guest runners and guest setup are not required for this agent."
+    } else {
+        "\n\nBase tools assigned to the guest execute in its working directory. Relative workspace paths refer to that directory. Provider configuration and durable feature storage remain on the app server."
+    });
+    instructions.push_str("\n\n");
+    instructions.push_str(&crate::system_prompt::execution_tools(
+        &assignment
+            .tools
+            .iter()
+            .map(|tool| tool.definition.clone())
+            .collect::<Vec<_>>(),
+    ));
     instructions
 }
 
@@ -1037,6 +939,120 @@ fn guest_instructions(assignment: &Assignment) -> String {
 mod tests {
     use super::*;
     use beale_storage::rusqlite::params;
+
+    #[test]
+    fn current_instructions_replace_stale_system_text_for_every_provider() {
+        let input = vec![
+            serde_json::json!({"role":"system","content":"Stale example role"}),
+            serde_json::json!({"role":"user","content":"Synthetic task"}),
+            serde_json::json!({"role":"tool","tool_call_id":"call-example","content":"Saved tool result"}),
+        ];
+        for provider in [
+            Provider::OpenAi,
+            Provider::Anthropic,
+            Provider::Xai,
+            Provider::Zai,
+            Provider::OpenRouter,
+            Provider::Custom,
+        ] {
+            let current = inference_input(&input, provider, "Current example catalog and role");
+            assert!(
+                !serde_json::to_string(&current)
+                    .unwrap()
+                    .contains("Stale example role")
+            );
+            if provider == Provider::OpenAi {
+                assert_eq!(current, input[1..]);
+            } else {
+                assert_eq!(current[0]["content"], "Current example catalog and role");
+                assert_eq!(current[1..], input[1..]);
+            }
+        }
+    }
+
+    #[test]
+    fn assigned_prompt_uses_executor_tools_and_keeps_goal_and_identity_on_main() {
+        let files = crate::AgentFiles::new().unwrap();
+        let base = crate::system_prompt::load(files.root(), &[]).unwrap();
+        let mut assignment = Assignment {
+            lease: Lease {
+                assignment_id: "assignment-example".into(),
+                epoch: 1,
+            },
+            runner_id: "guest-example".into(),
+            lease_expires_at_ms: 1000,
+            workspace_id: "workspace-example".into(),
+            session_id: "session-example".into(),
+            agent_id: "agent-example".into(),
+            parent_agent_id: None,
+            role: "main".into(),
+            turn_number: 1,
+            purpose: Purpose::Discovery,
+            config_revision: 1,
+            inference_profile_id: "profile-example".into(),
+            instructions: base,
+            tools: vec![
+                ToolBinding {
+                    name: "bash".into(),
+                    owner: ToolOwner::Base,
+                    location: ToolLocation::Guest,
+                    review: Review::Required,
+                    definition: serde_json::json!({"name":"bash","parameters":{}}),
+                },
+                ToolBinding {
+                    name: "shell".into(),
+                    owner: ToolOwner::Base,
+                    location: ToolLocation::Guest,
+                    review: Review::Required,
+                    definition: beale_tools::shell_tool_definition(&["bash", "sh"]),
+                },
+            ],
+            features: vec![FeatureBinding {
+                id: beale_goals::FEATURE_ID.into(),
+                guidance: beale_goals::system_section(Default::default(), 1, 100),
+                subagents: false,
+            }],
+            plugins: vec![],
+            workspace_revision: "revision-example".into(),
+            files: vec![],
+            required_capabilities: vec![],
+            checkpoint: beale_contracts::runner::Checkpoint {
+                schema_version: 1,
+                revision: 0,
+                state: beale_agent_loop::LoopState::new(
+                    beale_contracts::inference::MessageFormat::Responses,
+                    vec![],
+                ),
+            },
+        };
+        for (os, shell) in [
+            (GuestOs::Linux, "bash"),
+            (GuestOs::Macos, "zsh"),
+            (GuestOs::Windows, "powershell"),
+        ] {
+            crate::runner_contract::retarget_shell(
+                &mut assignment.tools,
+                os,
+                &[format!("shell.{shell}")],
+            )
+            .unwrap();
+            let prompt = guest_instructions(&assignment, Some("Example Lead"));
+            assert!(prompt.contains(&format!(
+                "Native command tools assigned here: [\"{shell}\"]"
+            )));
+            assert_eq!(prompt.matches(beale_goals::PROMPT_EXTENSION).count(), 1);
+            assert!(prompt.contains("Example Lead"));
+            assert!(!prompt.contains("On this Windows host"));
+        }
+        assignment.parent_agent_id = Some("parent-example".into());
+        assignment.role = "reviewer".into();
+        let prompt = guest_instructions(&assignment, Some("Example Lead"));
+        assert!(!prompt.contains("Example Lead"));
+        assert!(!prompt.contains(beale_goals::PROMPT_EXTENSION));
+        assert!(prompt.contains("Assigned role: \"reviewer\""));
+        assert!(prompt.contains("Parent agent: \"parent-example\""));
+        std::fs::remove_dir_all(files.root()).unwrap();
+    }
 
     #[cfg(feature = "findings")]
     #[test]
@@ -1160,140 +1176,6 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(response, Response::ToolResult(result) if result.is_error));
-        drop(backend);
-        drop(state);
-        let _ = std::fs::remove_dir_all(path);
-    }
-
-    #[cfg(feature = "runbooks")]
-    #[test]
-    fn guest_runbook_report_commits_canonical_run_and_cell() {
-        use beale_runbooks::RunbookStore;
-        let path = std::env::temp_dir().join(format!(
-            "beale-guest-runbook-example-{}",
-            uuid::Uuid::new_v4()
-        ));
-        let state = crate::build_state(
-            "example-token".into(),
-            beale_workspaces::WorkspaceStore::at(path.clone()).unwrap(),
-        )
-        .unwrap();
-        state
-            .db
-            .replace_workspaces(&[beale_storage::WorkspaceRow {
-                id: "workspace-example".into(),
-                name: "Example".into(),
-                directory: "example-directory".into(),
-                mode: None,
-            }])
-            .unwrap();
-        beale_runbooks::execute_saved(
-            &state.db,
-            "workspace-example",
-            "session-example",
-            "runbook_create",
-            &serde_json::json!({"title":"Example procedure",
-                "purpose":"Synthetic test", "cells":[{"kind":"code","id":"",
-                "name":"Check", "language":"python","source":"print('example')"}]}),
-        )
-        .unwrap();
-        let document = state
-            .db
-            .runbook_get("workspace-example", "R1")
-            .unwrap()
-            .unwrap();
-        let cell_id = document.cells[0].id().to_owned();
-        let assignment = super::super::tests::assignment("runner-example".into());
-        let call = beale_contracts::agent_state::PendingCall {
-            call: beale_contracts::inference::InferenceCall {
-                id: "call-example".into(),
-                name: beale_runbooks::RUN.into(),
-                arguments: serde_json::json!({"id":"R1"}).to_string(),
-            },
-            review_id: "review-example".into(),
-            publish_id: "tool-example".into(),
-        };
-        let task = GuestTask::RunbookDocument { document };
-        let report = ExecutionReport {
-            execution_id: "execution-example".into(),
-            outcome: ExecutionOutcome::RunbookDocument {
-                cells: vec![RunbookCellOutcome {
-                    cell_id,
-                    cell_number: 1,
-                    success: true,
-                    exit_code: Some(0),
-                    stdout: "example-runner-secret".into(),
-                    stderr: String::new(),
-                }],
-                output: "example-runner-secret".into(),
-                success: true,
-            },
-        };
-        let backend = HostBackend(state.clone());
-        let response = state
-            .db
-            .with_connection(|db| {
-                let tx = db.transaction()?;
-                let response = backend.settle(
-                    &assignment,
-                    &task,
-                    &call,
-                    &report,
-                    &tx,
-                    &ReportPreparation {
-                        runner_credential: "example-runner-secret".into(),
-                        ..Default::default()
-                    },
-                )?;
-                tx.commit()?;
-                Ok(response)
-            })
-            .unwrap();
-        let Response::ToolResult(result) = response else {
-            panic!("expected Runbook result")
-        };
-        let value: serde_json::Value = serde_json::from_str(&result.model_output).unwrap();
-        let run = state
-            .db
-            .runbook_run_status("session-example", value["run_id"].as_str().unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(run.status, "completed");
-        assert!(!run.output.contains("example-runner-secret"));
-        assert!(run.output.contains("[REDACTED]"));
-        let stored_cell_output: String = state.db.with_connection(|db| {
-            Ok(db.query_row("SELECT stdout FROM runbook_cell_results WHERE workspace_id='workspace-example' AND runbook_id='R1' AND session_id='session-example'", [], |row| row.get(0))?)
-        }).unwrap();
-        assert!(!stored_cell_output.contains("example-runner-secret"));
-        beale_runbooks::execute_saved(
-            &state.db,
-            "workspace-example",
-            "session-example",
-            "runbook_edit",
-            &serde_json::json!({"id":"R1","expected_revision":1,
-                "reason":"Revise synthetic procedure","title":"Updated example procedure"}),
-        )
-        .unwrap();
-        let stale = state
-            .db
-            .with_connection(|db| {
-                let tx = db.transaction()?;
-                let response = backend.settle(
-                    &assignment,
-                    &task,
-                    &call,
-                    &report,
-                    &tx,
-                    &ReportPreparation {
-                        runner_credential: "example-runner-secret".into(),
-                        ..Default::default()
-                    },
-                )?;
-                tx.commit()?;
-                Ok(response)
-            })
-            .unwrap();
-        assert!(matches!(stale, Response::ToolResult(result) if result.is_error));
         drop(backend);
         drop(state);
         let _ = std::fs::remove_dir_all(path);

@@ -14,9 +14,6 @@ use beale_tools::{PluginCallArgs, Redactor, execute};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc, watch};
 
-#[cfg(feature = "runbooks")]
-use beale_runbooks::RunbookStore;
-
 use super::{SessionState, review_failed, until_stopped};
 
 /// Unix milliseconds for a tool call record.
@@ -38,7 +35,7 @@ pub(crate) fn requires_call_review(name: &str) -> bool {
 
 /// These tools perform their own reviews before acquiring the workspace lock.
 fn defers_mutation_lock(name: &str) -> bool {
-    matches!(name, "plugin_call" | "runbook_run")
+    name == "plugin_call"
 }
 async fn await_tool_review(
     future: impl std::future::Future<Output = ReviewDecision>,
@@ -413,10 +410,6 @@ impl ToolRuntime<'_> {
         let stop = &mut execution_stop;
         let _ = (call_id, reviewed, pending);
 
-        if name.starts_with("memory_") || name.starts_with("runbook_") {
-            return ToolResult::error("This feature has been retired.".into());
-        }
-
         #[cfg(feature = "webfetch")]
         if beale_webfetch::is_tool(name) {
             if let Err(error) = beale_webfetch::validate_tool_arguments(name, &arguments) {
@@ -436,47 +429,14 @@ impl ToolRuntime<'_> {
         if name == "plugin_call" {
             return self.run_plugin(arguments, stop, review_stop).await;
         }
-        #[cfg(feature = "runbooks")]
-        if name == beale_runbooks::RUN {
-            return self.run_runbook(arguments, stop, review_stop).await;
-        }
-        #[cfg(feature = "runbooks")]
-        if beale_runbooks::is_tool(name) {
-            return match beale_runbooks::execute(
-                &self.state.db,
-                self.workspace_id,
-                self.session_id,
-                name,
-                &arguments,
-            ) {
-                Ok(value) => ToolResult::new(value, false),
-                Err(error) => ToolResult::error(format!("Runbook tool error: {error}")),
-            };
-        }
+
         #[cfg(feature = "findings")]
         if beale_findings::is_tool(name) {
             return self
                 .run_findings(call_id, name, arguments, pending, stop)
                 .await;
         }
-        #[cfg(feature = "memories")]
-        if beale_memories::is_tool(name) {
-            return match beale_memories::MemoryStore::open(self.state.workspaces.root()).and_then(
-                |store| {
-                    beale_memories::execute(
-                        &store,
-                        &self.state.db,
-                        self.workspace_id,
-                        self.session_id,
-                        name,
-                        &arguments,
-                    )
-                },
-            ) {
-                Ok(value) => ToolResult::new(value, false),
-                Err(error) => ToolResult::error(format!("Memory tool error: {error}")),
-            };
-        }
+
         #[cfg(feature = "agent-feedback")]
         if name == beale_agent_feedback::TOOL_NAME {
             return match beale_agent_feedback::execute(
@@ -649,134 +609,6 @@ impl ToolRuntime<'_> {
         result
     }
 
-    #[cfg(feature = "runbooks")]
-    async fn run_runbook(
-        &self,
-        arguments: Value,
-        stop: &mut Option<watch::Receiver<bool>>,
-        review_stop: &mut Option<watch::Receiver<bool>>,
-    ) -> ToolResult {
-        use beale_contracts::v1::SessionStreamKind;
-        let mut review_unavailable = false;
-        let result = async {
-            let scope = live_review_context(self.state, self.workspace_id)?;
-            let runbook_id = arguments
-                .get("id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow::anyhow!("id is required"))?;
-            let document = self
-                .state
-                .db
-                .runbook_get(self.workspace_id, runbook_id)?
-                .ok_or_else(|| anyhow::anyhow!("runbook not found"))?;
-            for cell in &document.cells {
-                if let beale_contracts::runbooks::Cell::Code {
-                    language, source, ..
-                } = cell
-                {
-                    let review_args =
-                        json!({"command":format!("# {language} runbook cell\n{source}")});
-                    let decision = await_tool_review(
-                        self.review_call(beale_tools::COMMAND_TOOL_NAME, &review_args),
-                        review_stop,
-                    )
-                    .await?;
-                    if !decision.approved {
-                        if review_failed(&decision) {
-                            review_unavailable = true;
-                            anyhow::bail!("{}", decision.reason);
-                        }
-                        anyhow::bail!("runbook cell denied by review: {}", decision.reason);
-                    }
-                }
-            }
-            let _guard = match self.mutation_lock {
-                Some(lock) => Some(
-                    until_stopped(lock.lock(), review_stop)
-                        .await
-                        .ok_or_else(|| anyhow::anyhow!("Tool stopped by user."))?,
-                ),
-                None => None,
-            };
-            match live_review_context(self.state, self.workspace_id) {
-                Ok(current) if current == scope => {}
-                Ok(_) => anyhow::bail!(SCOPE_CHANGED_REASON),
-                Err(_) => {
-                    review_unavailable = true;
-                    anyhow::bail!(scope_unavailable().reason);
-                }
-            }
-            let run = self.state.db.runbook_run_start(
-                self.workspace_id,
-                self.session_id,
-                runbook_id,
-                document.revision,
-            )?;
-            let mut active = super::ActiveRunbookRun {
-                db: self.state.db.clone(),
-                id: run.id.clone(),
-                finished: false,
-            };
-            let result = beale_runbooks::run_document(
-                &document,
-                self.workspace,
-                |cell_number| {
-                    anyhow::ensure!(
-                        live_review_context(self.state, self.workspace_id)
-                            .is_ok_and(|current| current == scope),
-                        "Workspace scope changed; remaining runbook cells were not run."
-                    );
-                    let cell_name = document.cells[(cell_number - 1) as usize].name();
-                    self.state
-                        .db
-                        .runbook_run_cell(&run.id, cell_number, cell_name)?;
-                    if let Some(tx) = self.progress {
-                        let _ = tx.try_send(SessionStreamEvent {
-                            kind: SessionStreamKind::RunbookProgress as i32,
-                            runbook_progress: Some(beale_contracts::v1::RunbookProgress {
-                                runbook_id: runbook_id.to_owned(),
-                                title: document.title.clone(),
-                                cell_number,
-                                cell_name: cell_name.to_owned(),
-                            }),
-                            ..Default::default()
-                        });
-                    }
-                    Ok(())
-                },
-                |cell_id, success, exit_code, stdout, stderr| {
-                    self.state.db.runbook_run_cell_result(
-                        &run.id,
-                        cell_id,
-                        success,
-                        exit_code,
-                        &self.redactor.redact(stdout),
-                        &self.redactor.redact(stderr),
-                    )
-                },
-            )
-            .await;
-            let (success, output) = match result {
-                Ok(result) => (result.success, result.output),
-                Err(error) => (false, format!("Runbook execution error: {error}")),
-            };
-            active.finish(success, &self.redactor.redact(&output))?;
-            Ok((
-                json!({"run_id":run.id,"runbook_id":runbook_id,
-                    "status":if success {"completed"} else {"failed"}})
-                .to_string(),
-                !success,
-            ))
-        };
-        let mut result = match until_stopped(result, stop).await {
-            Some(Ok((output, is_error))) => ToolResult::new(output, is_error),
-            Some(Err(error)) => ToolResult::error(format!("Runbook tool error: {error}")),
-            None => ToolResult::error("Runbook stopped by user.".to_owned()),
-        };
-        result.review_unavailable = review_unavailable;
-        result
-    }
-
     #[cfg(feature = "findings")]
     async fn run_findings(
         &self,
@@ -924,7 +756,6 @@ mod tests {
             assert!(!takes_mutation_lock(name), "{name}");
         }
         assert!(defers_mutation_lock("plugin_call"));
-        assert!(defers_mutation_lock("runbook_run"));
         assert!(!defers_mutation_lock(beale_tools::COMMAND_TOOL_NAME));
     }
 

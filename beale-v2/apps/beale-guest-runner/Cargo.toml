@@ -11,7 +11,6 @@ anyhow.workspace = true
 beale-agent-loop = { path = "../beale-app-server/beale-harness/beale-agent-loop" }
 beale-contracts = { path = "../beale-app-server/beale-harness/beale-contracts" }
 beale-tools = { path = "../beale-app-server/beale-harness/beale-tools" }
-beale-runbook-execution = { path = "../beale-app-server/beale-harness/beale-runbook-execution" }
 futures-util.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

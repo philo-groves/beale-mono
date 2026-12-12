@@ -621,7 +621,6 @@ async fn prepare(
     turns: &[StoredTurn],
     assignment_id: &str,
     turn_number: i64,
-    swarm: bool,
     goal: Option<&GoalRow>,
 ) -> Result<(Assignment, Profile), TurnError> {
     let details = state.workspaces.details_for_host(&request.workspace_id)?;
@@ -631,6 +630,7 @@ async fn prepare(
         .map_err(internal)?;
     let mut enabled = Vec::new();
     let mut definitions = beale_tools::definitions();
+    definitions.push(crate::catalog::definition());
     for feature in features::native_features() {
         if feature.id == beale_goals::FEATURE_ID
             || feature.id == beale_fleet::FEATURE_ID
@@ -665,7 +665,7 @@ async fn prepare(
     if plugins.iter().any(|plugin| plugin.manifest.has_tools) {
         definitions.push(beale_tools::plugin_call_definition());
     }
-    let catalog = crate::runner_contract::catalog_for_mode(
+    let mut catalog = crate::runner_contract::catalog_for_mode(
         workspace_mode,
         &definitions,
         &enabled,
@@ -696,16 +696,6 @@ async fn prepare(
         .map_err(internal)?;
     let context =
         review_workspace_context(&details.guidance, &details.rules, &details.surfaces, true);
-    let mut guidance = catalog
-        .features
-        .iter()
-        .map(|feature| feature.guidance.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if swarm {
-        guidance.push_str("\n\n");
-        guidance.push_str(beale_swarm::GUIDANCE);
-    }
     let mode_section = system_prompt::workspace_mode(&details).map_err(internal)?;
     let goal_section = goal
         .filter(|_| goal_active)
@@ -721,24 +711,18 @@ async fn prepare(
         })
         .unwrap_or_default();
     let guest_section = "The harness routes each agent to its selected compute. Local Only executes on the app-server host; explicit VM and container selections execute in that guest. The app server retains credentials and canonical research records.";
-    let mut instructions = system_prompt::load(
+    if let Some(binding) = catalog
+        .features
+        .iter_mut()
+        .find(|feature| feature.id == beale_goals::FEATURE_ID)
+    {
+        binding.guidance = goal_section;
+    }
+    let instructions = system_prompt::load(
         state.workspaces.root(),
-        &[
-            &context,
-            &guidance,
-            &mode_section,
-            &goal_section,
-            guest_section,
-        ],
+        &[&context, &mode_section, guest_section],
     )
     .map_err(internal)?;
-    instructions.push_str(&format!(
-        "\n\nMain research agent name: {}. Session identity: {}. Use this stable name when identifying yourself as an author.",
-        session.agent_name, session.id
-    ));
-    if swarm {
-        instructions.push_str("\n\nYou are the lead agent for this Subagents session. Delegate only when it helps complete the user's research request.");
-    }
     let mut messages = Vec::with_capacity(turns.len() * 2 + 1);
     for turn in turns {
         messages.push(TextMessage {
@@ -915,7 +899,6 @@ pub(super) async fn run(
                 &turns,
                 assignment_id,
                 turn_number,
-                true,
                 goal.as_ref(),
             )
             .await?;
@@ -940,7 +923,6 @@ pub(super) async fn run(
             &turns,
             assignment_id,
             turn_number,
-            false,
             goal.as_ref(),
         )
         .await?;

@@ -440,7 +440,7 @@ fn staging_rejects_metadata_aliases_and_revision_conflicts() {
     for paths in [
         vec!["../outside".into()],
         vec!["src/example.txt".into(), "SRC/example.txt".into()],
-        vec![".beale/memory.sqlite".into()],
+        vec![".beale/state.sqlite".into()],
         vec![".git/config".into()],
     ] {
         assert!(

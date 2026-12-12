@@ -399,17 +399,6 @@ impl AgentPorts for Ports {
                         );
                         ToolLocation::AppServerWithGuestExecution
                     }
-                    GuestTask::RunbookDocument { document }
-                        if call.call.name == "runbook_run"
-                            && document.workspace_id == self.assignment.workspace_id =>
-                    {
-                        let arguments: Value = serde_json::from_str(&call.call.arguments)?;
-                        ensure!(
-                            arguments.get("id").and_then(Value::as_str) == Some(&document.id),
-                            "Runbook task differs from assigned call"
-                        );
-                        ToolLocation::AppServerWithGuestExecution
-                    }
                     _ => anyhow::bail!("guest execution does not match assigned call"),
                 };
                 ensure!(

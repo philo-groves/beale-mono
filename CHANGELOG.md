@@ -106,8 +106,6 @@
 
 - V2 Home uses a static Workspaces label and no Tasks sidenav. Swarm sessions delegate work directly through agent lineage; retired task tools, operator task routes, and task assessment scheduling no longer run. Historical Swarm schema steps remain for existing databases. Protocol 3.42 requires updating Desktop and app servers together.
 
-- V2 removes Memories and Runbooks from the default app-server feature catalog and desktop feature list. Existing stored records are left intact.
-
 - V2 Finding Details offers the next stage for Candidate, Validated, and Screened findings, plus Review for Rejected findings. The action opens an editable New Research prompt in the finding's workspace with normal swarm and compute selection.
 
 - V2 Desktop opens the session sidenav when saved subagents exist. New Research labels the existing Subagents mode Classic Subagents. Workspace Guidance rules save on addition and confirmed removal, without a Save Changes button.
@@ -148,7 +146,7 @@
 
 - V2 Swarm subagents inherit the enabled feature tools and guidance in their parent assignment. Task-specific Swarm tool restrictions and existing feature scope and review checks still apply.
 
-- V2 VM and container guests can execute `findings_verify` and `runbook_run`. Guest runner protocol 1.7 carries bounded verifier process facts and ordered Runbook cell results; the app server evaluates oracles, records feature state, and commits the tool receipt. Guest images and app servers must be updated together.
+- V2 VM and container guests can execute `findings_verify`. Guest runner protocol 1.7 carries bounded verifier process facts; the app server evaluates oracles, records feature state, and commits the tool receipt. Guest images and app servers must be updated together.
 
 - V2 Desktop keeps its own authenticator pairing with each remote app server instead of replacing it with the Hive host token. Remote servers saved earlier, or known only from the local roster, stay connected for compute but show as Hive members; add each again with an authenticator code to manage its virtual machines, browsers and containers.
 
@@ -179,6 +177,8 @@
 - V2 Findings shows reference applicability separately from historical lifecycle status, preserves target snapshots during surface edits, and supports audited reopening of rejected findings. Protocol 3.24 requires updating Desktop and app servers together.
 
 #### Removed
+
+- V2 permanently removes the Memories and Runbooks features, including desktop activity labels and session fields.
 
 - V2 no longer bundles Apple Security Devices, Apple Target Flags, Meta Skills, or Microsoft Security Devices. Plugin support and user-installed packages remain available.
 
@@ -404,7 +404,7 @@
 - V2 Windows Podman app servers start the scoped worker-route listener on the machine gateway, allowing selected container workers to reach the leader when the host firewall permits the port.
 - V2 Swarm agent tabs read the host's agent states (running, waiting and suspended count as active; any active agent of a profile wins), so scans reopened without a stream no longer show active agents as Inactive. The status line shows queued, blocked and stopped agents.
 - V2 Swarm handoff lists show the newest handoffs, open ones first, and label a missing sender instead of rendering an empty name.
-- V2 background re-reads of a running scan happen only while the scan view is open, update the sidebar entry and refresh an open subagent canvas (and the runbook canvas when runbooks changed). Large Swarm overviews are decoded once per change instead of on every render, and session replies over the size limit are refused while being read.
+- V2 background re-reads of a running scan happen only while the scan view is open, update the sidebar entry and refresh an open subagent canvas. Large Swarm overviews are decoded once per change instead of on every render, and session replies over the size limit are refused while being read.
 - V2 Fleet inventory makes one Tailscale status read and one descriptor probe per host per pass, fetches up to four hosts in parallel, and periodic polls no longer queue back-to-back reloads.
 - V2 Fleet's authenticator QR dialog shows pairing state and the number of paired clients, with Re-arm, New Secret and Revoke Paired Clients controls.
 - V2 Swarm sessions show per-profile token usage, model usage, charts and the scan's handoffs; the host previously sent none, so insights were blank for every Swarm scan. Subagent turns, saved under each agent's own session, count toward their profile. Desktop accepts up to 64 profile metrics and handoffs from any profile in the saved definition.
@@ -492,9 +492,9 @@
 - V2 per-view sidenavs share the main content background and have a muted 1 px outline. Collapsing the sidenav shows a vertical divider between the icon rail and main content.
 - V2 desktop reduces most text by 1–2 px in the Standard preset and shrinks the provider usage and Fleet circles in the icon rail from 38 px to 34 px.
 - V2 Findings ledger lanes are separated by lines, with independent list scrolling and diamond stage markers. Plot points and legend markers also use diamonds. Finding records now appear as flat rows separated by horizontal lines in the ledger and expanded lists.
-- V2 Surfaces now opens a persistent Canvas tab for each selected surface instead of showing details over the network. Tabs can be selected and closed independently. Surface details use runbook-style padding and grouped sections without repeating the tab title.
+- V2 Surfaces now opens a persistent Canvas tab for each selected surface instead of showing details over the network. Tabs can be selected and closed independently. Surface details use consistent padding and grouped sections without repeating the tab title.
 - V2 Fleet app-server cards now show CPU, memory, and disk capacity; details also show available memory and disk space.
-- V2 Canvas runbook and subagent tabs use larger text and icons matching research header tabs. Session header tabs show muted role activity as Inactive or an active subagent count in place of status dots.
+- V2 Canvas subagent tabs use larger text and icons matching research header tabs. Session header tabs show muted role activity as Inactive or an active subagent count in place of status dots.
 - V2 per-view sidenavs show the shared scrollbar at the right edge when their navigation lists overflow. Home keeps its Workspaces/Tasks selector above the scrolling list, marks its lower edge with a full-width divider when the list overflows, and mutes the selector; Automations keeps its primary action above its list.
 - V2 Home shows the shared content scrollbar when its main page overflows the window.
 - V2 workspace header tabs use the standard width for short names and expand only when their labels need more room.
@@ -514,8 +514,8 @@
 - V2 Fleet now opens from a status circle below the provider usage rings in the icon rail, with a divider when provider rings are present; its center icon is slightly larger without changing the circle size. The decorative squircle before the Beale title is removed. Fleet and healthy provider usage rings are green, while Fleet is red when offline and orange for connecting or incompatible configuration and protocol states.
 - V2 research header tabs now expand to a wider default width and shrink together when agent tabs fill the window. Neighboring tabs share one straight vertical separator, with no line before the first tab; hover highlights use the selected tab's rounded shape.
 - V2 Graphs `graph_subagents_spawn` starts children without blocking the parent agent's next step. Each top-level agent can list its own children with activity ages, inspect live or saved transcripts and tool calls, message them, or stop them; children can inspect or message siblings. The host saves child results with the parent turn.
-- V2 session transcripts combine adjacent base, Webfetch, Surfaces, Findings, Memories, Runbooks, Graphs, Agent Feedback, and Goal Mode calls between commentary or reasoning entries, with counts by tool type and expandable call details. Graph labels include target roles and spawn counts; delivered subagent messages appear as transcript activity. Standalone calls retain available paths, commands, queries, URLs, record titles, or goal states.
-- V2 Auto-Review now labels unavailable decisions by safe failure category, retries one transient provider failure or malformed reply with a 45-second attempt limit, and preserves a valid Auto-Review denial if Guardian cannot complete. Unreviewed tools remain blocked, and a review outage stops the affected turn, including plugin and runbook calls, without retry loops.
+- V2 session transcripts combine adjacent base, Webfetch, Surfaces, Findings, Graphs, Agent Feedback, and Goal Mode calls between commentary or reasoning entries, with counts by tool type and expandable call details. Graph labels include target roles and spawn counts; delivered subagent messages appear as transcript activity. Standalone calls retain available paths, commands, queries, URLs, record titles, or goal states.
+- V2 Auto-Review now labels unavailable decisions by safe failure category, retries one transient provider failure or malformed reply with a 45-second attempt limit, and preserves a valid Auto-Review denial if Guardian cannot complete. Unreviewed tools remain blocked, and a review outage stops the affected turn, including plugin calls, without retry loops.
 - V2 Auto-Review now receives the full bounded locator for repository surfaces, so a long authorized repo tier does not hide later entries from its scope check. Reviewer rules remain unchanged.
 - V2 Graphs now offers separate Concurrent and Sequential Research Pipelines. Sequential runs rotate one top-level agent at a time through the five stages and back to Audit Targets, using a configurable stage duration (60 minutes by default), a soft deadline reminder, a hard cutoff ten minutes later, and early advancement when downstream finding queues empty. Interrupted handoffs return to the queue. Protocol 2.23 adds the saved stage duration to requests and session details.
 - V2 Research Pipeline starts with an Audit Targets peer that maps and ranks diverse authorized codebase scopes using reachability, sinks, code smells, historical precedent, and related weakness indicators. Discovery researches ranked targets before handing candidate findings to validation; earlier sessions without the new role still resume in Discovery.
@@ -560,26 +560,14 @@
 - V2 Fleet has a Research Tools sidenav view listing ripgrep, Opengrep, Git, radare2, Ghidra, LLVM tools, JADX, ipsw, Python 3, Java JDK, and Node.js in divided rows with column headers. Each connected app-server has separate Local and VM approval checkboxes. Allowed tools appear in the app-server details and in applicable research prompts.
 - Added a Findings workspace view with Candidate, Validated, Screened, and Reported lanes, a compact rejected list, paged loading, and read-only finding details.
 - Added optional v2 Agent Feedback with one on-demand model tool for observed harness and agent runtime flaws, quirks, or limitations. Accepted reports append to a private, human-readable `agent-feedback.jsonl` in the app-server data directory; no viewer or protocol route is required.
-- Added optional v2 Memories with four read-only agent tools for session transcript search, memory search, record detail, and bounded graph traversal. The app-server queues completed main and subagent turns, extracts structured memories with the default small model, and commits revisions to a separate `memories.sqlite`. Schema 44 preserves child transcript items and a durable turn-end outbox; protocol 2.12 adds authenticated memory status, retry, and disabled-workspace clear routes.
 - Added a separate optional Findings feature with Candidate, Validated, Screened, Reported, and Rejected state objects. Six on-demand tools create, read, update, complete, query, and reject findings with revision checks. Triage-facing PoC details can be drafted only after screening; validation does not require a PoC. App-server schema 41 stores findings, and protocol 2.5 adds authenticated finding reads.
 - Plugin details now separate skill file counts from MCP inventories. Protocol 2.4 reports scripts, references, assets, prompts, and resources; installed MCP servers discover prompts and resources at launch.
 - Added per-surface threat models with local map anchors, scenario dispositions, typed evidence, related claim IDs, and mapping review revisions. Surfaces gains two on-demand tools; protocol 2.3 adds an authenticated threat-model route. New map references must resolve; existing scenarios retain and flag stale references after mapping edits.
 - V2 sessions now reassert workspace `AGENTS.md` guidance on every turn. Eight tools are available initially: the four host file and shell tools, `webfetch` for JavaScript-free web search and text retrieval, result paging, `get_scope` for rules and top-level surfaces, and `load_plugin_or_feature` for scoped extension guidance. Feature tools and installed plugin skills and MCP tools load on demand; plugin calls pass through session Auto-Review.
-- Canvas now shows open runbooks as closeable squircle tabs with a runbook icon and title. Multiple runbooks retain separate view state, and closing a tab selects a neighboring runbook.
-- Runbook cell output now separates stdout and stderr, colors stderr red, and shows the exit code on the Output row. Protocol v1.66 carries structured cell streams; app-server schema 40 stores them while retaining older output text.
-- Runbook Canvas now shows saved output beneath each executed cell, a spinner in the active cell's run button, and a fixed right-side cell status strip. App-server schema 39 stores bounded per-cell output; protocol v1.65 includes it in runbook detail reads. Existing cell results have empty output.
-- Runbook cells can have short optional names. Canvas shows the name in the cell header, and active session Runbooks show it in the running text. Protocol v1.64 carries names in progress and session summaries; app-server schema 38 stores the current cell name.
-- Runbook Canvas cell headers now center the cell number and show Untouched or Prepared beside Play, or a success check or failure X with the cell result time. App-server schema 37 stores session-scoped cell results and clears them when executable cell content changes; protocol v1.63 returns them with runbook details. Existing whole-run records remain readable but do not gain inferred cell results.
-- Runbook Canvas code cells now show line numbers and syntax-colored source for supported languages, with PowerShell using shell token colors.
-- Runbook Canvas cells now have single-cell Play, language selection, and delete controls. Single-cell runs use session locking and Auto-Review, while cell edits require the current revision. Protocol v1.62 adds authenticated cell run and edit requests.
-- Runbook entries in the v2 session hover menu now open Canvas with the runbook's cells, current status, and recent session execution results. Section labels are muted. Protocol v1.61 adds bounded run results to the authenticated runbook read response.
-- Added a Runbooks hover menu to the v2 session sidenav with recent Active, Prepared, and Done lists, per-section expansion, timestamps, and live cell progress. App-server schema 36 records the current cell; protocol v1.60 carries session runbook summaries and progress events.
-- Added a Runbooks activity row to the v2 session sidenav, separated from token usage, with distinct session runbook and active execution counts. Runbooks now provides `runbook_run` and `runbook_status`; supported code cells run in order with bounded host execution and durable status. App-server schema 35 and protocol v1.59 carry the execution and session counts.
 - Listed feature tools in the v2 Feature Details dialog and discovered MCP tools in plugin details. Plugin details refresh installed MCP servers on demand; protocol v1.58 carries tool names.
 - Added left-opening interactive usage chart menus that open on row hover to the v2 session sidenav. Token and cache charts show five-minute active-work snapshots with selectable values; the Session heading has a chart shortcut.
 - Added a content-sized inset V2 session sidenav card with a header toggle, slide animation, automatic reveal after the first successful campaign creation or subagent delegation, a duration counter, and icon rows for session tokens and cache usage with muted right-aligned stats. The cache rate uses reported cached input over input from calls with cache telemetry and displays one decimal place. App-server schema 33 and protocol v1.56 expose saved main and subagent usage. Opening Canvas closes the sidenav; Canvas also slides into view.
 - Added an empty app-global Canvas in the V2 desktop. A rounded rectangle and plus button beside the window controls toggles the right pane, with outline and filled states; it stays open while changing views and shares the window width with the main content.
-- Added the optional V2 Runbooks feature, disabled by default, with workspace-owned, revisioned Markdown and per-cell multi-language code documents. Four model tools create, edit, get, and query runbooks; authenticated read routes expose the shared JSON contract. App-server SQLite schema 32 and protocol v1.54 add the storage and client boundary. Runbook execution is not available in this first slice.
 - Added the optional Surfaces feature, disabled by default, with four model tools for adding, editing, getting, and querying workspace surfaces. The app-server records timestamped revisions with before and after values and retains deleted surface lineage in schema 5; protocol v1.52 exposes this history.
 - Expanded v2 surface definitions with validated specific types, typed locators, names, parent links, descriptions, scope basis, provenance, and typed connections. Custom Instructions imports carry this context through workspace creation; selected nodes and session context display it with its source.
 - Added a v2 workspace surface network with type icons, hover labels, and labeled connections between any surfaces. Protocol v1.50 introduced surface identities and relationships in workspace manifests; older manifests load with defaults.
@@ -664,13 +652,8 @@
 - Consolidated the optional Surfaces and Knowledge model tools into explicit read/save and claim-creation operations. All built-in features expose 28 tools when loaded; default sessions still start with eight base tools. Existing storage and evidence gates are unchanged.
 - Beale v2 surfaces now use `id`, a required definition, relationships, and lineage. Definitions and relationships carry typed evidence references; the former parent hierarchy and progress fields are removed. Workspace manifests migrate to schema 6, and the incompatible client contract advances to protocol 2.1.
 - Workspace surfaces now record Candidate, Approved, or Unknown scope review state alongside in-scope/out-of-scope classification. Existing manifests default to Unknown; operator edits and reviewed agent writes become Approved.
-- Auto-Review now checks feature tools, including surface, knowledge, runbook, goal, and graph delegation calls. Guardian can reconsider denials; disabled review leaves agent surface writes Candidate.
+- Auto-Review now checks feature tools, including surface, knowledge, goal, and graph delegation calls. Guardian can reconsider denials; disabled review leaves agent surface writes Candidate.
 - Updated the v2 desktop to Rune commit `0ec97aa4b764b35196ba8f4d133c9722f4b37a6c`, raised the v2 Rust toolchain to 1.99.1 to build Rune directly, and adapted session prompt history to Rune's `TextEdit::preedit()` accessor.
-- Runbook Canvas now shows cells directly below the runbook metadata without the Cells heading or separate run-level Results section; per-cell output remains attached to each cell.
-- Runbook Canvas uses the Settings scrollbar controls at its right edge, beside the cell status markers.
-- Runbook Canvas content now scrolls within the pane while view tabs and the cell status strip stay fixed. Content fades at the scroll edge beneath the tabs.
-- Runbook Canvas tabs center their titles and close Canvas when the last tab closes. A rounded border encloses the description and its metadata, with ID and status on the left and revision and update time on the right.
-- Canvas runbook tabs now fit their full titles and omit the underline separator. New runbook titles are limited to 64 characters; unchanged older titles remain editable.
 - Feature cards now show whether a feature has a navigation sidebar view, beneath Prompt Extension.
 - Graph descriptions now appear as tooltips on New Research selector options instead of below the selector.
 - New Research uses the workspace Surfaces dot grid as its background when Graphs is enabled for the selected workspace, then hides the grid once a session starts so messages use a plain background.
@@ -773,7 +756,7 @@
 
 #### Removed
 
-- Removed the unused v2 Knowledge Base feature, its six model tools, host routes, desktop workspace tab, and storage contract. Findings and Memories remain separate optional features. Protocol 2.13 removes the Knowledge Base client endpoints; new app-server databases no longer create its tables.
+- Removed the unused v2 Knowledge Base feature, its six model tools, host routes, desktop workspace tab, and storage contract. Findings remains a separate optional feature. Protocol 2.13 removes the Knowledge Base client endpoints; new app-server databases no longer create its tables.
 
 #### Fixed
 
@@ -814,9 +797,11 @@
 
 #### Changed
 
-- Swarm now schedules delegated agents without the retired task planner, assessment worker, or operator task endpoints. Historical task migrations remain in sequence so existing databases open without data loss.
+- V2 research prompts list plugins and features with use cases. `load_plugin_or_feature` loads guidance and exposes scoped tool schemas on demand across ordinary, Local Only, and guest agents; successful loads survive turn recovery. Active Goal Mode instructions appear once.
 
-- The default host no longer registers Memories or Runbooks tools, routes, or feature descriptors.
+- V2 agent prompts use assigned execution tools, keep main identity and Goal Mode off delegated workers, and preserve shared Swarm guidance alongside role instructions. Assigned inference refreshes system instructions across provider transports. Feature guidance now matches verifier placement, available result files, and deferred plugin schemas; exact stock system prompts upgrade while operator edits remain intact.
+
+- Swarm now schedules delegated agents without the retired task planner, assessment worker, or operator task endpoints. Historical task migrations remain in sequence so existing databases open without data loss.
 
 - V2 Swarm RAM admission uses recent per-resource container and VM averages. Cold containers reserve 512 MiB, host headroom is 2% or at least 512 MiB, and VM startup allocation still applies. Swarm-compute schema 7 labels memory samples; existing reservations retain their saved charge until sampled or released. Update participating app servers together.
 
@@ -844,10 +829,8 @@
 
 - V2 task workers no longer receive Swarm task planning, queueing, backlog listing, or premature completion tools in their assignment catalog.
 
-
 - V2 research records bind verification to its tested inputs and optional object revisions. Disabled or absent feature owners leave references unavailable; enabled owners validate workspace ownership and detect stale references. Findings supports target snapshots without Surfaces and records accepted artifact bindings and submitted report revisions.
 - Workspace manifest schema 10 retains target snapshots and multiple typed edges between surfaces; threat-model schema 2 adds finding links while preserving legacy claim IDs. Findings schema 4 protects the expanded record format from older hosts.
-- Memories schema 2 separates entities with different canonical identities despite matching names; extraction keys and entity IDs disambiguate assertion subjects. Migration preserves existing entities, assertions and history.
 
 #### Added
 
@@ -906,9 +889,11 @@
 
 - Guest runner protocol 1.1 adds structured process results, verifier tasks, execution reconciliation, sequenced progress and completion status. Guest-runner migration 2 supports host-controlled process replacement with fresh credentials and fenced leases while retaining operation history; interrupted enrollment can be reissued. Session turn and tool mutation locks are separate.
 
-- V2 serves the guest-runner WebSocket proxy with single-use enrollment and scoped reconnect credentials. Guest-runner schema 1 adds durable assignments, operation receipts, execution outcomes and checkpoint compare-and-swap in the canonical database. Reconnects replay committed responses; restart recovery and lease fencing retain uncertain effects without automatically repeating them. Provider and host tool calls reuse existing adapters; guest launch, resource transfer and guest Runbook/verifier orchestration remain separate.
+- V2 serves the guest-runner WebSocket proxy with single-use enrollment and scoped reconnect credentials. Guest-runner schema 1 adds durable assignments, operation receipts, execution outcomes and checkpoint compare-and-swap in the canonical database. Reconnects replay committed responses; restart recovery and lease fencing retain uncertain effects without automatically repeating them. Provider and host tool calls reuse existing adapters; guest launch, resource transfer and guest verifier orchestration remain separate.
 
 #### Removed
+
+- V2 deletes Memories and Runbooks crates, tools, routes, storage owners, background processing, guest execution, and compatibility code. Host protocol 3.48, guest protocol 1.10, and object-count API 3 require matching client and host builds; no data migration is provided.
 
 - Removed the v2 swarm scheduler, distributed workers, container execution, allocation storage, and account pacing. Protocol 3.0 removes the shared swarm contracts; rebuild Desktop and participating hosts together. Existing local databases are not deleted.
 
@@ -927,12 +912,11 @@
 - V2 Guardian reviews directly when Auto-Review is disabled; either stage can be used independently. Reviewer failures continue to block execution.
 - V2 guest executions require fresh start authorization against current workspace scope and safety rules, including after reconnect or a lost acknowledgement. Guest protocol 1.6 and guest-runner schema 6 require updating app servers and packaged runners together; legacy pending executions without approval fingerprints cannot start.
 
-
 - V2 Fleet pairing issues each paired client its own revocable control token, stored only as a digest, instead of the host's master token. Peer tokens authenticate only Fleet control, container, allocation, worker-execution and provider-accounting routes; the master token and pairings saved by earlier builds keep working. When this host is the accounting authority, its participant receives an issued token rather than the master token.
 - V2 Fleet pairing locks after 10 consecutive failed codes until the local operator re-arms it or rotates the authenticator secret, and the lockout and redeemed time steps survive a restart. Each time step can be redeemed once, and a later code no longer invalidates an unused earlier one. The master-token-only `POST /v1/fleet/pairing` route reports status and re-arms, rotates the secret, issues labeled tokens and revokes one or all paired tokens (additive messages within protocol 2.51).
 - V2 Fleet container, allocation and accounting routes compare bearer tokens in constant time.
 - V2 Swarm worker tool output is redacted with the leader's host-secret redactor before it is sent to a provider, and stored worker tool-outcome events are redacted the same way. Previously only the worker's own credential was removed.
-- V2 `bash`, runbook cells, and Findings verification commands start from an allowlisted environment, so provider API keys, credential-named variables, and `BEALE_*` host settings in the app-server environment are not inherited. Operators can pass extra non-credential variables with `BEALE_V2_TOOL_ENV`. MCP plugin servers keep their environment minus credential-named variables; values a plugin needs belong in its `env` configuration.
+- V2 `bash` and Findings verification commands start from an allowlisted environment, so provider API keys, credential-named variables, and `BEALE_*` host settings in the app-server environment are not inherited. Operators can pass extra non-credential variables with `BEALE_V2_TOOL_ENV`. MCP plugin servers keep their environment minus credential-named variables; values a plugin needs belong in its `env` configuration.
 - V2 tool commands run in their own process group (Unix) or job object (Windows). A timeout, oversized output, or user stop now ends background descendants too; processes left running by a command that exits normally are unchanged.
 - V2 redacts exact occurrences of host-held secrets (control token, saved API keys, OAuth tokens, Codex sign-in tokens, and credential-named environment values) from tool output before it is saved, shown, or returned to a model. Encoded or transformed values are not detected.
 
@@ -968,10 +952,9 @@
 - V2 MCP calls serialize per server instead of holding the global plugin registry lock. Deactivation prevents queued calls from starting while unrelated servers remain available.
 - V2 assigned-plugin contracts and a separate call ledger preserve dispatch ownership, staged results, and uncertain outcomes across restart. Fenced results remain candidates; operation replay cannot bypass execution identity or unresolved side effects. Assigned calls now route through leader-owned MCP preflight and review; immutable response capture and artifact publication recover completed results without redispatch. Unknown effects stop the affected worker. Assigned model guidance uses scoped resource snapshots.
 - V2 assigned Findings verification executes two journaled worker commands and publishes immutable transcripts for leader-side oracle evaluation. Findings schema 2 retains execution provenance and candidate results when a concurrent edit prevents attachment; receipt failures and restart do not repeat completed commands. Confirmed supervisor termination atomically interrupts unfinished verification.
-- V2 assigned Runbooks execute in the worker workspace with durable per-cell journals and leader-owned progress/results. Runbooks schema 2 retains reviewed revisions and per-attempt results across restart. Confirmed supervisor termination reconciles unfinished runs atomically with assignment release; uncertain cell effects are not automatically repeated.
 - V2 assigned workers preserve review denials as durable tool feedback across lost replies and checkpoint interruption. Review-service failures and rejected execution credentials remain distinct from completed policy denials.
 - V2 local Swarms launch deputies and workers through managed app-server worker processes, retain private workspaces across related turns, and checkpoint them before releasing execution ownership. Failed reconciliation retains process handles for retry; selected Fleet destinations never fall back to local execution. Resource and tool receipts are scoped to the execution generation so resumed agents can reuse provider call IDs safely.
-- V2 assigned Findings, Runbook record, Surface, Memory, Agent Feedback, hierarchy tools, and execution preparation preserve typed validation, missing-record, conflict, and state-rejection feedback across lost replies and checkpoint recovery. Rejected mutations leave canonical records/files unchanged; storage and internal counter failures remain unacknowledged. Error redaction precedes bounded output truncation.
+- V2 assigned Findings, Surface, Agent Feedback, hierarchy tools, and execution preparation preserve typed validation, missing-record, conflict, and state-rejection feedback across lost replies and checkpoint recovery. Rejected mutations leave canonical records/files unchanged; storage and internal counter failures remain unacknowledged. Error redaction precedes bounded output truncation.
 - V2 Memory tools validate argument types and ranges and reject malformed stored current/history/graph records instead of returning null data. Rejected Agent Feedback arguments do not append log records.
 - V2 workers persist monotonic active duration with checkpoint receipts and retain it through restart and reconciliation. The `swarm-worker-runtime` schema and local loop checkpoints advance to version 2; Desktop accepts multi-day turns. Assigned Swarm tool assembly rejects the separate Goal Mode continuation tool.
 - V2 worker reconciliation now preserves ordered reasoning summaries, commentary, tool timestamps, and provider usage atomically with assignment completion. The `swarm-inference` schema advances to version 2 for host-owned activity metadata; unknown usage remains unmeasured, and concurrent activity forces reconciliation to retry.
@@ -979,7 +962,6 @@
 - V2 assigned workers execute Webfetch locally under saved review policy, retain completed fetches across checkpoint interruption, and return argument or HTTP failures as tool feedback.
 - V2 workers route Surface mutations to the leader with atomic file recovery receipts. Lost host receipts replay the original result across intervening edits; invalid results, unaccepted artifacts, and canceled attempts cannot gain canonical write authority.
 - V2 workers route Agent Feedback and Surface reads to the leader. Stable feedback IDs recover interrupted appends and lost receipts without duplicate records; Surface reads retain their accepted snapshot and authenticated scope.
-- V2 workers route Runbook record operations and Memory reads to the leader under saved execution policy. Runbook revisions commit with their retry receipts; Memory reads preserve accepted snapshots and authenticated workspace/session scope. Canonical replies redact host-held secrets.
 - V2 workers now publish and download verified artifacts through the leader, with execution-derived provenance and atomic acceptance receipts. Large local results retain complete redacted output before bounded continuation; failed publication retries preserve completed tool effects and captured bytes.
 
 - V2 Stage 4 adds sealed workspace snapshots, private local Swarm directories, resumable verified artifact publication, explicit artifact materialization, and durable environment checkpoint/publication descriptors in the new `swarm-files` schema. Finding and handoff attachments commit only after central bytes are accepted. Snapshot exclusions cover host state and repository history; unsupported filesystem semantics fail explicitly. Private copies prevent harness path conflicts and do not provide OS isolation.
@@ -1037,11 +1019,11 @@
 
 - Fixed app-server startup when a database retains receipts from the removed Swarms implementation. Swarm schema 2 uses a distinct lineage-receipt table and preserves existing lineage receipts during upgrade; older Swarms records remain untouched.
 
-- V2 worker catalogs omit unsupported guest verifier and Runbook execution while retaining supported feature tools. Queued assignments receive the same restriction; already dispatched contracts remain stable for replay.
+- V2 worker catalogs omit unsupported guest verifier execution while retaining supported feature tools. Queued assignments receive the same restriction; already dispatched contracts remain stable for replay.
 - V2 Findings accepts successful guest tool receipts as durable, workspace-bound evidence across Security and other workspace modes. Host schema 6 adds evidence provenance; guest-runner schema 5 records admission timestamps. Legacy untimestamped receipts remain retained but cannot become new validation evidence.
 - V2 Auto-Review accepts complete serialized inputs up to 512 KiB instead of 24 KB, preserving supplied scope and arguments. Larger requests fail closed and ask for smaller operations without reducing authorization scope.
 - V2 Unix Bash discovery resolves executable files through `PATH`, fixing guest probe and enrollment failures when Bash is installed.
-- V2 tool reviews reload recorded workspace scope and reject approvals invalidated before execution; Runbooks recheck before each cell.
+- V2 tool reviews reload recorded workspace scope and reject approvals invalidated before execution.
 - V2 session-recovery schema 2 records idempotent operator acknowledgements for unknown tool outcomes. Protocol 3.23 exposes authenticated inspection and acknowledgement endpoints and a reattachment cursor; acknowledged turns close without repeating effects or treating unknown outcomes as evidence.
 
 - V2 Windows tool subprocesses preserve `COMPUTERNAME`, which Hyper-V cmdlets require to resolve the local host. Guest credentials and provider secrets remain filtered from inherited environments.
@@ -1073,7 +1055,7 @@
 - V2 assigned workers end their round with the review-unavailable answer when Auto-Review cannot reach a decision after three gateway attempts, matching local sessions, instead of retrying into an execution failure. A worker whose round ended that way before any tool succeeded is queued again within its bounded recovery (with the same 15 s / 60 s backoff) rather than completing its assignment, so a review outage cannot end the scan. A host database failure during review is never recorded as an outage; the worker retries the request. `WorkerReviewResult` adds an optional `unavailable` flag; rebuild participating hosts together.
 - V2 local Swarm agents back off (15 s, then 60 s) before retrying a failed turn, so a brief provider outage no longer exhausts bounded recovery within seconds and stops the hierarchy. A leader turn that ends with the review-unavailable answer after accepted tool activity now finishes normally instead of being treated as exhausted recovery that stops every subagent.
 - V2 assigned worker conversations stay within the bounded worker checkpoint and inference documents. The oldest large tool outputs and tool-call arguments (including Anthropic `tool_use` inputs) are elided, never those of the round in progress, once a worker's conversation passes 640 KiB, and tool outputs over 64 KiB become an accepted artifact with a 32 KiB preview. Previously a worker that accumulated about 1 MiB of tool output failed with exhausted recovery.
-- V2 assigned workers send canonical tool calls (Findings, Memories, Surfaces, Runbook records) for one gateway review against the arguments that execute, instead of a worker-side review followed by a second gateway review of rewritten arguments. Attachments are published before that review, so a denied call can leave unreferenced candidate artifacts.
+- V2 assigned workers send canonical tool calls (Findings, Surfaces) for one gateway review against the arguments that execute, instead of a worker-side review followed by a second gateway review of rewritten arguments. Attachments are published before that review, so a denied call can leave unreferenced candidate artifacts.
 - V2 assigned workers retry retryable leader failures for about four seconds (250 ms doubling to 2 s) instead of 750 ms, enough for a dropped request's handler to release its per-agent lock.
 - V2 a storage fault while the gateway checks a worker's liveness during review or inference no longer answers 401, which workers treat as permanent revocation; only real authority failures stop the call.
 - V2 a worker whose final answer was committed before a slow heartbeat or a process-observation error won the race is reconciled as completed, keeping the answer, instead of failed.
@@ -1093,7 +1075,7 @@
 - V2 a follow-up sent while the scheduler is closing after the leader's final answer waits for it to close and reopens the scan, instead of failing with a conflict.
 - V2 app-server maintenance resumes open Swarm scans that have eligible queued work but no running scheduler, such as after a host restart with a suspended leader and recovered worker results. It skips archived scans, scans whose workspace was removed, and scans with an interrupted leader turn awaiting coordinator recovery; a scan whose previous resume launched nothing waits twice as long before the next one (1 to 30 minutes), and a resumed scheduler gives up on idle launches sooner. The `swarms` schema adds an indexed end flag (migration 3) so this sweep does not parse every scan document.
 - V2 Stop and exhausted leader recovery no longer end a Swarm permanently. An operator follow-up resumes the leader once its execution has stopped, and a parent can resume a stopped child the same way. A follow-up that cannot be delivered leaves the ended scan and its retention deadlines unchanged instead of half-reopening it.
-- V2 worker commands, verification runs, and Runbook cells that reach their time or output limit are ended and reported as failed results instead of stopping the worker. Linux worker commands run in their own process group when the worker runs under the subreaper supervisor or in a container, which prove that every descendant ended; any other Linux worker, and macOS workers, keep commands in the worker's group and end only the direct process at a limit.
+- V2 worker commands and verification runs that reach their time or output limit are ended and reported as failed results instead of stopping the worker. Linux worker commands run in their own process group when the worker runs under the subreaper supervisor or in a container, which prove that every descendant ended; any other Linux worker, and macOS workers, keep commands in the worker's group and end only the direct process at a limit.
 - V2 local Swarm and artifact requests return typed rejection feedback (code and reason) instead of one generic message. An assigned worker reports an unknown or foreign artifact ID as a tool error and continues.
 - V2 snapshot transfer hashes each blob once instead of re-hashing the whole snapshot for every chunk, and capture and private-copy setup no longer hold the host database lock while copying or hashing.
 - V2 Docker workers reach a loopback leader through `host.docker.internal`. Native Linux engines map it to the bridge gateway, where the app-server serves only the scoped worker route.
@@ -1105,7 +1087,6 @@
 - Successfully completed Swarms finalize retention before clearing coordinator recovery. Owner loss after a saved checkpoint and failed scan-end writes recover without repeating inference or replacing the saved answer.
 - Swarm checkpoint exhaustion retains unsaved operator turns for background transcript recovery after the supervisor stops execution. Recovery completion requires a saved transcript and cannot stop a replacement generation.
 - Swarm coordinator interruption preserves claimed operator follow-ups in existing sessions exactly once. A transcript binding commits with the completed turn, so recovery retains saved answers without duplicate user messages. The `swarm-local-workers` schema advances to 3; rebuild participating hosts/workers.
-
 
 - V2 patch and test handoff references publish workspace-relative files and validate accepted artifact ownership and bytes, preserving the exact patch/test identities through independent assessment.
 
@@ -1156,7 +1137,7 @@
 - Protocol 2.29 names the Windows base command tool `powershell`; update connected desktops and app-servers together. Existing stock Windows system prompts upgrade automatically; edited prompts receive runtime shell guidance. No database migration is required.
 - V2 Goal Mode, Fleet, and Tracking crates move into the app-server harness and remain compiled without default Cargo features. Host routes and sessions ignore their legacy Feature enablement and scope. Fleet and Tracking remain authenticated; Goal Mode adds `goal_status` only to active goal turns. No database migration is required.
 - V2 Findings validation evidence must now come from a successful `read`, `bash`, or verified `findings_verify` call made after the Candidate was recorded and, in Research Pipelines, by the Validation role or its subagents. Completion records a SHA-256 digest of each cited result, and saved tool calls record their completion time and agent role for the binding.
-- V2 host storage is owner-scoped. `beale-storage` keeps only host tables; Findings, Runbooks, Fleet, Tracking, Goal Mode, Memories (extraction queue), and Graphs own their tables, apply their own migrations at host start, and are absent from builds without the feature. Feature rows saved with a turn commit through turn extensions in the same transaction, and peer graph turns record their role on the host turn. Migration: this is a clean cut with no upgrade path; the app-server refuses a `state.sqlite` from an earlier v2 development build and leaves it unchanged, so move it aside or delete it before starting.
+- V2 host storage is owner-scoped. `beale-storage` keeps only host tables; Findings, Fleet, Tracking, Goal Mode, and Graphs own their tables, apply their own migrations at host start, and are absent from builds without the feature. Feature rows saved with a turn commit through turn extensions in the same transaction, and peer graph turns record their role on the host turn. Migration: this is a clean cut with no upgrade path; the app-server refuses a `state.sqlite` from an earlier v2 development build and leaves it unchanged, so move it aside or delete it before starting.
 - V2 native features export one `beale-feature-api` descriptor (identity, guidance, tool names, review policy, and subagent availability). The host feature catalog, session extension catalog, subagent tool lists, and Auto-Review policy read these descriptors instead of restating per-feature details. Existing feature constants remain for clients.
 - V2 session turns run in a separate engine module that reports typed turn errors; routes, automations, and peer graph orchestration map them at their own boundaries. Request validation and extension assembly are separate engine phases. Client-visible messages and status codes are unchanged.
 - V2 main, peer, and subagent tool calls now share one dispatch path for Auto-Review, availability, execution, and redaction. Subagents serialize mutating calls as before; an unavailable tool reports `unavailable to this agent`. Research Pipeline finding tools are listed and enforced from one role table.
@@ -1174,7 +1155,6 @@
 
 - Removed the v2 `tool_result_page`, `load_plugin_or_feature`, and `get_scope` base tools. Large results now include readable temporary files, enabled extensions expose tools immediately with file-based guidance, and agents read optional `AGENTS.md` plus generated `RULES.md`. Existing workspace rules are backfilled without a schema migration; only an unchanged stock `SYSTEM.md` is automatically upgraded. Desktop tool-output paging remains available.
 
-
 - Protocol 2.16 includes session-scoped model/role token and cache aggregates plus main/subagent activity samples in session detail, including turns outside the recent transcript. Existing storage is reused without a migration; rebuild and restart host and desktop together.
 
 - Protocol 2.14 adds cache-read, cache-covered input, and measured-call aggregates to Tracking history using existing persisted columns. No database migration is needed; rebuild and restart the host with the updated desktop.
@@ -1186,7 +1166,6 @@
 
 #### Fixed
 
-- Fixed 403 errors when opening saved v2 session runbooks after Runbooks was disabled or removed from the workspace's feature scope. Authenticated document and result reads remain available; agent tools, edits, and execution still require the feature.
 - OpenAI subscription turns now use a current Codex ChatGPT sign-in when available, so the Codex Responses endpoint honors the requested Daybreak program. The host verifies the provider-selected program and fails a turn on a downgrade instead of silently treating Standard as Daybreak.
 - Reassembled streamed OpenAI output items by their output index and retained completed tool calls when the terminal response carried an empty output array, preventing reasoning-only turns caused by dropped tool items.
 - Excluded OpenAI models that require Daybreak Red from the Blue-mode model catalog and refreshed desktop model choices after changing Daybreak Mode. A blocked session turn now explains the required mode instead of showing a generic provider error.

@@ -20,7 +20,7 @@ fn workspace_paths_support_source_files_but_reject_aliases_and_collisions() {
         "src/NUL.txt",
         "src/file.",
         "a\\b",
-        ".beale/memory.sqlite",
+        ".beale/state.sqlite",
         ".git/config",
         "a/.BEALE/token",
         "src/name:stream",
@@ -217,11 +217,53 @@ fn capabilities_platform_routes_and_fencing_are_explicit() {
     assert!(assignment.validate(&windows).is_err());
     assignment
         .required_capabilities
-        .push(RUNBOOK_CAPABILITY.into());
+        .push("example-unsupported.v1".into());
     assert!(assignment.validate(&hello()).is_err());
     assignment.required_capabilities.pop();
     assignment.tools[0].owner = ToolOwner::Feature("example-feature".into());
     assert!(assignment.validate(&hello()).is_err());
+}
+
+#[test]
+fn host_managed_guest_execution_requires_a_supported_tool_and_capability() {
+    let mut assignment = assignment();
+    assignment.features.push(FeatureBinding {
+        id: "example-feature".into(),
+        guidance: String::new(),
+        subagents: true,
+    });
+    assignment.tools[0].owner = ToolOwner::Feature("example-feature".into());
+    assignment.tools[0].location = ToolLocation::AppServerWithGuestExecution;
+    let mut executor = hello();
+    for (name, capability) in [
+        ("findings_verify", VERIFIER_CAPABILITY),
+        (
+            crate::swarm::artifacts::FETCH,
+            crate::swarm::artifacts::CAPABILITY,
+        ),
+    ] {
+        assignment.tools[0].name = name.into();
+        assignment.tools[0].definition["name"] = json!(name);
+        assert_eq!(
+            assignment.validate(&executor),
+            Err("guest execution capability missing")
+        );
+        assignment.required_capabilities.push(capability.into());
+        assert_eq!(
+            assignment.validate(&executor),
+            Err("unsupported runner capability")
+        );
+        executor.capabilities.push(capability.into());
+        assignment.validate(&executor).unwrap();
+        assignment.tools[0].name = "example_unsupported".into();
+        assignment.tools[0].definition["name"] = json!("example_unsupported");
+        assert_eq!(
+            assignment.validate(&executor),
+            Err("guest execution capability missing")
+        );
+        assignment.required_capabilities.pop();
+        executor.capabilities.pop();
+    }
 }
 
 #[test]

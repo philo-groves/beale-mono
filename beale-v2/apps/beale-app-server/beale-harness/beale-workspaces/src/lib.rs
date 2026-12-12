@@ -44,13 +44,11 @@ use http::{authorized, checked_body, response};
 pub use mode::mode_guidance;
 pub use surface_operations::{SurfaceTarget, SurfaceWriter};
 
-const DIRECTORIES: [&str; 10] = [
+const DIRECTORIES: [&str; 8] = [
     "investigations",
-    "runbooks",
     "reports",
     "evidence",
     "references",
-    "memories",
     "claims",
     "traces",
     "scratch",

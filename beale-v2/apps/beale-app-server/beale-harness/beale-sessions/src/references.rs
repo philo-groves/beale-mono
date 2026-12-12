@@ -12,12 +12,7 @@ pub struct ResearchReferences {
 
 impl ResearchReferences {
     fn lookup(&self, workspace: &str, object: &ObjectRef) -> anyhow::Result<Resolution> {
-        #[cfg(not(any(
-            feature = "surfaces",
-            feature = "findings",
-            feature = "swarm",
-            feature = "runbooks"
-        )))]
+        #[cfg(not(any(feature = "surfaces", feature = "findings", feature = "swarm")))]
         let _ = workspace;
         anyhow::ensure!(object.valid(), "invalid research reference");
         match object.kind {
@@ -100,27 +95,11 @@ impl ResearchReferences {
                     sha256: digest(&serde_json::to_vec(&entries)?),
                 })
             }
-            #[cfg(feature = "runbooks")]
-            EvidenceKind::Document if object.reference.starts_with("runbook:") => {
-                use beale_runbooks::RunbookStore;
-                if !super::features::applies(&self.db, beale_runbooks::FEATURE_ID, workspace)? {
-                    return Ok(Resolution::Unavailable);
-                }
-                let id = object.reference.trim_start_matches("runbook:");
-                let Some(record) = self.db.runbook_get(workspace, id)? else {
-                    return Ok(Resolution::Missing);
-                };
-                Ok(Resolution::Available {
-                    revision: record.revision,
-                    sha256: digest(&serde_json::to_vec(&record)?),
-                })
-            }
+
             EvidenceKind::Url | EvidenceKind::Other | EvidenceKind::SessionTurn => {
                 Ok(Resolution::External)
             }
-            EvidenceKind::Document if !object.reference.starts_with("runbook:") => {
-                Ok(Resolution::External)
-            }
+            EvidenceKind::Document => Ok(Resolution::External),
             _ => Ok(Resolution::Unavailable),
         }
     }
@@ -133,12 +112,7 @@ impl ReferenceResolver for ResearchReferences {
     }
 }
 
-#[cfg(any(
-    feature = "surfaces",
-    feature = "findings",
-    feature = "swarm",
-    feature = "runbooks"
-))]
+#[cfg(any(feature = "surfaces", feature = "findings", feature = "swarm"))]
 fn digest(value: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     format!("{:x}", Sha256::digest(value))
@@ -212,12 +186,7 @@ mod tests {
             std::env::temp_dir().join(format!("beale-reference-example-{}", uuid::Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         let workspaces = WorkspaceStore::at(root.join("workspaces")).unwrap();
-        for owner in [
-            "surfaces",
-            "beale-findings",
-            "beale-swarm",
-            "beale-runbooks",
-        ] {
+        for owner in ["surfaces", "beale-findings", "beale-swarm"] {
             db.set_feature_enabled(owner, false).unwrap();
         }
         let resolver = ResearchReferences {
@@ -229,7 +198,6 @@ mod tests {
             (EvidenceKind::Finding, "F1"),
             (EvidenceKind::Artifact, "artifact-example"),
             (EvidenceKind::ThreatScenario, "S1/T1"),
-            (EvidenceKind::Document, "runbook:example"),
         ] {
             assert_eq!(
                 resolver

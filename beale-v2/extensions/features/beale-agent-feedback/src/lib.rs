@@ -41,7 +41,7 @@ fn feature_tools() -> Vec<Value> {
     vec![definition()]
 }
 pub const TOOL_NAME: &str = "agent_feedback";
-pub const PROMPT_EXTENSION: &str = "## Agent Feedback\n\nWhen you encounter a concrete Beale harness or agent runtime flaw, quirk, or limitation, call agent_feedback when observed and continue the task. Describe the behavior and its effect, plus any workaround. Do not invent issues or include target findings, credentials, or research details.";
+pub const PROMPT_EXTENSION: &str = "## Agent Feedback\n\nWhen you encounter a concrete Beale harness or agent runtime flaw, quirk, or limitation, call agent_feedback when observed. Describe the behavior and its effect, plus any workaround. Continue the task where possible; report a blocker to the user or your parent if it prevents progress. Do not invent issues or include target findings, credentials, or research details.";
 pub const FILE_NAME: &str = "agent-feedback.jsonl";
 
 static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();

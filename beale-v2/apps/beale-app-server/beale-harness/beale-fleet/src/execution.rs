@@ -69,9 +69,9 @@ pub async fn machine_prompt_note(db: &HostDatabase, workspace_id: &str) -> Resul
         return Ok(None);
     }
     let note = if cfg!(windows) {
-        "Approved Hyper-V guests for this workspace. Use the optional `machine` argument of `powershell` with an ID above. Guests use saved PowerShell Direct credentials or operator-configured OpenSSH. VMs are started and managed by the operator."
+        "Approved Hyper-V guests for this workspace. Use the optional `machine` argument of `powershell` with a listed ID. Guests use saved PowerShell Direct credentials or operator-configured OpenSSH. VMs are started and managed by the operator."
     } else {
-        "Approved Tart guests for this workspace. Use the optional `machine` argument of `zsh` with an ID above. Tart Guest Agent executes guest commands. VMs are started and managed by the operator."
+        "Approved Tart guests for this workspace. Use the optional `machine` argument of `zsh` with a listed ID. Tart Guest Agent executes guest commands. VMs are started and managed by the operator."
     };
     Ok(Some(format!(
         "{note}\n{}\nOmit `machine` for host execution. Host workspace files are not automatically present in guests.",

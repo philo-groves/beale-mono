@@ -328,12 +328,6 @@ pub(crate) static CLOSE: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18 6 6 18"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m6 6 12 12"/>"#,
 };
 
-pub(crate) static RUNBOOK: Icon = Icon {
-    name: "lucide-notebook-tabs",
-    view: 24.0,
-    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20M6 2h13a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2Zm3 5h7m-7 4h5"/>"#,
-};
-
 pub(crate) static CHEVRON_DOWN: Icon = Icon {
     name: "lucide-chevron-down",
     view: 24.0,
@@ -431,8 +425,8 @@ mod tests {
     use super::{
         AGENT, AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, DOCKER, FILTER, FINDINGS, FLEET_APPLE,
         FLEET_LINUX, FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED, OPENCODE_BROWSE, PODMAN,
-        RUNBOOK, SESSION_CACHE_RATE, SESSION_FINDINGS, SESSION_SIDENAV, SESSION_TOKENS,
-        SESSION_TRACKING, SETTINGS_FILLED, TRACKING, VIEW, WORKSPACE_SURFACES,
+        SESSION_CACHE_RATE, SESSION_FINDINGS, SESSION_SIDENAV, SESSION_TOKENS, SESSION_TRACKING,
+        SETTINGS_FILLED, TRACKING, VIEW, WORKSPACE_SURFACES,
     };
 
     #[test]
@@ -494,17 +488,6 @@ mod tests {
             let coverage = rune::text::icon_coverage(mark, 17);
             assert!(coverage.iter().filter(|&&pixel| pixel > 0).count() > 20);
         }
-    }
-
-    #[test]
-    fn runbook_icon_rasterizes_at_button_size() {
-        assert!(
-            rune::text::icon_coverage(&RUNBOOK, 15)
-                .iter()
-                .filter(|&&pixel| pixel > 0)
-                .count()
-                > 20
-        );
     }
 
     #[test]

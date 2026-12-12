@@ -60,6 +60,60 @@ impl Backend for Scripted {
                 step
             };
             let lead = assignment.role == "main";
+            let catalog = crate::catalog::assigned(&self.host.0, assignment).unwrap();
+            let loaded = crate::catalog::loaded(
+                assignment
+                    .checkpoint
+                    .state
+                    .completed
+                    .values()
+                    .map(|call| (call.name.as_str(), call.output.as_str())),
+            );
+            let definitions: Vec<_> = assignment
+                .tools
+                .iter()
+                .map(|tool| tool.definition.clone())
+                .collect();
+            let visible = catalog.visible(&definitions, &loaded);
+            if step == 0 {
+                assert!(
+                    !visible
+                        .iter()
+                        .any(|tool| tool["name"] == beale_swarm::STATUS)
+                );
+                assert!(
+                    visible
+                        .iter()
+                        .any(|tool| tool["name"] == crate::catalog::LOAD)
+                );
+                return Ok(Response::Inference(InferenceResult::Completed {
+                    text: String::new(),
+                    calls: vec![InferenceCall {
+                        id: "load-swarm-example".into(),
+                        name: crate::catalog::LOAD.into(),
+                        arguments: json!({"kind":"feature","id":beale_swarm::FEATURE_ID})
+                            .to_string(),
+                    }],
+                    continuation: vec![],
+                    reasoning_summaries: vec![],
+                    usage: None,
+                }));
+            }
+            assert!(
+                visible
+                    .iter()
+                    .any(|tool| tool["name"] == beale_swarm::STATUS)
+            );
+            assert_eq!(
+                visible
+                    .iter()
+                    .any(|tool| tool["name"] == beale_swarm::DELEGATE),
+                assignment
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == beale_swarm::DELEGATE)
+            );
+            let step = step - 1;
             let orchestrator = assignment.role == "orchestrator";
             let worker = !lead && !orchestrator;
             let calls = if (self.hold_command && lead && step == 0)

@@ -1,8 +1,8 @@
 //! Contract assembly only. No guest assignment or transport is installed here.
 //! Input definitions must be the host's final workspace- and role-scoped list.
 use beale_contracts::runner::{
-    FeatureBinding, GuestOs, LOOP_CAPABILITY, RUNBOOK_CAPABILITY, Review, SHELL_CAPABILITY,
-    TOOLS_CAPABILITY, ToolBinding, ToolLocation, ToolOwner,
+    FeatureBinding, GuestOs, LOOP_CAPABILITY, Review, SHELL_CAPABILITY, TOOLS_CAPABILITY,
+    ToolBinding, ToolLocation, ToolOwner,
 };
 use beale_feature_api::ToolReview;
 use serde_json::Value;
@@ -79,9 +79,7 @@ pub fn retarget_shell(
     }) {
         tool.name = shell.into();
         tool.definition["name"] = Value::String(shell.into());
-        tool.definition["description"] = Value::String(format!(
-            "Run a {shell} command in this agent's guest workspace. An explicit machine ID is routed by the app server to that Hive VM; it never means the app-server host."
-        ));
+        guest_command_guidance(&mut tool.definition, shell);
     }
     for tool in tools
         .iter_mut()
@@ -94,6 +92,17 @@ pub fn retarget_shell(
         return Err("duplicate guest tool name");
     }
     Ok(())
+}
+
+fn guest_command_guidance(definition: &mut Value, shell: &str) {
+    definition["description"] = Value::String(format!(
+        "Run a {shell} command in this agent's guest workspace. An explicit machine ID is routed by the app server to that Hive VM; it never means the app-server host."
+    ));
+    if let Some(machine) = definition.pointer_mut("/parameters/properties/machine") {
+        machine["description"] = Value::String(
+            "Optional explicitly supplied approved Hive VM ID. Omit to run in this agent's assigned workspace.".into(),
+        );
+    }
 }
 
 /// Projects existing descriptors, without requiring feature crates in a guest.
@@ -138,6 +147,7 @@ pub fn catalog_for_mode(
             return Err("tool does not belong to workspace mode");
         }
         let (owner, location, review) = match name {
+            crate::catalog::LOAD => (ToolOwner::Base, ToolLocation::AppServer, Review::Exempt),
             "read" | "write" | "edit" | "bash" | "sh" | "zsh" | "powershell" | "shell" => {
                 (ToolOwner::Base, ToolLocation::Guest, Review::Required)
             }
@@ -175,9 +185,7 @@ pub fn catalog_for_mode(
                 "bash"
             };
             definition["name"] = Value::String(shell.to_owned());
-            definition["description"] = Value::String(format!(
-                "Run a {shell} command in this agent's guest workspace. An explicit machine ID is routed by the app server to that Hive VM; it never means the app-server host."
-            ));
+            guest_command_guidance(&mut definition, shell);
             shell
         } else {
             name
@@ -200,7 +208,7 @@ pub fn catalog_for_mode(
             } else if beale_contracts::swarm::artifacts::transfer_tool(name) {
                 beale_contracts::swarm::artifacts::CAPABILITY
             } else {
-                RUNBOOK_CAPABILITY
+                return Err("tool has no guest execution capability");
             }),
             ToolLocation::AppServer => None,
         };
@@ -242,16 +250,31 @@ fn feature_location(_name: &str) -> ToolLocation {
     if _name == beale_findings::VERIFY {
         return ToolLocation::AppServerWithGuestExecution;
     }
-    #[cfg(feature = "runbooks")]
-    if _name == beale_runbooks::RUN {
-        return ToolLocation::AppServerWithGuestExecution;
-    }
+
     ToolLocation::AppServer
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_loader_is_host_owned_on_every_executor_os() {
+        for os in [GuestOs::Linux, GuestOs::Windows, GuestOs::Macos] {
+            let catalog = worker_catalog_for_mode(
+                beale_contracts::workspace_mode::WorkspaceMode::Security,
+                &[crate::catalog::definition()],
+                &[],
+                os,
+            )
+            .unwrap();
+            let tool = &catalog.tools[0];
+            assert_eq!(tool.name, crate::catalog::LOAD);
+            assert_eq!(tool.owner, ToolOwner::Base);
+            assert_eq!(tool.location, ToolLocation::AppServer);
+            assert_eq!(tool.review, Review::Exempt);
+        }
+    }
     #[test]
     fn retargets_unix_command_to_sh_when_bash_is_absent() {
         let mut tools = vec![
@@ -260,7 +283,7 @@ mod tests {
                 owner: ToolOwner::Base,
                 location: ToolLocation::Guest,
                 review: Review::Required,
-                definition: serde_json::json!({"type":"function","name":"bash","parameters":{"type":"object"}}),
+                definition: serde_json::json!({"type":"function","name":"bash","parameters":{"type":"object","properties":{"machine":{"type":"string","description":"Omit to run on this host."}}}}),
             },
             ToolBinding {
                 name: "shell".into(),
@@ -278,6 +301,12 @@ mod tests {
         .unwrap();
         assert_eq!(tools[0].name, "sh");
         assert_eq!(tools[0].definition["name"], "sh");
+        assert!(
+            tools[0].definition["parameters"]["properties"]["machine"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("assigned workspace")
+        );
         assert_eq!(
             tools[1].definition["parameters"]["properties"]["shell"]["enum"],
             serde_json::json!(["sh", "pwsh"])
@@ -319,7 +348,6 @@ mod tests {
                         TOOLS_CAPABILITY,
                         beale_contracts::swarm::artifacts::CAPABILITY,
                         beale_contracts::runner::VERIFIER_CAPABILITY,
-                        RUNBOOK_CAPABILITY,
                         SHELL_CAPABILITY,
                     ]
                     .contains(&c.as_str())
@@ -448,23 +476,6 @@ mod tests {
                 .unwrap();
             assert_eq!(plugin.owner, ToolOwner::Plugins);
             assert_eq!(plugin.location, ToolLocation::AppServer);
-            #[cfg(feature = "runbooks")]
-            {
-                assert_eq!(
-                    catalog
-                        .tools
-                        .iter()
-                        .find(|tool| tool.name == beale_runbooks::RUN)
-                        .unwrap()
-                        .location,
-                    ToolLocation::AppServerWithGuestExecution
-                );
-                assert!(
-                    catalog
-                        .required_capabilities
-                        .contains(&RUNBOOK_CAPABILITY.to_owned())
-                );
-            }
         }
     }
 
