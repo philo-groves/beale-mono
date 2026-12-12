@@ -40,7 +40,7 @@ fn selected_cluster(selection: &Selection, purpose: Purpose) -> (Option<uuid::Uu
 }
 
 /// Local Only selects the current host, never its virtualization inventory.
-/// A server member names host execution; VM/container members name guest execution.
+/// Inference server members route model calls; VM/container members name guest execution.
 pub fn runs_on_host(
     inventory: &Inventory,
     selection: &Selection,
@@ -60,14 +60,7 @@ pub fn runs_on_host(
         cluster.available_for(workspace),
         "cluster is unavailable for workspace"
     );
-    Ok(cluster
-        .members
-        .iter()
-        .any(|member| matches!(&member.id, MemberId::Server { id } if id == LOCAL_HOST))
-        && !cluster
-            .members
-            .iter()
-            .any(|member| matches!(member.id, MemberId::Vm { .. } | MemberId::Container { .. })))
+    Ok(false)
 }
 
 pub fn eligible_hosts(
@@ -97,7 +90,7 @@ pub fn eligible_hosts(
     let mut hosts = Vec::new();
     for member in &cluster.members {
         match &member.id {
-            MemberId::Server { id } => hosts.push(id.clone()),
+            MemberId::Server { .. } => {}
             MemberId::Vm { host, .. } => hosts.push(host.clone()),
             MemberId::Container { id } => inventory
                 .containers
@@ -114,7 +107,7 @@ pub fn eligible_hosts(
 }
 
 /// Only explicitly selected VM/container members are guest candidates.
-/// Server membership and Local Only never expand into virtualization resources.
+/// Inference server membership and Local Only never expand into virtualization resources.
 pub fn candidates(
     inventory: &Inventory,
     selection: &Selection,
@@ -796,7 +789,7 @@ impl Allocator {
         }
         Ok(())
     }
-    fn reservation_id(&self, id: &str) -> Result<String> {
+    pub(super) fn reservation_id(&self, id: &str) -> Result<String> {
         self.db.with_connection(|db| Ok(db.query_row("SELECT reservation_id FROM swarm_compute_reservation_ids WHERE assignment_id=?1",[id],|r|r.get(0)).optional()?.unwrap_or_else(||id.to_owned())))
     }
     async fn reconcile_replacement(&self, id: &str) -> Result<()> {

@@ -141,6 +141,8 @@ pub fn catalog_for_mode(
             "read" | "write" | "edit" | "bash" | "sh" | "zsh" | "powershell" | "shell" => {
                 (ToolOwner::Base, ToolLocation::Guest, Review::Required)
             }
+            // The session owner runs every plugin MCP call, including calls
+            // from guests placed on another app server.
             "plugin_call" => (
                 ToolOwner::Plugins,
                 ToolLocation::AppServer,
@@ -439,15 +441,13 @@ mod tests {
                     .iter()
                     .any(|tool| tool.name == shell && tool.definition["name"] == shell)
             );
-            assert_eq!(
-                catalog
-                    .tools
-                    .iter()
-                    .find(|tool| tool.name == "plugin_call")
-                    .unwrap()
-                    .location,
-                ToolLocation::AppServer
-            );
+            let plugin = catalog
+                .tools
+                .iter()
+                .find(|tool| tool.name == "plugin_call")
+                .unwrap();
+            assert_eq!(plugin.owner, ToolOwner::Plugins);
+            assert_eq!(plugin.location, ToolLocation::AppServer);
             #[cfg(feature = "runbooks")]
             {
                 assert_eq!(

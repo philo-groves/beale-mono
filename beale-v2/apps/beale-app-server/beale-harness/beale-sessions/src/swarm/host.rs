@@ -11,7 +11,7 @@ use beale_contracts::{
 use beale_fleet::{FleetCoordinationStore, FleetStore};
 use beale_storage::{
     HostDatabase,
-    rusqlite::{OptionalExtension, params},
+    rusqlite::{Connection, OptionalExtension, params},
 };
 use futures_util::future::BoxFuture;
 use std::{net::SocketAddr, path::PathBuf, sync::Arc};
@@ -30,6 +30,36 @@ ALTER TABLE swarm_compute_placements ADD COLUMN renewed_at INTEGER NOT NULL DEFA
 UPDATE swarm_compute_placements SET renewed_at=CAST(strftime('%s','now') AS INTEGER)*1000;
 CREATE TABLE swarm_dispatch_retries(assignment_id TEXT PRIMARY KEY,failures INTEGER NOT NULL,retry_after_ms INTEGER NOT NULL,kind TEXT NOT NULL);
 ";
+pub const SHOUT_MIGRATION: &str = "
+CREATE TABLE swarm_compute_shouts(
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+    resource_key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    assignment_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    message TEXT NOT NULL,
+    posted_at_ms INTEGER NOT NULL,
+    UNIQUE(owner,assignment_id,operation_id)
+);
+CREATE INDEX swarm_compute_shouts_resource ON swarm_compute_shouts(resource_key,sequence);
+";
+fn shout_area(db: &Connection, runtime_id: &str) -> Result<String> {
+    let (key, encoded): (String, String) = db.query_row(
+        "SELECT resource_key,resource FROM swarm_compute_instances WHERE id=?1",
+        [runtime_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let resource: Resource = serde_json::from_str(&encoded)?;
+    Ok(
+        if matches!(resource, Resource::Container { definition } if definition.allow_auto_scaling) {
+            format!("instance:{runtime_id}")
+        } else {
+            key
+        },
+    )
+}
 /// An undispatched reservation is renewed on every placement pass.
 pub(super) const PENDING_RESERVATION_MS: u64 = 10 * 60 * 1000;
 /// Dispatched work is renewed about once a minute by a reachable origin. Its
@@ -293,7 +323,128 @@ impl Host {
                 })?;
                 Ok(Response::Released)
             }
+            Request::ShoutPost {
+                assignment_id,
+                operation_id,
+                agent_id,
+                role,
+                message,
+            } => self.shout_post(
+                owner,
+                &assignment_id,
+                &operation_id,
+                &agent_id,
+                &role,
+                &message,
+            ),
+            Request::ShoutRead {
+                assignment_id,
+                after_sequence,
+                limit,
+            } => self.shout_read(owner, &assignment_id, after_sequence, limit),
         }
+    }
+    fn shout_post(
+        &self,
+        owner: &str,
+        assignment_id: &str,
+        operation_id: &str,
+        agent_id: &str,
+        role: &str,
+        message: &str,
+    ) -> Result<Response> {
+        ensure!(
+            [assignment_id, operation_id, agent_id]
+                .iter()
+                .all(|id| beale_contracts::swarm::identifier(id))
+                && beale_contracts::swarm::text(role, 80)
+                && beale_contracts::swarm::text(
+                    message,
+                    beale_contracts::swarm::MAX_BOARD_MESSAGE_BYTES
+                ),
+            "invalid resource Shout"
+        );
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let prior: Option<(i64, String, String, String)> = tx.query_row(
+                "SELECT sequence,agent_id,role,message FROM swarm_compute_shouts WHERE owner=?1 AND assignment_id=?2 AND operation_id=?3",
+                params![owner, assignment_id, operation_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            ).optional()?;
+            let sequence = if let Some((sequence, old_agent, old_role, old_message)) = prior {
+                ensure!(old_agent == agent_id && old_role == role && old_message == message, "resource Shout identity conflict");
+                sequence
+            } else {
+                let runtime_id: String = tx.query_row(
+                    "SELECT runtime_id FROM swarm_compute_slots WHERE owner=?1 AND assignment_id=?2 AND released=0 AND dispatched_at IS NOT NULL",
+                    params![owner, assignment_id],
+                    |row| row.get(0),
+                ).context("resource Shout author has no active reservation")?;
+                let area = shout_area(&tx, &runtime_id)?;
+                tx.execute(
+                    "INSERT INTO swarm_compute_shouts(resource_key,owner,assignment_id,operation_id,agent_id,role,message,posted_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch('now')*1000)",
+                    params![area, owner, assignment_id, operation_id, agent_id, role, message],
+                )?;
+                tx.last_insert_rowid()
+            };
+            tx.commit()?;
+            Ok(Response::ShoutPosted { message: beale_contracts::swarm::BoardMessage {
+                sequence: u64::try_from(sequence)?,
+                from_agent_id: agent_id.to_owned(),
+                from_role: role.to_owned(),
+                recipient_agent_id: None,
+                reply_to_sequence: None,
+                message: message.to_owned(),
+            }})
+        })
+    }
+    fn shout_read(
+        &self,
+        owner: &str,
+        assignment_id: &str,
+        after_sequence: u64,
+        limit: usize,
+    ) -> Result<Response> {
+        ensure!(
+            beale_contracts::swarm::identifier(assignment_id)
+                && (1..=beale_contracts::swarm::MAX_BOARD_PAGE).contains(&limit)
+                && after_sequence <= i64::MAX as u64,
+            "invalid resource Shout reader"
+        );
+        self.db.with_connection(|db| {
+            let runtime_id: String = db.query_row(
+                "SELECT runtime_id FROM swarm_compute_slots WHERE owner=?1 AND assignment_id=?2 AND released=0 AND dispatched_at IS NOT NULL",
+                params![owner, assignment_id],
+                |row| row.get(0),
+            ).context("resource Shout reader has no active reservation")?;
+            let area = shout_area(db, &runtime_id)?;
+            let descending = after_sequence == 0;
+            let direction = if descending { "DESC" } else { "ASC" };
+            let sql = format!("SELECT sequence,agent_id,role,message FROM swarm_compute_shouts WHERE resource_key=?1
+                   AND NOT (owner=?2 AND assignment_id=?3)
+                   AND posted_at_ms>=unixepoch('now')*1000-600000
+                   AND (?4=0 OR sequence>?4)
+                 ORDER BY sequence {direction} LIMIT ?5");
+            let mut statement = db.prepare(&sql)?;
+            let rows = statement.query_map(params![area, owner, assignment_id, i64::try_from(after_sequence)?, i64::try_from(limit + 1)?], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            })?.collect::<std::result::Result<Vec<_>, _>>()?;
+            let has_more = rows.len() > limit;
+            let mut messages = rows.into_iter().take(limit).map(|item| {
+                let (sequence, agent_id, role, message) = item;
+                Ok(beale_contracts::swarm::BoardMessage {
+                    sequence: u64::try_from(sequence)?,
+                    from_agent_id: agent_id,
+                    from_role: role,
+                    recipient_agent_id: None,
+                    reply_to_sequence: None,
+                    message,
+                })
+            }).collect::<Result<Vec<_>>>()?;
+            if descending { messages.reverse(); }
+            let next_sequence = messages.last().map_or(after_sequence, |message| message.sequence);
+            Ok(Response::Shouts { page: beale_contracts::swarm::BoardPage { messages, next_sequence, has_more } })
+        })
     }
     async fn effect(&self, owner: &str, request: Request) -> Result<Response> {
         match request {

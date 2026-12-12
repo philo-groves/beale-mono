@@ -1363,12 +1363,12 @@ pub(crate) fn basic_dialog(state: &State, edit: BasicEdit, theme: ThemeStyle<'_>
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("workspace-basic-dialog-cancel")
                 .on_press(|s: &mut State| s.workspace_draft.close_basic_dialog()),
         )
         .child(
-            form_button("Apply", theme)
+            modal_dialog::footer_button("Apply", theme)
                 .key("workspace-basic-dialog-apply")
                 .on_press(|s: &mut State| s.workspace_draft.apply_basic_dialog()),
         );
@@ -1495,12 +1495,12 @@ pub(crate) fn surface_dialog(state: &State, scope: SurfaceScope, theme: ThemeSty
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("workspace-surface-dialog-cancel")
                 .on_press(|s: &mut State| s.workspace_draft.close_surface_dialog()),
         )
         .child(
-            form_button("Add Surface", theme)
+            modal_dialog::footer_button("Add Surface", theme)
                 .key("workspace-add-surface")
                 .on_press(|s: &mut State| s.workspace_draft.add_surface()),
         );
@@ -1542,12 +1542,12 @@ pub(crate) fn cancel_dialog(theme: ThemeStyle<'_>) -> [El; 2] {
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Keep Editing", theme)
+            modal_dialog::footer_button("Keep Editing", theme)
                 .key("workspace-cancel-keep-editing")
                 .on_press(|s: &mut State| s.workspace_draft.close_cancel_dialog()),
         )
         .child(
-            form_button("Discard Workspace", theme)
+            modal_dialog::footer_button("Discard Workspace", theme)
                 .key("workspace-cancel-discard")
                 .fill(theme.color("#e07676").alpha(0.14))
                 .hover(theme.color("#e07676").alpha(0.22))

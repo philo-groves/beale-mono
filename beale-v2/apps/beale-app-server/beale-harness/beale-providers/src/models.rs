@@ -1,5 +1,6 @@
 use crate::{AuthMode, CredentialStore, Provider, ProviderClient};
 use anyhow::{Context, Result, bail, ensure};
+use beale_contracts::workspace_mode::WorkspaceMode;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::time::Duration;
@@ -27,15 +28,27 @@ impl ProviderClient {
         mode: AuthMode,
         store: &CredentialStore,
     ) -> Result<ModelCatalog> {
+        self.list_models_for(provider, mode, store, WorkspaceMode::Security)
+            .await
+    }
+
+    pub async fn list_models_for(
+        &self,
+        provider: Provider,
+        mode: AuthMode,
+        store: &CredentialStore,
+        research_mode: WorkspaceMode,
+    ) -> Result<ModelCatalog> {
         if provider == Provider::OpenAi && mode == AuthMode::Subscription {
-            return codex_catalog(store);
+            return codex_catalog_for(store, research_mode);
         }
         if mode == AuthMode::Subscription && matches!(provider, Provider::Anthropic | Provider::Zai)
         {
             return crate::subscription::catalog(provider, store);
         }
         let token = self.token(provider, mode, store).await?;
-        self.list_live_models(provider, mode, store, &token).await
+        self.list_live_models(provider, mode, store, &token, research_mode)
+            .await
     }
 
     async fn list_live_models(
@@ -44,6 +57,7 @@ impl ProviderClient {
         mode: AuthMode,
         store: &CredentialStore,
         token: &str,
+        research_mode: WorkspaceMode,
     ) -> Result<ModelCatalog> {
         let endpoint = match (provider, mode) {
             (Provider::OpenAi, _) => "https://api.openai.com/v1/models",
@@ -90,7 +104,7 @@ impl ProviderClient {
             provider,
             mode,
             if provider == Provider::OpenAi {
-                Some(store.daybreak_mode()?)
+                Some(store.daybreak_mode_for(research_mode)?)
             } else {
                 None
             },
@@ -120,7 +134,15 @@ impl ProviderClient {
     }
 }
 
+#[cfg(test)]
 fn codex_catalog(store: &CredentialStore) -> Result<ModelCatalog> {
+    codex_catalog_for(store, WorkspaceMode::Security)
+}
+
+fn codex_catalog_for(
+    store: &CredentialStore,
+    research_mode: WorkspaceMode,
+) -> Result<ModelCatalog> {
     // Match the v1 Codex catalog. A model lookup never depends on the OAuth
     // refresh endpoint or the public OpenAI API model list.
     let mut models = [
@@ -138,6 +160,7 @@ fn codex_catalog(store: &CredentialStore) -> Result<ModelCatalog> {
         ("gpt-6.1-terra", "GPT-6.1 Terra"),
         ("gpt-6.2-sol", "GPT-6.2 Sol"),
         ("gpt-6.2-astra", "GPT-6.2 Astra"),
+        ("gpt-6.3-astra", "GPT-6.3 Astra"),
         ("gpt-daybreak-blue-latest", "Daybreak Blue"),
         ("gpt-daybreak-red-latest", "Daybreak Red"),
     ]
@@ -151,7 +174,7 @@ fn codex_catalog(store: &CredentialStore) -> Result<ModelCatalog> {
         models,
         Provider::OpenAi,
         AuthMode::Subscription,
-        Some(store.daybreak_mode()?),
+        Some(store.daybreak_mode_for(research_mode)?),
     );
     let saved = store.load_model_defaults("openai", "subscription")?;
     let selected = |id: Option<&str>, small| {
@@ -172,10 +195,19 @@ fn filter_for_daybreak(
     auth_mode: AuthMode,
     daybreak_mode: Option<&str>,
 ) -> Vec<ModelEntry> {
-    if provider == Provider::OpenAi && daybreak_mode == Some("blue") {
+    if provider == Provider::OpenAi {
         models
             .into_iter()
             .filter(|model| {
+                if model.id == "gpt-6.3-astra" && daybreak_mode != Some("none") {
+                    return false;
+                }
+                if daybreak_mode == Some("none") {
+                    return !model.id.starts_with("gpt-daybreak-") && !model.id.contains("-cyber");
+                }
+                if daybreak_mode != Some("blue") {
+                    return true;
+                }
                 // Codex subscription accounts can have the Astra Blue alpha
                 // even though API-key projects follow the Red approval table.
                 (auth_mode == AuthMode::Subscription && model.id == "gpt-6-astra")
@@ -393,6 +425,7 @@ mod tests {
                 .any(|model| model.id == "gpt-daybreak-blue-latest")
         );
         assert!(blue.models.iter().any(|model| model.id == "gpt-6-astra"));
+        assert!(!blue.models.iter().any(|model| model.id == "gpt-6.3-astra"));
         assert!(
             !blue
                 .models
@@ -407,6 +440,20 @@ mod tests {
                 .any(|model| model.id == "gpt-daybreak-red-latest")
         );
         assert!(red.models.iter().any(|model| model.id == "gpt-6-astra"));
+        assert!(!red.models.iter().any(|model| model.id == "gpt-6.3-astra"));
+        let history = codex_catalog_for(&store, WorkspaceMode::History).unwrap();
+        assert!(
+            history
+                .models
+                .iter()
+                .any(|model| model.id == "gpt-6.3-astra")
+        );
+        assert!(
+            !history
+                .models
+                .iter()
+                .any(|model| model.id.starts_with("gpt-daybreak-"))
+        );
         for id in [
             "gpt-6.1-sol",
             "gpt-6.1-terra",

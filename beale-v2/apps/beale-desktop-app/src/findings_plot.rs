@@ -1,13 +1,69 @@
 //! Exact finding coordinates: missing ratings never become zero-valued observations.
 use super::*;
 use crate::design::FadeText;
-use rune::{LineCap, Shape, canvas};
+use rune::{Align, LineCap, Shape, Side, canvas};
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 pub(super) fn scores(record: &Summary) -> Option<(u8, u8)> {
     let impact = record.impact_score.filter(|score| *score <= 100)?;
     let reachability = record.reachability_score.filter(|score| *score <= 100)?;
     Some((impact, reachability))
+}
+
+fn close_selection(state: &mut State) {
+    state.workspace_findings.plot_selection = None;
+}
+
+pub(super) fn selection_dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
+    let board = &state.workspace_findings;
+    let pair = board.plot_selection?;
+    let records: Vec<_> = board
+        .records
+        .iter()
+        .filter(|record| board.plot_stage_visible(record.status) && scores(record) == Some(pair))
+        .collect();
+    if records.len() < 2 {
+        return None;
+    }
+    let mut list = col().w_full();
+    for (index, record) in records.iter().enumerate() {
+        if index > 0 {
+            list = list.child(finding_separator(&record.id, theme));
+        }
+        list = list.child(finding_row(record, theme));
+    }
+    let body = col()
+        .w_full()
+        .max_h(560.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(
+            text(format!(
+                "Impact {}/100 · Reachability {}/100",
+                pair.0, pair.1
+            ))
+            .font(ui_font(13.0, 500.0))
+            .color(theme.color("#a4a4a4")),
+        )
+        .child(list);
+    let actions = row().w_full().child(el().grow(1.0)).child(
+        crate::modal_dialog::footer_button("Close", theme)
+            .key("findings-plot-selection-close")
+            .on_press(close_selection),
+    );
+    Some(crate::modal_dialog::render(
+        crate::modal_dialog::DialogSpec {
+            key: "findings-plot-selection-dialog",
+            title: "Findings at this point",
+            width: 640.0,
+            focus_return: "workspace-tab-findings",
+        },
+        body,
+        actions,
+        theme,
+        close_selection,
+    ))
 }
 
 fn coordinate(impact: u8, reachability: u8, bounds: [f32; 4]) -> [f32; 2] {
@@ -187,6 +243,7 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
         .keys()
         .map(|&(impact, reach)| coordinate(impact, reach, bounds))
         .collect();
+    let mut hover_card = None;
     for (&pair, records) in &groups {
         let (impact, reachability) = pair;
         let [x, y] = coordinate(impact, reachability, bounds);
@@ -223,7 +280,6 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
             .key(format!("finding-point-{impact}-{reachability}"))
             .role("button")
             .label(description.clone())
-            .help(description)
             .absolute(x - 13.0, y - 13.0)
             .size(26.0, 26.0)
             .center()
@@ -253,13 +309,51 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
                     } else {
                         el()
                     }),
-            );
-        marker = marker.on_press_tx(move |state: &mut State, tx| {
+            )
+            .on_hover_change(move |state: &mut State, inside, _| {
+                if inside {
+                    state.workspace_findings.plot_hovered = Some(pair);
+                } else if state.workspace_findings.plot_hovered == Some(pair) {
+                    state.workspace_findings.plot_hovered = None;
+                }
+            })
+            .hover_delays(Duration::from_millis(500), Duration::ZERO);
+        if board.plot_hovered == Some(pair) {
+            let font = ui_font(12.0, 400.0);
+            let font = font.lh(font.size * 1.5);
+            let mut card = col()
+                .key("findings-plot-point-hover-card")
+                .inert()
+                .w(300.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(8.0)
+                .continuous_corners()
+                .fill(crate::content_surface_background(&state.appearance))
+                .border(1.0, theme.color("#3a3a3a"));
+            for (row, line) in description.lines().enumerate() {
+                card = card.child(
+                    text(line.to_owned())
+                        .key(format!("findings-plot-point-hover-detail-{row}"))
+                        .w_full()
+                        .wrap()
+                        .font(font)
+                        .color(theme.color("#eeeeee")),
+                );
+            }
+            hover_card = Some(card.anchored_fit(
+                format!("finding-point-{impact}-{reachability}"),
+                Side::Bottom,
+                Align::Start,
+                6.0,
+            ));
+        }
+        marker = marker.on_press(move |state: &mut State| {
             if count == 1 {
                 open_record(state, id.clone());
             } else {
                 state.workspace_findings.plot_selection = Some(pair);
-                tx.scroll_into_view("findings-plot-selection");
             }
         });
         graph = graph.child(marker);
@@ -299,6 +393,9 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
                 break;
             }
         }
+    }
+    if let Some(card) = hover_card {
+        graph = graph.child(card);
     }
     if groups.is_empty() {
         let all_hidden = LANES.iter().all(|lane| !board.plot_stage_visible(lane.0));
@@ -400,46 +497,6 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
         );
     }
     let mut content = col().w_full().gap(12.0).child(graph).child(legend);
-    if let Some(pair) = board.plot_selection
-        && let Some(records) = groups.get(&pair)
-    {
-        let mut selected = col()
-            .key("findings-plot-selection")
-            .w_full()
-            .gap(0.0)
-            .padding(14.0)
-            .radius(12.0)
-            .fill(theme.color("#191919"))
-            .border(1.0, theme.color("#303030"))
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .gap(10.0)
-                    .child(
-                        text(format!("Impact {} · Reachability {}", pair.0, pair.1))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .wrap()
-                            .font(ui_font(13.0, 600.0))
-                            .color(theme.color("#dddddd")),
-                    )
-                    .child(
-                        form_button("Close", theme)
-                            .key("findings-plot-selection-close")
-                            .on_press(|state: &mut State| {
-                                state.workspace_findings.plot_selection = None
-                            }),
-                    ),
-            );
-        for (index, record) in records.iter().enumerate() {
-            if index > 0 {
-                selected = selected.child(finding_separator(&record.id, theme));
-            }
-            selected = selected.child(finding_row(record, theme));
-        }
-        content = content.child(selected);
-    }
     if !unrated.is_empty() {
         content = content.child(
             row()
@@ -506,6 +563,42 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn point_hover_shows_spaced_card_then_clears_on_leave() {
+        let mut state = crate::visual_preview::fixture("findings");
+        state.workspace_findings.mode = FindingsMode::Plot;
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (1440.0, 1100.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("finding-point-88-86").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("findings-plot-point-hover-card").is_none());
+        runtime.frame(0.6);
+        assert!(runtime.find("findings-plot-point-hover-card").is_some());
+        for row in 0..3 {
+            assert!(
+                runtime
+                    .find(&format!("findings-plot-point-hover-detail-{row}"))
+                    .is_some()
+            );
+        }
+        let (first, _) = runtime
+            .presented("findings-plot-point-hover-detail-0")
+            .unwrap();
+        let (second, _) = runtime
+            .presented("findings-plot-point-hover-detail-1")
+            .unwrap();
+        assert!(second[1] - (first[1] + first[3]) >= 7.5);
+        runtime.pointer_move(2.0, 2.0);
+        runtime.frame(0.7);
+        assert!(runtime.find("findings-plot-point-hover-card").is_none());
+    }
 
     #[test]
     fn axes_place_high_reachability_and_impact_in_the_upper_right() {

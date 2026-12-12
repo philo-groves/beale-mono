@@ -182,10 +182,48 @@ impl PluginRuntime {
 
 impl Catalog {
     fn bundled(data_root: PathBuf) -> Result<Self> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../../extensions/plugins")
-            .canonicalize()
-            .context("locate bundled plugins")?;
+        let root = data_root.join("plugins").join("bundled");
+        std::fs::create_dir_all(&root)?;
+        let root = root.canonicalize()?;
+        ensure!(
+            root.starts_with(data_root.canonicalize()?),
+            "bundled plugin directory escapes app-server data"
+        );
+        let package = root.join("opencode-browse");
+        let skill = package.join("skills").join("browse");
+        std::fs::create_dir_all(&skill)?;
+        ensure!(
+            skill.canonicalize()?.starts_with(&root),
+            "bundled plugin package escapes app-server data"
+        );
+        for (path, content) in [
+            (
+                package.join("plugin.json"),
+                include_str!("../../../../../extensions/plugins/opencode-browse/plugin.json"),
+            ),
+            (
+                package.join("mcp.json"),
+                include_str!("../../../../../extensions/plugins/opencode-browse/mcp.json"),
+            ),
+            (
+                skill.join("SKILL.md"),
+                include_str!(
+                    "../../../../../extensions/plugins/opencode-browse/skills/browse/SKILL.md"
+                ),
+            ),
+        ] {
+            match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => ensure!(
+                    metadata.is_file()
+                        && !metadata.file_type().is_symlink()
+                        && path.canonicalize()?.starts_with(&root),
+                    "bundled plugin file escapes app-server data"
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            std::fs::write(path, content)?;
+        }
         let catalog = Self {
             root,
             data_root,
@@ -200,13 +238,26 @@ impl Catalog {
 
     fn entries(&self) -> Result<Vec<(String, PathBuf)>> {
         let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !valid_name(&name) {
+                continue;
+            }
+            let Ok(path) = entry.path().canonicalize() else {
+                continue;
+            };
+            if path.starts_with(&self.root) && path.is_dir() && self.scan(&name, &path).is_ok() {
+                entries.push((name, path));
+            }
+        }
         let packages = self.packages_root();
         if packages.exists() {
             let packages = packages.canonicalize()?;
             for entry in std::fs::read_dir(&packages)? {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
-                if !valid_name(&name) {
+                if !valid_name(&name) || entries.iter().any(|(bundled, _)| bundled == &name) {
                     continue;
                 }
                 let Ok(path) = entry.path().canonicalize() else {
@@ -382,22 +433,30 @@ impl Catalog {
         let data_root = self.data_root.join("plugins").join(name);
         std::fs::create_dir_all(&data_root)?;
         let data_root = data_root.canonicalize()?;
+        let mut launch_error = None;
         for (server_name, config) in configurations {
             if plugin.servers.lock().await.contains_key(&server_name) {
                 continue;
             }
-            if let Ok(server) = mcp_runtime::RunningServer::launch(&root, &data_root, &config).await
-            {
-                ensure!(
-                    plugin.enabled.load(Ordering::SeqCst),
-                    "plugin activation canceled"
-                );
-                plugin
-                    .servers
-                    .lock()
-                    .await
-                    .insert(server_name, Arc::new(ActiveServer::new(server)));
+            match mcp_runtime::RunningServer::launch(&root, &data_root, &config).await {
+                Ok(server) => {
+                    ensure!(
+                        plugin.enabled.load(Ordering::SeqCst),
+                        "plugin activation canceled"
+                    );
+                    plugin
+                        .servers
+                        .lock()
+                        .await
+                        .insert(server_name, Arc::new(ActiveServer::new(server)));
+                }
+                Err(error) => launch_error = Some(error),
             }
+        }
+        if plugin.servers.lock().await.is_empty()
+            && let Some(error) = launch_error
+        {
+            return Err(error.context("plugin MCP server is unavailable"));
         }
         let count = plugin
             .servers
@@ -828,16 +887,57 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
-    fn bundled_catalog_starts_empty() {
-        let catalog = Catalog::bundled(std::env::temp_dir()).unwrap();
+    fn bundled_catalog_lists_browse_without_installing_it() {
         let root = std::env::temp_dir().join(format!(
             "beale-extender-empty-example-{}",
             std::process::id()
         ));
+        let duplicate = root.join("plugins/packages/opencode-browse");
+        std::fs::create_dir_all(&duplicate).unwrap();
+        std::fs::write(
+            duplicate.join("plugin.json"),
+            serde_json::json!({"$schema":MANIFEST_SCHEMA,"name":"opencode-browse","description":"Synthetic duplicate"}).to_string(),
+        ).unwrap();
+        let catalog = Catalog::bundled(root.clone()).unwrap();
         let db = HostDatabase::open(&root).unwrap();
-        assert!(catalog.list(&db).unwrap().is_empty());
+        let plugins = catalog.list(&db).unwrap();
+        assert_eq!(plugins.len(), 1);
+        let browse = &plugins[0];
+        assert_eq!(browse.name, "opencode-browse");
+        assert!(!browse.installed);
+        assert_eq!((browse.skill_count, browse.mcp_server_count), (1, 1));
+        let package = catalog.package("opencode-browse").unwrap().unwrap();
+        assert!(package.starts_with(&catalog.root));
+        let servers = mcp_runtime::configurations(&package).unwrap();
+        assert_eq!(servers["browse"]["command"], "browse");
+        assert_eq!(servers["browse"]["args"], serde_json::json!(["mcp"]));
         assert!(catalog.manifest("unknown-plugin").unwrap().is_none());
         assert!(catalog.install(&db, "unknown-plugin").unwrap().is_none());
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_mcp_executable_is_reported() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-extender-missing-example-{}",
+            std::process::id()
+        ));
+        let package = root.join("plugins/packages/example-missing");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            serde_json::json!({"$schema":MANIFEST_SCHEMA,"name":"example-missing"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("mcp.json"),
+            serde_json::json!({"$schema":MCP_SCHEMA,"mcpServers":{"example":{"type":"stdio","command":"beale-missing-mcp-example"}}}).to_string(),
+        ).unwrap();
+        let catalog = Catalog::bundled(root.clone()).unwrap();
+        let db = HostDatabase::open(&root).unwrap();
+        catalog.install(&db, "example-missing").unwrap();
+        assert!(catalog.activate("example-missing").await.is_err());
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -911,7 +1011,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         let catalog = Catalog::bundled(root.clone()).unwrap();
         let db = HostDatabase::open(&root).unwrap();
         let available = catalog.list(&db).unwrap();
-        assert_eq!(available.len(), 1);
+        assert_eq!(available.len(), 2);
         assert!(
             available
                 .iter()
@@ -1092,7 +1192,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(listed.status(), StatusCode::OK);
         let body = to_bytes(listed.into_body(), 64_000).await.unwrap();
         let catalog = ListPluginsResponse::decode(body).unwrap();
-        assert_eq!(catalog.plugins.len(), 1);
+        assert_eq!(catalog.plugins.len(), 2);
         assert!(catalog.plugins.iter().all(|plugin| !plugin.installed));
         let manifest = app
             .clone()

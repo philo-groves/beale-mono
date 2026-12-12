@@ -227,7 +227,8 @@ pub(crate) fn segmented_icon_tab(
 impl ThemeStyle<'_> {
     pub(crate) fn accent(self) -> Color {
         rune::color::hex(match self.name() {
-            "Light" => "#27634d",
+            "Light" => "#000000",
+            "Dark" => "#ffffff",
             "Cream" => "#77552c",
             "Midnight" => "#93c5ee",
             _ => "#dedede",
@@ -238,6 +239,7 @@ impl ThemeStyle<'_> {
     pub(crate) fn accent_ink(self) -> Color {
         rune::color::hex(match self.name() {
             "Light" | "Cream" => "#ffffff",
+            "Dark" => "#000000",
             "Midnight" => "#14251f",
             _ => "#171717",
         })

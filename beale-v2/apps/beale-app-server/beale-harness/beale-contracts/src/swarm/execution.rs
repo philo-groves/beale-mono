@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "/v1/swarm/execution";
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 pub const MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,6 +30,8 @@ pub struct Agent {
     pub id: String,
     pub role: String,
     pub last_message: String,
+    pub cluster_id: Option<uuid::Uuid>,
+    pub cluster_name: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,11 @@ impl Response {
                                 !super::identifier(&agent.id)
                                     || agent.role.len() > 256
                                     || agent.last_message.len() > 2048
+                                    || agent.cluster_name.as_ref().is_some_and(|name| {
+                                        agent.cluster_id.is_none()
+                                            || name.trim().is_empty()
+                                            || name.len() > 128
+                                    })
                             })
                     })
             })
@@ -112,6 +119,8 @@ mod tests {
                         id: "agent-example".into(),
                         role: "worker".into(),
                         last_message: "Checking example evidence".into(),
+                        cluster_id: Some(uuid::Uuid::from_u128(1)),
+                        cluster_name: Some("Example compute".into()),
                     }],
                 }],
             }],

@@ -988,7 +988,7 @@ async fn lost_dispatch_ack_is_safe_after_guest_checkpoint_advances() {
     f.service.store.plan("assignment-example").unwrap();
     let template: Template =
         serde_json::from_value(f.service.store.host_config("assignment-example").unwrap()).unwrap();
-    let mut intent = assignment(&template.root, &child, None);
+    let mut intent = assignment(&template.root, &child, None, false);
     intent.runner_id = f.root.runner_id.clone();
     f.service.journal.assign_once(&intent, &profile()).unwrap();
     f.complete(&child.assignment_id, Ending::Answer);
@@ -1133,7 +1133,7 @@ async fn children_inherit_scope_and_all_enabled_feature_tools() {
         review: Review::Required,
     });
     let child = f.child(&f.root, "delegate-example");
-    let assignment = assignment(&template, &child, None);
+    let assignment = assignment(&template, &child, None, false);
     assert_eq!(assignment.workspace_id, f.root.workspace_id);
     assert_eq!(assignment.session_id, f.root.session_id);
     assert_eq!(assignment.runner_id, f.root.runner_id);
@@ -1379,6 +1379,104 @@ async fn main_runs_with_orchestrator_and_exclusively_steers_it() {
             .iter()
             .any(|tool| tool.name == beale_swarm::DELEGATE)
     );
+    let worker_status = f
+        .service
+        .tool(
+            &worker_assignment,
+            "worker-status-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":""}),
+        )
+        .unwrap();
+    assert_eq!(worker_status["orchestrator_agent_id"], coordinator.id);
+    assert!(f
+        .service
+        .tool(
+            &worker_assignment,
+            "worker-direct-delegate-example",
+            beale_swarm::DELEGATE,
+            json!({"purpose":"validation","role":"reviewer","task":"Review synthetic evidence"}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("only the session orchestrator"));
+    let proposal = f
+        .service
+        .tool(
+            &worker_assignment,
+            "review-proposal-example",
+            beale_swarm::BOARD_POST,
+            json!({"recipient_agent_id":coordinator.id,"message":"Please approve a reviewer for the synthetic evidence."}),
+        )
+        .unwrap();
+    assert_eq!(proposal["recipient_agent_id"], coordinator.id);
+    let request = json!({"purpose":"validation","role":"reviewer","task":"Review synthetic evidence","parent_agent_id":worker.id});
+    let reviewer: Agent = serde_json::from_value(
+        f.service
+            .tool(
+                &coordinator_assignment,
+                "approve-review-example",
+                beale_swarm::DELEGATE,
+                request.clone(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reviewer.parent_id.as_deref(), Some(worker.id.as_str()));
+    assert_eq!(
+        serde_json::from_value::<Agent>(
+            f.service
+                .tool(
+                    &coordinator_assignment,
+                    "approve-review-example",
+                    beale_swarm::DELEGATE,
+                    request,
+                )
+                .unwrap()
+        )
+        .unwrap(),
+        reviewer
+    );
+    assert!(f
+        .service
+        .tool(
+            &coordinator_assignment,
+            "approve-review-example",
+            beale_swarm::DELEGATE,
+            json!({"purpose":"validation","role":"reviewer","task":"Review synthetic evidence"}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("parent identity conflict"));
+    assert!(f
+        .service
+        .tool(
+            &coordinator_assignment,
+            "invalid-parent-example",
+            beale_swarm::DELEGATE,
+            json!({"purpose":"validation","role":"reviewer","task":"Example","parent_agent_id":run.root_agent_id}),
+        )
+        .is_err());
+    let descendants = f
+        .service
+        .tool(
+            &worker_assignment,
+            "worker-descendants-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":""}),
+        )
+        .unwrap();
+    assert_eq!(descendants["agents"][1]["id"], reviewer.id);
+    f.service.tick().await.unwrap();
+    let reviewer_assignment = f.assignment(&reviewer.assignment_id);
+    assert!(
+        !reviewer_assignment
+            .tools
+            .iter()
+            .any(|tool| tool.name == beale_swarm::DELEGATE)
+    );
+    f.complete(&reviewer.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
     f.complete(&worker.assignment_id, Ending::Answer);
     f.service.tick().await.unwrap();
     f.complete(&coordinator.assignment_id, Ending::Answer);
@@ -1632,6 +1730,85 @@ async fn reducing_to_one_slot_cancels_a_worker_still_waiting_for_admission() {
             .get(&run.id)
             .unwrap()
             .agent(&worker.id)
+            .unwrap()
+            .status,
+        AgentStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn reducing_to_one_slot_cancels_a_nested_worker_still_waiting_for_admission() {
+    let f = Fixture::new().await;
+    f.complete(&f.root.lease.assignment_id, Ending::Answer);
+    f.service.tick().await.unwrap();
+    let mut compute = f.service.db.session_compute(&f.root.session_id).unwrap();
+    compute.lead = compute.discovery;
+    f.service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_compute SET document=?2 WHERE session_id=?1",
+                params![f.root.session_id, serde_json::to_string(&compute)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    crate::swarm_limit::set(&f.service.db, &f.root.session_id, 3).unwrap();
+    let mut root = f.root.clone();
+    root.lease.assignment_id = "nested-limit-run-example".into();
+    root.agent_id = "nested-limit-lead-example".into();
+    root.role = "main".into();
+    let run = f
+        .service
+        .start(
+            root,
+            profile(),
+            FlowId::orchestrated(),
+            "Inspect synthetic input".into(),
+        )
+        .unwrap();
+    f.service.tick().await.unwrap();
+    let coordinator = f.assignment(&run.agents[1].assignment_id);
+    let worker: Agent = serde_json::from_value(
+        f.service
+            .tool(
+                &coordinator,
+                "nested-parent-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"discovery","role":"worker","task":"Inspect synthetic input"}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    f.service.tick().await.unwrap();
+    assert_eq!(
+        f.service
+            .get(&run.id)
+            .unwrap()
+            .agent(&worker.id)
+            .unwrap()
+            .status,
+        AgentStatus::Running
+    );
+    let nested: Agent = serde_json::from_value(
+        f.service
+            .tool(
+                &coordinator,
+                "nested-child-example",
+                beale_swarm::DELEGATE,
+                json!({"purpose":"validation","role":"reviewer","task":"Review synthetic input","parent_agent_id":worker.id}),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    crate::swarm_limit::set(&f.service.db, &run.session_id, 1).unwrap();
+    f.service.tick().await.unwrap();
+    f.service.tick().await.unwrap();
+    assert_eq!(
+        f.service
+            .get(&run.id)
+            .unwrap()
+            .agent(&nested.id)
             .unwrap()
             .status,
         AgentStatus::Cancelled

@@ -82,7 +82,7 @@ fn local_only_and_child_purpose_do_not_inherit_the_lead_guest_route() {
         id: LOCAL_HOST.into(),
     }]);
     assert!(
-        allocation::runs_on_host(
+        !allocation::runs_on_host(
             &Inventory {
                 clusters: vec![local.clone()],
                 containers: vec![]
@@ -113,6 +113,19 @@ fn local_only_and_child_purpose_do_not_inherit_the_lead_guest_route() {
             Purpose::Discovery
         )
         .unwrap()
+    );
+    assert_eq!(
+        allocation::eligible_hosts(
+            &Inventory {
+                clusters: vec![mixed.clone()],
+                containers: vec![]
+            },
+            &Selection::for_purpose(Some(mixed.id), Purpose::Discovery),
+            "workspace-example",
+            Purpose::Discovery,
+        )
+        .unwrap(),
+        [LOCAL_HOST]
     );
 }
 
@@ -1310,6 +1323,153 @@ fn reserved(response: Response) -> String {
 }
 
 #[tokio::test]
+async fn shouts_cross_origins_on_one_resource_but_not_other_resources() {
+    let fixture = Fixture::new().await;
+    let host = host_fixture(
+        &fixture,
+        Arc::new(CountingLauncher {
+            launches: AtomicUsize::new(0),
+            fail: false,
+        }),
+    );
+    host.db.with_connection(|db| {
+        for (runtime, owner, assignment, resource_id) in [
+            ("runtime-a-example", "origin-a", "assignment-a-example", "vm-shared-example"),
+            ("runtime-b-example", "origin-b", "assignment-b-example", "vm-shared-example"),
+            ("runtime-c-example", "origin-c", "assignment-c-example", "vm-other-example"),
+        ] {
+            let resource = Resource::Vm { id: resource_id.into() };
+            db.execute("INSERT INTO swarm_compute_instances(id,owner,resource_key,resource,prepared) VALUES(?1,?2,?3,?4,1)",
+                params![runtime, owner, resource.key(), serde_json::to_string(&resource)?])?;
+            db.execute("INSERT INTO swarm_compute_slots(owner,assignment_id,runtime_id,request,dispatched_at) VALUES(?1,?2,?3,'{}',1)",
+                params![owner, assignment, runtime])?;
+        }
+        Ok(())
+    }).unwrap();
+    let post = Request::ShoutPost {
+        assignment_id: "assignment-a-example".into(),
+        operation_id: "operation-example".into(),
+        agent_id: "agent-a-example".into(),
+        role: "worker".into(),
+        message: "Synthetic resource notice".into(),
+    };
+    let Response::ShoutPosted { message: first } =
+        host.call("origin-a", post.clone()).await.unwrap()
+    else {
+        panic!("expected Shout receipt")
+    };
+    let Response::ShoutPosted { message: replay } = host.call("origin-a", post).await.unwrap()
+    else {
+        panic!("expected Shout receipt")
+    };
+    assert_eq!(replay, first);
+    let read = |assignment: &str| Request::ShoutRead {
+        assignment_id: assignment.into(),
+        after_sequence: 0,
+        limit: 10,
+    };
+    let Response::Shouts { page } = host
+        .call("origin-b", read("assignment-b-example"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Shouts")
+    };
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].message, "Synthetic resource notice");
+    let Response::Shouts { page } = host
+        .call("origin-c", read("assignment-c-example"))
+        .await
+        .unwrap()
+    else {
+        panic!("expected Shouts")
+    };
+    assert!(page.messages.is_empty());
+    assert!(
+        host.call("origin-b", read("assignment-a-example"))
+            .await
+            .is_err()
+    );
+    host.db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE swarm_compute_slots SET released=1 WHERE owner='origin-b'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        host.call("origin-b", read("assignment-b-example"))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn container_shouts_share_fixed_instances_and_isolate_scaled_instances() {
+    let fixture = Fixture::new().await;
+    let host = host_fixture(
+        &fixture,
+        Arc::new(CountingLauncher {
+            launches: AtomicUsize::new(0),
+            fail: false,
+        }),
+    );
+    host.db.with_connection(|db| {
+        for (runtime, owner, scaled) in [
+            ("runtime-fixed-a-example", "origin-a", false),
+            ("runtime-fixed-b-example", "origin-b", false),
+            ("runtime-scaled-a-example", "origin-c", true),
+            ("runtime-scaled-b-example", "origin-d", true),
+        ] {
+            let mut definition = test_container();
+            definition.allow_auto_scaling = scaled;
+            definition.id = uuid::Uuid::from_u128(if scaled { 901 } else { 900 });
+            let resource = Resource::Container { definition };
+            db.execute("INSERT INTO swarm_compute_instances(id,owner,resource_key,resource,prepared) VALUES(?1,?2,?3,?4,1)",
+                params![runtime, owner, resource.key(), serde_json::to_string(&resource)?])?;
+            db.execute("INSERT INTO swarm_compute_slots(owner,assignment_id,runtime_id,request,dispatched_at) VALUES(?1,?2,?3,'{}',1)",
+                params![owner, format!("assignment-{owner}"), runtime])?;
+        }
+        Ok(())
+    }).unwrap();
+    for (owner, message) in [
+        ("origin-a", "Fixed container notice"),
+        ("origin-c", "Scaled container notice"),
+    ] {
+        host.call(
+            owner,
+            Request::ShoutPost {
+                assignment_id: format!("assignment-{owner}"),
+                operation_id: "notice-example".into(),
+                agent_id: format!("agent-{owner}"),
+                role: "worker".into(),
+                message: message.into(),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let read = |owner: &str| Request::ShoutRead {
+        assignment_id: format!("assignment-{owner}"),
+        after_sequence: 0,
+        limit: 10,
+    };
+    let Response::Shouts { page: fixed } = host.call("origin-b", read("origin-b")).await.unwrap()
+    else {
+        panic!("expected fixed Shouts")
+    };
+    assert_eq!(fixed.messages.len(), 1);
+    assert_eq!(fixed.messages[0].message, "Fixed container notice");
+    let Response::Shouts { page: scaled } = host.call("origin-d", read("origin-d")).await.unwrap()
+    else {
+        panic!("expected scaled Shouts")
+    };
+    assert!(scaled.messages.is_empty());
+}
+
+#[tokio::test]
 async fn owner_capacity_is_atomic_across_origins_and_only_containers_can_scale() {
     let f = Fixture::new().await;
     let host = host_fixture(
@@ -1846,8 +2006,8 @@ async fn concurrent_assignments_enroll_one_runner_for_a_shared_container() {
     let f = Fixture::new().await;
     let first = f.child(&f.root, "first-enrollment-example");
     let second = f.child(&f.root, "second-enrollment-example");
-    let first = assignment(&f.root, &first, None);
-    let second = assignment(&f.root, &second, None);
+    let first = assignment(&f.root, &first, None, false);
+    let second = assignment(&f.root, &second, None, false);
     let selection = f.service.allocator.selection(&first).unwrap();
     let barrier = Arc::new(tokio::sync::Barrier::new(3));
     let spawn = |assignment: Assignment| {

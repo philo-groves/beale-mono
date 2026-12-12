@@ -1,8 +1,9 @@
 //! Surface-only overview and recursive parent web.
 use super::*;
 use crate::workspace_surface_layout::{self as atlas, Focus};
-use rune::{Align, InlineIcon, LineCap, ScrollSpec, Shape, Span, canvas, rich};
-use std::collections::{HashMap, HashSet};
+use rune::{Align, InlineIcon, LineCap, ScrollSpec, Shape, Side, Span, canvas, rich};
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
 
 const CELL_WIDTH: f32 = 360.0;
 const CELL_HEIGHT: f32 = 280.0;
@@ -51,6 +52,54 @@ fn detail(surface: &WorkspaceSurface) -> String {
     format!(
         "{} · {} · {}\n{}\n{}",
         definition.name, surface.id, definition.type_id, locator, definition.description
+    )
+}
+
+fn node_hover_card(state: &State, theme: ThemeStyle<'_>, index: usize) -> El {
+    let surface = &state.workspace_surface_edits[index];
+    let (agents, subagents) = state
+        .surface_activity
+        .count(state.workspace_id, &surface.id);
+    let font = ui_font(12.0, 400.0);
+    let font = font.lh(font.size * 1.5);
+    let mut card = col()
+        .key("workspace-surface-node-hover-card")
+        .inert()
+        .w(300.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .fill(crate::content_surface_background(&state.appearance))
+        .border(1.0, theme.color("#3a3a3a"));
+    for (row, line) in detail(surface)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .enumerate()
+    {
+        card = card.child(
+            text(line.to_owned())
+                .key(format!("workspace-surface-node-hover-detail-{row}"))
+                .w_full()
+                .wrap()
+                .font(font)
+                .color(theme.color("#eeeeee")),
+        );
+    }
+    card.child(
+        text(format!("{agents} active agents; {subagents} subagents"))
+            .key("workspace-surface-node-hover-activity")
+            .w_full()
+            .wrap()
+            .font(font)
+            .color(theme.color("#888888")),
+    )
+    .anchored_fit(
+        format!("workspace-surface-web-node-{index}"),
+        Side::Bottom,
+        Align::Start,
+        6.0,
     )
 }
 
@@ -122,10 +171,6 @@ fn marker(
             "{}\n{agents} active agents; {subagents} subagents",
             detail(surface)
         ))
-        .help(format!(
-            "{}\n{agents} active agents; {subagents} subagents",
-            detail(surface)
-        ))
         .absolute(center[0] - 12.0, center[1] - 12.0)
         .size(24.0, 24.0)
         .center()
@@ -142,6 +187,17 @@ fn marker(
                     0.62
                 })),
         )
+        .on_hover_change({
+            let id = surface.id.clone();
+            move |state: &mut State, inside, _| {
+                if inside {
+                    state.workspace_surface_hovered = Some(id.clone());
+                } else if state.workspace_surface_hovered.as_deref() == Some(id.as_str()) {
+                    state.workspace_surface_hovered = None;
+                }
+            }
+        })
+        .hover_delays(Duration::from_millis(500), Duration::ZERO)
         .on_press_tx(move |state: &mut State, tx| {
             if let Some(source) = state.workspace_surface_connecting.take() {
                 if source != index {
@@ -321,7 +377,7 @@ pub(super) fn render(
     };
     let viewport = [width, height];
     let layout = GraphLayout::new(roots.len(), viewport);
-    let mut points = HashMap::new();
+    let mut points = BTreeMap::new();
     let mut titles = Vec::new();
     for (slot, &root) in roots.iter().enumerate() {
         let column = slot % layout.columns;
@@ -582,12 +638,107 @@ pub(super) fn render(
                     toggle_selection_menu(state, SelectionMenu::SurfaceFilter)
                 }),
         );
-    page_el.child(footer)
+    page_el = page_el.child(footer);
+    if let Some(index) = state.workspace_surface_hovered.as_deref().and_then(|id| {
+        points
+            .keys()
+            .copied()
+            .find(|&index| surfaces[index].id == id)
+    }) {
+        page_el = page_el.child(node_hover_card(state, theme, index));
+    }
+    page_el
 }
 
 #[cfg(test)]
 mod tests {
     use super::{GraphLayout, hexagon_edge_point, hexagon_vertices};
+
+    #[test]
+    fn scrolling_graph_keeps_link_and_marker_order_stable() {
+        let state = crate::visual_preview::fixture("surfaces-web-overflow");
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (900.0, 650.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let scroll = runtime
+            .presented("workspace-surface-network-scroll")
+            .unwrap()
+            .0;
+        assert!(runtime.state.workspace_surface_graph_scroll.position().max[1] > 1.0);
+        let order = |runtime: &rune::Runtime<crate::State>| {
+            runtime
+                .elements()
+                .into_iter()
+                .filter_map(|element| element.key)
+                .filter(|key| {
+                    key.starts_with("workspace-surface-web-link-")
+                        || key.starts_with("workspace-surface-web-node-")
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = order(&runtime);
+        assert!(
+            expected
+                .iter()
+                .any(|key| key.starts_with("workspace-surface-web-link-"))
+        );
+        assert!(
+            expected
+                .iter()
+                .any(|key| key.starts_with("workspace-surface-web-node-"))
+        );
+        for frame in 1..=12 {
+            runtime.wheel_event(
+                rune::WheelEvent::new(0.0, -120.0)
+                    .at(scroll[0] + scroll[2] / 2.0, scroll[1] + scroll[3] / 2.0),
+            );
+            runtime.frame(frame as f64 / 60.0);
+            assert_eq!(order(&runtime), expected);
+        }
+        assert!(
+            runtime
+                .state
+                .workspace_surface_graph_scroll
+                .position()
+                .offset[1]
+                > 0.0
+        );
+    }
+
+    #[test]
+    fn node_hover_card_spaces_detail_rows_and_clears_on_leave() {
+        let state = crate::visual_preview::fixture("surfaces-web");
+        let mut runtime = rune::Runtime::new(
+            state,
+            crate::view,
+            (1200.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("workspace-surface-web-node-0").unwrap();
+        runtime.pointer_move(x, y);
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("workspace-surface-node-hover-card").is_none());
+        runtime.frame(0.6);
+        assert!(runtime.find("workspace-surface-node-hover-card").is_some());
+        assert!(
+            runtime
+                .find("workspace-surface-node-hover-detail-0")
+                .is_some()
+        );
+        assert!(
+            runtime
+                .find("workspace-surface-node-hover-activity")
+                .is_some()
+        );
+        runtime.pointer_move(2.0, 2.0);
+        runtime.frame(0.7);
+        assert!(runtime.find("workspace-surface-node-hover-card").is_none());
+    }
 
     #[test]
     fn activity_glint_stays_on_hexagon_edges_and_wraps() {

@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 pub const PATH: &str = "/v1/swarm/compute";
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -84,6 +84,18 @@ pub enum Request {
     Release {
         assignment_id: String,
     },
+    ShoutPost {
+        assignment_id: String,
+        operation_id: String,
+        agent_id: String,
+        role: String,
+        message: String,
+    },
+    ShoutRead {
+        assignment_id: String,
+        after_sequence: u64,
+        limit: usize,
+    },
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,6 +117,8 @@ pub enum Response {
     Recovered,
     Launched,
     Released,
+    ShoutPosted { message: crate::swarm::BoardMessage },
+    Shouts { page: crate::swarm::BoardPage },
 }
 
 #[cfg(test)]

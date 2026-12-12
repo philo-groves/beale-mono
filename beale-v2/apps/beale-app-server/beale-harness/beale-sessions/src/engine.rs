@@ -35,6 +35,7 @@ pub(crate) enum TurnError {
     ComputeImage,
     ComputeBuild,
     ComputeBuildPythonPackage,
+    InferenceAccess,
 }
 
 impl TurnError {
@@ -47,6 +48,7 @@ impl TurnError {
                 Self::ComputeImage,
                 Self::ComputeBuild,
                 Self::ComputeBuildPythonPackage,
+                Self::InferenceAccess,
             ] {
                 if candidate.message() == message {
                     return candidate;
@@ -69,7 +71,8 @@ impl TurnError {
             | TurnError::ComputeShell
             | TurnError::ComputeImage
             | TurnError::ComputeBuild
-            | TurnError::ComputeBuildPythonPackage => StatusCode::UNPROCESSABLE_ENTITY,
+            | TurnError::ComputeBuildPythonPackage
+            | TurnError::InferenceAccess => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -104,6 +107,9 @@ impl TurnError {
             }
             TurnError::ComputeBuildPythonPackage => {
                 "The selected container Dockerfile requests a Python package unavailable for this image. Check the pip install step and image architecture."
+            }
+            TurnError::InferenceAccess => {
+                "Every selected inference server must be online and configured to access the selected model before starting a session."
             }
         }
     }
@@ -644,6 +650,29 @@ pub(crate) async fn run_one_turn(
     if !request.session_id.is_empty() && compute != saved_compute {
         return Err(TurnError::Conflict);
     }
+    if request.session_id.is_empty()
+        && state
+            .db
+            .session(&session.id)
+            .map_err(|_| TurnError::Internal)?
+            .is_none()
+    {
+        crate::inference_routing::preflight(
+            state,
+            &compute,
+            &beale_contracts::inference_route::ModelCheck {
+                provider: request.provider,
+                method: request.method,
+                model: request.model.clone(),
+                research_mode: state
+                    .db
+                    .registered_workspace_mode(&session.workspace_id)
+                    .map_err(|_| TurnError::Internal)?,
+            },
+        )
+        .await
+        .map_err(|_| TurnError::InferenceAccess)?;
+    }
     let compute_commit = beale_storage::compute::SelectionCommit::admit(
         &state.db,
         &session.workspace_id,
@@ -909,12 +938,17 @@ pub(crate) async fn run_one_turn(
     }
     // Title inference has its own bounded call and runs alongside the first
     // research turn. A title provider failure leaves the prompt fallback.
+    let title_research_mode = state
+        .db
+        .registered_workspace_mode(&session.workspace_id)
+        .map_err(|_| TurnError::Internal)?;
     let title_request = (next_turn_number == 1).then(|| session_title::TitleRequest {
         client: state.provider.clone(),
         credentials: state.credentials.clone(),
         provider,
         mode,
         model: request.model.clone(),
+        research_mode: title_research_mode,
         prompt: transcript_prompt.clone(),
         recovery: recovery.clone(),
         session_id: session.id.clone(),

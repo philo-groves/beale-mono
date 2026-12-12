@@ -427,7 +427,7 @@ pub(crate) fn edit_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 .color(theme.color("#e07676")),
         );
     }
-    let mut save = form_button(
+    let mut save = crate::modal_dialog::footer_button(
         if state.permission_saving.is_some() {
             "Saving…"
         } else if creating {
@@ -446,7 +446,7 @@ pub(crate) fn edit_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            crate::modal_dialog::footer_button("Cancel", theme)
                 .key("permission-edit-cancel")
                 .on_press(close_edit_dialog),
         )

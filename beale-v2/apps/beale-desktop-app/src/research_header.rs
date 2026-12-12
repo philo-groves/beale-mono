@@ -388,6 +388,12 @@ pub(crate) fn quick_access_control(state: &State, theme: ThemeStyle<'_>, show_di
                 .size(32.0, 32.0)
                 .center()
                 .radius(8.0)
+                .opacity(if state.window_focused {
+                    1.0
+                } else {
+                    crate::UNFOCUSED_HEADER_OPACITY
+                })
+                .opacity_motion(Spring::NONE)
                 .fill(if state.header_quick_access_open {
                     theme.color("#303030")
                 } else {
@@ -406,6 +412,11 @@ pub(crate) fn quick_access_control(state: &State, theme: ThemeStyle<'_>, show_di
                 .on_press(open_quick_access)
                 .child(icon(&icons::MENU, 17.0).color(theme.color("#c8c8c8"))),
         )
+}
+
+fn quick_access_surface(panel: El, state: &State, theme: ThemeStyle<'_>) -> El {
+    in_place_menu::popup_surface(panel, crate::content_surface_background(&state.appearance))
+        .border(1.0, theme.color("#3a3a3a"))
 }
 
 pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
@@ -553,7 +564,7 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                         .min_w(0.0)
                         .fade_truncate()
                         .help_when_truncated(workspace.name.clone())
-                        .font(ui_font(13.5, if selected { 550.0 } else { 400.0 }))
+                        .font(ui_font(13.5, 400.0))
                         .color(theme.color("#eeeeee")),
                 )
                 .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(theme.color("#969696")));
@@ -591,6 +602,11 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
             AutomationList::Future,
         ] {
             let selected = state.header_quick_access_automation_list == Some(list);
+            let label = match list {
+                AutomationList::Past => "Past Jobs",
+                AutomationList::Active => "Active Jobs",
+                AutomationList::Future => "Future Jobs",
+            };
             let mark = match list {
                 AutomationList::Past => &icons::ARCHIVE,
                 AutomationList::Active => &icons::AUTOMATION_ACTIVE,
@@ -603,7 +619,7 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                         list.key()
                     ))
                     .role("menuitem")
-                    .label(list.label())
+                    .label(label)
                     .w_full()
                     .h(34.0)
                     .px(9.0)
@@ -625,16 +641,16 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                     })
                     .child(icon(mark, 16.0).color(theme.color("#bdbdbd")))
                     .child(
-                        text(list.label())
+                        text(label)
                             .grow(1.0)
-                            .font(ui_font(13.5, if selected { 550.0 } else { 400.0 }))
+                            .font(ui_font(13.5, 400.0))
                             .color(theme.color("#eeeeee")),
                     )
                     .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(theme.color("#969696"))),
             );
         }
     }
-    let groups = in_place_menu::popup_surface(groups.h(158.0), theme.color("#242424"));
+    let groups = quick_access_surface(groups.h(158.0), state, theme);
     let options_height = if group == QuickAccessGroup::Workspaces {
         135.0 + workspace_list_height
     } else if group == QuickAccessGroup::Automations {
@@ -642,8 +658,7 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
     } else {
         (group.options().len() as f32 * 36.0) + 14.0
     };
-    let options =
-        in_place_menu::popup_surface(options.h(options_height).min_h(0.0), theme.color("#242424"));
+    let options = quick_access_surface(options.h(options_height).min_h(0.0), state, theme);
     row()
         .key("header-quick-access-menu")
         .role("menu")
@@ -743,7 +758,7 @@ pub(crate) fn quick_access_history_menu(state: &State, theme: ThemeStyle<'_>) ->
         );
     }
     Some(
-        in_place_menu::popup_surface(
+        quick_access_surface(
             col()
                 .key("header-quick-access-history")
                 .role("menu")
@@ -763,7 +778,8 @@ pub(crate) fn quick_access_history_menu(state: &State, theme: ThemeStyle<'_>) ->
                         })
                         .child(rows),
                 ),
-            theme.color("#242424"),
+            state,
+            theme,
         )
         .anchored_fit(
             format!("header-quick-access-workspace-{workspace_id}"),
@@ -847,7 +863,7 @@ fn quick_access_automation_history_menu(state: &State, theme: ThemeStyle<'_>) ->
         );
     }
     Some(
-        in_place_menu::popup_surface(
+        quick_access_surface(
             col()
                 .key("header-quick-access-automation-history")
                 .role("menu")
@@ -867,7 +883,8 @@ fn quick_access_automation_history_menu(state: &State, theme: ThemeStyle<'_>) ->
                         })
                         .child(rows),
                 ),
-            theme.color("#242424"),
+            state,
+            theme,
         )
         .anchored_fit(
             format!("header-quick-access-automation-list-{}", list.key()),
@@ -1106,7 +1123,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AppearanceTheme, TextSize, view, visual_preview};
+    use crate::{AppearanceTheme, TextSize, UNFOCUSED_HEADER_OPACITY, view, visual_preview};
     use rune::{Env, Runtime, TextEdit};
 
     fn click(runtime: &mut Runtime<State>, key: &str) {
@@ -1114,6 +1131,60 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
+    }
+
+    #[test]
+    fn header_tabs_and_icon_buttons_dim_when_window_loses_focus() {
+        for variant in ["appearance", "research", "session"] {
+            let mut runtime = Runtime::new(
+                visual_preview::fixture(variant),
+                view,
+                (1440.0, 800.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            let opacity = |runtime: &Runtime<State>, key: &str| {
+                runtime
+                    .elements()
+                    .into_iter()
+                    .find(|element| element.key.as_deref() == Some(key))
+                    .unwrap()
+                    .opacity
+            };
+            assert_eq!(opacity(&runtime, "header-view-tab"), 1.0);
+            assert_eq!(opacity(&runtime, "header-quick-access"), 1.0);
+            if variant == "session" {
+                assert_eq!(opacity(&runtime, "header-session-sidenav-toggle"), 1.0);
+            }
+            runtime.window_focus(false);
+            runtime.frame(1.0 / 60.0);
+            assert!(!runtime.state.window_focused);
+            assert!((opacity(&runtime, "header-view-tab") - UNFOCUSED_HEADER_OPACITY).abs() < 0.01);
+            assert!(
+                (opacity(&runtime, "header-quick-access") - UNFOCUSED_HEADER_OPACITY).abs() < 0.01
+            );
+            if variant == "session" {
+                assert!(
+                    (opacity(&runtime, "header-session-sidenav-toggle") - UNFOCUSED_HEADER_OPACITY)
+                        .abs()
+                        < 0.01
+                );
+            }
+            if cfg!(target_os = "windows") {
+                assert!(
+                    (opacity(&runtime, "header-window-controls") - UNFOCUSED_HEADER_OPACITY).abs()
+                        < 0.01
+                );
+            }
+            runtime.window_focus(true);
+            runtime.frame(2.0 / 60.0);
+            assert!(runtime.state.window_focused);
+            assert!((opacity(&runtime, "header-view-tab") - 1.0).abs() < 0.01);
+            assert!((opacity(&runtime, "header-quick-access") - 1.0).abs() < 0.01);
+            if variant == "session" {
+                assert!((opacity(&runtime, "header-session-sidenav-toggle") - 1.0).abs() < 0.01);
+            }
+        }
     }
 
     #[test]

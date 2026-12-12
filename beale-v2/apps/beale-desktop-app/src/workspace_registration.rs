@@ -1,7 +1,7 @@
 use rune::{El, TextEdit, col, el, row, text};
 use uuid::Uuid;
 
-use crate::{State, ThemeStyle, ViewLocation, form_button, modal_dialog, ui_font, workspaces};
+use crate::{State, ThemeStyle, ViewLocation, modal_dialog, ui_font, workspaces};
 
 pub(crate) struct Removal {
     pub(crate) id: Option<Uuid>,
@@ -230,13 +230,13 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("workspace-remove-cancel")
                 .disabled(removal.busy)
                 .on_press(close),
         )
         .child(
-            form_button(
+            modal_dialog::footer_button(
                 if removal.busy {
                     "Removing…"
                 } else {

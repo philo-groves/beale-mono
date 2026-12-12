@@ -179,6 +179,7 @@ pub fn migrate(db: &HostDatabase) -> Result<()> {
             "CREATE TABLE swarm_task_abandon_receipts(workspace_id TEXT NOT NULL,operation_id TEXT NOT NULL,document TEXT NOT NULL,PRIMARY KEY(workspace_id,operation_id));",
             super::host::LIFECYCLE_MIGRATION,
             ESTIMATES_MIGRATION,
+            super::host::SHOUT_MIGRATION,
         ],
     )
 }

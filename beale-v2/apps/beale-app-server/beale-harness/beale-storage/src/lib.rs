@@ -8,9 +8,9 @@ use std::{
     time::Duration,
 };
 
-pub mod compute;
 pub mod automation_definitions;
 pub mod automation_schedule;
+pub mod compute;
 pub mod fleet_coordination;
 pub mod fleet_pairing;
 pub mod metrics;

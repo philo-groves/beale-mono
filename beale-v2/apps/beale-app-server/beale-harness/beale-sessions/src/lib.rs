@@ -23,8 +23,8 @@ use axum::{
 #[cfg(feature = "runbooks")]
 use beale_contracts::runbooks::{self, CellRunRequest, CellRunResponse};
 use beale_contracts::{
-    ARCHIVE_PATH, AUTOMATIONS_CANCEL_PATH, AUTOMATIONS_PATH,
-    AUTOMATIONS_CREATE_PATH, AUTOMATIONS_BUILD_LISTENER_PATH, PROTOBUF_STREAM_CONTENT_TYPE,
+    ARCHIVE_PATH, AUTOMATIONS_BUILD_LISTENER_PATH, AUTOMATIONS_CANCEL_PATH,
+    AUTOMATIONS_CREATE_PATH, AUTOMATIONS_PATH, PROTOBUF_STREAM_CONTENT_TYPE,
     QUICK_CHAT_DETAIL_PATH, QUICK_CHAT_TURNS_PATH, SESSION_ARCHIVE_PATH,
     SESSION_DETAIL_MAX_TOOL_SUMMARIES, SESSION_DETAIL_PATH, SESSION_METRICS_PATH,
     SESSION_RESTORE_PATH, SESSION_SUBAGENT_DETAIL_PATH, SESSION_SWARM_LIMIT_PATH,
@@ -426,6 +426,7 @@ fn runbook_review_context(
     Ok(context)
 }
 mod engine;
+mod inference_routing;
 
 mod http;
 
@@ -674,7 +675,9 @@ impl SessionRuntime {
     }
 
     pub fn router(&self) -> Router {
-        let router = session_router(self.state.clone()).merge(self.runner.router());
+        let router = session_router(self.state.clone())
+            .merge(inference_routing::router(self.state.clone()))
+            .merge(self.runner.router());
         #[cfg(feature = "swarm")]
         let router = router.merge(self.compute_router.clone());
         router
@@ -776,7 +779,10 @@ fn session_router(state: SessionState) -> Router {
         .route(SESSION_TURNS_PATH, post(submit_turn))
         .route(AUTOMATIONS_PATH, get(automations::list))
         .route(AUTOMATIONS_CREATE_PATH, post(automations::create))
-        .route(AUTOMATIONS_BUILD_LISTENER_PATH, post(automations::build_listener))
+        .route(
+            AUTOMATIONS_BUILD_LISTENER_PATH,
+            post(automations::build_listener),
+        )
         .route(AUTOMATIONS_CANCEL_PATH, post(automations::cancel))
         .route(SESSION_TURN_STREAM_PATH, post(stream_turn))
         .route(SESSION_TURN_STOP_PATH, post(stop_turn))
@@ -1260,6 +1266,9 @@ fn detail(
     let (runbook_count, active_runbook_count, runbooks) = session_runbook_summary(db, session)?;
     #[allow(unused_mut)]
     let mut result = SessionDetail {
+        time_limit_soft_ms: time_limit::get(db, &session.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_or(0, |limit| limit.soft_ms.max(0) as u64),
         swarm_max_agents: swarm_limit::get(db, &session.id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
         finding_score: finding_heat::score(db, &session.workspace_id, &session.id)
@@ -2630,6 +2639,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("beale-goal-example-{}", Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
+        time_limit::migrate(&db).unwrap();
         let id = Uuid::new_v4();
         let session = SessionRow {
             agent_name: String::new(),
@@ -2722,6 +2732,7 @@ mod tests {
             std::env::temp_dir().join(format!("beale-goal-history-example-{}", Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
+        time_limit::migrate(&db).unwrap();
         let id = Uuid::new_v4();
         let session = SessionRow {
             agent_name: String::new(),
@@ -2887,6 +2898,8 @@ mod tests {
         };
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
+        time_limit::migrate(&db).unwrap();
+        time_limit::set(&db, &session.id, 1_000, 2).unwrap();
         let usage = [
             ModelUsageRow {
                 agent_id: "main".to_owned(),
@@ -2934,6 +2947,7 @@ mod tests {
         let (loaded, turns) = load_persisted(&db, id).unwrap();
         let transcript = detail(&db, &loaded, &turns).unwrap();
         assert_eq!(loaded.title, "Echo example");
+        assert_eq!(transcript.time_limit_soft_ms, 121_000);
         assert_eq!(transcript.summary.as_ref().unwrap().last_message_at_ms, 1);
         assert_eq!(transcript.messages.len(), 2);
         assert_eq!(transcript.messages[0].text, "Echo example");
@@ -2980,6 +2994,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("beale-session-example-{}", Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
+        time_limit::migrate(&db).unwrap();
         let session = SessionRow {
             agent_name: String::new(),
             id: Uuid::new_v4().to_string(),
@@ -3073,6 +3088,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("beale-session-example-{}", Uuid::new_v4()));
         let db = HostDatabase::open(&root).unwrap();
         crate::features::migrate(&db).unwrap();
+        time_limit::migrate(&db).unwrap();
         let session = SessionRow {
             agent_name: String::new(),
             id: Uuid::new_v4().to_string(),

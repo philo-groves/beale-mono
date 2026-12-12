@@ -333,6 +333,14 @@ pub(super) async fn turn(
             mode,
             &InferenceRequest {
                 model: model.clone(),
+                research_mode: if request.workspace_id.is_empty() {
+                    beale_contracts::workspace_mode::WorkspaceMode::Security
+                } else {
+                    state
+                        .db
+                        .registered_workspace_mode(&request.workspace_id)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                },
                 messages,
             },
             &state.credentials,

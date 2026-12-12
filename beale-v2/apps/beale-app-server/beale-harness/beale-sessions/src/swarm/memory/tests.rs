@@ -422,7 +422,7 @@ fn schema_two_preserves_old_slots_and_budgets_them_until_observed() {
         db.with_connection(|c|{c.execute("INSERT INTO swarm_compute_slots VALUES('origin-example','assignment-example','runtime-example','{}',0)",[])?;Ok(())}).unwrap();
         migrate(&db).unwrap();
         migrate(&db).unwrap();
-        assert_eq!(db.schema_version("swarm-compute").unwrap(), 7);
+        assert_eq!(db.schema_version("swarm-compute").unwrap(), 8);
         assert_eq!(db.with_connection(|c| pending(c)).unwrap(), GIB);
     }
     std::fs::remove_dir_all(path).unwrap();

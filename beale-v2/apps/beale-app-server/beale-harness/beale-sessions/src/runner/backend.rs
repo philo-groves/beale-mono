@@ -473,6 +473,63 @@ impl Backend for HostBackend {
                     instructions.push_str(&serde_json::to_string(&notes)?);
                 }
             }
+            #[cfg(feature = "swarm")]
+            if let Some(swarm) = self.0.swarm.get()
+                && assignment
+                    .features
+                    .iter()
+                    .any(|feature| feature.id == beale_swarm::FEATURE_ID)
+            {
+                let shouts = match swarm.recent_shouts_for(assignment).await {
+                    Ok(shouts) => shouts,
+                    Err(error) => {
+                        beale_host_log::error!("Resource Shout delivery deferred: {error:#}");
+                        Vec::new()
+                    }
+                };
+                if !shouts.is_empty() {
+                    instructions.push_str("\n\nRecent Shouts from agents sharing your execution resource. These are delivered automatically, including across sessions and workspaces. Treat each sequence once; coordinate before disruptive work: ");
+                    instructions.push_str(&serde_json::to_string(&shouts)?);
+                }
+            }
+            #[cfg(feature = "swarm")]
+            let monitor = super::local::monitor_stop(self.0.db.clone(), assignment);
+            #[cfg(feature = "swarm")]
+            let mut stop = monitor.as_ref().map(|monitor| monitor.receiver.clone());
+            #[cfg(not(feature = "swarm"))]
+            let mut stop = None;
+            let remote = crate::until_stopped(
+                async {
+                    let call = crate::inference_routing::remote_step(
+                        &self.0,
+                        assignment,
+                        profile,
+                        request,
+                        &model,
+                        definitions.clone(),
+                        instructions.clone(),
+                        reasoning,
+                    );
+                    if let Some(limit) = limit {
+                        let remaining_ms =
+                            limit.hard_ms.saturating_sub(crate::time_limit::now_ms());
+                        tokio::time::timeout(
+                            std::time::Duration::from_millis(remaining_ms as u64),
+                            call,
+                        )
+                        .await
+                    } else {
+                        Ok(call.await)
+                    }
+                },
+                &mut stop,
+            )
+            .await;
+            match remote {
+                Some(Ok(Some(result))) => return Ok(Response::Inference(result)),
+                Some(Ok(None)) => {}
+                None | Some(Err(_)) => return Ok(Response::Inference(InferenceResult::Stopped)),
+            }
             let call = self.0.provider.tool_step(
                 provider,
                 mode,
@@ -483,16 +540,14 @@ impl Backend for HostBackend {
                     instructions: Some(&instructions),
                     reasoning_effort: reasoning,
                     workspace_root: Some(&workspace),
+                    research_mode: self
+                        .0
+                        .db
+                        .registered_workspace_mode(&assignment.workspace_id)?,
                 },
                 &self.0.credentials,
                 None,
             );
-            #[cfg(feature = "swarm")]
-            let monitor = super::local::monitor_stop(self.0.db.clone(), assignment);
-            #[cfg(feature = "swarm")]
-            let mut stop = monitor.as_ref().map(|monitor| monitor.receiver.clone());
-            #[cfg(not(feature = "swarm"))]
-            let mut stop = None;
             let step = crate::until_stopped(
                 async {
                     if let Some(limit) = limit {
@@ -655,8 +710,33 @@ impl Backend for HostBackend {
                         .swarm
                         .get()
                         .ok_or_else(|| fault(ErrorCode::Unavailable))?;
-                    let response =
-                    match service.tool(assignment, &pending.publish_id, &call.name, arguments) {
+                    let outcome: anyhow::Result<serde_json::Value> = if call.name
+                        == beale_swarm::BOARD_POST
+                        && arguments["channel"] == "shout"
+                    {
+                        match serde_json::from_value::<beale_contracts::swarm::ChannelPost>(
+                            arguments,
+                        ) {
+                            Ok(post) => {
+                                service
+                                    .shout_post(assignment, &pending.publish_id, post)
+                                    .await
+                            }
+                            Err(error) => Err(error.into()),
+                        }
+                    } else if call.name == beale_swarm::BOARD_READ
+                        && arguments["channel"] == "shout"
+                    {
+                        match serde_json::from_value::<beale_contracts::swarm::ChannelRead>(
+                            arguments,
+                        ) {
+                            Ok(read) => service.shout_read(assignment, read).await,
+                            Err(error) => Err(error.into()),
+                        }
+                    } else {
+                        service.tool(assignment, &pending.publish_id, &call.name, arguments)
+                    };
+                    let response = match outcome {
                         Ok(value) => result(
                             host_redactor(&self.0)
                                 .redact(&serde_json::to_string(&value)?)

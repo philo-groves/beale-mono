@@ -15,6 +15,7 @@ pub(super) struct TitleRequest {
     pub provider: Provider,
     pub mode: AuthMode,
     pub model: String,
+    pub research_mode: beale_contracts::workspace_mode::WorkspaceMode,
     pub prompt: String,
     pub recovery: Recovery,
     pub session_id: String,
@@ -27,11 +28,21 @@ pub(super) async fn generate_and_seed(request: TitleRequest) -> Option<String> {
         provider,
         mode,
         model,
+        research_mode,
         prompt,
         recovery,
         session_id,
     } = request;
-    let title = generate(client, credentials, provider, mode, model, prompt).await;
+    let title = generate(
+        client,
+        credentials,
+        provider,
+        mode,
+        model,
+        prompt,
+        research_mode,
+    )
+    .await;
     if let Some(title) = &title {
         let _ = recovery.update_seed_title(&session_id, title);
     }
@@ -45,11 +56,13 @@ async fn generate(
     mode: AuthMode,
     model: String,
     prompt: String,
+    research_mode: beale_contracts::workspace_mode::WorkspaceMode,
 ) -> Option<String> {
     let bounded_prompt: String = prompt.chars().take(MAX_TITLE_PROMPT_CHARS).collect();
     let model = title_model(&credentials, provider, mode, model);
     let request = InferenceRequest {
         model,
+        research_mode,
         messages: vec![
             TextMessage {
                 role: TextRole::System,

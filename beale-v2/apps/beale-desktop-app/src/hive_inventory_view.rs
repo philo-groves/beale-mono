@@ -68,17 +68,21 @@ enum Draft {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ClusterMemberField {
-    AppServers,
+    InferenceServers,
     VirtualMachines,
     Containers,
 }
 
 impl ClusterMemberField {
-    const ALL: [Self; 3] = [Self::AppServers, Self::VirtualMachines, Self::Containers];
+    const ALL: [Self; 3] = [
+        Self::InferenceServers,
+        Self::VirtualMachines,
+        Self::Containers,
+    ];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::AppServers => "App Servers",
+            Self::InferenceServers => "Inference Servers",
             Self::VirtualMachines => "Virtual Machines",
             Self::Containers => "Containers",
         }
@@ -86,7 +90,7 @@ impl ClusterMemberField {
 
     pub(crate) fn key(self) -> &'static str {
         match self {
-            Self::AppServers => "hive-cluster-app-servers",
+            Self::InferenceServers => "hive-cluster-inference-servers",
             Self::VirtualMachines => "hive-cluster-virtual-machines",
             Self::Containers => "hive-cluster-containers",
         }
@@ -94,7 +98,7 @@ impl ClusterMemberField {
 
     fn description(self) -> &'static str {
         match self {
-            Self::AppServers => "The local app server and paired app servers in Hive.",
+            Self::InferenceServers => "App servers that route model inference for this cluster.",
             Self::VirtualMachines => "Registered VMs in Hive Virtualization.",
             Self::Containers => "Container definitions saved in Hive Virtualization.",
         }
@@ -103,7 +107,7 @@ impl ClusterMemberField {
     fn includes(self, id: &MemberId) -> bool {
         matches!(
             (self, id),
-            (Self::AppServers, MemberId::Server { .. })
+            (Self::InferenceServers, MemberId::Server { .. })
                 | (Self::VirtualMachines, MemberId::Vm { .. })
                 | (Self::Containers, MemberId::Container { .. })
         )
@@ -1507,7 +1511,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let mut actions = row().w_full().gap(8.0);
     if draft.existing {
         actions = actions.child(
-            form_button(
+            modal_dialog::footer_button(
                 if draft.confirm_remove {
                     "Confirm Remove"
                 } else {
@@ -1521,9 +1525,9 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     }
     actions = actions
         .child(el().grow(1.0))
-        .child(form_button("Cancel", theme).on_press(close))
+        .child(modal_dialog::footer_button("Cancel", theme).on_press(close))
         .child(
-            form_button(
+            modal_dialog::footer_button(
                 if state.fleet.inventory_view.busy
                     && matches!(
                         &draft.value,
@@ -1618,7 +1622,9 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (840.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let (_, name_y) = runtime.find("hive-inventory-name").unwrap();
-        let (_, members_y) = runtime.find(ClusterMemberField::AppServers.key()).unwrap();
+        let (_, members_y) = runtime
+            .find(ClusterMemberField::InferenceServers.key())
+            .unwrap();
         assert!(name_y < members_y);
         assert!(runtime.find("hive-cluster-used-for").is_none());
         assert!(matches!(
@@ -1692,7 +1698,11 @@ mod tests {
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(3.0);
-        assert!(runtime.find(ClusterMemberField::AppServers.key()).is_some());
+        assert!(
+            runtime
+                .find(ClusterMemberField::InferenceServers.key())
+                .is_some()
+        );
         assert_eq!(
             runtime
                 .state

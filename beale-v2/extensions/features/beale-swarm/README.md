@@ -6,14 +6,20 @@ Swarm feature descriptor; workspace enablement still applies.
 
 New research Swarms use the orchestrated flow. The harness creates a stable
 orchestrator identity for the session and runs it alongside the user-facing
-lead. The orchestrator alone can admit direct-report workers;
+lead. The orchestrator alone admits workers, including children requested by its workers;
 its assignment receives the prepared session conversation, including prior
 turns. Delegation labels are bounded metadata and do not limit that conversation.
 The lead can send direction to the orchestrator and receives its bounded report
 for synthesis. User direction sent during an active turn is saved for the lead.
-All agents in the same Swarm run can exchange short coordination messages through
-the app-server-owned board. Public messages are visible to the run; directed
-messages are visible only to their sender and recipient. The board is separate
+Agents exchange short messages through three channels. Workspace messages are
+durable, broadcast lessons and breadcrumbs visible to agents in any session of
+that workspace; agents read them when useful. Session messages coordinate agents
+across Swarm runs in the same session; directed messages are visible to their
+sender and recipient. Shouts reach agents sharing an execution resource, even
+across sessions and workspaces. The resource-owning app server stores VM and
+container Shouts, including those from other primary app servers. Local Only
+Shouts stay on the primary app server. Recent peer Shouts are supplied before
+agent inference, and agents can read them with a cursor. The board is separate
 from Findings, evidence, and shared artifacts.
 Host transactions and the
 session scheduler still own admission and concurrency. Existing lineage runs
@@ -32,18 +38,36 @@ concurrency, retry, cancellation, and guest placement. The durable Swarm run kee
 agent identity, parentage, status, and receipts. Existing task tables remain only
 as historical migration steps; task tools and task endpoints are retired.
 
+Workers, including review workers, can propose a child with a directed
+`swarm_message_post` to the orchestrator ID returned by `swarm_status`. Only the
+orchestrator can approve the proposal by calling `swarm_delegate` with
+`parent_agent_id` set to the requester. The new child belongs to the requester's
+lineage and appears in its `swarm_status`. A worker cannot invoke `swarm_delegate`
+itself. The orchestrator can decline or defer a proposal by replying on the board.
+The existing session concurrency ceiling and gradual admission apply to nested
+children too. In lineage runs, `allow_subdelegation` keeps its existing meaning.
+
 `swarm_message_post` appends an idempotent message using the authenticated
-assignment as its author. An optional recipient agent ID directs it to one
-member of the same run; an optional sequence links a reply. `swarm_message_read`
-pages public and direct messages after a sequence cursor, up to 50 at a time.
-Messages remain readable across app-server restarts. Posting is limited to an
-active assignment and 4 KiB per message. The board does not admit work, certify
-findings, or publish research artifacts. Swarm schema 19 stores its messages.
+assignment as its author. Both tools accept `channel` (`workspace`, `session`,
+or `shout`); omission defaults to `session`. An optional recipient agent ID
+directs a Session message to one member of the same run; an optional sequence
+links a Session reply. Workspace and Shout messages must be broadcast.
+`swarm_message_read` pages messages after a sequence cursor, up to 50 at a time.
+Workspace and Session messages remain readable across app-server restarts.
+Shouts are available for ten minutes, and the latest 20 peer Shouts are supplied
+before inference. Posting is limited to an active assignment and 4 KiB per
+message. The board does not admit work, certify findings, or publish artifacts.
+Swarm schema 21 adds channel and resource scope; app-server Swarm-compute schema
+8 stores resource-owned Shouts. Peer protocol 6 requires updating participating
+app servers together.
 
 The Desktop uses an authenticated, read-only `/v1/swarm/board` view to inspect
-public and directed messages from all runs in the selected session. It verifies
-workspace and session ownership and pages newest, earlier, or newer messages
-without giving the Desktop a posting route.
+Workspace messages, Session messages from all runs in the selected session, and
+Shouts posted by that session. It verifies workspace and session ownership and
+pages newest, earlier, or newer messages without a posting route. Resource-owned
+peer Shouts are delivered to agents and are not mirrored into other sessions'
+Desktop views. Board API version 3 includes the directed recipient's saved role
+for operator display.
 
 Swarm schema 20 journals coordination events when agents spawn, cancellation is
 requested, board messages or steering are sent, and agents settle. The Desktop

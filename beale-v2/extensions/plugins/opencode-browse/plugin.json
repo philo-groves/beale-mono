@@ -1,0 +1,8 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "opencode-browse",
+  "version": "0.1.0",
+  "description": "Browse and interact with web pages through OpenCode Browse.",
+  "homepage": "https://github.com/anomalyco/browse",
+  "keywords": ["browser", "mcp", "research"]
+}

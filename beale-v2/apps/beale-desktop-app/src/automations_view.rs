@@ -1151,7 +1151,7 @@ pub(crate) fn confirmation(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 
     })
     .font(ui_font(14.0, 400.0))
     .color(theme.color("#b8b8b8"));
-    let mut confirm = form_button(
+    let mut confirm = crate::modal_dialog::footer_button(
         if state.automations.busy {
             "Canceling…"
         } else {
@@ -1173,7 +1173,7 @@ pub(crate) fn confirmation(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Keep Job", theme)
+            crate::modal_dialog::footer_button("Keep Job", theme)
                 .on_press(|s: &mut State| s.automations.confirm_series = None),
         )
         .child(confirm);
@@ -1603,7 +1603,8 @@ pub(crate) fn setup_dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 
         (SetupKind::Listener, true) => "Building & Testing…",
         (SetupKind::Listener, false) => "Build & Test Listener",
     };
-    let mut action = form_button(action_label, theme).key("automations-setup-submit");
+    let mut action =
+        crate::modal_dialog::footer_button(action_label, theme).key("automations-setup-submit");
     if !state.automations.busy {
         action = action.on_press(start_setup);
     }
@@ -1611,7 +1612,7 @@ pub(crate) fn setup_dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 
         .w_full()
         .gap(8.0)
         .child(el().grow(1.0))
-        .child(form_button("Cancel", theme).on_press(close_setup))
+        .child(crate::modal_dialog::footer_button("Cancel", theme).on_press(close_setup))
         .child(action);
     Some(crate::modal_dialog::render(
         crate::modal_dialog::DialogSpec {

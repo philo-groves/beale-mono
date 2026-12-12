@@ -1,22 +1,64 @@
 //! Live execution and shared-storage topology for one Swarm session.
 use crate::design::FadeText;
-use crate::{SettingsScroll, State, ThemeStyle, in_place_menu, ui_font, view_title_font};
-use beale_contracts::swarm::{board, execution, objects};
-use beale_contracts::v1::SessionSubagentSummary;
-use rune::{Align, Color, El, LineCap, Path, ScrollSpec, Shape, Side, canvas, col, el, row, text};
-use std::collections::{BTreeMap, BTreeSet};
+use crate::icons::HEXAGON_FILLED;
+use crate::{SettingsScroll, State, ThemeStyle, ui_font, view_title_font};
+use beale_contracts::swarm::{MessageChannel, board, execution, objects};
+use beale_contracts::v1::{SessionStreamEvent, SessionStreamKind};
+use rune::{
+    Beat, Color, El, Icon, LoopSpec, ScrollSpec, Sequence, Spring, SpringPair, Transition, col, el,
+    icon, row, text,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 const SCROLL_KEY: &str = "session-swarm-graph-scroll";
-const SERVER_WIDTH: f32 = 260.0;
-const COMPACT_SERVER_WIDTH: f32 = 230.0;
-const SERVER_HEIGHT: f32 = 112.0;
-const SERVER_STEP: f32 = 190.0;
-const CIRCLE_SLOT: f32 = 34.0;
-const CIRCLE_GAP: f32 = 8.0;
-const SECONDARY_WIDTH: f32 = 190.0;
-const COMPACT_SECONDARY_WIDTH: f32 = 160.0;
-const STORAGE_HEIGHT: f32 = 88.0;
+const SUMMARY_WIDTH: f32 = 208.0;
+const CONTENT_TOP: f32 = 126.0;
+const HEX_SIZE: f32 = 29.0;
+const SERVER_COLORS: [&str; 10] = [
+    "#7ba9ef", "#e5a86d", "#8bc98d", "#c997d4", "#d9949b", "#77c5c5", "#d7c277", "#9bace0",
+    "#c8a58a", "#a4c17c",
+];
+const EDGE_ICONS: [Icon; 6] = [
+    Icon {
+        name: "swarm-edge-0",
+        view: 24.0,
+        body: r#"<path d="M12 1 L21.5 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    },
+    Icon {
+        name: "swarm-edge-1",
+        view: 24.0,
+        body: r#"<path d="M21.5 6.5 L21.5 17.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    },
+    Icon {
+        name: "swarm-edge-2",
+        view: 24.0,
+        body: r#"<path d="M21.5 17.5 L12 23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    },
+    Icon {
+        name: "swarm-edge-3",
+        view: 24.0,
+        body: r#"<path d="M12 23 L2.5 17.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    },
+    Icon {
+        name: "swarm-edge-4",
+        view: 24.0,
+        body: r#"<path d="M2.5 17.5 L2.5 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    },
+    Icon {
+        name: "swarm-edge-5",
+        view: 24.0,
+        body: r#"<path d="M2.5 6.5 L12 1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+    },
+];
+const PRODUCE_POP: &[Beat] = &[Beat::new(0.0), Beat::new(0.18).scale(1.25), Beat::new(0.55)];
+const RECEIVE_POP: &[Beat] = &[Beat::new(0.0), Beat::new(0.18).scale(0.7), Beat::new(0.55)];
+const TRANSFER_FADE: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.08).opacity(1.0),
+    Beat::new(0.7).opacity(1.0),
+    Beat::new(1.3).opacity(0.0),
+];
 const BOARD_SCROLL_KEY: &str = "session-swarm-board-scroll";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -26,8 +68,174 @@ pub(crate) enum Panel {
     Messaging,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResourcePanel {
+    Findings,
+    Surfaces,
+    Artifacts,
+    Messages,
+}
+
+impl ResourcePanel {
+    fn card_index(self) -> usize {
+        match self {
+            Self::Findings => 1,
+            Self::Surfaces => 2,
+            Self::Artifacts => 3,
+            Self::Messages => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransferDirection {
+    Produced,
+    Received,
+}
+
+struct ResourceActivity {
+    id: u64,
+    agent_id: String,
+    panel: ResourcePanel,
+    direction: TransferDirection,
+    started_at: Instant,
+}
+
+#[derive(Default)]
+pub(crate) struct VisualActivity {
+    session_id: String,
+    next_id: u64,
+    seen_tools: VecDeque<String>,
+    events: VecDeque<ResourceActivity>,
+}
+
+impl VisualActivity {
+    pub(crate) fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub(crate) fn record_tool(&mut self, session_id: &str, event: &SessionStreamEvent) -> bool {
+        if self.session_id != session_id {
+            self.clear();
+            self.session_id = session_id.into();
+        }
+        if event.kind != SessionStreamKind::ToolFinished as i32 || event.subagent_id.is_empty() {
+            return false;
+        }
+        let Some(tool) = event.tool.as_ref().filter(|tool| !tool.is_error) else {
+            return false;
+        };
+        let Some((panel, direction)) = classify_tool(&tool.name) else {
+            return false;
+        };
+        if self.seen_tools.iter().any(|seen| seen == &tool.id)
+            || (direction == TransferDirection::Received && !received_content(&tool.name, event))
+        {
+            return false;
+        }
+        self.seen_tools.push_back(tool.id.clone());
+        if self.seen_tools.len() > 128 {
+            self.seen_tools.pop_front();
+        }
+        self.events
+            .retain(|item| item.started_at.elapsed() < Duration::from_secs(2));
+        self.next_id = self.next_id.wrapping_add(1);
+        self.events.push_back(ResourceActivity {
+            id: self.next_id,
+            agent_id: event.subagent_id.clone(),
+            panel,
+            direction,
+            started_at: Instant::now(),
+        });
+        if self.events.len() > 32 {
+            self.events.pop_front();
+        }
+        true
+    }
+
+    fn recent(&self, session_id: &str) -> impl Iterator<Item = &ResourceActivity> {
+        self.events.iter().filter(move |item| {
+            self.session_id == session_id && item.started_at.elapsed() < Duration::from_secs(2)
+        })
+    }
+}
+
+fn classify_tool(name: &str) -> Option<(ResourcePanel, TransferDirection)> {
+    use ResourcePanel as P;
+    use TransferDirection as D;
+    match name {
+        "findings_query"
+        | "findings_read"
+        | "findings_history"
+        | "research_findings_query"
+        | "research_findings_read"
+        | "research_findings_history" => Some((P::Findings, D::Received)),
+        "findings_create"
+        | "findings_complete_state"
+        | "findings_reject"
+        | "findings_reopen"
+        | "findings_verify"
+        | "research_findings_create"
+        | "research_findings_update"
+        | "research_findings_assess" => Some((P::Findings, D::Produced)),
+        name if name.starts_with("findings_update_") => Some((P::Findings, D::Produced)),
+        "surface_get" | "surface_query" | "surface_read" | "surface_threat_model_get" => {
+            Some((P::Surfaces, D::Received))
+        }
+        "surface_add"
+        | "surface_edit"
+        | "surface_save"
+        | "surface_threat_model_edit"
+        | "surface_threat_model_remove" => Some((P::Surfaces, D::Produced)),
+        "swarm_artifact_list" | "swarm_artifact_fetch" => Some((P::Artifacts, D::Received)),
+        "swarm_artifact_publish" => Some((P::Artifacts, D::Produced)),
+        "swarm_message_read" => Some((P::Messages, D::Received)),
+        "swarm_message_post" => Some((P::Messages, D::Produced)),
+        _ => None,
+    }
+}
+
+fn received_content(name: &str, event: &SessionStreamEvent) -> bool {
+    let Some(detail) = event.tool_detail.as_ref().filter(|detail| !detail.is_error) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&detail.output) else {
+        return detail.total_bytes > detail.output.len() as u64;
+    };
+    let key = match name {
+        "findings_query" | "research_findings_query" => "records",
+        "findings_history" => "history",
+        "research_findings_history" => "revisions",
+        "surface_query" => "surfaces",
+        "surface_threat_model_get" => "scenarios",
+        "swarm_artifact_list" => "artifacts",
+        "swarm_message_read" => "messages",
+        "findings_read" | "research_findings_read" => "record",
+        "surface_get" => "surface",
+        "surface_read" => {
+            if value.get("surface").is_some() {
+                "surface"
+            } else {
+                "scenarios"
+            }
+        }
+        "swarm_artifact_fetch" => "artifact",
+        _ => return !value.is_null(),
+    };
+    let item = value
+        .get(key)
+        .or_else(|| value.get("record").and_then(|record| record.get(key)));
+    item.is_some_and(|item| match item {
+        serde_json::Value::Array(items) => !items.is_empty(),
+        serde_json::Value::Null => false,
+        serde_json::Value::Object(_) => true,
+        _ => false,
+    })
+}
+
 pub(crate) struct BoardViewer {
     pub(crate) session_id: Option<String>,
+    pub(crate) channel: MessageChannel,
     pub(crate) entries: Vec<board::Entry>,
     pub(crate) has_older: bool,
     pub(crate) loading: bool,
@@ -41,6 +249,7 @@ impl Default for BoardViewer {
     fn default() -> Self {
         Self {
             session_id: None,
+            channel: MessageChannel::Session,
             entries: Vec::new(),
             has_older: false,
             loading: false,
@@ -82,18 +291,15 @@ fn load_older(state: &mut State) {
     }
 }
 
-fn refresh_board(state: &mut State) {
-    if state.session_swarm_panel != Panel::Messaging {
+fn select_board_channel(state: &mut State, channel: MessageChannel) {
+    if state.swarm_board.channel == channel {
         return;
     }
-    let mode = state
-        .swarm_board
-        .entries
-        .last()
-        .map_or(BoardLoad::Latest, |entry| {
-            BoardLoad::Newer(entry.note.sequence)
-        });
-    request_board_load(state, mode, true);
+    let generation = state.swarm_board.generation.wrapping_add(1);
+    state.swarm_board = BoardViewer::default();
+    state.swarm_board.channel = channel;
+    state.swarm_board.generation = generation;
+    start_board_load(state);
 }
 
 fn request_board_load(state: &mut State, mode: BoardLoad, force: bool) {
@@ -111,7 +317,9 @@ fn request_board_load(state: &mut State, mode: BoardLoad, force: bool) {
     let workspace_id = summary.workspace_id.clone();
     if state.swarm_board.session_id.as_deref() != Some(session_id.as_str()) {
         let generation = state.swarm_board.generation.wrapping_add(1);
+        let channel = state.swarm_board.channel;
         state.swarm_board = BoardViewer::default();
+        state.swarm_board.channel = channel;
         state.swarm_board.generation = generation;
         state.swarm_board.session_id = Some(session_id.clone());
     }
@@ -135,6 +343,7 @@ fn request_board_load(state: &mut State, mode: BoardLoad, force: bool) {
         version: board::VERSION,
         workspace_id,
         session_id,
+        channel: state.swarm_board.channel,
         before_sequence: match mode {
             BoardLoad::Older(sequence) => Some(sequence),
             _ => None,
@@ -194,45 +403,16 @@ fn apply_board_page(viewer: &mut BoardViewer, mode: BoardLoad, page: board::Resp
 }
 
 #[derive(Clone)]
-struct ServerNode {
-    id: String,
+struct PlacedAgent {
+    agent: execution::Agent,
+    server_id: String,
+}
+
+struct ClusterGroup {
+    id: Option<uuid::Uuid>,
     name: String,
-    resources: Vec<execution::Resource>,
-    reported: bool,
-    center_y: f32,
-}
-
-impl ServerNode {
-    fn agent_count(&self) -> usize {
-        self.resources
-            .iter()
-            .map(|resource| resource.agents.len())
-            .sum()
-    }
-
-    fn height(&self, width: f32) -> f32 {
-        let circles = self
-            .resources
-            .iter()
-            .filter(|resource| resource.key != "Host machine")
-            .count()
-            + 1;
-        let rows = circles.div_ceil(circles_per_row(width));
-        SERVER_HEIGHT + (rows - 1) as f32 * (CIRCLE_SLOT + CIRCLE_GAP)
-    }
-}
-
-fn circles_per_row(width: f32) -> usize {
-    (((width - 30.0 + CIRCLE_GAP) / (CIRCLE_SLOT + CIRCLE_GAP)).floor() as usize).max(1)
-}
-
-fn position_servers(servers: &mut [ServerNode], width: f32) {
-    let mut bottom = 258.0 - SERVER_HEIGHT / 2.0;
-    for server in servers {
-        let height = server.height(width);
-        server.center_y = bottom + height / 2.0;
-        bottom += height + SERVER_STEP - SERVER_HEIGHT;
-    }
+    servers: BTreeSet<String>,
+    agents: Vec<PlacedAgent>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -256,29 +436,6 @@ const ARTIFACTS: StorageSpec = StorageSpec {
     title: "Artifacts",
 };
 
-#[derive(Clone, Copy)]
-struct Palette {
-    central: Color,
-    secondary: Color,
-    border: Color,
-    ink: Color,
-    muted: Color,
-    accent: Color,
-    line: Color,
-}
-
-fn palette(theme: ThemeStyle<'_>) -> Palette {
-    Palette {
-        central: theme.color("#0d0d0d"),
-        secondary: theme.color("#191919"),
-        border: theme.color("#3b3b3b"),
-        ink: theme.color("#f2f2f2"),
-        muted: theme.color("#969696"),
-        accent: theme.accent(),
-        line: theme.color("#888888"),
-    }
-}
-
 fn workspace_id(state: &State) -> Option<&str> {
     state
         .active_session
@@ -300,52 +457,23 @@ pub(crate) fn current_execution(state: &State) -> Option<&execution::Response> {
     })
 }
 
-fn feature_enabled(state: &State, id: &str, workspace_id: &str) -> bool {
-    state.features.iter().any(|feature| {
-        feature.id == id
-            && feature.enabled
-            && (feature.all_workspaces
-                || feature
-                    .workspace_ids
-                    .iter()
-                    .any(|workspace| workspace == workspace_id))
-    })
-}
-
-fn storage_cards(state: &State) -> Vec<StorageSpec> {
-    let Some(workspace_id) = workspace_id(state) else {
-        return Vec::new();
-    };
-    let mut cards = STORAGE
-        .into_iter()
-        .filter(|spec| feature_enabled(state, spec.id, workspace_id))
-        .collect::<Vec<_>>();
-    // Artifacts belong to Swarm itself; they have no independent feature toggle.
-    if feature_enabled(state, ARTIFACTS.id, workspace_id) {
-        cards.push(ARTIFACTS);
-    }
-    cards
-}
-
 pub(crate) fn start_object_counts_load(state: &mut State) {
     if !state.session_swarm_graph_open || state.swarm_object_counts_loading {
         return;
     }
-    let Some(workspace_id) = state
+    let Some((workspace_id, session_id)) = state
         .active_session
         .as_ref()
         .and_then(|detail| detail.summary.as_ref())
-        .map(|summary| summary.workspace_id.clone())
+        .map(|summary| (summary.workspace_id.clone(), summary.id.clone()))
     else {
         return;
     };
-    if state
-        .swarm_object_counts
-        .as_ref()
-        .is_some_and(|counts| counts.workspace_id == workspace_id)
-        && state
-            .swarm_object_counts_requested_at
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+    if state.swarm_object_counts.as_ref().is_some_and(|counts| {
+        counts.workspace_id == workspace_id && counts.session_id == session_id
+    }) && state
+        .swarm_object_counts_requested_at
+        .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
     {
         return;
     }
@@ -358,6 +486,7 @@ pub(crate) fn start_object_counts_load(state: &mut State) {
         let request = objects::Request {
             version: objects::VERSION,
             workspace_id,
+            session_id,
         };
         let result = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -371,7 +500,10 @@ pub(crate) fn start_object_counts_load(state: &mut State) {
                     .active_session
                     .as_ref()
                     .and_then(|detail| detail.summary.as_ref())
-                    .is_some_and(|summary| summary.workspace_id == request.workspace_id);
+                    .is_some_and(|summary| {
+                        summary.workspace_id == request.workspace_id
+                            && summary.id == request.session_id
+                    });
             if !current {
                 return false;
             }
@@ -405,185 +537,162 @@ fn storage_total(state: &State, spec: StorageSpec) -> Option<u64> {
     }
 }
 
-fn servers(state: &State) -> Vec<ServerNode> {
-    let mut result = current_execution(state).map_or_else(Vec::new, |snapshot| {
-        snapshot
-            .servers
-            .iter()
-            .map(|server| ServerNode {
-                id: server.id.clone(),
-                name: state.fleet.execution_server_name(&server.id),
-                resources: server.resources.clone(),
-                reported: true,
-                center_y: 258.0,
-            })
-            .collect::<Vec<_>>()
-    });
-    if !result
-        .iter()
-        .any(|server| server.id == beale_contracts::compute::LOCAL_HOST)
-    {
-        result.insert(
-            0,
-            ServerNode {
-                id: beale_contracts::compute::LOCAL_HOST.into(),
-                name: state
-                    .fleet
-                    .execution_server_name(beale_contracts::compute::LOCAL_HOST),
-                resources: Vec::new(),
-                reported: false,
-                center_y: 258.0,
-            },
-        );
+fn storage_session(state: &State, spec: StorageSpec) -> Option<u64> {
+    let counts = state.swarm_object_counts.as_ref()?;
+    let summary = state.active_session.as_ref()?.summary.as_ref()?;
+    if counts.workspace_id != summary.workspace_id || counts.session_id != summary.id {
+        return None;
+    }
+    match spec.id {
+        beale_findings::FEATURE_ID => counts.session_findings,
+        beale_surfaces::FEATURE_ID => counts.session_surfaces,
+        beale_contracts::swarm::FEATURE_ID => counts.session_artifacts,
+        _ => None,
+    }
+}
+
+fn cluster_groups(state: &State) -> Vec<ClusterGroup> {
+    let mut groups: BTreeMap<Option<uuid::Uuid>, ClusterGroup> = BTreeMap::new();
+    if let Some(snapshot) = current_execution(state) {
+        for server in &snapshot.servers {
+            for resource in &server.resources {
+                for agent in &resource.agents {
+                    if agent.role == "main" {
+                        continue;
+                    }
+                    let group = groups
+                        .entry(agent.cluster_id)
+                        .or_insert_with(|| ClusterGroup {
+                            id: agent.cluster_id,
+                            name: agent.cluster_name.clone().unwrap_or_else(|| {
+                                if agent.cluster_id.is_none() {
+                                    "Local Only".into()
+                                } else {
+                                    "Compute cluster".into()
+                                }
+                            }),
+                            servers: BTreeSet::new(),
+                            agents: Vec::new(),
+                        });
+                    group.servers.insert(server.id.clone());
+                    group.agents.push(PlacedAgent {
+                        agent: agent.clone(),
+                        server_id: server.id.clone(),
+                    });
+                }
+            }
+        }
+    }
+    for group in groups.values_mut() {
+        if let Some(id) = group.id {
+            if let Some(cluster) = state
+                .fleet
+                .inventory_view
+                .inventory
+                .clusters
+                .iter()
+                .find(|cluster| cluster.id == id)
+            {
+                group.name = cluster.name.clone();
+                for member in &cluster.members {
+                    match &member.id {
+                        beale_contracts::compute::MemberId::Server { id }
+                        | beale_contracts::compute::MemberId::Vm { host: id, .. } => {
+                            group.servers.insert(id.clone());
+                        }
+                        beale_contracts::compute::MemberId::Container { id } => {
+                            if let Some(container) = state
+                                .fleet
+                                .inventory_view
+                                .inventory
+                                .containers
+                                .iter()
+                                .find(|container| container.id == *id)
+                            {
+                                group.servers.insert(container.host.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    groups.into_values().collect()
+}
+
+fn server_ids(state: &State, groups: &[ClusterGroup]) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for group in groups {
+        ids.extend(group.servers.iter().cloned());
+    }
+    if let Some(snapshot) = current_execution(state) {
+        ids.extend(snapshot.servers.iter().map(|server| server.id.clone()));
+    }
+    if ids.is_empty() {
+        ids.insert(beale_contracts::compute::LOCAL_HOST.into());
+    }
+    ids.into_iter().collect()
+}
+
+fn server_color(server: &str, ids: &[String], theme: ThemeStyle<'_>) -> Color {
+    let index = ids.iter().position(|id| id == server).unwrap_or(0);
+    theme.color(SERVER_COLORS[index % SERVER_COLORS.len()])
+}
+
+fn hex_spiral(count: usize) -> Vec<(i32, i32)> {
+    let mut result = Vec::with_capacity(count);
+    if count == 0 {
+        return result;
+    }
+    result.push((0, 0));
+    let directions = [(1, 0), (1, -1), (0, -1), (-1, 0), (-1, 1), (0, 1)];
+    let mut radius = 1;
+    while result.len() < count {
+        let (mut q, mut r) = (-radius, radius);
+        for (dq, dr) in directions {
+            for _ in 0..radius {
+                if result.len() == count {
+                    return result;
+                }
+                result.push((q, r));
+                q += dq;
+                r += dr;
+            }
+        }
+        radius += 1;
     }
     result
 }
 
-fn active_fraction(state: &State) -> (usize, u32) {
-    let mut summaries = BTreeMap::<String, SessionSubagentSummary>::new();
-    if let Some(detail) = &state.active_session {
-        for summary in &detail.subagents {
-            summaries.insert(summary.id.clone(), summary.clone());
-        }
-    }
-    for event in &state.session_live_events {
-        if let Some(summary) = &event.subagent {
-            summaries.insert(summary.id.clone(), summary.clone());
-        }
-    }
-    let active = current_execution(state).map_or_else(
-        || {
-            summaries
-                .values()
-                .filter(|summary| {
-                    matches!(summary.status.as_str(), "active" | "stopping" | "uncertain")
-                })
-                .count()
-        },
-        |snapshot| {
-            snapshot
-                .servers
-                .iter()
-                .flat_map(|server| &server.resources)
-                .map(|resource| resource.agents.len())
-                .sum()
-        },
-    );
-    let saved_max = state
-        .active_session
-        .as_ref()
-        .map_or(0, |detail| detail.swarm_max_agents);
-    let max = if saved_max == 0 {
-        state
-            .new_research_swarm_max_agents
-            .text
-            .parse::<u32>()
-            .unwrap_or(beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS)
-    } else {
-        saved_max
-    };
-    (active, max.max(1))
-}
-
-fn secondary_card(
-    key: impl Into<String>,
-    title: &str,
-    detail: &str,
+fn agent_hex(
+    agent: &PlacedAgent,
     x: f32,
     y: f32,
-    width: f32,
-    p: Palette,
+    size: f32,
+    color: Color,
+    edge_color: Color,
+    events: &[&ResourceActivity],
 ) -> El {
-    col()
-        .key(key)
-        .role("group")
-        .label(format!("{title}: {detail}"))
-        .absolute(x, y)
-        .size(width, STORAGE_HEIGHT)
-        .padding(13.0)
-        .gap(8.0)
-        .radius(10.0)
-        .fill(p.secondary)
-        .border(1.0, p.border.alpha(0.75))
-        .child(text(title).font(ui_font(15.0, 570.0)).color(p.ink))
-        .child(
-            text(detail)
-                .w_full()
-                .fade_truncate()
-                .font(ui_font(11.0, 400.0))
-                .color(p.muted),
-        )
-}
-
-fn inference_card(state: &State, x: f32, width: f32, p: Palette) -> El {
-    let detail = state.active_session.as_ref();
-    let model = detail.map_or("Model pending", |session| {
-        if session.model.is_empty() {
-            "Model pending"
-        } else {
-            session.model.as_str()
-        }
-    });
-    let calls = detail
-        .and_then(|session| session.token_usage.as_ref())
-        .map(|usage| usage.total_calls);
-    let mut card = col()
-        .key("swarm-graph-inference")
-        .role("group")
-        .label(format!("Inference, model {model}"))
-        .absolute(x, 150.0)
-        .size(width, 126.0)
-        .padding(13.0)
-        .gap(9.0)
-        .radius(10.0)
-        .fill(p.secondary)
-        .border(1.0, p.border.alpha(0.75))
-        .child(text("Inference").font(ui_font(15.0, 570.0)).color(p.ink))
-        .child(
-            text(model)
-                .w_full()
-                .fade_truncate()
-                .font(ui_font(11.0, 400.0))
-                .color(p.muted),
-        );
-    if let Some(calls) = calls {
-        card = card.child(
-            text(format!("{calls} model calls"))
-                .font(ui_font(11.0, 400.0))
-                .color(p.muted),
-        );
+    let id = agent.agent.id.clone();
+    let detail = if agent.agent.last_message.is_empty() {
+        agent.agent.role.clone()
+    } else {
+        format!("{}: {}", agent.agent.role, agent.agent.last_message)
+    };
+    let hover_id = id.clone();
+    let mut core = icon(&HEXAGON_FILLED, size).color(color);
+    if let Some(event) = events.iter().rev().find(|event| event.agent_id == id) {
+        core = core
+            .key(format!("swarm-agent-pop-{}", event.id))
+            .sequence(Sequence::new(match event.direction {
+                TransferDirection::Produced => PRODUCE_POP,
+                TransferDirection::Received => RECEIVE_POP,
+            }));
     }
-    card
-}
-
-fn resource_circle(
-    resource: Option<&execution::Resource>,
-    server_id: &str,
-    theme: ThemeStyle<'_>,
-) -> El {
-    let (active, capacity, detail) = resource.map_or_else(
-        || (0, 1, "No local placement reported".to_owned()),
-        |resource| {
-            (
-                resource.agents.len(),
-                resource.max_concurrent_agents,
-                format!(
-                    "{}: {} of {} agents{}",
-                    resource.key,
-                    resource.agents.len(),
-                    resource.max_concurrent_agents,
-                    if resource.prepared { "" } else { ", starting" }
-                ),
-            )
-        },
-    );
-    let id = resource.map_or_else(
-        || format!("swarm-graph-local-{server_id}"),
-        |resource| resource.id.clone(),
-    );
-    el().key(format!("session-execution-resource-{id}"))
-        .w(34.0)
-        .h(34.0)
+    let mut node = el()
+        .key(format!("session-execution-agent-{id}"))
+        .absolute(x, y)
+        .size(size, size)
         .center()
         .role("button")
         .label(detail.clone())
@@ -595,20 +704,12 @@ fn resource_circle(
                 state.session_usage_menu = None;
             }
         })
-        .on_hover({
-            let id = id.clone();
-            move |state: &mut State| {
-                state.session_execution_hovered = Some(id.clone());
-                state.session_execution_popup = Some(id.clone());
-                state.session_usage_menu = None;
-            }
-        })
         .on_hover_change(move |state: &mut State, inside, _| {
             if inside {
-                state.session_execution_hovered = Some(id.clone());
-                state.session_execution_popup = Some(id.clone());
+                state.session_execution_hovered = Some(hover_id.clone());
+                state.session_execution_popup = Some(hover_id.clone());
                 state.session_usage_menu = None;
-            } else if state.session_execution_hovered.as_deref() == Some(&id) {
+            } else if state.session_execution_hovered.as_deref() == Some(hover_id.as_str()) {
                 state.session_execution_hovered = None;
                 if !state.session_execution_popup_hovered {
                     state.session_execution_popup = None;
@@ -616,264 +717,537 @@ fn resource_circle(
             }
         })
         .hover_delays(Duration::ZERO, Duration::from_millis(250))
-        .child(crate::session_sidenav::resource_pie_sized(
-            active, capacity, 27.0, theme,
-        ))
+        .child(core);
+    for (index, segment) in EDGE_ICONS.iter().enumerate() {
+        node = node.child(
+            icon(segment, size)
+                .key(format!("swarm-agent-edge-{id}-{index}"))
+                .absolute(0.0, 0.0)
+                .color(edge_color)
+                .looping(LoopSpec::opacity(1.2, index as f64 * 0.2, 0.05, 0.9)),
+        );
+    }
+    node
 }
 
-fn server_card(
-    state: &State,
-    server: &ServerNode,
-    x: f32,
-    width: f32,
-    theme: ThemeStyle<'_>,
-    p: Palette,
-) -> El {
-    let active = server.agent_count();
-    let count = if !server.reported && current_execution(state).is_none() {
-        if state.session_execution_error {
-            "Agent placement unavailable"
-        } else {
-            "Agent placement pending"
+struct HoneycombGeometry {
+    points: Vec<(f32, f32)>,
+    min_x: f32,
+    min_y: f32,
+    span_x: f32,
+    span_y: f32,
+    scale: f32,
+}
+
+impl HoneycombGeometry {
+    fn for_agents(count: usize, width: f32) -> Self {
+        let points = hex_spiral(count)
+            .iter()
+            .map(|(q, r)| ((*q as f32 + *r as f32 / 2.0) * 27.0, *r as f32 * 23.5))
+            .collect::<Vec<_>>();
+        let min_x = points.iter().map(|(x, _)| *x).fold(0.0, f32::min);
+        let max_x = points.iter().map(|(x, _)| *x).fold(0.0, f32::max);
+        let min_y = points.iter().map(|(_, y)| *y).fold(0.0, f32::min);
+        let max_y = points.iter().map(|(_, y)| *y).fold(0.0, f32::max);
+        let span_x = max_x - min_x + HEX_SIZE;
+        let span_y = max_y - min_y + HEX_SIZE;
+        let scale = ((width - 24.0) / span_x).min(1.0).max(0.05);
+        Self {
+            points,
+            min_x,
+            min_y,
+            span_x,
+            span_y,
+            scale,
         }
-        .to_owned()
-    } else {
-        format!("{active} agent{}", if active == 1 { "" } else { "s" })
-    };
-    let mut circles = col().gap(CIRCLE_GAP);
-    let local = server
-        .resources
-        .iter()
-        .find(|resource| resource.key == "Host machine");
-    let resources = std::iter::once(local)
-        .chain(
-            server
-                .resources
-                .iter()
-                .filter(|resource| resource.key != "Host machine")
-                .map(Some),
-        )
-        .collect::<Vec<_>>();
-    for chunk in resources.chunks(circles_per_row(width)) {
-        let mut circle_row = row().h(CIRCLE_SLOT).center_y().gap(CIRCLE_GAP);
-        for resource in chunk {
-            circle_row = circle_row.child(resource_circle(*resource, &server.id, theme));
-        }
-        circles = circles.child(circle_row);
     }
-    col()
-        .key(format!("swarm-graph-server-{}", server.id))
-        .role("group")
-        .label(format!("{}: {count}", server.name))
-        .absolute(x, server.center_y - server.height(width) / 2.0)
-        .size(width, server.height(width))
-        .padding(15.0)
-        .gap(9.0)
-        .radius(11.0)
-        .fill(p.central)
-        .border(1.0, p.border)
+
+    fn height(&self) -> f32 {
+        26.0 + self.span_y * self.scale
+    }
+}
+
+struct ClusterSlot {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    geometry: HoneycombGeometry,
+}
+
+impl ClusterSlot {
+    fn agent_rect(&self, index: usize) -> Option<(f32, f32, f32)> {
+        let (raw_x, raw_y) = *self.geometry.points.get(index)?;
+        let x = (self.width - self.geometry.span_x * self.geometry.scale) / 2.0
+            + (raw_x - self.geometry.min_x) * self.geometry.scale;
+        let y = 26.0 + (raw_y - self.geometry.min_y) * self.geometry.scale;
+        Some((x, y, HEX_SIZE * self.geometry.scale))
+    }
+}
+
+struct ClusterLayout {
+    columns: usize,
+    slots: Vec<ClusterSlot>,
+    content_height: f32,
+}
+
+fn cluster_layout(groups: &[ClusterGroup], width: f32, viewport_height: f32) -> ClusterLayout {
+    if groups.is_empty() {
+        return ClusterLayout {
+            columns: 0,
+            slots: Vec::new(),
+            content_height: viewport_height,
+        };
+    }
+    const SIDE: f32 = 12.0;
+    const COLUMN_GAP: f32 = 28.0;
+    const ROW_GAP: f32 = 28.0;
+    const MIN_TILE_WIDTH: f32 = 185.0;
+    let usable_width = (width - 2.0 * SIDE).max(1.0);
+    let max_columns = ((usable_width + COLUMN_GAP) / (MIN_TILE_WIDTH + COLUMN_GAP))
+        .floor()
+        .max(1.0) as usize;
+    let desired = ((groups.len() as f32 * usable_width / viewport_height.max(1.0))
+        .sqrt()
+        .ceil() as usize)
+        .max(1);
+    let columns = desired.min(max_columns).min(groups.len());
+    let tile_width = ((usable_width - (columns - 1) as f32 * COLUMN_GAP) / columns as f32).max(1.0);
+    let geometries = groups
+        .iter()
+        .map(|group| HoneycombGeometry::for_agents(group.agents.len(), tile_width))
+        .collect::<Vec<_>>();
+    let row_heights = geometries
+        .chunks(columns)
+        .map(|row| {
+            row.iter()
+                .map(HoneycombGeometry::height)
+                .fold(0.0, f32::max)
+        })
+        .collect::<Vec<_>>();
+    let min_height = row_heights.iter().sum::<f32>()
+        + ROW_GAP * row_heights.len().saturating_sub(1) as f32
+        + 48.0;
+    let extra = (viewport_height - min_height).max(0.0) / (row_heights.len() + 1) as f32;
+    let mut y = 24.0 + extra;
+    let mut slots = Vec::with_capacity(groups.len());
+    for (row_index, row_height) in row_heights.iter().enumerate() {
+        let row_count = (groups.len() - row_index * columns).min(columns);
+        let row_width = row_count as f32 * tile_width + (row_count - 1) as f32 * COLUMN_GAP;
+        let row_x = (width - row_width) / 2.0;
+        for column in 0..row_count {
+            let index = row_index * columns + column;
+            let geometry = HoneycombGeometry::for_agents(groups[index].agents.len(), tile_width);
+            let height = geometry.height();
+            slots.push(ClusterSlot {
+                x: row_x + column as f32 * (tile_width + COLUMN_GAP),
+                y: y + (row_height - height) / 2.0,
+                width: tile_width,
+                height,
+                geometry,
+            });
+        }
+        y += row_height + ROW_GAP + extra;
+    }
+    ClusterLayout {
+        columns,
+        slots,
+        content_height: viewport_height.max(y - ROW_GAP - extra + 24.0),
+    }
+}
+
+fn cluster_display(
+    group: &ClusterGroup,
+    ids: &[String],
+    theme: ThemeStyle<'_>,
+    slot: &ClusterSlot,
+    events: &[&ResourceActivity],
+) -> El {
+    let width = slot.width;
+    let heading = el()
+        .key(format!(
+            "swarm-cluster-heading-{}",
+            group.id.map_or_else(|| "local".into(), |id| id.to_string())
+        ))
+        .absolute(0.0, 0.0)
+        .size(width, 18.0)
+        .center()
         .child(
-            text(&server.name)
-                .w_full()
+            text(&group.name)
+                .max_w((width - 12.0).max(1.0))
                 .fade_truncate()
-                .font(ui_font(16.0, 600.0))
-                .color(p.ink),
+                .font(ui_font(15.0, 600.0))
+                .color(theme.color("#ebebeb")),
+        );
+    let mut display = el()
+        .key(format!(
+            "swarm-cluster-{}",
+            group.id.map_or_else(|| "local".into(), |id| id.to_string())
+        ))
+        .absolute(slot.x, slot.y)
+        .size(width, slot.height)
+        .child(heading);
+    for (index, agent) in group.agents.iter().enumerate() {
+        let Some((x, y, size)) = slot.agent_rect(index) else {
+            continue;
+        };
+        display = display.child(agent_hex(
+            agent,
+            x,
+            y,
+            size,
+            server_color(&agent.server_id, ids, theme),
+            theme.color("#ffffff").alpha(0.85),
+            events,
+        ));
+    }
+    display
+}
+
+fn summary_card(
+    key: &'static str,
+    title: &'static str,
+    detail: String,
+    session_detail: Option<String>,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    theme: ThemeStyle<'_>,
+) -> El {
+    let label = session_detail.as_ref().map_or_else(
+        || format!("{title}: {detail}"),
+        |session| format!("{title}: {detail}; {session}"),
+    );
+    let mut card = col()
+        .key(key)
+        .role("group")
+        .label(label)
+        .absolute(x, y)
+        .size(width, height)
+        .padding(13.0)
+        .gap(8.0)
+        .radius(10.0)
+        .fill(theme.color("#0d0d0d"))
+        .border(1.0, theme.color("#3b3b3b"))
+        .child(
+            text(title)
+                .font(ui_font(15.0, 570.0))
+                .color(theme.color("#f2f2f2")),
         )
         .child(
-            text(count)
+            text(detail)
+                .key(format!("{key}-detail"))
                 .w_full()
                 .fade_truncate()
                 .font(ui_font(11.0, 400.0))
-                .color(p.muted),
-        )
-        .child(circles)
-}
-
-pub(crate) fn local_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
-    let id = state.session_execution_popup.as_deref()?;
-    let server_id = id.strip_prefix("swarm-graph-local-")?;
-    if !servers(state).iter().any(|server| server.id == server_id) {
-        return None;
-    }
-    let panel = col()
-        .key("swarm-graph-local-popup")
-        .role("dialog")
-        .label("Local resource agents")
-        .w(300.0)
-        .padding(14.0)
-        .gap(8.0)
-        .child(
-            text("Host machine")
-                .font(ui_font(14.0, 550.0))
-                .color(theme.color("#eeeeee")),
-        )
-        .child(
-            text("No local placement reported")
-                .font(ui_font(12.0, 400.0))
-                .color(theme.color("#aaaaaa")),
+                .color(theme.color("#969696")),
         );
-    Some(
-        in_place_menu::popup_surface(panel, theme.color("#242424"))
-            .anchored_fit(
-                format!("session-execution-resource-{id}"),
-                Side::Left,
-                Align::Start,
-                24.0,
-            )
-            .on_hover_change(|state: &mut State, inside, _| {
-                state.session_execution_popup_hovered = inside;
-                if !inside && state.session_execution_hovered.is_none() {
-                    state.session_execution_popup = None;
-                }
+    if let Some(session_detail) = session_detail {
+        card = card.child(
+            text(session_detail)
+                .key(format!("{key}-session"))
+                .w_full()
+                .fade_truncate()
+                .font(ui_font(11.0, 400.0))
+                .color(theme.color("#969696")),
+        );
+    }
+    card
+}
+
+fn transfer_layer(
+    state: &State,
+    groups: &[ClusterGroup],
+    layout: &ClusterLayout,
+    ids: &[String],
+    events: &[&ResourceActivity],
+    theme: ThemeStyle<'_>,
+    dimensions: [f32; 7],
+) -> El {
+    let [
+        width,
+        height,
+        content_top,
+        content_height,
+        right_x,
+        right_width,
+        card_height,
+    ] = dimensions;
+    let mut layer = el().key("swarm-transfer-layer").size(width, height);
+    let scroll_y = state.swarm_graph_scroll.offset_y();
+    for event in events {
+        let Some((agent_center, server_id)) =
+            groups.iter().zip(&layout.slots).find_map(|(group, slot)| {
+                group.agents.iter().enumerate().find_map(|(index, placed)| {
+                    if placed.agent.id != event.agent_id {
+                        return None;
+                    }
+                    let (x, y, size) = slot.agent_rect(index)?;
+                    Some((
+                        [
+                            24.0 + slot.x + x + size / 2.0,
+                            content_top + slot.y + y + size / 2.0 - scroll_y,
+                        ],
+                        placed.server_id.as_str(),
+                    ))
+                })
             })
-            .hover_delays(Duration::ZERO, Duration::from_millis(250)),
-    )
-}
-
-fn curve(shape: Shape, from: [f32; 2], to: [f32; 2], color: Color) -> Shape {
-    let mid = (from[0] + to[0]) / 2.0;
-    let path = Path::new()
-        .move_to(from)
-        .cubic_to([mid, from[1]], [mid, to[1]], to);
-    shape.stroke_path(&path, 1.1, LineCap::Round, color)
-}
-
-fn storage_position(index: usize, left_x: f32, right_x: f32) -> (f32, f32) {
-    const SLOTS: [(bool, f32); 5] = [
-        (false, 120.0),
-        (true, 340.0),
-        (false, 240.0),
-        (true, 460.0),
-        (false, 360.0),
-    ];
-    let (left, y) = SLOTS[index.min(SLOTS.len() - 1)];
-    (if left { left_x } else { right_x }, y)
+        else {
+            continue;
+        };
+        if agent_center[1] < content_top || agent_center[1] > content_top + content_height {
+            continue;
+        }
+        let card_top = 95.0 + event.panel.card_index() as f32 * (card_height + 10.0);
+        let panel_center = [right_x + right_width / 2.0, card_top + card_height / 2.0];
+        let (from, to) = match event.direction {
+            TransferDirection::Produced => (agent_center, panel_center),
+            TransferDirection::Received => (panel_center, agent_center),
+        };
+        layer = layer.child(
+            el().key(format!("swarm-transfer-{}", event.id))
+                .absolute(to[0] - 5.0, to[1] - 5.0)
+                .size(10.0, 10.0)
+                .transition(
+                    Transition::asymmetric(
+                        Transition::offset(from[0] - to[0], from[1] - to[1]),
+                        Transition::none(),
+                    )
+                    .springs(SpringPair::new(Spring::new(0.85, 0.0), Spring::NONE)),
+                )
+                .child(
+                    icon(&HEXAGON_FILLED, 10.0)
+                        .color(server_color(server_id, ids, theme))
+                        .sequence(Sequence::new(TRANSFER_FADE)),
+                ),
+        );
+    }
+    layer
 }
 
 fn status_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32) -> El {
-    let p = palette(theme);
-    let world = width.min(960.0);
-    let compact = world < 780.0;
-    let server_width = if compact {
-        COMPACT_SERVER_WIDTH
-    } else {
-        SERVER_WIDTH
-    };
-    let secondary_width = if compact {
-        COMPACT_SECONDARY_WIDTH
-    } else {
-        SECONDARY_WIDTH
-    };
-    let origin = (width - world) / 2.0;
-    let left_x = origin + 24.0;
-    let server_x = origin + (world - server_width) / 2.0;
-    let right_x = origin + world - 24.0 - secondary_width;
-    let mut servers = servers(state);
-    position_servers(&mut servers, server_width);
-    let storage = storage_cards(state);
-    let server_bottom = servers.last().map_or(0.0, |server| {
-        server.center_y + server.height(server_width) / 2.0
-    });
-    let storage_bottom = storage
-        .iter()
-        .enumerate()
-        .map(|(index, _)| storage_position(index, left_x, right_x).1 + STORAGE_HEIGHT)
-        .fold(0.0_f32, f32::max);
-    let content_height = height.max(server_bottom.max(storage_bottom).max(276.0) + 48.0);
-    let mut lines = Shape::new();
-    let origin_server = &servers[0];
-    let server_left = [server_x, origin_server.center_y];
-    let server_right = [server_x + server_width, origin_server.center_y];
-    lines = curve(
-        lines,
-        [left_x + secondary_width, 213.0],
-        server_left,
-        p.accent.alpha(0.48),
-    );
-    for (index, _) in storage.iter().enumerate() {
-        let (x, y) = storage_position(index, left_x, right_x);
-        let center_y = y + STORAGE_HEIGHT / 2.0;
-        lines = if x == left_x {
-            curve(
-                lines,
-                [x + secondary_width, center_y],
-                server_left,
-                p.line.alpha(0.30),
-            )
-        } else {
-            curve(lines, server_right, [x, center_y], p.line.alpha(0.30))
-        };
-    }
-    for pair in servers.windows(2) {
-        lines = lines.line(
-            [
-                server_x + server_width / 2.0,
-                pair[0].center_y + pair[0].height(server_width) / 2.0,
-            ],
-            [
-                server_x + server_width / 2.0,
-                pair[1].center_y - pair[1].height(server_width) / 2.0,
-            ],
-            1.1,
-            LineCap::Round,
-            p.line.alpha(0.4),
+    let groups = cluster_groups(state);
+    let ids = server_ids(state, &groups);
+    let right_width = SUMMARY_WIDTH.min((width * 0.30).max(130.0));
+    let right_x = width - right_width - 24.0;
+    let left_width = (right_x - 36.0).max(1.0);
+    let mut legend = el().key("swarm-server-legend").absolute(24.0, 91.0);
+    let (mut legend_x, mut legend_y) = (0.0, 0.0);
+    for id in &ids {
+        let name = state.fleet.execution_server_name(id);
+        let item_width = (22.0 + name.chars().count() as f32 * 6.5).min(left_width);
+        if legend_x > 0.0 && legend_x + item_width > left_width {
+            legend_x = 0.0;
+            legend_y += 22.0;
+        }
+        legend = legend.child(
+            row()
+                .key(format!("swarm-server-legend-{id}"))
+                .absolute(legend_x, legend_y)
+                .center_y()
+                .gap(6.0)
+                .child(icon(&HEXAGON_FILLED, 11.0).color(server_color(id, &ids, theme)))
+                .child(
+                    text(name)
+                        .w((item_width - 22.0).max(1.0))
+                        .fade_truncate()
+                        .font(ui_font(11.0, 450.0))
+                        .color(theme.color("#aaaaaa")),
+                ),
         );
+        legend_x += item_width + 16.0;
     }
+    legend = legend.size(left_width, legend_y + 20.0);
+    let content_top = CONTENT_TOP + legend_y;
+    let content_height = (height - content_top - 18.0).max(1.0);
+    let layout = cluster_layout(&groups, left_width, content_height);
+    debug_assert_eq!(layout.columns == 0, groups.is_empty());
+    let events = state
+        .active_session
+        .as_ref()
+        .and_then(|detail| detail.summary.as_ref())
+        .map(|summary| state.swarm_visual.recent(&summary.id).collect::<Vec<_>>())
+        .unwrap_or_default();
     let mut stage = el()
         .key("session-swarm-graph-stage")
-        .size(width, content_height)
-        .child(canvas(lines).absolute(0.0, 0.0).size(width, content_height))
-        .child(inference_card(state, left_x, secondary_width, p));
-    for server in &servers {
-        stage = stage.child(server_card(state, server, server_x, server_width, theme, p));
+        .size(left_width, layout.content_height);
+    if groups.is_empty() {
+        stage = stage.child(
+            text(if current_execution(state).is_none() {
+                if state.session_execution_error {
+                    "Agent placement unavailable"
+                } else {
+                    "Agent placement pending"
+                }
+            } else {
+                "No active subagents"
+            })
+            .absolute(12.0, 18.0)
+            .font(ui_font(13.0, 400.0))
+            .color(theme.color("#969696")),
+        );
     }
-    for (index, spec) in storage.iter().enumerate() {
-        let (x, y) = storage_position(index, left_x, right_x);
-        stage = stage.child(secondary_card(
-            format!("swarm-graph-storage-{}", spec.id),
-            spec.title,
-            &storage_total(state, *spec).map_or_else(
-                || "Total unavailable".to_owned(),
-                |count| format!("{count} total"),
-            ),
-            x,
-            y,
-            secondary_width,
-            p,
-        ));
+    for (group, slot) in groups.iter().zip(&layout.slots) {
+        stage = stage.child(cluster_display(group, &ids, theme, slot, &events));
     }
     let scroll_watch = state.swarm_graph_scroll.clone();
     let scroll_bar = scroll_watch.clone();
-    el().key("session-swarm-graph")
+    let card_top = 95.0;
+    let gap = 10.0;
+    let card_height = ((height - card_top - 24.0 - 4.0 * gap) / 5.0).max(56.0);
+    let transfers = transfer_layer(
+        state,
+        &groups,
+        &layout,
+        &ids,
+        &events,
+        theme,
+        [
+            width,
+            height,
+            content_top,
+            content_height,
+            right_x,
+            right_width,
+            card_height,
+        ],
+    );
+    let detail = state.active_session.as_ref();
+    let model = detail.map_or("Model pending", |session| {
+        if session.model.is_empty() {
+            "Model pending"
+        } else {
+            session.model.as_str()
+        }
+    });
+    let calls = detail
+        .and_then(|session| session.token_usage.as_ref())
+        .map(|usage| usage.total_calls);
+    let inference = calls.map_or_else(
+        || model.to_owned(),
+        |calls| format!("{model}  /  {calls} calls"),
+    );
+    let summaries = [
+        ("swarm-graph-inference", "Inference", inference, None),
+        (
+            "swarm-graph-storage-findings",
+            "Findings",
+            storage_total(state, STORAGE[0])
+                .map_or_else(|| "Total unavailable".into(), |n| format!("{n} total")),
+            Some(storage_session(state, STORAGE[0]).map_or_else(
+                || "Session unavailable".into(),
+                |n| format!("{n} this session"),
+            )),
+        ),
+        (
+            "swarm-graph-storage-surfaces",
+            "Surfaces",
+            storage_total(state, STORAGE[1])
+                .map_or_else(|| "Total unavailable".into(), |n| format!("{n} total")),
+            Some(storage_session(state, STORAGE[1]).map_or_else(
+                || "Session unavailable".into(),
+                |n| format!("{n} this session"),
+            )),
+        ),
+        (
+            "swarm-graph-storage-artifacts",
+            "Artifacts",
+            storage_total(state, ARTIFACTS)
+                .map_or_else(|| "Total unavailable".into(), |n| format!("{n} total")),
+            Some(storage_session(state, ARTIFACTS).map_or_else(
+                || "Session unavailable".into(),
+                |n| format!("{n} this session"),
+            )),
+        ),
+        (
+            "swarm-graph-messages",
+            "Messages",
+            "Workspace  /  Session  /  Shout".into(),
+            None,
+        ),
+    ];
+    let mut view = el()
+        .key("session-swarm-graph")
         .size(width, height)
         .clip_rounded(0.0)
+        .child(legend)
         .child(
-            col()
-                .key(SCROLL_KEY)
-                .size(width, height)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
-                .on_wheel(|state: &mut State, event, tx| state.swarm_graph_scroll.wheel(event, tx))
-                .child(stage),
+            el().absolute(24.0, content_top)
+                .size(left_width, content_height)
+                .clip_rounded(0.0)
+                .child(
+                    col()
+                        .key(SCROLL_KEY)
+                        .size(left_width, content_height)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_edge_fade(16.0)
+                        .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
+                        .on_wheel(|state: &mut State, event, tx| {
+                            state.swarm_graph_scroll.wheel(event, tx)
+                        })
+                        .child(stage),
+                )
+                .child(scroll_bar.bar(theme)),
         )
-        .child(scroll_bar.bar(theme))
+        .child(transfers);
+    for (index, (key, title, detail, session_detail)) in summaries.into_iter().enumerate() {
+        let mut card = summary_card(
+            key,
+            title,
+            detail,
+            session_detail,
+            right_x,
+            card_top + index as f32 * (card_height + gap),
+            right_width,
+            card_height,
+            theme,
+        );
+        if index == 4 {
+            card = card.role("button").on_press(|state: &mut State| {
+                state.session_swarm_panel = Panel::Messaging;
+                start_board_load(state);
+            });
+        }
+        view = view.child(card);
+    }
+    view
 }
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
 }
 
+fn agent_name(role: &str) -> String {
+    match role {
+        "main" => "Main Agent".into(),
+        "orchestrator" => "Orchestrator".into(),
+        _ => {
+            let mut chars = role.chars();
+            chars.next().map_or_else(
+                || "Agent".into(),
+                |first| first.to_uppercase().collect::<String>() + chars.as_str(),
+            )
+        }
+    }
+}
+
 fn message_row(entry: &board::Entry, theme: ThemeStyle<'_>) -> El {
     let recipient = entry.note.recipient_agent_id.as_deref().map_or_else(
         || "All agents".to_owned(),
-        |id| format!("To {}", short_id(id)),
+        |_| {
+            format!(
+                "To {}",
+                agent_name(entry.recipient_role.as_deref().unwrap_or("Agent"))
+            )
+        },
     );
     let reply = entry
         .note
         .reply_to_sequence
-        .map_or_else(String::new, |sequence| format!(" · Reply #{sequence}"));
+        .map_or_else(String::new, |sequence| format!("  /  Reply #{sequence}"));
     col()
         .key(format!("swarm-message-{}", entry.note.sequence))
         .w_full()
@@ -887,8 +1261,8 @@ fn message_row(entry: &board::Entry, theme: ThemeStyle<'_>) -> El {
                 .gap(10.0)
                 .child(
                     text(format!(
-                        "{} · {}",
-                        entry.note.from_role,
+                        "{}  /  {}",
+                        agent_name(&entry.note.from_role),
                         short_id(&entry.note.from_agent_id)
                     ))
                     .font(ui_font(13.0, 600.0))
@@ -932,8 +1306,9 @@ fn messaging_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
         .w_full()
         .max_w(900.0)
         .self_center()
-        .pt(112.0)
-        .pb(32.0);
+        .pt(16.0)
+        .pb(16.0)
+        .gap(12.0);
     if current && viewer.has_older {
         body = body.child(
             row()
@@ -960,7 +1335,7 @@ fn messaging_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
             text(if viewer.loading {
                 "Loading messages…"
             } else {
-                "No Swarm messages yet."
+                "No messages in this channel yet."
             })
             .font(ui_font(14.0, 400.0))
             .color(theme.color("#969696")),
@@ -973,25 +1348,58 @@ fn messaging_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
                 .color(theme.color("#db8b8b")),
         );
     }
+    let content_top = 72.0;
+    let content_height = (height - content_top).max(1.0);
     el().key("session-swarm-messaging")
         .size(width, height)
         .child(
-            col()
-                .key(BOARD_SCROLL_KEY)
-                .size(width, height)
-                .px(24.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
-                .on_wheel(|state: &mut State, event, tx| state.swarm_board.scroll.wheel(event, tx))
-                .child(body),
+            el().absolute(0.0, content_top)
+                .size(width, content_height)
+                .clip_rounded(0.0)
+                .child(
+                    col()
+                        .key(BOARD_SCROLL_KEY)
+                        .size(width, content_height)
+                        .px(24.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .scroll_edge_fade(16.0)
+                        .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
+                        .on_wheel(|state: &mut State, event, tx| {
+                            state.swarm_board.scroll.wheel(event, tx)
+                        })
+                        .child(body),
+                )
+                .child(scroll_bar.bar(theme)),
         )
-        .child(scroll_bar.bar(theme))
+}
+
+fn message_channels(state: &State, theme: ThemeStyle<'_>) -> El {
+    let mut channels = crate::design::segmented_control(theme)
+        .key("session-swarm-message-channels")
+        .label("Message channels");
+    for (channel, label) in [
+        (MessageChannel::Workspace, "Workspace"),
+        (MessageChannel::Session, "Session"),
+        (MessageChannel::Shout, "Shout"),
+    ] {
+        channels = channels.child(
+            crate::design::segmented_tab(
+                label,
+                None,
+                state.swarm_board.channel == channel,
+                true,
+                theme,
+            )
+            .key(format!("session-swarm-channel-{}", channel.key()))
+            .on_press(move |state: &mut State| select_board_channel(state, channel)),
+        );
+    }
+    channels
 }
 
 fn header(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
-    let (active, max) = active_fraction(state);
     let tabs = crate::design::segmented_control(theme)
         .key("session-swarm-view-tabs")
         .label("Swarm views")
@@ -1031,6 +1439,7 @@ fn header(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
                 .key("session-swarm-view-title-wrap")
                 .ml(-18.0)
                 .pl(18.0)
+                .pr(36.0)
                 .h(56.0)
                 .center_y()
                 .child(
@@ -1043,26 +1452,8 @@ fn header(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
         )
         .child(tabs)
         .child(el().grow(1.0))
-        .child(
-            text(format!("{active} / {max}"))
-                .font(ui_font(13.0, 450.0))
-                .color(theme.color("#969696")),
-        )
         .child(if state.session_swarm_panel == Panel::Messaging {
-            row()
-                .key("session-swarm-message-refresh")
-                .role("button")
-                .label("Refresh messages")
-                .h(30.0)
-                .px(8.0)
-                .center_y()
-                .hover(theme.color("#303030"))
-                .on_press(refresh_board)
-                .child(
-                    text("Refresh")
-                        .font(ui_font(12.0, 500.0))
-                        .color(theme.color("#b8b8b8")),
-                )
+            message_channels(state, theme)
         } else {
             el().size(0.0, 0.0)
         })
@@ -1083,7 +1474,185 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
 mod tests {
     use super::*;
     use crate::visual_preview;
+    use beale_contracts::v1::{SessionToolDetailPage, SessionToolSummary};
     use rune::{Env, Runtime};
+
+    fn tool_event(id: &str, name: &str, output: &str) -> SessionStreamEvent {
+        SessionStreamEvent {
+            kind: SessionStreamKind::ToolFinished as i32,
+            subagent_id: "agent-example-1".into(),
+            tool: Some(SessionToolSummary {
+                id: id.into(),
+                name: name.into(),
+                ..Default::default()
+            }),
+            tool_detail: Some(SessionToolDetailPage {
+                id: id.into(),
+                name: name.into(),
+                output: output.into(),
+                total_bytes: output.len() as u64,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn visual_activity_routes_successful_resource_tools_and_ignores_empty_reads() {
+        let mut activity = VisualActivity::default();
+        let examples = [
+            (
+                "findings_create",
+                "{}",
+                ResourcePanel::Findings,
+                TransferDirection::Produced,
+            ),
+            (
+                "research_findings_assess",
+                "{}",
+                ResourcePanel::Findings,
+                TransferDirection::Produced,
+            ),
+            (
+                "surface_add",
+                "{}",
+                ResourcePanel::Surfaces,
+                TransferDirection::Produced,
+            ),
+            (
+                "swarm_artifact_publish",
+                "{}",
+                ResourcePanel::Artifacts,
+                TransferDirection::Produced,
+            ),
+            (
+                "swarm_message_post",
+                "{}",
+                ResourcePanel::Messages,
+                TransferDirection::Produced,
+            ),
+            (
+                "findings_query",
+                r#"{"records":[{}]}"#,
+                ResourcePanel::Findings,
+                TransferDirection::Received,
+            ),
+            (
+                "research_findings_history",
+                r#"{"kind":"history","revisions":[{}]}"#,
+                ResourcePanel::Findings,
+                TransferDirection::Received,
+            ),
+            (
+                "surface_query",
+                r#"{"surfaces":[{}]}"#,
+                ResourcePanel::Surfaces,
+                TransferDirection::Received,
+            ),
+            (
+                "swarm_artifact_fetch",
+                r#"{"artifact":{}}"#,
+                ResourcePanel::Artifacts,
+                TransferDirection::Received,
+            ),
+            (
+                "swarm_message_read",
+                r#"{"messages":[{}]}"#,
+                ResourcePanel::Messages,
+                TransferDirection::Received,
+            ),
+        ];
+        for (index, (name, output, panel, direction)) in examples.into_iter().enumerate() {
+            let event = tool_event(&format!("tool-{index}"), name, output);
+            assert!(activity.record_tool("session-example", &event));
+            let recorded = activity.events.back().unwrap();
+            assert_eq!((recorded.panel, recorded.direction), (panel, direction));
+            assert!(!activity.record_tool("session-example", &event));
+        }
+        let count = activity.events.len();
+        assert!(!activity.record_tool(
+            "session-example",
+            &tool_event("empty", "findings_query", r#"{"records":[]}"#)
+        ));
+        assert!(!activity.record_tool(
+            "session-example",
+            &tool_event("inference", "inference_complete", "{}")
+        ));
+        let mut failed = tool_event("failed", "surface_add", "{}");
+        failed.tool.as_mut().unwrap().is_error = true;
+        assert!(!activity.record_tool("session-example", &failed));
+        assert_eq!(activity.events.len(), count);
+        assert!(activity.recent("session-other").next().is_none());
+        assert!(activity.record_tool("session-other", &tool_event("new", "surface_add", "{}")));
+        assert_eq!(activity.events.len(), 1);
+    }
+
+    #[test]
+    fn motion_view_has_agent_edge_and_directional_transfer_markers() {
+        let state = visual_preview::fixture("session-swarm-graph-motion");
+        let mut runtime = Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("swarm-agent-edge-agent-example-1-0").is_some());
+        assert!(runtime.find("swarm-agent-pop-1").is_some());
+        assert!(runtime.find("swarm-agent-pop-2").is_some());
+        assert!(runtime.find("swarm-transfer-1").is_some());
+        assert!(runtime.find("swarm-transfer-2").is_some());
+    }
+
+    #[test]
+    fn produced_marker_travels_from_agent_toward_resource_card() {
+        let state = visual_preview::fixture("session-swarm-graph");
+        let session_id = state.session_summaries[0].id.clone();
+        let mut runtime = Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.update(|state, _| {
+            state.swarm_visual.record_tool(
+                &session_id,
+                &tool_event("motion-example", "findings_create", "{}"),
+            );
+        });
+        runtime.frame(0.02);
+        let first = runtime.presented("swarm-transfer-1").unwrap().0;
+        let pop_start = runtime.presented("swarm-agent-pop-1").unwrap().0;
+        let agent = runtime
+            .presented("session-execution-agent-agent-example-1")
+            .unwrap()
+            .0;
+        let card = runtime.presented("swarm-graph-storage-findings").unwrap().0;
+        runtime.frame(0.2);
+        let pop_peak = runtime.presented("swarm-agent-pop-1").unwrap().0;
+        assert!(pop_peak[2] > pop_start[2]);
+        runtime.frame(0.5);
+        let later = runtime.presented("swarm-transfer-1").unwrap().0;
+        assert!((first[0] - agent[0]).abs() < (first[0] - card[0]).abs());
+        assert!(later[0] > first[0] + 100.0);
+        assert!(later[0] < card[0] + card[2]);
+    }
+
+    #[test]
+    fn received_marker_travels_from_resource_card_toward_agent() {
+        let state = visual_preview::fixture("session-swarm-graph");
+        let session_id = state.session_summaries[0].id.clone();
+        let mut runtime = Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.update(|state, _| {
+            state.swarm_visual.record_tool(
+                &session_id,
+                &tool_event("read-example", "swarm_message_read", r#"{"messages":[{}]}"#),
+            );
+        });
+        runtime.frame(0.02);
+        let first = runtime.presented("swarm-transfer-1").unwrap().0;
+        let pop_start = runtime.presented("swarm-agent-pop-1").unwrap().0;
+        let card = runtime.presented("swarm-graph-messages").unwrap().0;
+        runtime.frame(0.2);
+        let pop_peak = runtime.presented("swarm-agent-pop-1").unwrap().0;
+        assert!(pop_peak[2] < pop_start[2]);
+        runtime.frame(0.5);
+        let later = runtime.presented("swarm-transfer-1").unwrap().0;
+        assert!(first[0] > card[0] && first[0] < card[0] + card[2]);
+        assert!(later[0] < first[0] - 100.0);
+    }
 
     #[test]
     fn swarm_header_switches_between_status_and_flat_message_list() {
@@ -1092,8 +1661,12 @@ mod tests {
         runtime.frame(0.0);
         let title = runtime.find("session-swarm-view-title").unwrap();
         let status = runtime.find("session-swarm-status-tab").unwrap();
+        let channels = runtime.find("session-swarm-message-channels").unwrap();
         assert!(title.0 < status.0);
+        assert!(status.0 - title.0 > 90.0);
+        assert!(channels.0 > status.0 + 150.0);
         assert!(title.1 < 100.0);
+        assert!(runtime.find("session-swarm-message-refresh").is_none());
         assert!(runtime.find("swarm-message-1").is_some());
         assert!(runtime.find("session-swarm-graph-stage").is_none());
         runtime.pointer_down(status.0, status.1);
@@ -1110,6 +1683,39 @@ mod tests {
         runtime.state.swarm_board.session_id = Some("session-other".into());
         runtime.frame(3.0);
         assert!(runtime.find("swarm-message-1").is_none());
+    }
+
+    #[test]
+    fn message_names_and_scroll_surface_are_visible() {
+        assert_eq!(agent_name("orchestrator"), "Orchestrator");
+        assert_eq!(agent_name("main"), "Main Agent");
+        assert_eq!(agent_name("reviewer"), "Reviewer");
+        let mut state = visual_preview::fixture("session-swarm-messaging");
+        assert_eq!(
+            state.swarm_board.entries[1].recipient_role.as_deref(),
+            Some("orchestrator")
+        );
+        let example = state.swarm_board.entries[1].clone();
+        for sequence in 3..40 {
+            let mut entry = example.clone();
+            entry.note.sequence = sequence;
+            state.swarm_board.entries.push(entry);
+        }
+        let mut runtime = Runtime::new(state, crate::view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        runtime.frame(0.0);
+        let (viewport, _) = runtime.presented(BOARD_SCROLL_KEY).unwrap();
+        assert_eq!(
+            runtime.state.swarm_board.scroll.overflow_opacity().get(),
+            1.0
+        );
+        assert!(runtime.find(&format!("{BOARD_SCROLL_KEY}bar")).is_some());
+        runtime.wheel_event(rune::WheelEvent::new(0.0, -120.0).at(
+            viewport[0] + viewport[2] / 2.0,
+            viewport[1] + viewport[3] / 2.0,
+        ));
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.state.swarm_board.scroll.offset_y() > 0.0);
     }
 
     #[test]
@@ -1136,61 +1742,16 @@ mod tests {
     }
 
     #[test]
-    fn execution_groups_resources_and_keeps_local_circle_when_unreported() {
+    fn execution_groups_agents_by_selected_cluster() {
         let mut state = visual_preview::fixture("session-swarm-graph");
-        let grouped = servers(&state);
-        assert_eq!(grouped.len(), 1);
-        assert_eq!(grouped[0].agent_count(), 1);
-        assert_eq!(grouped[0].resources.len(), 2);
+        let grouped = cluster_groups(&state);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].agents.len(), 8);
+        assert_eq!(grouped[0].name, "Example Cluster");
+        assert!(grouped[0].servers.contains("local"));
+        assert!(grouped[0].servers.contains("server-example"));
         state.session_execution = None;
-        let pending = servers(&state);
-        assert_eq!(pending.len(), 1);
-        assert!(!pending[0].reported);
-    }
-
-    #[test]
-    fn header_counts_placed_agents_without_adding_a_queued_lead() {
-        let mut state = visual_preview::fixture("session-swarm-graph");
-        let sample = state
-            .session_execution
-            .as_ref()
-            .unwrap()
-            .servers
-            .iter()
-            .flat_map(|server| &server.resources)
-            .flat_map(|resource| &resource.agents)
-            .next()
-            .unwrap()
-            .clone();
-        let snapshot = state.session_execution.as_mut().unwrap();
-        for resource in snapshot
-            .servers
-            .iter_mut()
-            .flat_map(|server| &mut server.resources)
-        {
-            resource.agents.clear();
-        }
-        snapshot.servers[0].resources[0].agents = (0..22)
-            .map(|index| execution::Agent {
-                id: format!("agent-example-{index}"),
-                ..sample.clone()
-            })
-            .collect();
-        let detail = state.active_session.as_mut().unwrap();
-        detail.swarm_max_agents = 30;
-        detail.subagents = (0..22)
-            .map(|index| SessionSubagentSummary {
-                id: format!("agent-example-{index}"),
-                parent_role: "orchestrator".into(),
-                role: "worker".into(),
-                task: "Inspect a synthetic fixture".into(),
-                status: "active".into(),
-                completed_at_ms: 0,
-            })
-            .collect();
-        state.session_busy = true;
-        assert_eq!(servers(&state)[0].agent_count(), 22);
-        assert_eq!(active_fraction(&state), (22, 30));
+        assert!(cluster_groups(&state).is_empty());
     }
 
     #[test]
@@ -1205,7 +1766,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        assert_eq!(servers(&state)[0].agent_count(), 1);
+        assert_eq!(cluster_groups(&state)[0].agents.len(), 8);
 
         state
             .active_session
@@ -1216,7 +1777,7 @@ mod tests {
             .unwrap()
             .id = "session-other-example".into();
         assert!(current_execution(&state).is_none());
-        assert!(!servers(&state)[0].reported);
+        assert!(cluster_groups(&state).is_empty());
 
         state
             .active_session
@@ -1226,7 +1787,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .id = original_id;
-        assert_eq!(servers(&state)[0].agent_count(), 1);
+        assert_eq!(cluster_groups(&state)[0].agents.len(), 8);
     }
 
     #[test]
@@ -1243,63 +1804,84 @@ mod tests {
     }
 
     #[test]
-    fn server_cards_grow_for_stacked_resources_and_keep_vertical_spacing() {
-        let state = visual_preview::fixture("session-swarm-graph");
-        let mut nodes = servers(&state);
-        let resource = nodes[0].resources[0].clone();
-        nodes[0]
-            .resources
-            .extend((0..7).map(|index| execution::Resource {
-                id: format!("resource-example-{index}"),
-                ..resource.clone()
-            }));
-        nodes.push(nodes[0].clone());
-        assert_eq!(circles_per_row(SERVER_WIDTH), 5);
-        assert_eq!(circles_per_row(COMPACT_SERVER_WIDTH), 4);
-        position_servers(&mut nodes, COMPACT_SERVER_WIDTH);
-        assert_eq!(
-            nodes[0].height(COMPACT_SERVER_WIDTH),
-            SERVER_HEIGHT + 2.0 * (CIRCLE_SLOT + CIRCLE_GAP)
-        );
-        assert_eq!(
-            nodes[1].center_y
-                - nodes[1].height(COMPACT_SERVER_WIDTH) / 2.0
-                - (nodes[0].center_y + nodes[0].height(COMPACT_SERVER_WIDTH) / 2.0),
-            SERVER_STEP - SERVER_HEIGHT
+    fn honeycomb_spiral_has_unique_circular_rings() {
+        for count in [1, 7, 19, 37, 50] {
+            let cells = hex_spiral(count);
+            assert_eq!(cells.len(), count);
+            assert_eq!(cells.iter().copied().collect::<BTreeSet<_>>().len(), count);
+        }
+        assert_eq!(hex_spiral(7)[0], (0, 0));
+        assert!(
+            hex_spiral(7)[1..]
+                .iter()
+                .all(|(q, r)| q.abs().max(r.abs()).max((q + r).abs()) == 1)
         );
     }
 
     #[test]
-    fn storage_cards_follow_workspace_feature_scope() {
-        let mut state = visual_preview::fixture("session-swarm-graph");
-        let names = storage_cards(&state)
-            .iter()
-            .map(|card| card.title)
-            .collect::<Vec<_>>();
-        assert_eq!(names, ["Findings", "Surfaces", "Artifacts"]);
-        let findings = state
-            .features
-            .iter_mut()
-            .find(|feature| feature.id == beale_findings::FEATURE_ID)
+    fn many_clusters_share_rows_and_scroll_when_space_runs_out() {
+        let state = visual_preview::fixture("session-swarm-graph-many");
+        let groups = cluster_groups(&state);
+        assert_eq!(groups.len(), 10);
+        for (width, height) in [(1050.0, 800.0), (480.0, 450.0)] {
+            let layout = cluster_layout(&groups, width, height);
+            assert!(layout.columns >= 2);
+            assert_eq!(layout.slots.len(), groups.len());
+            assert!(layout.slots.iter().all(|slot| {
+                slot.x >= 0.0 && slot.x + slot.width <= width + 0.1 && slot.y >= 0.0
+            }));
+            for (index, first) in layout.slots.iter().enumerate() {
+                for second in layout.slots.iter().skip(index + 1) {
+                    assert!(
+                        first.x + first.width <= second.x
+                            || second.x + second.width <= first.x
+                            || first.y + first.height <= second.y
+                            || second.y + second.height <= first.y
+                    );
+                }
+            }
+        }
+        assert!(cluster_layout(&groups, 480.0, 450.0).content_height > 450.0);
+    }
+
+    #[test]
+    fn status_shows_fixed_summary_stack_and_server_legend() {
+        let state = visual_preview::fixture("session-swarm-graph");
+        let mut runtime = Runtime::new(state, crate::view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let ids = [
+            "swarm-graph-inference",
+            "swarm-graph-storage-findings",
+            "swarm-graph-storage-surfaces",
+            "swarm-graph-storage-artifacts",
+            "swarm-graph-messages",
+        ];
+        let mut positions = Vec::new();
+        for id in ids {
+            positions.push(runtime.find(id).unwrap());
+        }
+        assert!(positions.windows(2).all(|pair| pair[0].1 < pair[1].1));
+        assert!(runtime.find("swarm-server-legend-local").is_some());
+        assert!(
+            runtime
+                .find("session-execution-agent-agent-example-1")
+                .is_some()
+        );
+        let first_heading = runtime
+            .find("swarm-cluster-heading-00000000-0000-0000-0000-000000000001")
             .unwrap();
-        findings.all_workspaces = false;
-        findings.workspace_ids.clear();
-        assert!(
-            !storage_cards(&state)
-                .iter()
-                .any(|card| card.title == "Findings")
-        );
-        state
-            .features
-            .iter_mut()
-            .find(|feature| feature.id == beale_contracts::swarm::FEATURE_ID)
-            .unwrap()
-            .enabled = false;
-        assert!(
-            !storage_cards(&state)
-                .iter()
-                .any(|card| card.title == "Artifacts")
-        );
+        let second_heading = runtime
+            .find("swarm-cluster-heading-00000000-0000-0000-0000-000000000002")
+            .unwrap();
+        assert!((first_heading.0 - second_heading.0).abs() > 100.0);
+        let agent = runtime
+            .find("session-execution-agent-agent-example-1")
+            .unwrap();
+        assert!(first_heading.1 < agent.1);
+        runtime.pointer_down(agent.0, agent.1);
+        runtime.pointer_up(agent.0, agent.1);
+        runtime.frame(1.0);
+        assert!(runtime.find("session-execution-popup").is_some());
     }
 
     #[test]
@@ -1307,6 +1889,30 @@ mod tests {
         let mut state = visual_preview::fixture("session-swarm-graph");
         assert_eq!(storage_total(&state, STORAGE[0]), Some(8));
         assert_eq!(storage_total(&state, ARTIFACTS), Some(12));
+        assert_eq!(storage_session(&state, STORAGE[0]), Some(3));
+        assert_eq!(storage_session(&state, STORAGE[1]), Some(2));
+        assert_eq!(storage_session(&state, ARTIFACTS), Some(5));
+        let mut runtime = Runtime::new(state, crate::view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        for key in [
+            "swarm-graph-storage-findings",
+            "swarm-graph-storage-surfaces",
+            "swarm-graph-storage-artifacts",
+        ] {
+            let detail = runtime.find(&format!("{key}-detail")).unwrap();
+            let session = runtime.find(&format!("{key}-session")).unwrap();
+            assert!(session.1 > detail.1);
+        }
+        state = runtime.state;
+        state
+            .active_session
+            .as_mut()
+            .unwrap()
+            .summary
+            .as_mut()
+            .unwrap()
+            .id = "session-other".into();
+        assert_eq!(storage_session(&state, STORAGE[0]), None);
         state.swarm_object_counts.as_mut().unwrap().workspace_id = "workspace-other".into();
         assert_eq!(storage_total(&state, STORAGE[0]), None);
     }

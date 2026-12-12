@@ -562,6 +562,7 @@ pub async fn process_job(
         "turn":source.chars().take(30_000).collect::<String>(),"existing":existing}).to_string();
     let inference = InferenceRequest {
         model: model.clone(),
+        research_mode: workspace_mode,
         messages: vec![
             TextMessage {
                 role: TextRole::System,

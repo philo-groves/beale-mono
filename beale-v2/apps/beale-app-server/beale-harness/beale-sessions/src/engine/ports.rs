@@ -259,6 +259,7 @@ impl AgentPorts for EnginePorts<'_> {
                 .then_some(instructions.as_deref().unwrap_or(self.system)),
             reasoning_effort: self.reasoning_effort,
             workspace_root: Some(self.workspace),
+            research_mode: state.db.registered_workspace_mode(self.workspace_id)?,
         };
         let connection = &mut self.openai_connection;
         let call = async {

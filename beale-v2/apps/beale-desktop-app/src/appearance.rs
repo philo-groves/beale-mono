@@ -36,8 +36,8 @@ impl AppearanceTheme {
 
     pub(crate) fn description(self) -> &'static str {
         match self {
-            Self::Light => "Bright with cool neutral surfaces.",
-            Self::Dark => "Black and charcoal with neutral accents.",
+            Self::Light => "White with grey surfaces and black accents.",
+            Self::Dark => "Black and charcoal with white accents.",
             Self::Cream => "Warm light with soft brown surfaces.",
             Self::Midnight => "Dark with deep blue surfaces.",
         }
@@ -46,28 +46,28 @@ impl AppearanceTheme {
     pub(crate) fn palette(self) -> Palette<'static> {
         match self {
             Self::Light => Palette {
-                chrome: "#e7edeb",
-                panel: "#fafcfb",
-                sidebar: "#f0f4f2",
-                card: "#ffffff",
-                raised: "#e7efeb",
-                text: "#182923",
-                muted: "#596d64",
-                border: "#cedbd4",
-                gradient_start: "#d6e6dd",
-                gradient_middle: "#e7edeb",
-                gradient_end: "#e7edeb",
+                chrome: "#e8e8e8",
+                panel: "#ffffff",
+                sidebar: "#f1f1f1",
+                card: "#f7f7f7",
+                raised: "#e5e5e5",
+                text: "#161616",
+                muted: "#595959",
+                border: "#cdcdcd",
+                gradient_start: "#dcdcdc",
+                gradient_middle: "#e8e8e8",
+                gradient_end: "#e8e8e8",
                 success: "#25734c",
                 warning: "#8b5d18",
                 error: "#b33643",
             },
             Self::Dark => Palette {
                 chrome: "#141414",
-                panel: "#101010",
+                panel: "#000000",
                 sidebar: "#171717",
                 card: "#1e1e1e",
                 raised: "#2b2b2b",
-                text: "#eeeeee",
+                text: "#ffffff",
                 muted: "#adadad",
                 border: "#393939",
                 gradient_start: "#282828",
@@ -354,6 +354,10 @@ impl<'a> ThemeStyle<'a> {
     }
     pub(crate) fn color(self, dark: &str) -> Color {
         mapped_color(self.theme, dark, self.palette())
+    }
+
+    pub(crate) fn content_surface_background(self) -> Color {
+        self.color("#0d0d0d")
     }
 }
 
@@ -719,6 +723,44 @@ mod tests {
         }
         assert_eq!(normalize_hex("#12abcd"), Some("#12abcd".to_owned()));
         assert_eq!(normalize_hex("#abc"), None);
+    }
+
+    #[test]
+    fn default_light_and_dark_surfaces_are_greyscale_with_opposite_accents() {
+        for (theme, background, accent, ink) in [
+            (AppearanceTheme::Light, "#ffffff", "#000000", "#ffffff"),
+            (AppearanceTheme::Dark, "#000000", "#ffffff", "#000000"),
+        ] {
+            let palette = theme.palette();
+            for hex in [
+                palette.chrome,
+                palette.panel,
+                palette.sidebar,
+                palette.card,
+                palette.raised,
+                palette.text,
+                palette.muted,
+                palette.border,
+                palette.gradient_start,
+                palette.gradient_middle,
+                palette.gradient_end,
+            ] {
+                let [r, g, b] = [1, 3, 5].map(|index| &hex[index..index + 2]);
+                assert_eq!(r, g, "{theme:?}: {hex}");
+                assert_eq!(g, b, "{theme:?}: {hex}");
+            }
+            let preferences = AppearancePreferences {
+                theme,
+                ..Default::default()
+            };
+            let style = preferences.style();
+            assert_eq!(
+                crate::content_surface_background(&preferences),
+                rune::color::hex(background).unwrap()
+            );
+            assert_eq!(style.accent(), rune::color::hex(accent).unwrap());
+            assert_eq!(style.accent_ink(), rune::color::hex(ink).unwrap());
+        }
     }
 
     #[test]

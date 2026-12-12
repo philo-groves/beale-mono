@@ -265,17 +265,55 @@ impl CredentialStore {
     }
 
     pub fn daybreak_mode(&self) -> Result<&'static str> {
-        match self.db()?.setting("openai-daybreak-mode")? {
+        self.daybreak_mode_for(beale_contracts::workspace_mode::WorkspaceMode::Security)
+    }
+
+    pub fn daybreak_mode_for(
+        &self,
+        research_mode: beale_contracts::workspace_mode::WorkspaceMode,
+    ) -> Result<&'static str> {
+        use beale_contracts::workspace_mode::WorkspaceMode;
+        let key = if research_mode == WorkspaceMode::Security {
+            "openai-daybreak-mode".to_owned()
+        } else {
+            format!("openai-daybreak-mode-{}", research_mode as i32)
+        };
+        match self.db()?.setting(&key)? {
+            Some(value) if value == "none" => Ok("none"),
+            Some(value) if value == "blue" => Ok("blue"),
             Some(value) if value == "red" => Ok("red"),
             Some(_) => bail!("invalid saved Daybreak mode"),
-            None => Ok("blue"),
+            None if research_mode == WorkspaceMode::Security => Ok("blue"),
+            None => Ok("none"),
         }
     }
 
     pub fn save_daybreak_mode(&self, mode: &str) -> Result<()> {
+        self.save_daybreak_mode_for(
+            beale_contracts::workspace_mode::WorkspaceMode::Security,
+            mode,
+        )
+    }
+
+    pub fn save_daybreak_mode_for(
+        &self,
+        research_mode: beale_contracts::workspace_mode::WorkspaceMode,
+        mode: &str,
+    ) -> Result<()> {
+        use beale_contracts::workspace_mode::WorkspaceMode;
+        let key = if research_mode == WorkspaceMode::Security {
+            "openai-daybreak-mode".to_owned()
+        } else {
+            format!("openai-daybreak-mode-{}", research_mode as i32)
+        };
+        let default = if research_mode == WorkspaceMode::Security {
+            "blue"
+        } else {
+            "none"
+        };
         match mode {
-            "blue" => self.db()?.save_setting("openai-daybreak-mode", None),
-            "red" => self.db()?.save_setting("openai-daybreak-mode", Some("red")),
+            "none" | "blue" | "red" if mode == default => self.db()?.save_setting(&key, None),
+            "none" | "blue" | "red" => self.db()?.save_setting(&key, Some(mode)),
             _ => bail!("unknown Daybreak mode"),
         }
     }
@@ -670,9 +708,33 @@ mod tests {
             std::env::temp_dir().join(format!("beale-daybreak-example-{}", uuid::Uuid::new_v4()));
         let store = CredentialStore::at(root.clone());
         assert_eq!(store.daybreak_mode().unwrap(), "blue");
+        for research_mode in beale_contracts::workspace_mode::WorkspaceMode::ALL {
+            let expected =
+                if research_mode == beale_contracts::workspace_mode::WorkspaceMode::Security {
+                    "blue"
+                } else {
+                    "none"
+                };
+            assert_eq!(store.daybreak_mode_for(research_mode).unwrap(), expected);
+        }
+        store
+            .save_daybreak_mode_for(
+                beale_contracts::workspace_mode::WorkspaceMode::History,
+                "red",
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .daybreak_mode_for(beale_contracts::workspace_mode::WorkspaceMode::History)
+                .unwrap(),
+            "red"
+        );
+        assert_eq!(store.daybreak_mode().unwrap(), "blue");
         store.save_daybreak_mode("red").unwrap();
         assert_eq!(store.daybreak_mode().unwrap(), "red");
         assert!(store.save_daybreak_mode("unknown").is_err());
+        store.save_daybreak_mode("none").unwrap();
+        assert_eq!(store.daybreak_mode().unwrap(), "none");
         store.save_daybreak_mode("blue").unwrap();
         assert_eq!(store.daybreak_mode().unwrap(), "blue");
         drop(store);

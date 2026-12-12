@@ -44,6 +44,8 @@ pub(crate) fn fixture(variant: &str) -> State {
         "session-insights"
         | "session-swarm"
         | "session-swarm-graph"
+        | "session-swarm-graph-many"
+        | "session-swarm-graph-motion"
         | "session-swarm-graph-popup"
         | "session-swarm-messaging"
         | "session-orchestrator-activity"
@@ -639,6 +641,8 @@ pub(crate) fn fixture(variant: &str) -> State {
                     variant,
                     "session-swarm"
                         | "session-swarm-graph"
+                        | "session-swarm-graph-many"
+                        | "session-swarm-graph-motion"
                         | "session-swarm-graph-popup"
                         | "session-swarm-messaging"
                 ) {
@@ -672,6 +676,8 @@ pub(crate) fn fixture(variant: &str) -> State {
                                         id: "agent-example-1".into(),
                                         role: "worker".into(),
                                         last_message: "Inspecting the example input".into(),
+                                        cluster_id: Some(uuid::Uuid::from_u128(1)),
+                                        cluster_name: Some("Example Cluster".into()),
                                     }],
                                 },
                                 execution::Resource {
@@ -687,17 +693,119 @@ pub(crate) fn fixture(variant: &str) -> State {
                     if matches!(
                         variant,
                         "session-swarm-graph"
+                            | "session-swarm-graph-many"
+                            | "session-swarm-graph-motion"
+                    ) {
+                        let snapshot = s.session_execution.as_mut().unwrap();
+                        let first = snapshot.servers[0].resources[0].agents[0].clone();
+                        snapshot.servers[0].resources[0]
+                            .agents
+                            .extend((2..=7).map(|index| execution::Agent {
+                                id: format!("agent-example-{index}"),
+                                last_message: format!("Reviewing example item {index}"),
+                                ..first.clone()
+                            }));
+                        snapshot.servers.push(execution::Server {
+                            id: "server-example".into(),
+                            resources: vec![execution::Resource {
+                                id: "resource-example-remote".into(),
+                                key: "container:example-remote".into(),
+                                max_concurrent_agents: 10,
+                                prepared: true,
+                                agents: (8..=15)
+                                    .map(|index| execution::Agent {
+                                        id: format!("agent-example-{index}"),
+                                        role: "worker".into(),
+                                        last_message: format!("Inspecting example area {index}"),
+                                        cluster_id: if index == 8 {
+                                            Some(uuid::Uuid::from_u128(1))
+                                        } else {
+                                            Some(uuid::Uuid::from_u128(2))
+                                        },
+                                        cluster_name: Some(
+                                            if index == 8 {
+                                                "Example Cluster"
+                                            } else {
+                                                "Second Cluster"
+                                            }
+                                            .into(),
+                                        ),
+                                    })
+                                    .collect(),
+                            }],
+                        });
+                        if variant == "session-swarm-graph-many" {
+                            snapshot.servers[1].resources[0].max_concurrent_agents = 128;
+                            for cluster in 3..=10 {
+                                snapshot.servers[1].resources[0]
+                                    .agents
+                                    .extend((0..=cluster).map(|index| execution::Agent {
+                                        id: format!("agent-example-{cluster}-{index}"),
+                                        role: "worker".into(),
+                                        last_message: format!("Reviewing example item {index}"),
+                                        cluster_id: Some(uuid::Uuid::from_u128(cluster)),
+                                        cluster_name: Some(format!("Example Cluster {cluster}")),
+                                    }));
+                            }
+                        }
+                    }
+                    if variant == "session-swarm-graph-motion" {
+                        use beale_contracts::v1::{
+                            SessionStreamEvent, SessionStreamKind, SessionToolDetailPage,
+                            SessionToolSummary,
+                        };
+                        for (number, agent_id, tool_name, output) in [
+                            (77_u128, "agent-example-1", "findings_create", "{}"),
+                            (
+                                78_u128,
+                                "agent-example-8",
+                                "swarm_message_read",
+                                r#"{"messages":[{"sequence":1}]}"#,
+                            ),
+                        ] {
+                            let id = uuid::Uuid::from_u128(number).to_string();
+                            s.swarm_visual.record_tool(
+                                &s.session_summaries[0].id,
+                                &SessionStreamEvent {
+                                    kind: SessionStreamKind::ToolFinished as i32,
+                                    subagent_id: agent_id.into(),
+                                    tool: Some(SessionToolSummary {
+                                        id: id.clone(),
+                                        name: tool_name.into(),
+                                        ..Default::default()
+                                    }),
+                                    tool_detail: Some(SessionToolDetailPage {
+                                        id,
+                                        name: tool_name.into(),
+                                        output: output.into(),
+                                        total_bytes: output.len() as u64,
+                                        ..Default::default()
+                                    }),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                    }
+                    if matches!(
+                        variant,
+                        "session-swarm-graph"
+                            | "session-swarm-graph-many"
+                            | "session-swarm-graph-motion"
                             | "session-swarm-graph-popup"
                             | "session-swarm-messaging"
                     ) {
                         s.swarm_object_counts = Some(beale_contracts::swarm::objects::Response {
                             version: beale_contracts::swarm::objects::VERSION,
                             workspace_id: workspace.id.clone(),
+                            session_id: s.session_summaries[0].id.clone(),
                             findings: Some(8),
                             memories: Some(24),
                             surfaces: Some(6),
                             runbooks: Some(3),
                             artifacts: Some(12),
+                            session_findings: Some(3),
+                            session_surfaces: Some(2),
+                            session_artifacts: Some(5),
                         });
                         let detail = s.active_session.as_mut().unwrap();
                         detail.compute = Some(ComputeSelection {
@@ -708,16 +816,16 @@ pub(crate) fn fixture(variant: &str) -> State {
                             SessionSubagentSummary {
                                 id: "agent-example-1".into(),
                                 parent_role: "main".into(),
-                                role: "worker".into(),
-                                task: "Inspect example input".into(),
+                                role: "orchestrator".into(),
+                                task: "Coordinate example work".into(),
                                 status: "active".into(),
                                 ..Default::default()
                             },
                             SessionSubagentSummary {
                                 id: "agent-example-2".into(),
-                                parent_role: "main".into(),
-                                role: "reviewer".into(),
-                                task: "Review example evidence".into(),
+                                parent_role: "orchestrator".into(),
+                                role: "worker".into(),
+                                task: "Inspect example input".into(),
                                 status: "completed".into(),
                                 ..Default::default()
                             },
@@ -742,6 +850,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                             s.swarm_board.entries = vec![
                                 beale_contracts::swarm::board::Entry {
                                     run_id: "run-example".into(),
+                                    recipient_role: None,
                                     note: beale_contracts::swarm::BoardMessage {
                                         sequence: 1,
                                         from_agent_id: "agent-example-1".into(),
@@ -753,6 +862,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                                 },
                                 beale_contracts::swarm::board::Entry {
                                     run_id: "run-example".into(),
+                                    recipient_role: Some("orchestrator".into()),
                                     note: beale_contracts::swarm::BoardMessage {
                                         sequence: 2,
                                         from_agent_id: "agent-example-2".into(),
@@ -765,7 +875,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                             ];
                         }
                         if variant == "session-swarm-graph-popup" {
-                            s.session_execution_popup = Some("resource-example-1".into());
+                            s.session_execution_popup = Some("agent-example-1".into());
                         }
                     }
                 }

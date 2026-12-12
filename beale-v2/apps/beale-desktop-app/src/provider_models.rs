@@ -3,6 +3,7 @@ use beale_contracts::{
     v1::{
         AuthMethod, ListModelsRequest, ModelCatalogResponse, ProviderId, SetModelDefaultsRequest,
     },
+    workspace_mode::WorkspaceMode,
 };
 use prost::Message;
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
@@ -40,6 +41,7 @@ pub(crate) async fn list(
     addr: SocketAddr,
     provider: ProviderId,
     method: AuthMethod,
+    research_mode: WorkspaceMode,
 ) -> Result<ModelCatalog, String> {
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
     let response = client
@@ -50,6 +52,7 @@ pub(crate) async fn list(
             ListModelsRequest {
                 provider: provider as i32,
                 method: method as i32,
+                research_mode: research_mode as i32,
             }
             .encode_to_vec(),
         )
@@ -141,6 +144,7 @@ pub(crate) async fn save(
     method: AuthMethod,
     lead: String,
     small: String,
+    research_mode: WorkspaceMode,
 ) -> Result<(), String> {
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
     let response = client
@@ -153,6 +157,7 @@ pub(crate) async fn save(
                 method: method as i32,
                 lead_model: lead,
                 small_model: small,
+                research_mode: research_mode as i32,
             }
             .encode_to_vec(),
         )

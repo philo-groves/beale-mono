@@ -40,6 +40,7 @@ pub(crate) struct FindingsBoard {
     pub(crate) records: Vec<Summary>,
     pub(crate) mode: FindingsMode,
     pub(crate) plot_selection: Option<(u8, u8)>,
+    plot_hovered: Option<(u8, u8)>,
     hidden_plot_stages: Vec<Status>,
     unrated_expanded: bool,
     pub(crate) loaded: bool,
@@ -261,6 +262,7 @@ fn open_record(state: &mut State, id: String) {
     let Some(workspace_id) = state.workspace_id else {
         return;
     };
+    state.workspace_findings.plot_selection = None;
     open_record_in_workspace(state, workspace_id, id, false);
 }
 
@@ -1134,7 +1136,7 @@ fn create_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 .color(theme.color("#e07676")),
         );
     }
-    let add = form_button(
+    let add = crate::modal_dialog::footer_button(
         if board.create_busy {
             "Adding…"
         } else {
@@ -1148,7 +1150,7 @@ fn create_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            crate::modal_dialog::footer_button("Cancel", theme)
                 .key("finding-create-cancel")
                 .on_press(close_create),
         )
@@ -1201,7 +1203,7 @@ fn rejected_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         );
     }
     let actions = row().w_full().child(el().grow(1.0)).child(
-        form_button("Close", theme)
+        crate::modal_dialog::footer_button("Close", theme)
             .key("findings-rejected-close")
             .on_press(close_rejected),
     );
@@ -1231,6 +1233,9 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
     }
     if board.selected_id.is_none() && board.rejected_open {
         return Some(rejected_dialog(state, theme));
+    }
+    if board.selected_id.is_none() && board.mode == FindingsMode::Plot {
+        return plot::selection_dialog(state, theme);
     }
     let id = board.selected_id.as_deref()?;
     let mut body = col()
@@ -1366,7 +1371,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
         );
     }
     let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
-        form_button("Close", theme)
+        crate::modal_dialog::footer_button("Close", theme)
             .key("finding-detail-close")
             .on_press(close_record),
     );
@@ -1955,6 +1960,13 @@ mod tests {
             runtime.state.workspace_findings.plot_selection,
             Some((88, 86))
         );
+        assert!(runtime.find("findings-plot-selection-dialog").is_some());
+        assert!(
+            runtime
+                .find("findings-plot-selection-dialog-scrim")
+                .is_some()
+        );
+        assert!(runtime.find("findings-plot-selection").is_none());
         assert!(runtime.find("finding-row-F1").is_some());
         assert!(runtime.find("finding-row-F8").is_some());
         assert!(runtime.find("finding-separator-before-F8").is_some());
@@ -1963,10 +1975,15 @@ mod tests {
             runtime.state.workspace_findings.selected_id.as_deref(),
             Some("F1")
         );
+        assert_eq!(runtime.state.workspace_findings.plot_selection, None);
         assert!(runtime.find("finding-detail-dialog").is_some());
         close_record(&mut runtime.state);
         runtime.frame(1.0);
+        assert!(runtime.find("findings-plot-selection-dialog").is_none());
+        click(&mut runtime, "finding-point-88-86");
+        assert!(runtime.find("findings-plot-selection-dialog").is_some());
         click(&mut runtime, "findings-plot-selection-close");
+        assert!(runtime.find("findings-plot-selection-dialog").is_none());
         click(&mut runtime, "findings-unrated-toggle");
         assert!(runtime.find("finding-row-F6").is_some());
         assert!(runtime.find("finding-row-F7").is_some());
@@ -2047,6 +2064,8 @@ mod tests {
         state.workspace_findings.plot_selection = Some((88, 86));
         let mut runtime = Runtime::new(state, crate::view, (1440.0, 1300.0), Env::new(true, 1.0));
         runtime.frame(0.0);
+        assert!(runtime.find("findings-plot-selection-dialog").is_some());
+        click(&mut runtime, "findings-plot-selection-close");
         let rated_count = |runtime: &Runtime<State>| {
             runtime
                 .elements()
@@ -2080,12 +2099,10 @@ mod tests {
         assert!(runtime.find("finding-point-0-0").is_none());
         assert!(runtime.find("findings-unrated-toggle").is_none());
         assert_eq!(rated_count(&runtime), "6 rated");
-        runtime.state.workspace_findings.plot_selection = Some((88, 86));
-        runtime.frame(0.0);
         click(&mut runtime, "findings-plot-stage-screened");
         assert!(runtime.find("finding-point-35-78").is_none());
         assert!(runtime.find("finding-point-18-28").is_none());
-        assert!(runtime.find("findings-plot-selection").is_none());
+        assert!(runtime.find("findings-plot-selection-dialog").is_none());
         let point = runtime
             .elements()
             .into_iter()

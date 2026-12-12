@@ -1136,7 +1136,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>, window_width: f32) ->
         );
     }
     let actions = row().w_full().child(el().grow(1.0)).child(
-        crate::form_button("Done", theme)
+        crate::modal_dialog::footer_button("Done", theme)
             .key("session-insights-done")
             .on_press(close),
     );

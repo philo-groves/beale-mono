@@ -586,6 +586,8 @@ async fn run_model(
             instructions: (provider == Provider::OpenAi).then_some(model_mode.system),
             reasoning_effort: None,
             workspace_root: Some(paths.scratch),
+            research_mode: super::WorkspaceMode::try_from(request.mode)
+                .map_err(|_| "Invalid workspace mode.".to_owned())?,
         };
         let step = tokio::select! {
             step = async {

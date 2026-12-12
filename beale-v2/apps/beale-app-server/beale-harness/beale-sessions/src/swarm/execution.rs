@@ -1,13 +1,27 @@
 use super::{Service, allocation::Candidate};
 use anyhow::Result;
 use beale_contracts::{
-    runner::{Progress, ProgressUpdate},
-    swarm::{Agent, AgentStatus, Run, execution},
+    compute::Selection,
+    runner::{Progress, ProgressUpdate, Purpose},
+    swarm::{Agent, AgentStatus, FlowId, Run, execution},
     swarm_compute::{Request, Response},
 };
 use beale_storage::rusqlite::{OptionalExtension, params};
 use futures_util::future::try_join_all;
 use std::collections::{BTreeMap, BTreeSet};
+
+fn selected_cluster(agent: &Agent, flow: &FlowId, selection: &Selection) -> Option<uuid::Uuid> {
+    if (agent.parent_id.is_none() && agent.role == "main")
+        || (flow == &FlowId::orchestrated() && agent.role == "orchestrator")
+    {
+        selection.lead
+    } else {
+        match agent.purpose {
+            Purpose::Discovery => selection.discovery,
+            Purpose::Validation => selection.validation,
+        }
+    }
+}
 
 impl Service {
     pub(super) async fn execution_snapshot(
@@ -24,10 +38,22 @@ impl Service {
                 })?
                 .collect::<Result<Vec<_>, _>>()?)
         })?;
+        let selection = self.db.session_compute(&request.session_id)?;
+        let inventory = self.db.compute_inventory()?.inventory;
         let mut agents = BTreeMap::new();
+        let mut clusters = BTreeMap::new();
         for encoded in runs {
             let run: Run = serde_json::from_str(&encoded)?;
             for agent in run.agents {
+                let cluster_id = selected_cluster(&agent, &run.flow, &selection);
+                let cluster_name = cluster_id.and_then(|id| {
+                    inventory
+                        .clusters
+                        .iter()
+                        .find(|cluster| cluster.id == id)
+                        .map(|cluster| cluster.name.clone())
+                });
+                clusters.insert(agent.assignment_id.clone(), (cluster_id, cluster_name));
                 agents.insert(agent.assignment_id.clone(), agent);
             }
         }
@@ -65,10 +91,14 @@ impl Service {
                     AgentStatus::Running | AgentStatus::Joining | AgentStatus::Uncertain
                 )
             {
+                let (cluster_id, cluster_name) =
+                    clusters.get(&assignment_id).cloned().unwrap_or_default();
                 members.push(execution::Agent {
                     id: agent.id.clone(),
                     role: agent.role.clone(),
                     last_message: progress.get(&assignment_id).cloned().unwrap_or_default(),
+                    cluster_id,
+                    cluster_name,
                 });
             }
         }
@@ -106,10 +136,13 @@ impl Service {
             if let Some(completed) = host_assignments.get(id) {
                 has_host = true;
                 if !*completed && !agent.status.terminal() {
+                    let (cluster_id, cluster_name) = clusters.get(id).cloned().unwrap_or_default();
                     host_agents.push(execution::Agent {
                         id: agent.id.clone(),
                         role: agent.role.clone(),
                         last_message: progress.get(id).cloned().unwrap_or_default(),
+                        cluster_id,
+                        cluster_name,
                     });
                 }
             }
@@ -190,4 +223,58 @@ fn truncate_commentary(text: &str) -> String {
             (*bytes <= 2048).then_some(character)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_cluster_matches_scheduler_roles_and_purposes() {
+        let lead = uuid::Uuid::from_u128(1);
+        let discovery = uuid::Uuid::from_u128(2);
+        let validation = uuid::Uuid::from_u128(3);
+        let selection = Selection {
+            lead: Some(lead),
+            discovery: Some(discovery),
+            validation: Some(validation),
+            ..Selection::default()
+        };
+        let mut agent = Agent {
+            id: "agent-example".into(),
+            assignment_id: "assignment-example".into(),
+            parent_id: None,
+            role: "main".into(),
+            task: "Example task".into(),
+            purpose: Purpose::Discovery,
+            allow_subdelegation: false,
+            status: AgentStatus::Running,
+            cancel_requested: false,
+            outcome: None,
+        };
+        assert_eq!(
+            selected_cluster(&agent, &FlowId::lineage(), &selection),
+            Some(lead)
+        );
+        agent.parent_id = Some("agent-root-example".into());
+        agent.role = "worker".into();
+        assert_eq!(
+            selected_cluster(&agent, &FlowId::lineage(), &selection),
+            Some(discovery)
+        );
+        agent.purpose = Purpose::Validation;
+        assert_eq!(
+            selected_cluster(&agent, &FlowId::lineage(), &selection),
+            Some(validation)
+        );
+        agent.role = "orchestrator".into();
+        assert_eq!(
+            selected_cluster(&agent, &FlowId::orchestrated(), &selection),
+            Some(lead)
+        );
+        assert_eq!(
+            selected_cluster(&agent, &FlowId::orchestrated(), &Selection::default()),
+            None
+        );
+    }
 }

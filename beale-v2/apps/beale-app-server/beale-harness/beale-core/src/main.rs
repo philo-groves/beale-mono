@@ -70,6 +70,7 @@ async fn run() -> Result<()> {
                     auth,
                     &InferenceRequest {
                         model,
+                        research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
                         messages: vec![TextMessage {
                             role: beale_providers::TextRole::User,
                             text: prompt,

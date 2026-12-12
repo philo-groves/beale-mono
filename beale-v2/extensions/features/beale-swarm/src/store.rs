@@ -54,6 +54,7 @@ pub const MIGRATIONS: &[&str] = &[
      CREATE INDEX IF NOT EXISTS swarm_steering_target ON swarm_steering(run_id,target,sequence);",
     board::MIGRATION,
     activity::MIGRATION,
+    board::CHANNEL_MIGRATION,
 ];
 
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -256,22 +257,46 @@ impl Store {
         operation: &str,
         request: &Delegate,
     ) -> Result<Agent> {
+        self.delegate_for(run_id, parent_id, parent_id, operation, request)
+    }
+    pub fn delegate_for(
+        &self,
+        run_id: &str,
+        sponsor_id: &str,
+        parent_id: &str,
+        operation: &str,
+        request: &Delegate,
+    ) -> Result<Agent> {
         request.validate().map_err(anyhow::Error::msg)?;
         ensure!(identifier(operation), "invalid delegation identity");
         let encoded = serde_json::to_string(request)?;
         self.db.with_connection(|db| {
             let tx=db.transaction()?; let mut run=read(&tx,run_id)?;
-            let prior:Option<(String,String)>=tx.query_row("SELECT request,child_id FROM swarm_lineage_receipts WHERE run_id=?1 AND agent_id=?2 AND operation_id=?3",params![run_id,parent_id,operation],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-            if let Some((old,child))=prior { ensure!(serde_json::from_str::<Delegate>(&old)?==*request,"delegation identity conflict"); return run.agent(&child).cloned().context("missing delegated agent"); }
+            let prior:Option<(String,String)>=tx.query_row("SELECT request,child_id FROM swarm_lineage_receipts WHERE run_id=?1 AND agent_id=?2 AND operation_id=?3",params![run_id,sponsor_id,operation],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+            if let Some((old,child))=prior {
+                ensure!(serde_json::from_str::<Delegate>(&old)?==*request,"delegation identity conflict");
+                let child=run.agent(&child).cloned().context("missing delegated agent")?;
+                ensure!(child.parent_id.as_deref()==Some(parent_id),"delegation parent identity conflict");
+                return Ok(child);
+            }
             ensure!(run.agents.len()<MAX_AGENTS,"Swarm lineage exceeds record limit");
+            if run.flow == FlowId::orchestrated() {
+                let sponsor=run.agent(sponsor_id).context("delegation sponsor is outside Swarm")?;
+                ensure!(sponsor.role=="orchestrator" && sponsor.parent_id.as_deref()==Some(&run.root_agent_id),"only the session orchestrator can approve workers");
+                ensure!(sponsor.status==AgentStatus::Running && sponsor.outcome.is_none() && !sponsor.cancel_requested,"session orchestrator is no longer approving workers");
+                ensure!(run.contains_descendant(sponsor_id,parent_id),"delegation parent is outside orchestrator lineage");
+                ensure!(!request.allow_subdelegation,"orchestrated workers cannot admit agents directly");
+            } else {
+                ensure!(sponsor_id==parent_id,"lineage delegation must use its own parent");
+            }
             let parent=run.agent(parent_id).context("parent is outside Swarm")?;
             ensure!(!parent.status.terminal() && parent.outcome.is_none() && !parent.cancel_requested,"parent is no longer accepting children");
             self.flows.get(&run.flow)?.admit(&run,parent,request)?;
             let child=Agent {id:Uuid::new_v4().to_string(),assignment_id:Uuid::new_v4().to_string(),parent_id:Some(parent_id.into()),role:request.role.clone(),task:request.task.clone(),purpose:request.purpose,allow_subdelegation:request.allow_subdelegation,status:AgentStatus::Queued,cancel_requested:false,outcome:None};
             run.agents.push(child.clone());
             tx.execute("INSERT INTO swarm_members VALUES(?1,?2,?3)",params![child.assignment_id,run_id,child.id])?;
-            tx.execute("INSERT INTO swarm_lineage_receipts VALUES(?1,?2,?3,?4,?5)",params![run_id,parent_id,operation,encoded,child.id])?;
-            activity::record(&tx, run_id, activity::Kind::Spawned, parent_id, Some(&child.id), &child.role)?;
+            tx.execute("INSERT INTO swarm_lineage_receipts VALUES(?1,?2,?3,?4,?5)",params![run_id,sponsor_id,operation,encoded,child.id])?;
+            activity::record(&tx, run_id, activity::Kind::Spawned, sponsor_id, Some(&child.id), &child.role)?;
             save(&tx,&mut run)?; tx.commit()?; Ok(child)
         })
     }

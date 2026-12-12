@@ -4,8 +4,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::icons::{ARCHIVE, CHAT_BUBBLE, FOLDER_OPEN, NEW_RESEARCH, PLUS, QUICK_CHAT, SEARCH};
 use crate::{
-    State, ThemeStyle, design::SIDENAV_ROW_HEIGHT, form_button, modal_dialog,
-    start_session_archive, start_session_load, ui_font, workspace_creation::display_directory,
+    State, ThemeStyle, design::SIDENAV_ROW_HEIGHT, modal_dialog, start_session_archive,
+    start_session_load, ui_font, workspace_creation::display_directory,
 };
 
 struct SidebarAction {
@@ -799,11 +799,11 @@ pub(crate) fn archive_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         );
     }
     let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
-        form_button("Cancel", theme)
+        crate::modal_dialog::footer_button("Cancel", theme)
             .key("home-session-archive-cancel")
             .on_press(close_archive_dialog),
     );
-    let mut confirm = form_button(
+    let mut confirm = crate::modal_dialog::footer_button(
         if state.archive_session_busy {
             "Archiving..."
         } else {

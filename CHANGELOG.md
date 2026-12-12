@@ -6,6 +6,16 @@
 
 #### Added
 
+- V2 OpenAI supports GPT-6.3 Astra when Daybreak is None. The Daybreak Mode form has a research-mode selector; Security defaults to Blue and other modes to None. The existing Security choice is retained, and inference routing uses each workspace's saved mode across app servers. Protocol 3.46 requires updating Desktop and participating app servers together.
+
+- V2 Swarm Status animates active agent hexagon edges and shows directional hexagon transfers for successful findings, surfaces, artifacts, and messages tool activity. Agent hexagons briefly grow for writes and shrink for nonempty reads; inference calls remain outside the visualization.
+
+- V2 Swarm Status Findings, Surfaces, and Artifacts cards show workspace totals and counts created in the selected session. Object-count API version 2 adds session-scoped counts; update Desktop and app servers together.
+
+- V2 Swarm messaging has Workspace, Session, and Shout channels. Workspace preserves reusable notes across sessions; Session coordinates agents across runs in one session; Shout reaches agents sharing a Local Only host, VM, or container across workspaces and primary app servers. Recent peer Shouts are supplied before inference. Swarm schema 21 and app-server Swarm-compute schema 8 add channel and resource ownership; peer protocol 6 requires participating app servers to update together.
+
+- V2 bundles an OpenCode Browse Agent Plugin wrapper with the upstream Browse logo in its plugin card. Its MCP server runs on the session's primary app server, so local and remote VM/container agents use one paired browser through host-routed plugin calls. Browse must be installed and paired on that app server before use.
+
 - V2 header quick access includes Automations with job and event-listener setup, plus Future jobs and Active and Past runs in third-tier lists.
 
 - V2 Automations can schedule independent local single-agent jobs with UTC cron expressions or one-time ISO dates and optional time limits. A model can build and test a web/API event listener from a prompt; the app server polls its saved rule and starts a local session on a new matching event. Host migration 9 stores independent automation definitions and runs. Protocol 3.43 requires updating Desktop and app servers together.
@@ -22,11 +32,37 @@
 
 - V2 command execution offers an installed-shell selector for POSIX `sh`, Bash, zsh, fish, PowerShell 7, Windows PowerShell, and Command Prompt. Linux guest images can use `sh` or zsh without Bash. macOS hosts and guests, and Linux guests with zsh as their login shell, use zsh for native commands. Protocol 3.36 and guest protocol 1.9 require updating Desktop, app servers, and guest runners together.
 
-- V2 Swarm topology shows workspace totals for enabled Findings, Surfaces, and Artifacts.
+- V2 Swarm Status stacks Inference, Findings, Surfaces, Artifacts, and Messages cards beside cluster honeycombs. Agent hexagons and the legend show their execution app-server colors; an adaptive grid places cluster labels immediately above their honeycombs. Execution snapshot API version 2 adds selected cluster identity and requires Desktop and app servers to update together.
 
-- V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Its live topology groups agent placement and resource capacity by app server, with surrounding Inference and enabled feature storage cards.
+- V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Status groups active subagents by selected compute cluster.
 
 #### Changed
+
+- V2 New Research keeps workspace selection in the main content area and places Capacity and Time Left in the composer ribbon. Time Left displays the saved session deadline as a live shorthand countdown or ∞ when unset. Session detail protocol 3.47 requires Desktop and app-server updates together.
+
+- V2 Swarm Messaging moves channel selection to the header, uses role names for directed recipients, and scrolls messages with edge fades. The active-agent fraction and manual Refresh control leave the header. Board API version 3 includes recipient roles; update Desktop and app servers together.
+
+- V2 Swarm workers, including reviewers, can request nested subagents through the message board. The orchestrator alone approves and spawns them under the requesting worker's lineage; session limits and admission rules still apply.
+
+- V2 modal panels and default footer buttons use the main content background across themes; accented actions keep their distinct fills.
+
+- V2 session composer workspace, model, and Max Agents menus use the main content background with rounded 1px borders.
+
+- V2 orchestrator event hover panels show the full event detail, participants, time, run, and sequence in a scrollable popout matching the session sidenav menus.
+
+- V2 session sidenav popouts for usage, subagents, findings, and resource agents match the main content background with a rounded 1px border.
+
+- V2 session sidenav uses the header's robot icon and lighter 16-point marks for tracking, usage, and findings.
+
+- V2 Dark and Light default surfaces, chrome, text, and UI accents use greyscale. Dark content is black with white accents; Light content is white with black accents. Semantic status and chart colors remain distinct, and custom palette overrides remain available.
+
+- V2 header tabs, quick access and session sidebar buttons, and Windows window controls fade slightly while the window is unfocused, then restore on focus.
+
+- V2 Findings Plot opens a standard modal listing findings that share a scored point, instead of expanding the list below the chart.
+
+- V2 plugin cards show only Skills and MCP Servers counts.
+
+- V2 Hive clusters label app-server members Inference Servers. VM and container members place agent loops; inference servers route model calls. New sessions check model access on every selected inference server. Running sessions try another selected server when a peer is unavailable or inference fails, then use the owning app server. Protocol 3.45 requires updating Desktop and participating app servers together.
 
 - V2 Hive container setup selects one owning app server. Hive discovers containers from connected app servers and catalogs them for cross-host cluster membership and Swarm placement. Existing multi-host definitions remain readable. Protocol 3.44 adds peer container inventory reads; update Desktop and app servers together.
 
@@ -295,6 +331,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 Desktop keeps the session sidenav slot in place while switching between sessions, preventing the main content from widening and snapping back during a load.
 
 - V2 Hive refreshes containers from connected app servers under their canonical host IDs, so they appear in Virtualization and cluster member choices. Failed remote reads are reported in those views.
 
@@ -760,6 +798,8 @@
 
 #### Added
 
+- Bundled Agent Plugin packages are discoverable alongside user-installed packages. Bundled package names take precedence over same-named user packages; plugin MCP execution stays with the session owner while guest runners receive only model-readable plugin resources.
+
 - Feature Details responses include separate workspace-mode tool names and guidance; feature summaries include tool-count ranges. Update the app server to use mode tabs and card ranges.
 
 - The Findings feature exposes an authenticated, workspace-scoped, paged read of a session's active findings and current ratings. Update app servers for the Desktop sidenav count and popout.
@@ -960,6 +1000,8 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 guest sessions include the saved time-limit deadline in their initial session event, so Time Left begins counting down when research starts.
 
 - V2 stopped guest assignments no longer renew their leases through background heartbeats. Cancelled Swarm workers can expire for interrupted-outcome reconciliation, and replacing a stopped runner settles its cancelled assignments instead of restarting them.
 

@@ -565,6 +565,7 @@ async fn ask(
     let user = json!({"request": input, "auto_review_denial": prior_denial}).to_string();
     let inference = InferenceRequest {
         model: model.to_owned(),
+        research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
         messages: vec![
             TextMessage {
                 role: TextRole::System,

@@ -506,7 +506,12 @@ struct DaybreakRowSpec {
     description: &'static str,
 }
 
-const DAYBREAK_ROWS: [DaybreakRowSpec; 2] = [
+const DAYBREAK_ROWS: [DaybreakRowSpec; 3] = [
+    DaybreakRowSpec {
+        mode: DaybreakMode::None,
+        label: "None",
+        description: "Use models without Daybreak access.",
+    },
     DaybreakRowSpec {
         mode: DaybreakMode::Blue,
         label: "Daybreak Blue",
@@ -547,6 +552,7 @@ const TYPOGRAPHY_ROWS: [TypographyRowSpec; 2] = [
 const NAVIGATION_RAIL_WIDTH: f32 = 50.0;
 const NAVIGATION_SHELL_INSET: f32 = 6.0;
 const NAVIGATION_HEADER_HEIGHT: f32 = 44.0;
+const UNFOCUSED_HEADER_OPACITY: f32 = 0.76;
 const MACOS_TRAFFIC_LIGHT_ORIGIN: (f32, f32) = (15.0, 18.0);
 const HEADER_TITLE_INSET: f32 = 5.0;
 const SIDENAV_BOTTOM_GAP: f32 = 6.0;
@@ -562,19 +568,8 @@ const SIDENAV_MAX_WIDTH: f32 = 420.0;
 /// Below this window width the sidenav yields its space to content until the window widens.
 const SIDENAV_AUTO_COLLAPSE_WIDTH: f32 = 1000.0;
 const CANVAS_MIN_CONTENT_WIDTH: f32 = 320.0;
-const CONTENT_SURFACE_COLOR: &str = "#0d0d0d";
-
-fn dark_content_is_black(appearance: &AppearancePreferences) -> bool {
-    appearance.theme == AppearanceTheme::Dark
-        && appearance.palette_color_is_default(AppearanceTheme::Dark, PaletteColor::Panel)
-}
-
 fn content_surface_background(appearance: &AppearancePreferences) -> Color {
-    if dark_content_is_black(appearance) {
-        Color::BLACK
-    } else {
-        appearance.style().color(CONTENT_SURFACE_COLOR)
-    }
+    appearance.style().content_surface_background()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -660,6 +655,8 @@ struct State {
     new_research_goal_mode: bool,
     new_research_time_limit_minutes: TextEdit,
     new_research_swarm_max_agents: TextEdit,
+    new_research_capacity_open: bool,
+    new_research_time_left_open: bool,
     session_swarm_limit_open: bool,
     session_swarm_limit_edit: TextEdit,
     session_swarm_limit_busy: bool,
@@ -712,6 +709,7 @@ struct State {
     session_swarm_panel: swarm_graph::Panel,
     swarm_board: swarm_graph::BoardViewer,
     hovered_header_tab: Option<String>,
+    window_focused: bool,
     header_quick_access_open: bool,
     header_quick_access_group: research_header::QuickAccessGroup,
     header_quick_access_button_hovered: bool,
@@ -747,6 +745,7 @@ struct State {
     session_execution_hovered: Option<String>,
     session_execution_popup: Option<String>,
     session_execution_popup_hovered: bool,
+    swarm_visual: swarm_graph::VisualActivity,
     swarm_object_counts: Option<beale_contracts::swarm::objects::Response>,
     swarm_object_counts_loading: bool,
     swarm_object_counts_requested_at: Option<std::time::Instant>,
@@ -914,9 +913,12 @@ struct State {
     source_saving: [bool; 5],
     source_errors: [String; 5],
     daybreak_mode: DaybreakMode,
+    daybreak_modes: [DaybreakMode; 6],
+    daybreak_research_mode: beale_contracts::workspace_mode::WorkspaceMode,
     daybreak_saving: bool,
     daybreak_error: String,
     model_catalogs: [Option<ModelCatalog>; 10],
+    model_catalog_research_modes: [Option<beale_contracts::workspace_mode::WorkspaceMode>; 10],
     model_loading: [bool; 10],
     model_errors: [String; 10],
     model_saving: bool,
@@ -940,6 +942,7 @@ struct State {
     settings_scroll: SettingsScroll,
     workspace_scroll: SettingsScroll,
     workspace_surface_graph_scroll: SettingsScroll,
+    workspace_surface_hovered: Option<String>,
     swarm_graph_scroll: SettingsScroll,
     findings_lane_scrolls: [SettingsScroll; 4],
 }
@@ -996,6 +999,8 @@ impl Default for State {
             new_research_swarm_max_agents: TextEdit::new(
                 beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string(),
             ),
+            new_research_capacity_open: false,
+            new_research_time_left_open: false,
             session_swarm_limit_open: false,
             session_swarm_limit_edit: TextEdit::new(
                 beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string(),
@@ -1050,6 +1055,7 @@ impl Default for State {
             session_swarm_panel: swarm_graph::Panel::Status,
             swarm_board: swarm_graph::BoardViewer::default(),
             hovered_header_tab: None,
+            window_focused: true,
             header_quick_access_open: false,
             header_quick_access_group: research_header::QuickAccessGroup::default(),
             header_quick_access_button_hovered: false,
@@ -1085,6 +1091,7 @@ impl Default for State {
             session_execution_hovered: None,
             session_execution_popup: None,
             session_execution_popup_hovered: false,
+            swarm_visual: swarm_graph::VisualActivity::default(),
             swarm_object_counts: None,
             swarm_object_counts_loading: false,
             swarm_object_counts_requested_at: None,
@@ -1259,9 +1266,19 @@ impl Default for State {
             source_saving: [false; 5],
             source_errors: std::array::from_fn(|_| String::new()),
             daybreak_mode: DaybreakMode::Blue,
+            daybreak_modes: [
+                DaybreakMode::Blue,
+                DaybreakMode::None,
+                DaybreakMode::None,
+                DaybreakMode::None,
+                DaybreakMode::None,
+                DaybreakMode::None,
+            ],
+            daybreak_research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
             daybreak_saving: false,
             daybreak_error: String::new(),
             model_catalogs: std::array::from_fn(|_| None),
+            model_catalog_research_modes: [None; 10],
             model_loading: [false; 10],
             model_errors: std::array::from_fn(|_| String::new()),
             model_saving: false,
@@ -1285,6 +1302,7 @@ impl Default for State {
             workspace_surface_graph_scroll: SettingsScroll::for_key(
                 "workspace-surface-network-scroll",
             ),
+            workspace_surface_hovered: None,
             swarm_graph_scroll: SettingsScroll::for_key("session-swarm-graph-scroll"),
             findings_lane_scrolls: findings_view::lane_scrolls(),
         }
@@ -1567,9 +1585,21 @@ impl State {
                 self.fleet.select_tab(section, tab);
             }
             ViewLocation::Providers(provider) => {
+                let refresh_models = self.primary_view == PrimaryView::NewResearch
+                    || [AuthMethod::Subscription, AuthMethod::ApiKey]
+                        .into_iter()
+                        .any(|method| {
+                            let index = catalog_index(Provider::OpenAi, method);
+                            self.model_catalogs[index].is_some()
+                                && self.model_catalog_research_modes[index]
+                                    != Some(self.daybreak_research_mode)
+                        });
                 self.primary_view = PrimaryView::Settings;
                 self.settings_section = SettingsSection::Providers;
                 self.selected = provider;
+                if refresh_models {
+                    refresh_openai_model_catalogs(self);
+                }
             }
             ViewLocation::Appearance(tab) => {
                 self.primary_view = PrimaryView::Settings;
@@ -1603,6 +1633,8 @@ impl State {
         self.feature_details_generation = self.feature_details_generation.wrapping_add(1);
         self.selection_menu = None;
         self.composer_menu_open = false;
+        self.new_research_capacity_open = false;
+        self.new_research_time_left_open = false;
         hive_inventory_view::close(self);
         fleet_view::close_edit_vm(self);
         self.color_picker = None;
@@ -1723,6 +1755,7 @@ impl State {
         self.session_execution_popup = None;
         self.session_execution_hovered = None;
         self.session_execution_popup_hovered = false;
+        self.swarm_visual.clear();
         self.session_usage_snapshot_index = 0;
         self.session_insights_open = false;
         self.session_subagent_expanded = [false; 3];
@@ -1743,6 +1776,8 @@ impl State {
             self.new_research_time_limit_minutes.clear();
             self.new_research_swarm_max_agents =
                 TextEdit::new(beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string());
+            self.new_research_capacity_open = false;
+            self.new_research_time_left_open = false;
             self.session_swarm_limit_open = false;
             self.session_swarm_limit_busy = false;
         }
@@ -1753,6 +1788,7 @@ impl State {
                 .map(|item| item.id.clone())
         };
         self.navigate_to(ViewLocation::NewResearch);
+        refresh_openai_model_catalogs(self);
     }
 
     fn start_new_research_in_workspace(&mut self, workspace_id: String) {
@@ -1762,6 +1798,7 @@ impl State {
             self.new_research_prompt.clear();
         }
         self.new_research_workspace_id = Some(workspace_id);
+        refresh_openai_model_catalogs(self);
         new_research::reconcile_compute_selections(self);
     }
 
@@ -1826,6 +1863,8 @@ impl State {
         self.session_agent_started_at.clear();
         match result {
             Ok(detail) => {
+                let has_activity =
+                    session_sidenav::has_campaign_activity(&detail) || !detail.subagents.is_empty();
                 self.session_live_events.clear();
                 self.session_agent_tab_manual = false;
                 self.session_work_expanded.clear();
@@ -1835,7 +1874,6 @@ impl State {
                 self.session_usage_snapshot_index = 0;
                 self.session_insights_open = false;
                 self.session_subagent_expanded = [false; 3];
-                self.open_session_sidenav_for_activity(&detail);
                 self.clear_tool_detail();
                 if let Some(summary) = &detail.summary {
                     self.new_research_workspace_id = Some(summary.workspace_id.clone());
@@ -1853,6 +1891,7 @@ impl State {
                 }
                 self.active_session = Some(detail);
                 self.canvas_subagent = None;
+                self.set_session_sidenav_after_load(has_activity);
                 if let Some(role) = self.active_session.as_ref().and_then(|detail| {
                     detail
                         .messages
@@ -1867,6 +1906,7 @@ impl State {
                 self.session_error.clear();
             }
             Err(error) => {
+                self.set_session_sidenav_after_load(false);
                 beale_host_log::error!("session load failed: {error}");
                 self.session_error = error;
                 if !self.session_live_events.is_empty() {
@@ -1982,6 +2022,13 @@ impl State {
                 self.session_live_events.push(event);
             }
             Ok(SessionStreamKind::ToolFinished) => {
+                let visual_agent = self
+                    .active_session
+                    .as_ref()
+                    .and_then(|detail| detail.summary.as_ref())
+                    .map(|summary| summary.id.as_str())
+                    .filter(|session_id| self.swarm_visual.record_tool(session_id, &event))
+                    .map(|_| event.subagent_id.clone());
                 if session_sidenav::campaign_activity_event(&event) {
                     self.activate_session_sidenav();
                 }
@@ -2003,6 +2050,17 @@ impl State {
                         self.tool_detail_error.clear();
                     }
                 }
+                if let Some(agent_id) = visual_agent
+                    && !swarm_graph::current_execution(self).is_some_and(|snapshot| {
+                        snapshot.servers.iter().any(|server| {
+                            server.resources.iter().any(|resource| {
+                                resource.agents.iter().any(|agent| agent.id == agent_id)
+                            })
+                        })
+                    })
+                {
+                    session_sidenav::start_execution_load(self);
+                }
             }
             Ok(SessionStreamKind::SubagentsSpawned) => self.activate_session_sidenav(),
             Ok(SessionStreamKind::SubagentStarted | SessionStreamKind::SubagentCompleted) => {
@@ -2014,6 +2072,7 @@ impl State {
                 }
                 self.session_live_events.push(event);
                 self.activate_session_sidenav();
+                session_sidenav::start_execution_load(self);
             }
             Ok(SessionStreamKind::UsageUpdated) => self.session_live_events.push(event),
             Ok(SessionStreamKind::TurnCompleted) => {
@@ -2075,6 +2134,15 @@ impl State {
     fn open_session_sidenav_for_activity(&mut self, detail: &SessionDetail) {
         if session_sidenav::has_campaign_activity(detail) || !detail.subagents.is_empty() {
             self.activate_session_sidenav();
+        }
+    }
+
+    fn set_session_sidenav_after_load(&mut self, has_activity: bool) {
+        if has_activity {
+            self.activate_session_sidenav();
+        } else {
+            self.session_sidenav_visible = false;
+            self.session_sidenav_triggered = false;
         }
     }
 
@@ -2772,6 +2840,8 @@ fn begin_session_stream_after(
         };
     }
     state.new_research_prompt.clear();
+    state.new_research_capacity_open = false;
+    state.new_research_time_left_open = false;
     state.session_input_history.reset();
     let timer_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let timer_handle = handle.clone();
@@ -3024,7 +3094,6 @@ fn start_session_load(state: &mut State, id: String) {
     state.session_steering_pending = false;
     state.session_stopping = false;
     state.session_stop_pending = false;
-    state.session_sidenav_visible = false;
     state.session_sidenav_triggered = false;
     state.session_usage_menu = None;
     state.session_usage_row_hovered = None;
@@ -3095,6 +3164,11 @@ fn start_session_load(state: &mut State, id: String) {
                     if !recovery.unresolved_tools.is_empty() {
                         state.active_session = detail;
                         state.session_loading_id = None;
+                        let has_activity = state.active_session.as_ref().is_some_and(|detail| {
+                            session_sidenav::has_campaign_activity(detail)
+                                || !detail.subagents.is_empty()
+                        });
+                        state.set_session_sidenav_after_load(has_activity);
                         session_recovery::show(state, recovery);
                         return;
                     }
@@ -3102,6 +3176,11 @@ fn start_session_load(state: &mut State, id: String) {
                         let stop_requested = recovery.stop_requested;
                         state.active_session = detail;
                         state.session_loading_id = None;
+                        let has_activity = state.active_session.as_ref().is_some_and(|detail| {
+                            session_sidenav::has_campaign_activity(detail)
+                                || !detail.subagents.is_empty()
+                        });
+                        state.set_session_sidenav_after_load(has_activity);
                         state.new_research_workspace_id = Some(request.workspace_id.clone());
                         begin_session_stream_after(
                             state,
@@ -3744,7 +3823,23 @@ fn start_model_list(state: &mut State, provider: Provider, method: AuthMethod) {
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
         return;
     };
-    let requested_daybreak_mode = (provider == Provider::OpenAi).then_some(state.daybreak_mode);
+    let research_mode =
+        if provider == Provider::OpenAi && state.primary_view == PrimaryView::NewResearch {
+            state
+                .workspaces
+                .iter()
+                .find(|workspace| {
+                    state.new_research_workspace_id.as_deref() == Some(workspace.id.as_str())
+                })
+                .and_then(|workspace| {
+                    beale_contracts::workspace_mode::WorkspaceMode::try_from(workspace.mode).ok()
+                })
+                .unwrap_or_default()
+        } else {
+            state.daybreak_research_mode
+        };
+    let requested_daybreak_mode = (provider == Provider::OpenAi)
+        .then_some((research_mode, state.daybreak_modes[research_mode as usize]));
     state.model_loading[index] = true;
     state.model_errors[index].clear();
     std::thread::spawn(move || {
@@ -3756,11 +3851,35 @@ fn start_model_list(state: &mut State, provider: Provider, method: AuthMethod) {
                 .enable_all()
                 .build()
                 .map_err(|_| "Could not initialize model connection".to_owned())?;
-            runtime.block_on(provider_models::list(&client, addr, provider.id(), method))
+            runtime.block_on(provider_models::list(
+                &client,
+                addr,
+                provider.id(),
+                method,
+                research_mode,
+            ))
         })();
         handle.update(move |state, _| {
             state.model_loading[index] = false;
-            if requested_daybreak_mode.is_some_and(|mode| mode != state.daybreak_mode) {
+            let current_research_mode = if state.primary_view == PrimaryView::NewResearch {
+                state
+                    .workspaces
+                    .iter()
+                    .find(|workspace| {
+                        state.new_research_workspace_id.as_deref() == Some(workspace.id.as_str())
+                    })
+                    .and_then(|workspace| {
+                        beale_contracts::workspace_mode::WorkspaceMode::try_from(workspace.mode)
+                            .ok()
+                    })
+                    .unwrap_or_default()
+            } else {
+                state.daybreak_research_mode
+            };
+            if requested_daybreak_mode.is_some_and(|(research_mode, mode)| {
+                research_mode != current_research_mode
+                    || mode != state.daybreak_modes[research_mode as usize]
+            }) {
                 state.model_catalogs[index] = None;
                 start_model_list(state, provider, method);
                 return;
@@ -3774,11 +3893,28 @@ fn start_model_list(state: &mut State, provider: Provider, method: AuthMethod) {
                 return;
             }
             match result {
-                Ok(catalog) => state.model_catalogs[index] = Some(catalog),
+                Ok(catalog) => {
+                    state.model_catalogs[index] = Some(catalog);
+                    state.model_catalog_research_modes[index] = Some(research_mode);
+                }
                 Err(error) => state.model_errors[index] = error,
             }
         });
     });
+}
+
+fn refresh_openai_model_catalogs(state: &mut State) {
+    for method in [AuthMethod::Subscription, AuthMethod::ApiKey] {
+        let index = catalog_index(Provider::OpenAi, method);
+        state.model_catalogs[index] = None;
+        state.model_catalog_research_modes[index] = None;
+        let status = &state.auth_status[Provider::OpenAi.index()];
+        if (method == AuthMethod::Subscription && status.subscription)
+            || (method == AuthMethod::ApiKey && status.api_key)
+        {
+            start_model_list(state, Provider::OpenAi, method);
+        }
+    }
 }
 
 fn start_lead_save(state: &mut State, provider: Provider) {
@@ -3905,11 +4041,15 @@ fn start_source_save(state: &mut State, provider: Provider, method: AuthMethod) 
 }
 
 fn start_daybreak_save(state: &mut State, mode: DaybreakMode) {
+    let research_mode = state.daybreak_research_mode;
     if state.daybreak_saving
         || !state.auth_loaded
         || !matches!(state.connection, ConnectionStatus::Connected { .. })
-        || !matches!(mode, DaybreakMode::Blue | DaybreakMode::Red)
-        || state.daybreak_mode == mode
+        || !matches!(
+            mode,
+            DaybreakMode::None | DaybreakMode::Blue | DaybreakMode::Red
+        )
+        || state.daybreak_modes[research_mode as usize] == mode
     {
         return;
     }
@@ -3928,13 +4068,21 @@ fn start_daybreak_save(state: &mut State, mode: DaybreakMode) {
                 .enable_all()
                 .build()
                 .map_err(|_| "Could not initialize app-server connection".to_owned())?;
-            runtime.block_on(provider_auth::set_daybreak_mode(&client, addr, mode))
+            runtime.block_on(provider_auth::set_daybreak_mode(
+                &client,
+                addr,
+                mode,
+                research_mode,
+            ))
         })();
         handle.update(move |state, _| {
             state.daybreak_saving = false;
             match result {
                 Ok(()) => {
-                    state.daybreak_mode = mode;
+                    state.daybreak_modes[research_mode as usize] = mode;
+                    if research_mode == beale_contracts::workspace_mode::WorkspaceMode::Security {
+                        state.daybreak_mode = mode;
+                    }
                     for method in [AuthMethod::Subscription, AuthMethod::ApiKey] {
                         let index = catalog_index(Provider::OpenAi, method);
                         state.model_catalogs[index] = None;
@@ -3979,6 +4127,7 @@ fn start_model_save(
         ModelRole::Lead => (id, catalog.small.clone()),
         ModelRole::Small => (catalog.lead.clone(), id),
     };
+    let research_mode = state.model_catalog_research_modes[index].unwrap_or_default();
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
         return;
     };
@@ -4001,6 +4150,7 @@ fn start_model_save(
                 method,
                 lead.clone(),
                 small.clone(),
+                research_mode,
             ))
         })();
         handle.update(move |state, _| {
@@ -4227,7 +4377,7 @@ fn selection_menu_anchor(menu: SelectionMenu) -> String {
         SelectionMenu::ResearchKit => "workspace-research-kit-control",
         SelectionMenu::WorkspaceMode => "workspace-mode-control",
         SelectionMenu::SurfaceFilter => "workspace-surface-filter-control",
-        SelectionMenu::ResearchWorkspace => "new-research-workspace-control",
+        SelectionMenu::ResearchWorkspace => "new-research-heading-workspace-control",
         SelectionMenu::ResearchWorkspaceHeading => "new-research-heading-workspace-control",
         SelectionMenu::QuickChatWorkspace => "quick-chat-workspace-control",
         SelectionMenu::SurfaceKind => "workspace-surface-kind-control",
@@ -4342,6 +4492,7 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
         SelectionMenu::SurfaceFilter => workspace_view::select_surface_filter(state, &value),
         SelectionMenu::ResearchWorkspace | SelectionMenu::ResearchWorkspaceHeading => {
             state.new_research_workspace_id = Some(value);
+            refresh_openai_model_catalogs(state);
             new_research::reconcile_compute_selections(state);
         }
         SelectionMenu::ResearchCompute(purpose) => {
@@ -4797,6 +4948,12 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         .continuous_corners()
         .fill(color("#303030"))
         .border(1.0, color("#3a3a3a"))
+        .opacity(if state.window_focused {
+            1.0
+        } else {
+            UNFOCUSED_HEADER_OPACITY
+        })
+        .opacity_motion(rune::Spring::NONE)
         .window_drag();
     if state.primary_view == PrimaryView::Settings {
         title = title
@@ -4936,7 +5093,14 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         .window_drag();
     let mut show_quick_access_divider = false;
     if let Some((tabs, show_divider)) = research_header::tabs(state, theme, window_width) {
-        title_area = title_area.child(tabs);
+        title_area = title_area.child(
+            tabs.opacity(if state.window_focused {
+                1.0
+            } else {
+                UNFOCUSED_HEADER_OPACITY
+            })
+            .opacity_motion(rune::Spring::NONE),
+        );
         show_quick_access_divider = show_divider;
     } else if state.primary_view != PrimaryView::Home {
         title_area = title_area.child(title);
@@ -4956,7 +5120,15 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         .child(el().w(prefix_width).h_full().child(left))
         .child(title_area);
     if in_session(state) {
-        bar = bar.child(session_sidenav_toggle(state.session_sidenav_visible, theme));
+        bar = bar.child(
+            session_sidenav_toggle(state.session_sidenav_visible, theme)
+                .opacity(if state.window_focused {
+                    1.0
+                } else {
+                    UNFOCUSED_HEADER_OPACITY
+                })
+                .opacity_motion(rune::Spring::NONE),
+        );
     }
     if cfg!(target_os = "windows") {
         bar = bar.child(
@@ -4964,6 +5136,12 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
                 .key("header-window-controls")
                 .h_full()
                 .center_y()
+                .opacity(if state.window_focused {
+                    1.0
+                } else {
+                    UNFOCUSED_HEADER_OPACITY
+                })
+                .opacity_motion(rune::Spring::NONE)
                 .child(window_control(
                     "header-minimize",
                     "Minimize",
@@ -5853,12 +6031,12 @@ fn daybreak_option(state: &State, spec: &DaybreakRowSpec) -> El {
     let theme = state.appearance.style();
     let color = |value| theme.color(value);
     let mode = spec.mode;
-    let selected = state.daybreak_mode == mode;
+    let selected = state.daybreak_modes[state.daybreak_research_mode as usize] == mode;
     form_item_row()
-        .key(if mode == DaybreakMode::Blue {
-            "daybreak-blue"
-        } else {
-            "daybreak-red"
+        .key(match mode {
+            DaybreakMode::None => "daybreak-none",
+            DaybreakMode::Blue => "daybreak-blue",
+            _ => "daybreak-red",
         })
         .role("radio")
         .label(spec.label)
@@ -5895,11 +6073,33 @@ fn daybreak_option(state: &State, spec: &DaybreakRowSpec) -> El {
 fn daybreak_settings(state: &State) -> El {
     let theme = state.appearance.style();
     let color = |value| theme.color(value);
+    let mut research_modes = design::segmented_control(theme)
+        .key("daybreak-research-modes")
+        .label("Research mode");
+    for mode in beale_contracts::workspace_mode::WorkspaceMode::ALL {
+        let selected = state.daybreak_research_mode == mode;
+        research_modes = research_modes.child(
+            design::segmented_tab(
+                mode.label().trim_end_matches(" Mode"),
+                None,
+                selected,
+                true,
+                theme,
+            )
+            .key(format!("daybreak-research-{}", mode as i32))
+            .on_press(move |state: &mut State| {
+                state.daybreak_research_mode = mode;
+                refresh_openai_model_catalogs(state);
+            }),
+        );
+    }
     let mut section = col().w_full().gap(12.0).child(settings_form(
         DAYBREAK_FORM,
-        DAYBREAK_ROWS
-            .iter()
-            .map(|spec| daybreak_option(state, spec)),
+        std::iter::once(el().py(16.0).child(research_modes)).chain(
+            DAYBREAK_ROWS
+                .iter()
+                .map(|spec| daybreak_option(state, spec)),
+        ),
         theme,
     ));
     if !state.daybreak_error.is_empty() {
@@ -6718,6 +6918,19 @@ fn poll_surface_hexagons(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     true
 }
 
+fn poll_app(state: &mut State, now: f64, tx: &mut Tx) -> bool {
+    let animated = poll_surface_hexagons(state, now, tx);
+    let countdown = state.primary_view == PrimaryView::NewResearch
+        && state
+            .active_session
+            .as_ref()
+            .is_some_and(|detail| detail.time_limit_soft_ms != 0);
+    if countdown && !animated {
+        tx.wake_after(Duration::from_secs(1));
+    }
+    animated || countdown
+}
+
 fn view(state: &State, cx: &mut Cx<State>) -> El {
     let _text_size_scope = RenderTextSizeScope::enter(state.appearance.text_size);
     let theme = state.appearance.style();
@@ -6939,7 +7152,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if !(state.canvas_open && compact_auxiliary) {
         settings_surface = settings_surface.child(main_content);
     }
-    if in_session(state)
+    if (in_session(state) || state.session_loading_id.is_some())
         && state.session_sidenav_visible
         && !state.canvas_open
         && !compact_auxiliary
@@ -6956,7 +7169,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     Transition::offset(session_sidenav::WIDTH + session_sidenav::INSET, 0.0)
                         .combined(Transition::opacity()),
                 )
-                .child(session_sidenav::stack(state, theme)),
+                .child(if state.active_session.is_some() {
+                    session_sidenav::stack(state, theme)
+                } else {
+                    el()
+                }),
         );
     }
     if state.canvas_open {
@@ -7011,7 +7228,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         settings_surface = settings_surface.child(sidenav_resize_handle(state.sidenav_width));
     }
     body = body.child(settings_surface);
-    let mut window = col().key("window").role("window").w_full().h_full();
+    let mut window = col()
+        .key("window")
+        .role("window")
+        .w_full()
+        .h_full()
+        .on_window_focus(|state: &mut State, focused, _| state.window_focused = focused);
     if cfg!(target_os = "windows") && !state.native_window_border {
         window = window.padding(1.0).fill(color("#323232"));
     }
@@ -7221,7 +7443,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     if in_session(state)
         && state.session_sidenav_visible
         && !state.canvas_open
-        && let Some(tooltip) = session_sidenav::activity_tooltip(state, theme)
+        && let Some(tooltip) = session_sidenav::activity_popup(state, theme)
     {
         window = window.child(tooltip);
     }
@@ -7534,43 +7756,51 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::SourcePriority { .. } => ("Source Priority", 178.0),
                     SelectionMenu::Model { .. } => ("Choose model", 380.0),
                 };
-                window = window.child(
-                    in_place_menu::panel(
-                        selection_menu_anchor(menu),
-                        in_place_menu::MenuSpec {
-                            title,
-                            width,
-                            item_help: None,
+                let selection_panel = in_place_menu::panel(
+                    selection_menu_anchor(menu),
+                    in_place_menu::MenuSpec {
+                        title,
+                        width,
+                        item_help: None,
+                    },
+                    state.menu_cursor.min(items.len() - 1),
+                    items,
+                    theme,
+                    (
+                        move |s: &mut State, index| {
+                            if s.selection_menu == Some(menu) {
+                                s.menu_cursor = index;
+                            }
                         },
-                        state.menu_cursor.min(items.len() - 1),
-                        items,
-                        theme,
-                        (
-                            move |s: &mut State, index| {
-                                if s.selection_menu == Some(menu) {
-                                    s.menu_cursor = index;
-                                }
-                            },
-                            move |s: &mut State, value, tx| {
-                                choose_selection_menu_item(s, menu, value, tx);
-                            },
-                        ),
-                    )
-                    .modal(true, move |s: &mut State| {
-                        s.selection_menu = None;
-                        if matches!(menu, SelectionMenu::AutomationList) {
-                            s.close_sidenav_flyout();
-                        }
-                    })
-                    .on_layout_tx(|s: &mut State, _, tx| {
-                        if s.menu_reveal_pending {
-                            s.menu_reveal_pending = false;
-                            tx.scroll_into_view_in(
-                                "selection-menu-scroll",
-                                format!("selection-menu-item-{}", s.menu_cursor),
-                            );
-                        }
-                    }),
+                        move |s: &mut State, value, tx| {
+                            choose_selection_menu_item(s, menu, value, tx);
+                        },
+                    ),
+                );
+                let selection_panel = if menu == SelectionMenu::ResearchWorkspace {
+                    selection_panel
+                        .fill(content_surface_background(&state.appearance))
+                        .border(1.0, theme.color("#3a3a3a"))
+                } else {
+                    selection_panel
+                };
+                window = window.child(
+                    selection_panel
+                        .modal(true, move |s: &mut State| {
+                            s.selection_menu = None;
+                            if matches!(menu, SelectionMenu::AutomationList) {
+                                s.close_sidenav_flyout();
+                            }
+                        })
+                        .on_layout_tx(|s: &mut State, _, tx| {
+                            if s.menu_reveal_pending {
+                                s.menu_reveal_pending = false;
+                                tx.scroll_into_view_in(
+                                    "selection-menu-scroll",
+                                    format!("selection-menu-item-{}", s.menu_cursor),
+                                );
+                            }
+                        }),
                 );
             }
         }
@@ -7588,6 +7818,22 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             }),
         );
     }
+    if state.primary_view == PrimaryView::NewResearch && state.new_research_capacity_open {
+        window = window.child(new_research::draft_capacity_menu(state, theme).modal(
+            true,
+            |state: &mut State| {
+                state.new_research_capacity_open = false;
+            },
+        ));
+    }
+    if state.primary_view == PrimaryView::NewResearch && state.new_research_time_left_open {
+        window = window.child(new_research::draft_time_left_menu(state, theme).modal(
+            true,
+            |state: &mut State| {
+                state.new_research_time_left_open = false;
+            },
+        ));
+    }
     if in_session(state)
         && state.session_sidenav_visible
         && !state.canvas_open
@@ -7601,12 +7847,6 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         && !state.canvas_open
         && !state.session_insights_open
         && let Some(menu) = session_sidenav::execution_popup(state, theme)
-    {
-        window = window.child(menu);
-    }
-    if in_session(state)
-        && state.session_swarm_graph_open
-        && let Some(menu) = swarm_graph::local_popup(state, theme)
     {
         window = window.child(menu);
     }
@@ -7777,7 +8017,7 @@ fn main() -> std::process::ExitCode {
         min_size: Some((840.0, 600.0)),
         fonts: font_spec.fonts,
         families: desktop_fonts::families(saved_font),
-        poll: Some(poll_surface_hexagons),
+        poll: Some(poll_app),
         on_key: Some(selection_menu_key),
         ..AppSpec::new(
             "Beale",
@@ -7927,6 +8167,7 @@ fn main() -> std::process::ExitCode {
             let lead_provider = auth_snapshot.lead.and_then(Provider::from_id);
             let lead_custom_provider_id = auth_snapshot.lead_custom_provider_id;
             let daybreak_mode = auth_loaded.then_some(auth_snapshot.daybreak_mode);
+            let daybreak_modes = auth_loaded.then_some(auth_snapshot.daybreak_modes);
             if let Some(result) = workspace_result {
                 handle.update_if(move |state, _| state.apply_workspace_list(result));
             }
@@ -7969,6 +8210,8 @@ fn main() -> std::process::ExitCode {
                     && state.lead_custom_provider_id == lead_custom_provider_id
                     && daybreak_mode
                         .is_none_or(|mode| state.daybreak_saving || state.daybreak_mode == mode)
+                    && daybreak_modes
+                        .is_none_or(|modes| state.daybreak_saving || state.daybreak_modes == modes)
                 {
                     false
                 } else {
@@ -7992,6 +8235,11 @@ fn main() -> std::process::ExitCode {
                         && !state.daybreak_saving
                     {
                         state.daybreak_mode = mode;
+                    }
+                    if let Some(modes) = daybreak_modes
+                        && !state.daybreak_saving
+                    {
+                        state.daybreak_modes = modes;
                     }
                     if !auth_loaded
                         || (state.lead_provider != Some(Provider::Custom)

@@ -19,9 +19,11 @@ use std::{collections::HashSet, net::SocketAddr};
 
 use crate::{
     AUTH_HANDLE, ConnectionStatus, PrimaryView, SelectionMenu, State, ThemeStyle, ViewLocation,
-    connection, form_button,
+    connection,
     form_controls::{icon_action_button, toggle_button},
-    icons::{CHEVRON_DOWN, CHEVRON_UP, FEATURES, INFO, PLUGINS, PLUS, RESEARCH_KITS},
+    icons::{
+        CHEVRON_DOWN, CHEVRON_UP, FEATURES, INFO, OPENCODE_BROWSE, PLUGINS, PLUS, RESEARCH_KITS,
+    },
     in_place_menu, modal_dialog, ui_font,
     workspace_creation::field,
 };
@@ -123,13 +125,7 @@ pub(crate) struct PluginEntry {
     pub(crate) description: String,
     pub(crate) installed: bool,
     pub(crate) skills: usize,
-    pub(crate) scripts: usize,
-    pub(crate) references: usize,
-    pub(crate) assets: usize,
     pub(crate) mcp_servers: usize,
-    pub(crate) mcp_tools: usize,
-    pub(crate) mcp_prompts: usize,
-    pub(crate) mcp_resources: usize,
     pub(crate) workspace_ids: Vec<String>,
     pub(crate) all_workspaces: bool,
 }
@@ -230,6 +226,9 @@ pub(crate) fn goal_mode_enabled(state: &State) -> bool {
 
 impl PluginEntry {
     fn display_name(&self) -> String {
+        if self.name == "opencode-browse" {
+            return "OpenCode Browse".to_owned();
+        }
         self.name
             .split('-')
             .map(|part| {
@@ -274,13 +273,7 @@ fn from_wire(plugin: PluginSummary) -> Result<PluginEntry, String> {
         description: plugin.description,
         installed: plugin.installed,
         skills: plugin.skill_count as usize,
-        scripts: plugin.script_count as usize,
-        references: plugin.reference_count as usize,
-        assets: plugin.asset_count as usize,
         mcp_servers: plugin.mcp_server_count as usize,
-        mcp_tools: plugin.mcp_tool_count as usize,
-        mcp_prompts: plugin.mcp_prompt_count as usize,
-        mcp_resources: plugin.mcp_resource_count as usize,
         workspace_ids: plugin.workspace_ids,
         all_workspaces: plugin.all_workspaces,
     })
@@ -1475,6 +1468,7 @@ fn stat_block(rows: impl IntoIterator<Item = El>, theme: ThemeStyle<'_>) -> El {
 
 fn extension_mark(
     glyph: &'static Icon,
+    size: f32,
     background: &str,
     foreground: &str,
     theme: ThemeStyle<'_>,
@@ -1484,11 +1478,21 @@ fn extension_mark(
         .continuous_corners()
         .fill(theme.color(background))
         .center()
-        .child(icon(glyph, 23.0).color(theme.color(foreground)))
+        .child(icon(glyph, size).color(theme.color(foreground)))
 }
 
-fn plugin_mark(_name: &str, theme: ThemeStyle<'_>) -> El {
-    extension_mark(&PLUGINS, "#303030", "#e2e2e2", theme)
+fn plugin_mark(name: &str, theme: ThemeStyle<'_>) -> El {
+    let glyph = if name == "opencode-browse" {
+        &OPENCODE_BROWSE
+    } else {
+        &PLUGINS
+    };
+    let size = if name == "opencode-browse" {
+        24.0
+    } else {
+        23.0
+    };
+    extension_mark(glyph, size, "#303030", "#e2e2e2", theme)
 }
 
 fn feature_mark(id: &str, theme: ThemeStyle<'_>) -> El {
@@ -1522,23 +1526,8 @@ fn plugin_card(
     let stats = stat_block(
         [
             stat_row("Skills", plugin.skills, theme).key(format!("plugin-skills-{}", plugin.name)),
-            stat_row("Scripts", plugin.scripts, theme)
-                .key(format!("plugin-scripts-{}", plugin.name)),
-            stat_row("References", plugin.references, theme)
-                .key(format!("plugin-references-{}", plugin.name)),
-            stat_row("Assets", plugin.assets, theme).key(format!("plugin-assets-{}", plugin.name)),
-            el().key(format!("plugin-skill-mcp-divider-{}", plugin.name))
-                .w_full()
-                .h(1.0)
-                .fill(theme.color("#303030")),
             stat_row("MCP Servers", plugin.mcp_servers, theme)
                 .key(format!("plugin-mcp-servers-{}", plugin.name)),
-            stat_row("Tools", plugin.mcp_tools, theme)
-                .key(format!("plugin-mcp-count-{}", plugin.name)),
-            stat_row("Prompt Templates", plugin.mcp_prompts, theme)
-                .key(format!("plugin-mcp-prompts-{}", plugin.name)),
-            stat_row("Resources", plugin.mcp_resources, theme)
-                .key(format!("plugin-mcp-resources-{}", plugin.name)),
         ],
         theme,
     );
@@ -2070,7 +2059,7 @@ pub(crate) fn add_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 .wrap(),
         );
     let actions = row().w_full().child(el().grow(1.0)).child(
-        form_button("Close", theme)
+        crate::modal_dialog::footer_button("Close", theme)
             .key("plugin-source-close")
             .on_press(close_add_dialog),
     );
@@ -2173,7 +2162,7 @@ pub(crate) fn manifest_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             ),
     );
     let actions = row().w_full().child(el().grow(1.0)).child(
-        form_button("Close", theme)
+        crate::modal_dialog::footer_button("Close", theme)
             .key("plugin-manifest-close")
             .on_press(close_manifest_dialog),
     );
@@ -2353,7 +2342,7 @@ pub(crate) fn feature_details_dialog(state: &State, theme: ThemeStyle<'_>) -> [E
             );
     }
     let actions = row().w_full().child(el().grow(1.0)).child(
-        form_button("Close", theme)
+        crate::modal_dialog::footer_button("Close", theme)
             .key("feature-details-close")
             .on_press(close_feature_details_dialog),
     );
@@ -2472,13 +2461,7 @@ mod tests {
                     description: "First example".to_owned(),
                     installed: false,
                     skills: 1,
-                    scripts: 0,
-                    references: 0,
-                    assets: 0,
                     mcp_servers: 0,
-                    mcp_tools: 0,
-                    mcp_prompts: 0,
-                    mcp_resources: 0,
                     workspace_ids: Vec::new(),
                     all_workspaces: true,
                 },
@@ -2487,13 +2470,7 @@ mod tests {
                     description: "Second example".to_owned(),
                     installed: true,
                     skills: 1,
-                    scripts: 0,
-                    references: 0,
-                    assets: 0,
                     mcp_servers: 0,
-                    mcp_tools: 0,
-                    mcp_prompts: 0,
-                    mcp_resources: 0,
                     workspace_ids: Vec::new(),
                     all_workspaces: true,
                 },
@@ -2588,13 +2565,7 @@ mod tests {
             description: "Example plugin".to_owned(),
             installed: true,
             skills: 0,
-            scripts: 0,
-            references: 0,
-            assets: 0,
             mcp_servers: 0,
-            mcp_tools: 0,
-            mcp_prompts: 0,
-            mcp_resources: 0,
             workspace_ids: Vec::new(),
             all_workspaces: true,
         });

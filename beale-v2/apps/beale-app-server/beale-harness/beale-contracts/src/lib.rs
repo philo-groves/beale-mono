@@ -6,6 +6,7 @@ pub mod evidence;
 pub mod findings;
 pub mod hive;
 pub mod inference;
+pub mod inference_route;
 pub mod memories;
 pub mod plugins;
 pub mod research;
@@ -80,6 +81,16 @@ pub mod v1 {
         pub openai_daybreak_mode: i32,
         #[prost(string, tag = "4")]
         pub lead_custom_provider_id: String,
+        #[prost(message, repeated, tag = "5")]
+        pub openai_daybreak_modes: Vec<ResearchDaybreakMode>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct ResearchDaybreakMode {
+        #[prost(enumeration = "crate::workspace_mode::WorkspaceMode", tag = "1")]
+        pub research_mode: i32,
+        #[prost(enumeration = "DaybreakMode", tag = "2")]
+        pub daybreak_mode: i32,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -173,6 +184,7 @@ pub mod v1 {
         Unspecified = 0,
         Blue = 1,
         Red = 2,
+        None = 3,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -289,6 +301,8 @@ pub mod v1 {
         pub provider: i32,
         #[prost(enumeration = "AuthMethod", tag = "2")]
         pub method: i32,
+        #[prost(enumeration = "crate::workspace_mode::WorkspaceMode", tag = "3")]
+        pub research_mode: i32,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -323,6 +337,8 @@ pub mod v1 {
         pub lead_model: String,
         #[prost(string, tag = "4")]
         pub small_model: String,
+        #[prost(enumeration = "crate::workspace_mode::WorkspaceMode", tag = "5")]
+        pub research_mode: i32,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -337,6 +353,8 @@ pub mod v1 {
     pub struct SetDaybreakModeRequest {
         #[prost(enumeration = "DaybreakMode", tag = "1")]
         pub mode: i32,
+        #[prost(enumeration = "crate::workspace_mode::WorkspaceMode", tag = "2")]
+        pub research_mode: i32,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
@@ -1000,6 +1018,9 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionDetail {
+        /// Zero means this session has no wall-clock limit.
+        #[prost(uint64, tag = "33")]
+        pub time_limit_soft_ms: u64,
         #[prost(uint32, tag = "32")]
         pub swarm_max_agents: u32,
         #[prost(uint32, optional, tag = "31")]
@@ -1972,7 +1993,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 44;
+pub const PROTOCOL_MINOR: u32 = 47;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;

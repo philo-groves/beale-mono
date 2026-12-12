@@ -11,7 +11,7 @@ fn migration_restores_cancelled_child_status_from_saved_run() {
     let path = std::env::temp_dir().join(format!("beale-swarm-example-{}", Uuid::new_v4()));
     let _cleanup = Cleanup(path.clone());
     let db = HostDatabase::open(&path).unwrap();
-    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..MIGRATIONS.len() - 4])
+    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..MIGRATIONS.len() - 5])
         .unwrap();
     db.with_connection(|connection| {
         connection.execute_batch(
@@ -411,6 +411,153 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
 }
 
 #[test]
+fn message_channels_follow_workspace_session_and_resource_boundaries() {
+    let fixture = Fixture::new();
+    let original = fixture.store.get("run-example").unwrap();
+    for (run_id, session_id, workspace_id) in [
+        (
+            "run-same-session-example",
+            "session-example",
+            "workspace-example",
+        ),
+        (
+            "run-next-session-example",
+            "session-next-example",
+            "workspace-example",
+        ),
+        (
+            "run-other-workspace-example",
+            "session-other-example",
+            "workspace-other-example",
+        ),
+    ] {
+        let mut run = original.clone();
+        run.id = run_id.into();
+        run.session_id = session_id.into();
+        run.workspace_id = workspace_id.into();
+        run.revision = 0;
+        run.root_agent_id = format!("root-{run_id}");
+        run.agents[0].id = run.root_agent_id.clone();
+        run.agents[0].assignment_id = format!("assignment-{run_id}");
+        fixture.store.start(run, &serde_json::json!({})).unwrap();
+    }
+    fixture.running("root-example");
+    let post = BoardPost {
+        message: "Synthetic coordination note".into(),
+        recipient_agent_id: None,
+        reply_to_sequence: None,
+    };
+    for channel in [
+        MessageChannel::Workspace,
+        MessageChannel::Session,
+        MessageChannel::Shout,
+    ] {
+        fixture
+            .store
+            .board_post_channel(
+                "run-example",
+                "root-example",
+                channel.key(),
+                channel,
+                (channel == MessageChannel::Shout).then_some("vm-example"),
+                &post,
+            )
+            .unwrap();
+    }
+    let read = BoardRead {
+        after_sequence: 0,
+        limit: 10,
+    };
+    let page = |run: &str, channel, resource| {
+        fixture
+            .store
+            .board_read_channel(run, &format!("root-{run}"), channel, resource, &read)
+            .unwrap()
+            .messages
+            .len()
+    };
+    assert_eq!(
+        fixture
+            .store
+            .board_read_channel(
+                "run-example",
+                "root-example",
+                MessageChannel::Workspace,
+                None,
+                &read
+            )
+            .unwrap()
+            .messages
+            .len(),
+        1
+    );
+    assert_eq!(
+        page("run-same-session-example", MessageChannel::Workspace, None),
+        1
+    );
+    assert_eq!(
+        page("run-next-session-example", MessageChannel::Workspace, None),
+        1
+    );
+    assert_eq!(
+        page(
+            "run-other-workspace-example",
+            MessageChannel::Workspace,
+            None
+        ),
+        0
+    );
+    assert_eq!(
+        page("run-same-session-example", MessageChannel::Session, None),
+        1
+    );
+    assert_eq!(
+        page("run-next-session-example", MessageChannel::Session, None),
+        0
+    );
+    assert_eq!(
+        page(
+            "run-same-session-example",
+            MessageChannel::Shout,
+            Some("vm-example")
+        ),
+        1
+    );
+    assert_eq!(
+        page(
+            "run-other-workspace-example",
+            MessageChannel::Shout,
+            Some("vm-example")
+        ),
+        1
+    );
+    assert_eq!(
+        page(
+            "run-same-session-example",
+            MessageChannel::Shout,
+            Some("vm-other-example")
+        ),
+        0
+    );
+    assert!(
+        fixture
+            .store
+            .board_post_channel(
+                "run-example",
+                "root-example",
+                "invalid-workspace-example",
+                MessageChannel::Workspace,
+                None,
+                &BoardPost {
+                    recipient_agent_id: Some("root-example".into()),
+                    ..post
+                }
+            )
+            .is_err()
+    );
+}
+
+#[test]
 fn operator_board_pages_join_session_runs_without_crossing_sessions() {
     let fixture = Fixture::new();
     for index in 0..3 {
@@ -455,6 +602,7 @@ fn operator_board_pages_join_session_runs_without_crossing_sessions() {
         )
         .unwrap();
     let mut request = board::Request {
+        channel: MessageChannel::Session,
         version: board::VERSION,
         workspace_id: "workspace-example".into(),
         session_id: "session-example".into(),
@@ -506,6 +654,38 @@ fn operator_board_pages_join_session_runs_without_crossing_sessions() {
             .entries
             .is_empty()
     );
+}
+
+#[test]
+fn operator_board_includes_direct_recipient_role() {
+    let fixture = Fixture::new();
+    fixture.running("root-example");
+    let recipient = fixture.child("root-example", "recipient-example");
+    fixture
+        .store
+        .board_post(
+            "run-example",
+            "root-example",
+            "direct-example",
+            &BoardPost {
+                message: "Synthetic task request".into(),
+                recipient_agent_id: Some(recipient.id),
+                reply_to_sequence: None,
+            },
+        )
+        .unwrap();
+    let request = board::Request {
+        version: board::VERSION,
+        workspace_id: "workspace-example".into(),
+        session_id: "session-example".into(),
+        channel: MessageChannel::Session,
+        before_sequence: None,
+        after_sequence: None,
+        limit: 10,
+    };
+    let page = fixture.store.board_session_page(&request).unwrap();
+    page.validate(&request).unwrap();
+    assert_eq!(page.entries[0].recipient_role.as_deref(), Some("worker"));
 }
 
 #[test]
@@ -958,9 +1138,20 @@ fn schema_one_upgrade_preserves_lineage_and_delegation_replay() {
     f.running("root-example");
     let child = f.child("root-example", "delegate-example");
     let before = f.store.get("run-example").unwrap();
-    f.store.db.with_connection(|connection| {
-        connection.execute_batch("ALTER TABLE swarm_lineage_receipts RENAME TO swarm_receipts; UPDATE schema_versions SET version=1 WHERE owner='beale-swarm';")?;Ok(())
-    }).unwrap();
+    f.store
+        .db
+        .with_connection(|connection| {
+            connection.execute_batch(
+                "DROP INDEX swarm_board_channel_run; DROP INDEX swarm_board_shout_resource;
+            ALTER TABLE swarm_board_messages DROP COLUMN channel;
+            ALTER TABLE swarm_board_messages DROP COLUMN resource_key;
+            ALTER TABLE swarm_board_messages DROP COLUMN posted_at_ms;
+            ALTER TABLE swarm_lineage_receipts RENAME TO swarm_receipts;
+            UPDATE schema_versions SET version=1 WHERE owner='beale-swarm';",
+            )?;
+            Ok(())
+        })
+        .unwrap();
     for _ in 0..2 {
         let store = Store::open(HostDatabase::open(&f.path).unwrap(), Registry::default()).unwrap();
         assert_eq!(store.get("run-example").unwrap(), before);
@@ -991,7 +1182,11 @@ fn legacy_purpose_migration_preserves_inherited_validation_and_receipt_replay() 
     f.running("root-example");
     let child = f.child("root-example", "delegate-example");
     f.store.db.with_connection(|db| {
-        db.execute_batch("UPDATE swarm_runs SET host_config=json_set(host_config,'$.root',json('{\"purpose\":\"validation\"}')),
+        db.execute_batch("DROP INDEX swarm_board_channel_run; DROP INDEX swarm_board_shout_resource;
+          ALTER TABLE swarm_board_messages DROP COLUMN channel;
+          ALTER TABLE swarm_board_messages DROP COLUMN resource_key;
+          ALTER TABLE swarm_board_messages DROP COLUMN posted_at_ms;
+          UPDATE swarm_runs SET host_config=json_set(host_config,'$.root',json('{\"purpose\":\"validation\"}')),
           document=json_set(document,'$.schema_version',1,'$.agents',json((SELECT json_group_array(json_remove(value,'$.purpose')) FROM json_each(document,'$.agents')))),
           initial=json_set(initial,'$.schema_version',1,'$.agents',json((SELECT json_group_array(json_remove(value,'$.purpose')) FROM json_each(initial,'$.agents'))));
           UPDATE swarm_lineage_receipts SET request=json_remove(request,'$.purpose');

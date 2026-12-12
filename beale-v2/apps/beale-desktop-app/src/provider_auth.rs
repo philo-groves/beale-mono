@@ -7,6 +7,7 @@ use beale_contracts::{
         ProviderAuthStatusResponse, ProviderId, ProviderRequest, SetApiKeyRequest,
         SetDaybreakModeRequest, SetSourcePriorityRequest, StartSubscriptionResponse,
     },
+    workspace_mode::WorkspaceMode,
 };
 use prost::Message;
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
@@ -160,6 +161,7 @@ pub(crate) struct AuthSnapshot {
     pub lead: Option<ProviderId>,
     pub lead_custom_provider_id: String,
     pub daybreak_mode: DaybreakMode,
+    pub daybreak_modes: [DaybreakMode; 6],
 }
 
 impl Default for AuthSnapshot {
@@ -169,6 +171,14 @@ impl Default for AuthSnapshot {
             lead: None,
             lead_custom_provider_id: String::new(),
             daybreak_mode: DaybreakMode::Blue,
+            daybreak_modes: [
+                DaybreakMode::Blue,
+                DaybreakMode::None,
+                DaybreakMode::None,
+                DaybreakMode::None,
+                DaybreakMode::None,
+                DaybreakMode::None,
+            ],
         }
     }
 }
@@ -379,14 +389,28 @@ fn decode_status(bytes: &[u8]) -> Result<AuthSnapshot, String> {
             return Err("Lead provider is not configured".to_owned());
         }
     }
+    let security_mode = match DaybreakMode::try_from(reply.openai_daybreak_mode) {
+        Ok(mode @ (DaybreakMode::None | DaybreakMode::Blue | DaybreakMode::Red)) => mode,
+        _ => return Err("Invalid Daybreak mode in credential status".to_owned()),
+    };
+    let mut daybreak_modes = [DaybreakMode::None; 6];
+    daybreak_modes[WorkspaceMode::Security as usize] = security_mode;
+    for entry in &reply.openai_daybreak_modes {
+        let research_mode = WorkspaceMode::try_from(entry.research_mode)
+            .map_err(|_| "Invalid research mode in credential status".to_owned())?;
+        let daybreak_mode = DaybreakMode::try_from(entry.daybreak_mode)
+            .map_err(|_| "Invalid Daybreak mode in credential status".to_owned())?;
+        if daybreak_mode == DaybreakMode::Unspecified {
+            return Err("Invalid Daybreak mode in credential status".to_owned());
+        }
+        daybreak_modes[research_mode as usize] = daybreak_mode;
+    }
     Ok(AuthSnapshot {
         providers: result,
         lead,
         lead_custom_provider_id: reply.lead_custom_provider_id,
-        daybreak_mode: match DaybreakMode::try_from(reply.openai_daybreak_mode) {
-            Ok(mode @ (DaybreakMode::Blue | DaybreakMode::Red)) => mode,
-            _ => return Err("Invalid Daybreak mode in credential status".to_owned()),
-        },
+        daybreak_mode: security_mode,
+        daybreak_modes,
     })
 }
 
@@ -394,8 +418,12 @@ pub(crate) async fn set_daybreak_mode(
     client: &Client,
     addr: SocketAddr,
     mode: DaybreakMode,
+    research_mode: WorkspaceMode,
 ) -> Result<(), String> {
-    if !matches!(mode, DaybreakMode::Blue | DaybreakMode::Red) {
+    if !matches!(
+        mode,
+        DaybreakMode::None | DaybreakMode::Blue | DaybreakMode::Red
+    ) {
         return Err("Invalid Daybreak mode".to_owned());
     }
     let token = authenticated_token(client, addr).await?;
@@ -403,7 +431,13 @@ pub(crate) async fn set_daybreak_mode(
         .post(url(addr, DAYBREAK_MODE_PATH))
         .bearer_auth(token)
         .header(CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
-        .body(SetDaybreakModeRequest { mode: mode as i32 }.encode_to_vec())
+        .body(
+            SetDaybreakModeRequest {
+                mode: mode as i32,
+                research_mode: research_mode as i32,
+            }
+            .encode_to_vec(),
+        )
         .send()
         .await
         .map_err(|_| "Could not set Daybreak mode".to_owned())?;
@@ -692,10 +726,29 @@ mod tests {
             lead_provider: ProviderId::Xai as i32,
             lead_custom_provider_id: String::new(),
             openai_daybreak_mode: DaybreakMode::Blue as i32,
+            openai_daybreak_modes: Vec::new(),
         };
         assert_eq!(
             decode_status(&reply.encode_to_vec()).unwrap().lead,
             Some(ProviderId::Xai)
+        );
+        assert_eq!(
+            decode_status(&reply.encode_to_vec())
+                .unwrap()
+                .daybreak_modes[WorkspaceMode::History as usize],
+            DaybreakMode::None
+        );
+        reply
+            .openai_daybreak_modes
+            .push(beale_contracts::v1::ResearchDaybreakMode {
+                research_mode: WorkspaceMode::History as i32,
+                daybreak_mode: DaybreakMode::Red as i32,
+            });
+        assert_eq!(
+            decode_status(&reply.encode_to_vec())
+                .unwrap()
+                .daybreak_modes[WorkspaceMode::History as usize],
+            DaybreakMode::Red
         );
         reply.lead_provider = ProviderId::Openai as i32;
         assert!(decode_status(&reply.encode_to_vec()).is_err());

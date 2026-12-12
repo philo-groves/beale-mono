@@ -367,6 +367,7 @@ mod tests {
                 task: "Inspect example".to_owned(),
                 result: "Observed synthetic result".to_owned(),
                 is_error: false,
+                status: "completed".to_owned(),
                 messages_json: serde_json::json!([
                     {"role":"assistant","text":"Example child message"},
                     {"role":"tool","tool_call_id":tool_id,"name":"read"}

@@ -540,9 +540,16 @@ fn request_cyber_program(
     auth_mode: AuthMode,
     model: &str,
     store: &CredentialStore,
+    research_mode: beale_contracts::workspace_mode::WorkspaceMode,
 ) -> Result<Option<&'static str>> {
     if provider == Provider::OpenAi {
-        let daybreak_mode = store.daybreak_mode()?;
+        let daybreak_mode = store.daybreak_mode_for(research_mode)?;
+        if daybreak_mode == "none" {
+            return Ok(None);
+        }
+        if model == "gpt-6.3-astra" {
+            return Err(DaybreakAccessError.into());
+        }
         // Codex grants GPT-6 Astra Daybreak Blue to selected individual accounts.
         // API-key projects still follow the API organization approval table.
         if auth_mode == AuthMode::Subscription && daybreak_mode == "blue" && model == "gpt-6-astra"
@@ -595,6 +602,7 @@ pub enum TextRole {
 pub struct InferenceRequest {
     pub model: String,
     pub messages: Vec<TextMessage>,
+    pub research_mode: beale_contracts::workspace_mode::WorkspaceMode,
 }
 
 pub struct ToolStepRequest<'a> {
@@ -604,6 +612,7 @@ pub struct ToolStepRequest<'a> {
     pub instructions: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
     pub workspace_root: Option<&'a std::path::Path>,
+    pub research_mode: beale_contracts::workspace_mode::WorkspaceMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1032,7 +1041,13 @@ impl ProviderClient {
         if mode == AuthMode::Subscription {
             return self.codex_tool_step(request, store, progress).await;
         }
-        let cyber_program = request_cyber_program(Provider::OpenAi, mode, request.model, store)?;
+        let cyber_program = request_cyber_program(
+            Provider::OpenAi,
+            mode,
+            request.model,
+            store,
+            request.research_mode,
+        )?;
         for attempt in 0..2 {
             let step = async {
                 let token = self.token(Provider::OpenAi, mode, store).await?;
@@ -1125,8 +1140,13 @@ impl ProviderClient {
         async {
             let credential = crate::codex::credential()?;
             let model = request.model;
-            let cyber_program =
-                request_cyber_program(Provider::OpenAi, AuthMode::Subscription, model, store)?;
+            let cyber_program = request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                model,
+                store,
+                request.research_mode,
+            )?;
             let body = codex_request_body(request, cyber_program);
             let client_request_id = uuid::Uuid::new_v4().to_string();
             let response = self
@@ -1295,6 +1315,7 @@ impl ProviderClient {
                     instructions: (!instructions.is_empty()).then_some(instructions.as_str()),
                     reasoning_effort: None,
                     workspace_root: None,
+                    research_mode: request.research_mode,
                 },
                 store,
                 None,
@@ -1353,7 +1374,8 @@ impl ProviderClient {
                     Some(self.token(provider, mode, store).await?),
                 )
             };
-            let cyber_program = request_cyber_program(provider, mode, request.model, store)?;
+            let cyber_program =
+                request_cyber_program(provider, mode, request.model, store, request.research_mode)?;
             let custom_reasoning = if provider == Provider::Custom {
                 let (id, _) = crate::split_qualified_model(request.model)?;
                 store
@@ -1501,7 +1523,9 @@ where
                     ) && let Some(selected) = event
                         .pointer("/response/access_programs/cyber")
                         .and_then(Value::as_str)
-                        && Some(selected) != requested_cyber_program
+                        && !(requested_cyber_program == Some(selected)
+                            || (requested_cyber_program.is_none()
+                                && matches!(selected, "standard" | "none")))
                     {
                         return Err(DaybreakSelectionError {
                             requested: requested_cyber_program.unwrap_or("none").to_owned(),
@@ -2731,6 +2755,7 @@ mod tests {
                 instructions: Some("Synthetic instructions"),
                 reasoning_effort: Some("high"),
                 workspace_root: None,
+                research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
             },
             Some("daybreak_blue"),
         );
@@ -2758,6 +2783,16 @@ mod tests {
         assert!(mismatch.response_id.is_none());
         assert!(safe_diagnostic_id(Some("unsafe\nrequest")).is_none());
         assert!(safe_diagnostic_id(Some(&"x".repeat(129))).is_none());
+    }
+
+    #[tokio::test]
+    async fn standard_response_is_valid_without_daybreak() {
+        let events = futures_util::stream::iter([Ok(b"data: {\"type\":\"response.done\",\"response\":{\"status\":\"completed\",\"access_programs\":{\"cyber\":\"standard\"},\"output\":[]}}\n\n".to_vec())]);
+        assert!(
+            read_tool_events_with_program(events, WireShape::Responses, None, None)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -2976,7 +3011,8 @@ mod tests {
                 Provider::OpenAi,
                 AuthMode::Subscription,
                 "gpt-5.6-sol",
-                &store
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::Security,
             )
             .unwrap(),
             Some("daybreak_blue")
@@ -2986,14 +3022,21 @@ mod tests {
                 Provider::OpenAi,
                 AuthMode::Subscription,
                 "gpt-6-astra",
-                &store
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::Security,
             )
             .unwrap(),
             Some("daybreak_blue")
         );
         assert!(
-            request_cyber_program(Provider::OpenAi, AuthMode::ApiKey, "gpt-6-astra", &store)
-                .is_err()
+            request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::ApiKey,
+                "gpt-6-astra",
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::Security
+            )
+            .is_err()
         );
         store.save_daybreak_mode("red").unwrap();
         assert_eq!(
@@ -3001,13 +3044,42 @@ mod tests {
                 Provider::OpenAi,
                 AuthMode::Subscription,
                 "gpt-5.6-cyber",
-                &store
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::Security,
             )
             .unwrap(),
             Some("daybreak_red")
         );
         assert_eq!(
-            request_cyber_program(Provider::Xai, AuthMode::ApiKey, "grok-4.7", &store).unwrap(),
+            request_cyber_program(
+                Provider::Xai,
+                AuthMode::ApiKey,
+                "grok-4.7",
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::Security
+            )
+            .unwrap(),
+            None
+        );
+        assert!(
+            request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                "gpt-6.3-astra",
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::Security,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                "gpt-6.3-astra",
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::History,
+            )
+            .unwrap(),
             None
         );
         drop(store);
@@ -3311,6 +3383,7 @@ mod tests {
                     AuthMode::Subscription,
                     &InferenceRequest {
                         model: catalog.lead_model,
+                        research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
                         messages: vec![TextMessage {
                             role: TextRole::User,
                             text: "Reply with a short echo of: Beale example message.".to_owned(),
@@ -3348,6 +3421,7 @@ mod tests {
                     instructions: Some("This is a synthetic transport check."),
                     reasoning_effort: None,
                     workspace_root: None,
+                    research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
                 },
                 &store,
                 None,

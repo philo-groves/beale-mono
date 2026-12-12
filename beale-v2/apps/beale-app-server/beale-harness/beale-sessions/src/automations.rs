@@ -730,6 +730,10 @@ pub(super) async fn build_listener(
             mode,
             &InferenceRequest {
                 model: request.model.clone(),
+                research_mode: state
+                    .db
+                    .registered_workspace_mode(&request.workspace_id)
+                    .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, String::new()))?,
                 messages: vec![
                     TextMessage {
                         role: TextRole::System,

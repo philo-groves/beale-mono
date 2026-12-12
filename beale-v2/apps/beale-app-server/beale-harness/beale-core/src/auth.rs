@@ -335,15 +335,30 @@ async fn status(
     Ok(response(ProviderAuthStatusResponse {
         providers,
         lead_provider: lead_provider as i32,
-        openai_daybreak_mode: if store
+        openai_daybreak_mode: match store
             .daybreak_mode()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            == "red"
         {
-            DaybreakMode::Red as i32
-        } else {
-            DaybreakMode::Blue as i32
+            "red" => DaybreakMode::Red as i32,
+            "none" => DaybreakMode::None as i32,
+            _ => DaybreakMode::Blue as i32,
         },
+        openai_daybreak_modes: beale_contracts::workspace_mode::WorkspaceMode::ALL
+            .into_iter()
+            .map(|research_mode| {
+                let mode = store
+                    .daybreak_mode_for(research_mode)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                Ok(beale_contracts::v1::ResearchDaybreakMode {
+                    research_mode: research_mode as i32,
+                    daybreak_mode: match mode {
+                        "blue" => DaybreakMode::Blue,
+                        "red" => DaybreakMode::Red,
+                        _ => DaybreakMode::None,
+                    } as i32,
+                })
+            })
+            .collect::<Result<Vec<_>, StatusCode>>()?,
         lead_custom_provider_id: if lead_provider == ProviderId::Custom {
             store
                 .load_lead_provider()
@@ -610,6 +625,9 @@ async fn list_models(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let request: ListModelsRequest = checked_body(&headers, &body)?;
+    let research_mode =
+        beale_contracts::workspace_mode::WorkspaceMode::try_from(request.research_mode)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
     let provider = model_provider(request.provider)?;
     let mode = model_method(request.method)?;
     if mode == AuthMode::Subscription
@@ -626,7 +644,9 @@ async fn list_models(
     {
         beale_providers::subscription::catalog(provider, &state.store)
     } else {
-        client.list_models(provider, mode, &state.store).await
+        client
+            .list_models_for(provider, mode, &state.store, research_mode)
+            .await
     }
     .map_err(|error| {
         beale_host_log::error!("provider model list failed: {error:#}");
@@ -662,6 +682,9 @@ async fn set_model_defaults(
         return Err(StatusCode::UNAUTHORIZED);
     }
     let request: SetModelDefaultsRequest = checked_body(&headers, &body)?;
+    let research_mode =
+        beale_contracts::workspace_mode::WorkspaceMode::try_from(request.research_mode)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
     let provider = model_provider(request.provider)?;
     let mode = model_method(request.method)?;
     if mode == AuthMode::Subscription
@@ -678,7 +701,9 @@ async fn set_model_defaults(
     {
         beale_providers::subscription::catalog(provider, &state.store)
     } else {
-        client.list_models(provider, mode, &state.store).await
+        client
+            .list_models_for(provider, mode, &state.store, research_mode)
+            .await
     }
     .map_err(|_| StatusCode::BAD_GATEWAY)?;
     if !valid_selection(&catalog, &request.lead_model, &request.small_model) {
@@ -750,13 +775,17 @@ async fn set_daybreak_mode(
     }
     let request: SetDaybreakModeRequest = checked_body(&headers, &body)?;
     let mode = match DaybreakMode::try_from(request.mode) {
+        Ok(DaybreakMode::None) => "none",
         Ok(DaybreakMode::Blue) => "blue",
         Ok(DaybreakMode::Red) => "red",
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    let research_mode =
+        beale_contracts::workspace_mode::WorkspaceMode::try_from(request.research_mode)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
     state
         .store
-        .save_daybreak_mode(mode)
+        .save_daybreak_mode_for(research_mode, mode)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1041,6 +1070,7 @@ mod tests {
                 ListModelsRequest {
                     provider: ProviderId::Openai as i32,
                     method: AuthMethod::Subscription as i32,
+                    research_mode: 0,
                 }
                 .encode_to_vec(),
             ))
@@ -1560,8 +1590,18 @@ mod tests {
         let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
         let status = ProviderAuthStatusResponse::decode(bytes).unwrap();
         assert_eq!(status.openai_daybreak_mode, DaybreakMode::Blue as i32);
+        assert_eq!(status.openai_daybreak_modes.len(), 6);
+        assert_eq!(
+            status.openai_daybreak_modes[0].daybreak_mode,
+            DaybreakMode::Blue as i32
+        );
+        assert_eq!(
+            status.openai_daybreak_modes[2].daybreak_mode,
+            DaybreakMode::None as i32
+        );
         let body = SetDaybreakModeRequest {
             mode: DaybreakMode::Red as i32,
+            research_mode: 0,
         }
         .encode_to_vec();
         let request = Request::builder()
@@ -1581,7 +1621,11 @@ mod tests {
                 .header(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .body(Body::from(
-                    SetDaybreakModeRequest { mode: mode as i32 }.encode_to_vec(),
+                    SetDaybreakModeRequest {
+                        mode: mode as i32,
+                        research_mode: 0,
+                    }
+                    .encode_to_vec(),
                 ))
                 .unwrap();
             assert_eq!(
@@ -1593,6 +1637,27 @@ mod tests {
                 }
             );
         }
+        let history = SetDaybreakModeRequest {
+            mode: DaybreakMode::Blue as i32,
+            research_mode: beale_contracts::workspace_mode::WorkspaceMode::History as i32,
+        };
+        let request = Request::builder()
+            .method("POST")
+            .uri(DAYBREAK_MODE_PATH)
+            .header(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(history.encode_to_vec()))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            CredentialStore::at(root.clone())
+                .daybreak_mode_for(beale_contracts::workspace_mode::WorkspaceMode::History)
+                .unwrap(),
+            "blue"
+        );
         let request = Request::builder()
             .uri(AUTH_STATUS_PATH)
             .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -1605,6 +1670,25 @@ mod tests {
         assert_eq!(
             CredentialStore::at(root.clone()).daybreak_mode().unwrap(),
             "red"
+        );
+        CredentialStore::at(root.clone())
+            .save_daybreak_mode("none")
+            .unwrap();
+        let request = Request::builder()
+            .uri(AUTH_STATUS_PATH)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = test_router(token.clone(), CredentialStore::at(root.clone()))
+            .oneshot(request)
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            ProviderAuthStatusResponse::decode(bytes)
+                .unwrap()
+                .openai_daybreak_mode,
+            DaybreakMode::None as i32
         );
         std::fs::remove_dir_all(root).unwrap();
     }

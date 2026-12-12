@@ -10,9 +10,17 @@ pub const LOCAL_HOST: &str = "local";
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MemberId {
-    Server { id: String },
-    Vm { host: String, id: String },
-    Container { id: Uuid },
+    /// App server selected for inference, not agent-loop placement.
+    Server {
+        id: String,
+    },
+    Vm {
+        host: String,
+        id: String,
+    },
+    Container {
+        id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -468,6 +476,15 @@ impl Selection {
                     "Selected cluster is unavailable for this workspace.",
                 ));
             }
+            if !cluster
+                .members
+                .iter()
+                .any(|member| matches!(member.id, MemberId::Vm { .. } | MemberId::Container { .. }))
+            {
+                return Err(invalid(
+                    "Selected cluster needs a virtual machine or container for agent execution.",
+                ));
+            }
         }
         Ok(())
     }
@@ -653,12 +670,21 @@ mod tests {
                 all_workspaces: false,
                 workspace_ids: vec![workspace.clone()],
             },
-            members: vec![Member {
-                id: MemberId::Server {
-                    id: LOCAL_HOST.into(),
+            members: vec![
+                Member {
+                    id: MemberId::Server {
+                        id: LOCAL_HOST.into(),
+                    },
+                    label: "Local app server".into(),
                 },
-                label: "Local app server".into(),
-            }],
+                Member {
+                    id: MemberId::Vm {
+                        host: LOCAL_HOST.into(),
+                        id: "vm-example".into(),
+                    },
+                    label: "Example VM".into(),
+                },
+            ],
         };
         let mut inventory = Inventory {
             clusters: vec![cluster.clone()],
@@ -700,12 +726,21 @@ mod tests {
             clusters: vec![Cluster {
                 id,
                 name: "Example compute".into(),
-                members: vec![Member {
-                    id: MemberId::Server {
-                        id: LOCAL_HOST.into(),
+                members: vec![
+                    Member {
+                        id: MemberId::Server {
+                            id: LOCAL_HOST.into(),
+                        },
+                        label: "Example server".into(),
                     },
-                    label: "Example server".into(),
-                }],
+                    Member {
+                        id: MemberId::Vm {
+                            host: LOCAL_HOST.into(),
+                            id: "vm-example".into(),
+                        },
+                        label: "Example VM".into(),
+                    },
+                ],
                 workspace_scope: WorkspaceScope {
                     all_workspaces: false,
                     workspace_ids: vec![workspace.into()],
@@ -757,5 +792,33 @@ mod tests {
         let old: Selection =
             serde_json::from_str(r#"{"discovery":null,"validation":null}"#).unwrap();
         assert_eq!(old, Selection::default());
+    }
+
+    #[test]
+    fn inference_server_alone_is_not_agent_compute() {
+        let id = Uuid::new_v4();
+        let inventory = Inventory {
+            clusters: vec![Cluster {
+                id,
+                name: "Inference only".into(),
+                members: vec![Member {
+                    id: MemberId::Server {
+                        id: LOCAL_HOST.into(),
+                    },
+                    label: "Local app server".into(),
+                }],
+                workspace_scope: WorkspaceScope::default(),
+            }],
+            containers: Vec::new(),
+        };
+        assert!(
+            Selection {
+                agent: Some(id),
+                swarm_configuration: Some(SwarmConfiguration::None),
+                ..Default::default()
+            }
+            .validate(&inventory, "workspace-example")
+            .is_err()
+        );
     }
 }

@@ -195,6 +195,13 @@ pub(crate) static PLUGINS: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 22v-5"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 8V2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 8V2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/>"#,
 };
 
+// OpenCode Browse mark, MIT. See assets/plugin-logos/LICENSE and SOURCES.md.
+pub(crate) static OPENCODE_BROWSE: Icon = Icon {
+    name: "opencode-browse",
+    view: 320.0,
+    body: include_str!("../assets/plugin-logos/opencode-browse.svg"),
+};
+
 pub(crate) static FEATURES: Icon = Icon {
     name: "beale-features",
     view: 24.0,
@@ -245,8 +252,8 @@ pub(crate) static SESSION_PANEL: Icon = Icon {
 
 pub(crate) static SESSION_TOKENS: Icon = Icon {
     name: "beale-session-tokens",
-    view: 24.0,
-    body: r#"<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="2"/><path d="M18.1 10.4A6 6 0 1 1 10.4 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 5.5v5M17 13.5v5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
+    view: 16.0,
+    body: r#"<circle cx="6" cy="6" r="4" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M12 7a4 4 0 1 1-5 5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><path d="M6 4v4m5 2v4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
 
 pub(crate) static CLOCK: Icon = Icon {
@@ -269,8 +276,20 @@ pub(crate) static STOP: Icon = Icon {
 
 pub(crate) static SESSION_CACHE_RATE: Icon = Icon {
     name: "beale-session-cache-rate",
-    view: 24.0,
-    body: r#"<path d="m12 2 2.2 1.4 2.6-.2 1 2.4 2.4 1-.2 2.6L21.4 12 20 14.2l.2 2.6-2.4 1-1 2.4-2.6-.2L12 21.4 9.8 20l-2.6.2-1-2.4-2.4-1 .2-2.6L2.6 12 4 9.8l-.2-2.6 2.4-1 1-2.4 2.6.2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="m9 15 6-6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="9" cy="9" r="1" fill="currentColor"/><circle cx="15" cy="15" r="1" fill="currentColor"/>"#,
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="m5 11 6-6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="5" cy="5" r="0.75" fill="currentColor"/><circle cx="11" cy="11" r="0.75" fill="currentColor"/>"#,
+};
+
+pub(crate) static SESSION_TRACKING: Icon = Icon {
+    name: "beale-session-tracking",
+    view: 16.0,
+    body: r#"<path d="M2 2v12h12M5 11l3-3 2 2 3-5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub(crate) static SESSION_FINDINGS: Icon = Icon {
+    name: "beale-session-findings",
+    view: 16.0,
+    body: r#"<rect x="3" y="2" width="10" height="12" rx="1" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M6 6h4M6 9h4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
 
 pub(crate) static ARROW_LEFT: Icon = Icon {
@@ -410,9 +429,10 @@ pub(crate) static PODMAN: Icon = Icon {
 #[cfg(test)]
 mod tests {
     use super::{
-        AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, DOCKER, FILTER, FINDINGS, FLEET_APPLE, FLEET_LINUX,
-        FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED, PODMAN, RUNBOOK, SESSION_CACHE_RATE,
-        SESSION_SIDENAV, SESSION_TOKENS, SETTINGS_FILLED, TRACKING, VIEW, WORKSPACE_SURFACES,
+        AGENT, AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, DOCKER, FILTER, FINDINGS, FLEET_APPLE,
+        FLEET_LINUX, FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED, OPENCODE_BROWSE, PODMAN,
+        RUNBOOK, SESSION_CACHE_RATE, SESSION_FINDINGS, SESSION_SIDENAV, SESSION_TOKENS,
+        SESSION_TRACKING, SETTINGS_FILLED, TRACKING, VIEW, WORKSPACE_SURFACES,
     };
 
     #[test]
@@ -425,6 +445,15 @@ mod tests {
                 mark.name
             );
         }
+    }
+
+    #[test]
+    fn browse_mark_retains_its_open_center_at_card_size() {
+        let coverage = rune::text::icon_coverage(&OPENCODE_BROWSE, 24);
+        assert!(coverage[2 * 24 + 12] > 0);
+        assert_eq!(coverage[7 * 24 + 12], 0);
+        assert!(coverage[15 * 24 + 12] > 0);
+        assert_eq!(coverage[12 * 24 + 1], 0);
     }
 
     #[test]
@@ -480,9 +509,15 @@ mod tests {
 
     #[test]
     fn session_usage_icons_rasterize_at_row_size() {
-        for mark in [&SESSION_TOKENS, &SESSION_CACHE_RATE] {
-            let coverage = rune::text::icon_coverage(mark, 15);
-            assert!(coverage.iter().filter(|&&pixel| pixel > 0).count() > 15);
+        for mark in [
+            &SESSION_TOKENS,
+            &SESSION_CACHE_RATE,
+            &SESSION_TRACKING,
+            &AGENT,
+            &SESSION_FINDINGS,
+        ] {
+            let coverage = rune::text::icon_coverage(mark, 16);
+            assert!(coverage.iter().filter(|&&pixel| pixel > 0).count() > 20);
         }
     }
 }

@@ -11,8 +11,8 @@ use rune_kit::{Markdown, MarkdownStyle};
 use crate::{
     Provider, SelectionMenu, State, ThemeStyle, catalog_index, effective_model_method,
     icons::{
-        ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, HEXAGON_FILLED, STOP,
-        TARGET, TERMINAL, WRENCH,
+        AGENT, ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, CLOCK,
+        HEXAGON_FILLED, STOP, TARGET, TERMINAL, WRENCH,
     },
     in_place_menu, input_history, load_tool_detail_page, start_session_turn, toggle_selection_menu,
     toggle_tool_detail, ui_font, update_session_swarm_limit,
@@ -90,6 +90,9 @@ pub(crate) fn select_swarm_configuration(state: &mut State, value: &str) {
         .find(|configuration| configuration.key() == value)
     {
         state.new_research_swarm = configuration;
+        if configuration != SwarmConfiguration::Subagents {
+            state.new_research_capacity_open = false;
+        }
     }
 }
 
@@ -124,7 +127,7 @@ impl ComputePurpose {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Agent => "Agent Compute",
-            Self::Lead => "Lead Compute",
+            Self::Lead => "Lead / Orchestrator Compute",
             Self::Discovery => "Discovery Compute",
             Self::Validation => "Validation Compute",
         }
@@ -700,6 +703,8 @@ pub(crate) fn toggle_menu(state: &mut State) {
     state.selection_menu = None;
     state.composer_menu_open = true;
     state.session_swarm_limit_open = false;
+    state.new_research_capacity_open = false;
+    state.new_research_time_left_open = false;
     let section = if selected_model(state).is_none() {
         MenuSection::Provider
     } else {
@@ -819,7 +824,9 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
             theme,
         ));
     }
-    let main = in_place_menu::popup_surface(main, theme.color("#242424"));
+    let main =
+        in_place_menu::popup_surface(main, crate::content_surface_background(&state.appearance))
+            .border(1.0, theme.color("#3a3a3a"));
     let options = target.options(state, navigation.section);
     let menu_height = { 300.0 };
     let height = (options.len() as f32 * 36.0 + 12.0).min(menu_height);
@@ -890,8 +897,9 @@ fn render_model_menu(state: &State, target: ModelMenuTarget, theme: ThemeStyle<'
                     })
                     .child(list),
             ),
-        theme.color("#242424"),
-    );
+        crate::content_surface_background(&state.appearance),
+    )
+    .border(1.0, theme.color("#3a3a3a"));
     let (anchor, side, align, gap) = {
         (
             "new-research-model-control".to_owned(),
@@ -947,11 +955,15 @@ fn transcript_markdown_sized(
     let mut style = MarkdownStyle::neutral(theme.is_dark())
         .text(theme.color(if muted { "#969696" } else { "#eeeeee" }))
         .muted(theme.color("#969696"))
-        .link(theme.color(if theme.is_dark() {
-            "#a9c7eb"
+        .link(if matches!(theme.name(), "Light" | "Dark") {
+            theme.accent()
         } else {
-            "#355f96"
-        }))
+            theme.color(if theme.is_dark() {
+                "#a9c7eb"
+            } else {
+                "#355f96"
+            })
+        })
         .inline_code_bg(theme.color("#303030"))
         .code_block(theme.color("#191919"), theme.color("#323232"))
         .rule(theme.color("#323232"))
@@ -1087,65 +1099,10 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 theme,
             )
         });
-    let limit_font = ui_font(13.0, 400.0);
-    let limit_padding_y = ((32.0 - limit_font.line_px()) * 0.5).max(0.0);
-    let time_limit = crate::workspace_creation::row_with_control(
-        "Max Time Limit",
-        "Minutes before wind-down; up to 10 more to finish.",
-        text_input(&state.new_research_time_limit_minutes, limit_font)
-            .key("new-research-time-limit")
-            .single_line()
-            .w(106.0)
-            .h(32.0)
-            .px(7.0)
-            .py(limit_padding_y)
-            .placeholder("No limit", theme.color("#888888"))
-            .radius(8.0)
-            .continuous_corners()
-            .fill(theme.color("#303030"))
-            .color(theme.color("#eeeeee"))
-            .on_edit(|state: &mut State| &mut state.new_research_time_limit_minutes)
-            .on_input_change(|state: &mut State, _| {
-                normalize_positive_limit(
-                    &mut state.new_research_time_limit_minutes,
-                    beale_contracts::MAX_SESSION_TIME_LIMIT_MINUTES,
-                );
-            }),
-        theme,
-    );
-    let swarm_max = crate::workspace_creation::row_with_control(
-        "Max Concurrent Agents",
-        "Concurrent agent cap, including the lead.",
-        text_input(&state.new_research_swarm_max_agents, limit_font)
-            .key("new-research-swarm-max")
-            .single_line()
-            .w(106.0)
-            .h(32.0)
-            .px(7.0)
-            .py(limit_padding_y)
-            .radius(8.0)
-            .continuous_corners()
-            .fill(theme.color("#303030"))
-            .color(theme.color("#eeeeee"))
-            .on_edit(|state: &mut State| &mut state.new_research_swarm_max_agents)
-            .on_input_change(|state: &mut State, _| {
-                normalize_positive_limit(
-                    &mut state.new_research_swarm_max_agents,
-                    u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
-                );
-            }),
-        theme,
-    );
-    let compute = crate::settings_form_card(
-        std::iter::once(swarm_row)
-            .chain(compute_rows)
-            .chain(subagents_selected(state).then_some(swarm_max))
-            .chain(std::iter::once(time_limit)),
-        theme,
-    )
-    .key("new-research-compute")
-    .max_w(640.0)
-    .self_center();
+    let compute = crate::settings_form_card(std::iter::once(swarm_row).chain(compute_rows), theme)
+        .key("new-research-compute")
+        .max_w(640.0)
+        .self_center();
     let mut content = col()
         .key("new-research-setup")
         .w_full()
@@ -2083,6 +2040,130 @@ fn ribbon_status_hexagon(key: &'static str, theme: ThemeStyle<'_>) -> El {
         .color(theme.color("#72b783"))
 }
 
+fn time_left_shorthand(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{:.1}m", seconds as f64 / 60.0)
+    } else if seconds < 86_400 {
+        format!("{:.1}h", seconds as f64 / 3_600.0)
+    } else {
+        format!("{}d", seconds.div_ceil(86_400))
+    }
+}
+
+fn time_left_value(state: &State) -> String {
+    if let Some(detail) = &state.active_session {
+        if detail.time_limit_soft_ms == 0 {
+            return "∞".to_owned();
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                elapsed.as_millis().min(u64::MAX as u128) as u64
+            });
+        return time_left_shorthand(
+            detail
+                .time_limit_soft_ms
+                .saturating_sub(now_ms)
+                .div_ceil(1_000),
+        );
+    }
+    let minutes = state.new_research_time_limit_minutes.text.trim();
+    if minutes.is_empty() {
+        "∞".to_owned()
+    } else {
+        minutes.parse::<u64>().map_or_else(
+            |_| "—".to_owned(),
+            |value| time_left_shorthand(value.saturating_mul(60)),
+        )
+    }
+}
+
+fn time_left_control(state: &State, theme: ThemeStyle<'_>) -> El {
+    let draft = state.active_session.is_none();
+    let value = time_left_value(state);
+    let mut control = row()
+        .key("new-research-time-left-control")
+        .role(if draft { "button" } else { "status" })
+        .label(format!("Time Left: {value}"))
+        .h(32.0)
+        .px(9.0)
+        .center_y()
+        .gap(6.0)
+        .radius(16.0)
+        .continuous_corners()
+        .fill(if state.new_research_time_left_open {
+            theme.color("#303030")
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(icon(&CLOCK, 16.0).color(theme.color("#b8b8b8")))
+        .child(
+            text("Time Left")
+                .font(ui_font(13.0, 550.0))
+                .color(theme.color("#eeeeee")),
+        )
+        .child(
+            text(value)
+                .font(ui_font(13.0, 400.0))
+                .color(theme.color("#888888")),
+        );
+    if draft {
+        control = control
+            .hover(theme.color("#303030"))
+            .on_press(|state: &mut State| {
+                state.new_research_time_left_open = !state.new_research_time_left_open;
+                state.new_research_capacity_open = false;
+                state.composer_menu_open = false;
+                state.session_swarm_limit_open = false;
+            });
+    }
+    control
+}
+
+fn draft_capacity_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    if !subagents_selected(state) {
+        return None;
+    }
+    let agents = state.new_research_swarm_max_agents.text.trim();
+    let value = format!("{} Agents", if agents.is_empty() { "—" } else { agents });
+    Some(
+        row()
+            .key("new-research-capacity-control")
+            .role("button")
+            .label(format!("Capacity: {value}"))
+            .h(32.0)
+            .px(9.0)
+            .center_y()
+            .gap(6.0)
+            .radius(16.0)
+            .continuous_corners()
+            .fill(if state.new_research_capacity_open {
+                theme.color("#303030")
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(theme.color("#303030"))
+            .on_press(|state: &mut State| {
+                state.new_research_capacity_open = !state.new_research_capacity_open;
+                state.new_research_time_left_open = false;
+                state.composer_menu_open = false;
+            })
+            .child(icon(&AGENT, 16.0).color(theme.color("#b8b8b8")))
+            .child(
+                text("Capacity")
+                    .font(ui_font(13.0, 550.0))
+                    .color(theme.color("#eeeeee")),
+            )
+            .child(
+                text(value)
+                    .font(ui_font(13.0, 400.0))
+                    .color(theme.color("#888888")),
+            ),
+    )
+}
+
 pub(crate) fn show_composer_model_selector(_state: &State) -> bool {
     true
 }
@@ -2101,12 +2182,12 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
         row()
             .key("session-swarm-limit-control")
             .role("button")
-            .label(format!("Max Agents: {value}"))
-            .h(28.0)
-            .px(8.0)
+            .label(format!("Capacity: {value} Agents"))
+            .h(32.0)
+            .px(9.0)
             .center_y()
             .gap(5.0)
-            .radius(14.0)
+            .radius(16.0)
             .continuous_corners()
             .fill(if state.session_swarm_limit_open {
                 theme.color("#303030")
@@ -2117,6 +2198,8 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
             .on_press(|state: &mut State| {
                 state.session_swarm_limit_open = !state.session_swarm_limit_open;
                 state.composer_menu_open = false;
+                state.new_research_capacity_open = false;
+                state.new_research_time_left_open = false;
                 if state.session_swarm_limit_open {
                     let value = state.active_session.as_ref().map_or(
                         beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS,
@@ -2131,14 +2214,15 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
                     state.session_swarm_limit_edit = TextEdit::new(value.to_string());
                 }
             })
+            .child(icon(&AGENT, 16.0).color(theme.color("#b8b8b8")))
             .child(
-                text("Max Agents")
-                    .font(ui_font(13.0, 500.0))
+                text("Capacity")
+                    .font(ui_font(13.0, 550.0))
                     .color(theme.color("#eeeeee")),
             )
             .child(
-                text(value.to_string())
-                    .font(ui_font(13.0, 450.0))
+                text(format!("{value} Agents"))
+                    .font(ui_font(13.0, 400.0))
                     .color(theme.color("#888888")),
             )
             .child(
@@ -2160,7 +2244,7 @@ pub(crate) fn swarm_limit_menu(state: &State, theme: ThemeStyle<'_>) -> El {
         col()
             .key("session-swarm-limit-menu")
             .role("menu")
-            .label("Swarm maximum")
+            .label("Capacity")
             .w(220.0)
             .padding(10.0)
             .gap(8.0)
@@ -2210,9 +2294,104 @@ pub(crate) fn swarm_limit_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                         .color(theme.color("#eeeeee")),
                     ),
             ),
-        theme.color("#242424"),
+        crate::content_surface_background(&state.appearance),
     )
+    .border(1.0, theme.color("#3a3a3a"))
     .anchored_fit("session-swarm-limit-control", Side::Top, Align::Start, 4.0)
+}
+
+pub(crate) fn draft_capacity_menu(state: &State, theme: ThemeStyle<'_>) -> El {
+    in_place_menu::popup_surface(
+        col()
+            .key("new-research-capacity-menu")
+            .role("menu")
+            .label("Capacity")
+            .w(220.0)
+            .padding(10.0)
+            .gap(8.0)
+            .child(
+                text("Maximum concurrent agents")
+                    .font(ui_font(13.0, 500.0))
+                    .color(theme.color("#eeeeee")),
+            )
+            .child(
+                text_input(&state.new_research_swarm_max_agents, ui_font(13.0, 400.0))
+                    .key("new-research-capacity-input")
+                    .single_line()
+                    .w_full()
+                    .h(34.0)
+                    .padding(8.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(theme.color("#303030"))
+                    .color(theme.color("#eeeeee"))
+                    .on_edit(|state: &mut State| &mut state.new_research_swarm_max_agents)
+                    .on_input_change(|state: &mut State, _| {
+                        normalize_positive_limit(
+                            &mut state.new_research_swarm_max_agents,
+                            u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
+                        )
+                    }),
+            ),
+        crate::content_surface_background(&state.appearance),
+    )
+    .border(1.0, theme.color("#3a3a3a"))
+    .anchored_fit(
+        "new-research-capacity-control",
+        Side::Top,
+        Align::Start,
+        4.0,
+    )
+}
+
+pub(crate) fn draft_time_left_menu(state: &State, theme: ThemeStyle<'_>) -> El {
+    in_place_menu::popup_surface(
+        col()
+            .key("new-research-time-left-menu")
+            .role("menu")
+            .label("Time Left")
+            .w(240.0)
+            .padding(10.0)
+            .gap(8.0)
+            .child(
+                text("Minutes before wind-down")
+                    .font(ui_font(13.0, 500.0))
+                    .color(theme.color("#eeeeee")),
+            )
+            .child(
+                text_input(&state.new_research_time_limit_minutes, ui_font(13.0, 400.0))
+                    .key("new-research-time-limit")
+                    .single_line()
+                    .w_full()
+                    .h(34.0)
+                    .padding(8.0)
+                    .placeholder("∞", theme.color("#888888"))
+                    .radius(8.0)
+                    .continuous_corners()
+                    .fill(theme.color("#303030"))
+                    .color(theme.color("#eeeeee"))
+                    .on_edit(|state: &mut State| &mut state.new_research_time_limit_minutes)
+                    .on_input_change(|state: &mut State, _| {
+                        normalize_positive_limit(
+                            &mut state.new_research_time_limit_minutes,
+                            beale_contracts::MAX_SESSION_TIME_LIMIT_MINUTES,
+                        )
+                    }),
+            )
+            .child(
+                text("Leave blank for no limit. Up to 10 minutes to finish after wind-down.")
+                    .font(ui_font(12.0, 400.0))
+                    .color(theme.color("#888888")),
+            ),
+        crate::content_surface_background(&state.appearance),
+    )
+    .border(1.0, theme.color("#3a3a3a"))
+    .anchored_fit(
+        "new-research-time-left-control",
+        Side::Top,
+        Align::Start,
+        4.0,
+    )
 }
 
 fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
@@ -2263,7 +2442,7 @@ fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
         .key("new-research-model-control")
         .role("button")
         .label(model_accessible_label)
-        .h(28.0)
+        .h(32.0)
         .min_w(0.0)
         .max_w(250.0)
         .px(8.0)
@@ -2277,9 +2456,9 @@ fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
             Color::TRANSPARENT
         })
         .child(if let Some(choice) = selected {
-            icon(choice.selection.provider.logo(), 15.0).color(theme.color("#b8b8b8"))
+            icon(choice.selection.provider.logo(), 18.0).color(theme.color("#b8b8b8"))
         } else {
-            el().size(15.0, 15.0)
+            el().size(18.0, 18.0)
         })
         .child(
             text(model_label)
@@ -2461,96 +2640,44 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .border(1.0, theme.color("#2a2a2a"))
         .child(composer_input)
         .child(composer_action(state, theme, has_workspaces));
-    let workspace_menu_active = state.selection_menu == Some(SelectionMenu::ResearchWorkspace);
-    let workspace_name = state
-        .selected_research_workspace()
-        .map_or("Select Workspace", |workspace| workspace.name.as_str());
-    let mut workspace_button = row()
-        .key("new-research-workspace-control")
-        .role("button")
-        .label(format!("Research workspace: {workspace_name}"))
-        .h(28.0)
-        .max_w(300.0)
-        .min_w(0.0)
-        .px(8.0)
-        .center_y()
-        .gap(7.0)
-        .radius(14.0)
-        .continuous_corners()
-        .fill(if workspace_menu_active {
-            theme.color("#303030")
-        } else {
-            Color::TRANSPARENT
-        })
-        .child(crate::workspace_logo::mark(
-            state.selected_research_workspace(),
-            15.0,
-            theme.color("#9d9d9d"),
-        ))
-        .child(
-            text(workspace_name)
-                .min_w(0.0)
-                .fade_truncate()
-                .font(ui_font(13.0, 500.0))
-                .color(theme.color(if state.workspaces.is_empty() {
-                    "#888888"
-                } else {
-                    "#dddddd"
-                })),
-        )
-        .child(
-            icon(
-                if workspace_menu_active {
-                    &CHEVRON_UP
-                } else {
-                    &CHEVRON_DOWN
-                },
-                13.0,
-            )
-            .color(theme.color("#969696")),
-        );
-    if !state.workspaces.is_empty() && state.active_session.is_none() {
-        workspace_button =
-            workspace_button
-                .hover(theme.color("#303030"))
-                .on_press(|state: &mut State| {
-                    toggle_selection_menu(state, SelectionMenu::ResearchWorkspace)
-                });
-    }
-    let workspace_control = if no_workspaces {
+    let workspace_warning = no_workspaces.then(|| {
         text("No workspaces available. Create one to start research.")
             .key("new-research-workspace-warning")
             .min_w(0.0)
             .fade_truncate()
             .font(ui_font(13.0, 500.0))
             .color(theme.color("#dca15f"))
-    } else {
-        workspace_button
-    };
+    });
     let mut ribbon = row()
         .key("new-research-ribbon")
         .transition(
             Transition::asymmetric(
                 Transition::none(),
-                Transition::offset(0.0, 44.0).combined(Transition::opacity()),
+                Transition::offset(0.0, 48.0).combined(Transition::opacity()),
             )
             .hold_layout(),
         )
         .w_full()
-        .h(44.0)
+        .h(48.0)
         .pl(8.0)
         .pr(12.0)
-        .pt(3.0)
-        .pb(11.0)
+        .pt(4.0)
+        .pb(12.0)
         .center_y()
         .gap(7.0)
         .corners([18.0, 18.0, 0.0, 0.0])
         .continuous_corners()
         .fill(theme.composer_ribbon_surface())
         .border_sides([1.0, 1.0, 0.0, 1.0], theme.color("#2a2a2a"))
-        .children(show_draft_controls.then_some(workspace_control))
+        .children(workspace_warning)
         .children(model_control)
+        .children(
+            show_draft_controls
+                .then(|| draft_capacity_control(state, theme))
+                .flatten(),
+        )
         .children(session_swarm_limit_control(state, theme))
+        .child(time_left_control(state, theme))
         .child(el().grow(1.0));
     if show_draft_controls && crate::extensions_view::goal_mode_enabled(state) {
         ribbon = ribbon.child(
@@ -2562,7 +2689,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                 } else {
                     "Goal Mode off"
                 })
-                .size(28.0, 28.0)
+                .size(32.0, 32.0)
                 .justify_center()
                 .center_y()
                 .radius(8.0)
@@ -2928,8 +3055,8 @@ mod tests {
         ComputePurpose, MenuSection, SwarmConfiguration, choices, combined_tool_series_label,
         compute_menu_items, has_configured_provider, is_web_link, normalize_positive_limit,
         options, reconcile_compute_selections, select_compute_cluster, select_swarm_configuration,
-        selected_model, series_tool, swarm_enabled, swarm_menu_items, tool_single_label,
-        work_duration,
+        selected_model, series_tool, swarm_enabled, swarm_menu_items, time_left_shorthand,
+        time_left_value, tool_single_label, work_duration,
     };
     use crate::{AuthStatus, Provider, State, view, visual_preview};
     use beale_contracts::v1::{CustomProvider, ModelEntry, SessionToolSummary};
@@ -3071,8 +3198,9 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
-        assert!(runtime.find("new-research-swarm-max").is_none());
-        assert!(runtime.find("new-research-time-limit").is_some());
+        assert!(runtime.find("new-research-capacity-control").is_none());
+        assert!(runtime.find("new-research-time-left-control").is_some());
+        assert!(runtime.find("new-research-workspace-control").is_none());
         assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
         assert!(runtime.find(ComputePurpose::Discovery.key()).is_none());
         assert!(runtime.find(ComputePurpose::Validation.key()).is_none());
@@ -3081,10 +3209,10 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_none());
-        assert!(runtime.find("new-research-swarm-max").is_some());
+        assert!(runtime.find("new-research-capacity-control").is_some());
         assert!(
-            runtime.find("new-research-swarm-max").unwrap().1
-                < runtime.find("new-research-time-limit").unwrap().1
+            runtime.find("new-research-capacity-control").unwrap().0
+                < runtime.find("new-research-time-left-control").unwrap().0
         );
         for purpose in [
             ComputePurpose::Lead,
@@ -3100,7 +3228,36 @@ mod tests {
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
         assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
-        assert!(runtime.find("new-research-swarm-max").is_none());
+        assert!(runtime.find("new-research-capacity-control").is_none());
+        assert!(runtime.find("new-research-time-left-control").is_some());
+    }
+
+    #[test]
+    fn ribbon_limits_open_draft_inputs_and_use_compact_time() {
+        assert_eq!(time_left_shorthand(58), "58s");
+        assert_eq!(time_left_shorthand(66), "1.1m");
+        assert_eq!(time_left_shorthand(8_280), "2.3h");
+        assert_eq!(time_left_shorthand(4 * 86_400), "4d");
+        let state = compute_fixture();
+        assert_eq!(time_left_value(&state), "∞");
+        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("new-research-capacity-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert!(runtime.find("new-research-capacity-input").is_some());
+        let mut runtime = Runtime::new(
+            compute_fixture(),
+            view,
+            (1040.0, 720.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let (x, y) = runtime.find("new-research-time-left-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
         assert!(runtime.find("new-research-time-limit").is_some());
     }
 

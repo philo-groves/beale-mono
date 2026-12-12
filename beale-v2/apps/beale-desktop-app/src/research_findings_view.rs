@@ -547,7 +547,7 @@ pub(super) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
     }
     let actions = row()
         .child(el().grow(1.0))
-        .child(form_button("Close", theme).on_press(close_record));
+        .child(crate::modal_dialog::footer_button("Close", theme).on_press(close_record));
     Some(crate::modal_dialog::render(
         crate::modal_dialog::DialogSpec {
             key: "domain-finding-detail",

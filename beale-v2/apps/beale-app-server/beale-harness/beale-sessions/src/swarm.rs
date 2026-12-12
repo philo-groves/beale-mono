@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use beale_contracts::{
     agent_state::{Ending, LoopState, Phase},
     runner::*,
-    swarm::{self, Agent, AgentStatus, Delegate, FlowId, Outcome, Run},
+    swarm::{self, Agent, AgentStatus, DelegateCall, FlowId, Outcome, Run},
 };
 use beale_storage::{
     HostDatabase,
@@ -190,6 +190,192 @@ impl Service {
             "Swarm steering ownership mismatch"
         );
         self.store.steering(&run_id, &agent_id)
+    }
+
+    fn guest_placement(&self, assignment: &Assignment) -> Result<(allocation::Candidate, String)> {
+        ensure!(
+            assignment.runner_id != crate::runner::HOST_RUNNER,
+            "assignment is Local Only"
+        );
+        let (candidate, runtime_id): (String, String) = self.db.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT candidate,runtime_id FROM swarm_compute_placements WHERE assignment_id=?1 AND released=0 AND runtime_id IS NOT NULL",
+                [&assignment.lease.assignment_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })?;
+        let candidate: allocation::Candidate = serde_json::from_str(&candidate)?;
+        ensure!(
+            swarm::identifier(&candidate.host) && swarm::identifier(&runtime_id),
+            "invalid Shout resource"
+        );
+        Ok((candidate, runtime_id))
+    }
+
+    fn resource_area(&self, assignment: &Assignment) -> Result<String> {
+        if assignment.runner_id == crate::runner::HOST_RUNNER {
+            return Ok("local-only".into());
+        }
+        let (candidate, runtime_id) = self.guest_placement(assignment)?;
+        Ok(format!(
+            "{}:{}:{runtime_id}",
+            candidate.host,
+            candidate.resource.key()
+        ))
+    }
+
+    fn authorize_shout(&self, assignment: &Assignment) -> Result<()> {
+        let (run_id, agent_id) = self.store.owner(&assignment.lease.assignment_id)?;
+        let run = self.store.get(&run_id)?;
+        let member = run
+            .agent(&agent_id)
+            .context("Shout author is outside Swarm")?;
+        ensure!(
+            run.workspace_id == assignment.workspace_id
+                && run.session_id == assignment.session_id
+                && agent_id == assignment.agent_id
+                && !member.status.terminal()
+                && !member.cancel_requested,
+            "Swarm Shout ownership mismatch"
+        );
+        let current = self
+            .journal
+            .observation(&assignment.lease.assignment_id, crate::runner::now())?
+            .context("Swarm assignment missing")?;
+        ensure!(
+            !current.completed
+                && current.assignment.lease == assignment.lease
+                && current.assignment.config_revision == assignment.config_revision
+                && current.assignment.lease_expires_at_ms > crate::runner::now(),
+            "Swarm assignment is stale"
+        );
+        ensure!(
+            crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
+                && !self.db.session_archived(&run.session_id)?,
+            "Swarm tools are unavailable"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn recent_shouts_for(
+        &self,
+        assignment: &Assignment,
+    ) -> Result<Vec<swarm::BoardMessage>> {
+        self.authorize_shout(assignment)?;
+        if assignment.runner_id == crate::runner::HOST_RUNNER {
+            return self.store.recent_shouts("local-only", &assignment.agent_id);
+        }
+        let (candidate, _) = self.guest_placement(assignment)?;
+        match self
+            .allocator
+            .hosts
+            .call(
+                &candidate.host,
+                beale_contracts::swarm_compute::Request::ShoutRead {
+                    assignment_id: self
+                        .allocator
+                        .reservation_id(&assignment.lease.assignment_id)?,
+                    after_sequence: 0,
+                    limit: 20,
+                },
+            )
+            .await?
+        {
+            beale_contracts::swarm_compute::Response::Shouts { page } => Ok(page.messages),
+            _ => anyhow::bail!("unexpected Shout response"),
+        }
+    }
+
+    pub(crate) async fn shout_post(
+        &self,
+        assignment: &Assignment,
+        operation: &str,
+        call: swarm::ChannelPost,
+    ) -> Result<Value> {
+        ensure!(
+            call.channel == swarm::MessageChannel::Shout
+                && call.recipient_agent_id.is_none()
+                && call.reply_to_sequence.is_none(),
+            "invalid Shout request"
+        );
+        self.authorize_shout(assignment)?;
+        if assignment.runner_id == crate::runner::HOST_RUNNER {
+            return self.tool(
+                assignment,
+                operation,
+                beale_swarm::BOARD_POST,
+                serde_json::to_value(call)?,
+            );
+        }
+        let (candidate, _) = self.guest_placement(assignment)?;
+        let response = self
+            .allocator
+            .hosts
+            .call(
+                &candidate.host,
+                beale_contracts::swarm_compute::Request::ShoutPost {
+                    assignment_id: self
+                        .allocator
+                        .reservation_id(&assignment.lease.assignment_id)?,
+                    operation_id: operation.to_owned(),
+                    agent_id: assignment.agent_id.clone(),
+                    role: assignment.role.clone(),
+                    message: call.message.clone(),
+                },
+            )
+            .await?;
+        let beale_contracts::swarm_compute::Response::ShoutPosted { message } = response else {
+            anyhow::bail!("unexpected Shout response");
+        };
+        let (run_id, agent_id) = self.store.owner(&assignment.lease.assignment_id)?;
+        self.store.board_post_channel(
+            &run_id,
+            &agent_id,
+            operation,
+            swarm::MessageChannel::Shout,
+            Some(&self.resource_area(assignment)?),
+            &call.post(),
+        )?;
+        Ok(serde_json::to_value(message)?)
+    }
+
+    pub(crate) async fn shout_read(
+        &self,
+        assignment: &Assignment,
+        call: swarm::ChannelRead,
+    ) -> Result<Value> {
+        ensure!(
+            call.channel == swarm::MessageChannel::Shout,
+            "invalid Shout read"
+        );
+        self.authorize_shout(assignment)?;
+        if assignment.runner_id == crate::runner::HOST_RUNNER {
+            return self.tool(
+                assignment,
+                "shout-read",
+                beale_swarm::BOARD_READ,
+                serde_json::to_value(call)?,
+            );
+        }
+        let (candidate, _) = self.guest_placement(assignment)?;
+        let response = self
+            .allocator
+            .hosts
+            .call(
+                &candidate.host,
+                beale_contracts::swarm_compute::Request::ShoutRead {
+                    assignment_id: self
+                        .allocator
+                        .reservation_id(&assignment.lease.assignment_id)?,
+                    after_sequence: call.after_sequence,
+                    limit: call.limit,
+                },
+            )
+            .await?;
+        let beale_contracts::swarm_compute::Response::Shouts { page } = response else {
+            anyhow::bail!("unexpected Shout response");
+        };
+        Ok(serde_json::to_value(page)?)
     }
 
     pub(crate) async fn allocate_session(
@@ -706,10 +892,15 @@ impl Service {
         }
         match name {
             beale_swarm::DELEGATE => {
-                let request: Delegate = serde_json::from_value(arguments)?;
-                Ok(serde_json::to_value(
-                    self.store.delegate(&id, &agent, operation, &request)?,
-                )?)
+                let call: DelegateCall = serde_json::from_value(arguments)?;
+                let parent_id = call
+                    .parent_agent_id
+                    .clone()
+                    .unwrap_or_else(|| agent.clone());
+                let request = call.request();
+                Ok(serde_json::to_value(self.store.delegate_for(
+                    &id, &agent, &parent_id, operation, &request,
+                )?)?)
             }
             beale_swarm::STEER => {
                 let request: swarm::SteerAgent = serde_json::from_value(arguments)?;
@@ -731,16 +922,45 @@ impl Service {
                 Ok(json!({"sequence":sequence,"delivered":true}))
             }
             beale_swarm::BOARD_POST => {
-                let post: swarm::BoardPost = serde_json::from_value(arguments)?;
-                Ok(serde_json::to_value(
-                    self.store.board_post(&id, &agent, operation, &post)?,
-                )?)
+                let call: swarm::ChannelPost = serde_json::from_value(arguments)?;
+                let channel = call.channel;
+                ensure!(
+                    channel != swarm::MessageChannel::Shout
+                        || assignment.runner_id == crate::runner::HOST_RUNNER,
+                    "guest Shouts require resource-owner routing"
+                );
+                let post = call.post();
+                let resource = (channel == swarm::MessageChannel::Shout)
+                    .then(|| self.resource_area(assignment))
+                    .transpose()?;
+                Ok(serde_json::to_value(self.store.board_post_channel(
+                    &id,
+                    &agent,
+                    operation,
+                    channel,
+                    resource.as_deref(),
+                    &post,
+                )?)?)
             }
             beale_swarm::BOARD_READ => {
-                let read: swarm::BoardRead = serde_json::from_value(arguments)?;
-                Ok(serde_json::to_value(
-                    self.store.board_read(&id, &agent, &read)?,
-                )?)
+                let call: swarm::ChannelRead = serde_json::from_value(arguments)?;
+                let channel = call.channel;
+                ensure!(
+                    channel != swarm::MessageChannel::Shout
+                        || assignment.runner_id == crate::runner::HOST_RUNNER,
+                    "guest Shouts require resource-owner routing"
+                );
+                let read = call.read();
+                let resource = (channel == swarm::MessageChannel::Shout)
+                    .then(|| self.resource_area(assignment))
+                    .transpose()?;
+                Ok(serde_json::to_value(self.store.board_read_channel(
+                    &id,
+                    &agent,
+                    channel,
+                    resource.as_deref(),
+                    &read,
+                )?)?)
             }
             beale_swarm::STATUS => {
                 let selection: swarm::AgentSelection = serde_json::from_value(arguments)?;
@@ -766,10 +986,15 @@ impl Service {
                 Ok(json!({
                     "agents":page,
                     "steering":self.store.steering(&id, &agent)?,
+                    "orchestrator_agent_id": if run.flow == FlowId::orchestrated() {
+                        run.agents.iter().find(|member| member.role == "orchestrator" && member.parent_id.as_deref() == Some(&run.root_agent_id)).map(|member| member.id.as_str())
+                    } else { None },
                     "truncated":truncated,
                     "max_concurrent_agents":crate::swarm_limit::get(&self.db, &run.session_id)?,
                     "guidance": if run.flow == FlowId::orchestrated() && agent == run.root_agent_id {
                         "Inspect orchestrator progress and new user steering. Relay direction with swarm_steer; only the orchestrator admits workers."
+                    } else if run.flow == FlowId::orchestrated() && run.agent(&agent).is_some_and(|member| member.role != "orchestrator") {
+                        "Request a child with a directed swarm_message_post to orchestrator_agent_id. Only the orchestrator can approve and create it under your lineage. Inspect descendants with swarm_status."
                     } else {
                         "Query a descendant directly to inspect its subtree. Read new Swarm board messages at useful checkpoints. The harness admits delegated agents gradually up to the session maximum."
                     }
@@ -913,7 +1138,8 @@ impl Service {
                 .id
                 .clone();
             for agent in run.agents.iter().filter(|agent| {
-                agent.parent_id.as_deref() == Some(&coordinator_id)
+                agent.id != coordinator_id
+                    && run.contains_descendant(&coordinator_id, &agent.id)
                     && matches!(agent.status, AgentStatus::Queued | AgentStatus::Dispatching)
                     && !agent.cancel_requested
             }) {
@@ -951,9 +1177,10 @@ impl Service {
                     && run
                         .agent(&run.root_agent_id)
                         .is_some_and(|root| !root.cancel_requested)
-                    && agent.parent_id.as_deref().is_some_and(|parent_id| {
-                        run.agent(parent_id)
-                            .is_some_and(|parent| parent.role == "orchestrator")
+                    && run.agents.iter().any(|coordinator| {
+                        coordinator.role == "orchestrator"
+                            && coordinator.id != agent.id
+                            && run.contains_descendant(&coordinator.id, &agent.id)
                     })
                 {
                     let now = crate::runner::now();
@@ -1049,8 +1276,12 @@ impl Service {
                         .cancel(id, &run.root_agent_id, &run.root_agent_id)?;
                     return Ok(());
                 }
-                let mut assignment =
-                    assignment(&template.root, agent, template.continuations.get(&agent.id));
+                let mut assignment = assignment(
+                    &template.root,
+                    agent,
+                    template.continuations.get(&agent.id),
+                    run.flow == FlowId::orchestrated(),
+                );
                 assignment.tools.retain(|tool| {
                     !tool.name.starts_with("swarm_task_")
                         && !tool.name.starts_with("memory_")
@@ -1279,6 +1510,7 @@ fn assignment(
     template: &Assignment,
     agent: &Agent,
     continuation: Option<&Assignment>,
+    orchestrated: bool,
 ) -> Assignment {
     let mut value = template.clone();
     value.lease.assignment_id = agent.assignment_id.clone();
@@ -1302,16 +1534,20 @@ fn assignment(
         value
             .tools
             .retain(|tool| !matches!(tool.name.as_str(), beale_swarm::DELEGATE));
-        const GUIDANCE: &str = "This assignment cannot delegate agents. Report proposed follow-up work to your parent for admission.";
+        let guidance = if orchestrated {
+            "This assignment cannot admit agents directly. For a child or subreview, send a directed swarm_message_post to the orchestrator; its ID is in swarm_status. The orchestrator decides whether to spawn a child under your lineage."
+        } else {
+            "This assignment cannot delegate agents. Report proposed follow-up work to your parent for admission."
+        };
         value.instructions.push('\n');
-        value.instructions.push_str(GUIDANCE);
+        value.instructions.push_str(guidance);
         if let Some(feature) = value
             .features
             .iter_mut()
             .find(|feature| feature.id == beale_swarm::FEATURE_ID)
         {
             feature.guidance.push('\n');
-            feature.guidance.push_str(GUIDANCE);
+            feature.guidance.push_str(guidance);
         }
     }
     if let Some(saved) = continuation {

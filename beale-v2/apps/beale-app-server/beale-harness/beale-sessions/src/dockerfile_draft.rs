@@ -165,6 +165,7 @@ pub(super) async fn repair(
             mode,
             &InferenceRequest {
                 model,
+                research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
                 messages: vec![
                     TextMessage {
                         role: TextRole::System,
@@ -216,6 +217,7 @@ pub(super) async fn draft(
             mode,
             &InferenceRequest {
                 model,
+                research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
                 messages: vec![
                     TextMessage {
                         role: TextRole::System,
@@ -347,6 +349,7 @@ async fn run_stream(
         instructions: (provider == Provider::OpenAi).then_some(SYSTEM),
         reasoning_effort: None,
         workspace_root: None,
+        research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
     };
     let mut connection = OpenAiConnection::default();
     let call = async {

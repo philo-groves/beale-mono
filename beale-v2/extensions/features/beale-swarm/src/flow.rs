@@ -82,12 +82,16 @@ impl Flow for Orchestrated {
     }
     fn admit(&self, run: &Run, parent: &Agent, request: &Delegate) -> Result<()> {
         ensure!(
-            parent.role == "orchestrator"
-                && parent.parent_id.as_deref() == Some(&run.root_agent_id)
-                && !request.allow_subdelegation,
-            "only the session orchestrator can admit direct-report workers"
+            !request.allow_subdelegation
+                && parent.status == AgentStatus::Running
+                && parent.outcome.is_none()
+                && !parent.cancel_requested
+                && (parent.role == "orchestrator"
+                    && parent.parent_id.as_deref() == Some(&run.root_agent_id)
+                    || parent.role != "main" && parent.role != "orchestrator"),
+            "orchestrated workers require an active parent and orchestrator approval"
         );
-        Lineage.admit(run, parent, request)
+        Ok(())
     }
     fn plan(&self, run: &Run) -> Result<Vec<Directive>> {
         ensure!(

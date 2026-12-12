@@ -1594,7 +1594,7 @@ pub(crate) fn edit_vm_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .w_full()
         .gap(8.0)
         .child(el().grow(1.0))
-        .child(form_button("Cancel", theme).on_press(close_edit_vm));
+        .child(modal_dialog::footer_button("Cancel", theme).on_press(close_edit_vm));
     if let Some(item) = edited_vm(state) {
         let mut rows = vec![
             stat_row("Virtual Machine", item.machine.name.clone(), theme),
@@ -1636,7 +1636,7 @@ pub(crate) fn edit_vm_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 || !state.fleet.guest_password.text.is_empty())
         {
             actions = actions.child(
-                form_button("Save", theme)
+                modal_dialog::footer_button("Save", theme)
                     .key("fleet-edit-vm-save")
                     .on_press(save_vm_edit),
             );
@@ -1892,7 +1892,7 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
         body = body.child(text(state.fleet.vm_error.clone()).color(theme.color("#e07676")));
     }
     let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
-        form_button("Cancel", theme)
+        modal_dialog::footer_button("Cancel", theme)
             .key("fleet-compute-cancel")
             .on_press(close_add_compute_resource),
     );
@@ -1905,7 +1905,7 @@ pub(crate) fn add_compute_resource_dialog(state: &State, theme: ThemeStyle<'_>) 
                 }) =>
             {
                 actions.child(
-                    form_button("Add VM", theme)
+                    modal_dialog::footer_button("Add VM", theme)
                         .key("fleet-compute-save")
                         .on_press(add_selected_virtual_machine),
                 )
@@ -2326,13 +2326,13 @@ pub(crate) fn connect_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         );
     }
     let mut actions = row().w_full().gap(8.0).child(el().grow(1.0)).child(
-        form_button("Cancel", theme)
+        modal_dialog::footer_button("Cancel", theme)
             .key("fleet-connect-cancel")
             .on_press(close_connect),
     );
     if !state.fleet.busy {
         actions = actions.child(
-            form_button("Connect", theme)
+            modal_dialog::footer_button("Connect", theme)
                 .key("fleet-connect-save")
                 .on_press(|state: &mut State| {
                     let endpoint = state.fleet.endpoint_edit.text.trim().to_owned();
@@ -2544,19 +2544,19 @@ pub(crate) fn import_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let mut actions = row().w_full().gap(8.0).child(el().grow(1.0));
     if !state.fleet.busy && !state.fleet.import_loading {
         actions = actions.child(
-            form_button("Refresh", theme)
+            modal_dialog::footer_button("Refresh", theme)
                 .key("fleet-import-refresh")
                 .on_press(start_import),
         );
     }
     actions = actions.child(
-        form_button("Cancel", theme)
+        modal_dialog::footer_button("Cancel", theme)
             .key("fleet-import-cancel")
             .on_press(close_import),
     );
     if state.fleet.import_selected.is_some() && !state.fleet.busy {
         actions = actions.child(
-            form_button("Connect", theme)
+            modal_dialog::footer_button("Connect", theme)
                 .key("fleet-import-connect")
                 .on_press(connect_import),
         );
@@ -2684,13 +2684,13 @@ pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let mut actions = row().w_full().gap(8.0);
     if state.fleet.remove_confirm {
         actions = actions.child(
-            form_button("Keep", theme)
+            modal_dialog::footer_button("Keep", theme)
                 .key("fleet-remove-cancel")
                 .on_press(|state: &mut State| state.fleet.remove_confirm = false),
         );
         if !state.fleet.busy {
             actions = actions.child(
-                form_button("Remove", theme)
+                modal_dialog::footer_button("Remove", theme)
                     .key("fleet-remove-confirm")
                     .on_press(|state: &mut State| {
                         if let Some(id) = state.fleet.details_id.clone() {
@@ -2702,19 +2702,19 @@ pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     } else {
         if state.fleet.details_id.as_deref() != Some("local") {
             actions = actions.child(
-                form_button("Remove", theme)
+                modal_dialog::footer_button("Remove", theme)
                     .key("fleet-remove")
                     .on_press(|state: &mut State| state.fleet.remove_confirm = true),
             );
         }
         actions = actions.child(el().grow(1.0)).child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("fleet-details-close")
                 .on_press(close_details),
         );
         if !state.fleet.busy {
             actions = actions.child(
-                form_button("Save", theme)
+                modal_dialog::footer_button("Save", theme)
                     .key("fleet-details-save")
                     .on_press(|state: &mut State| {
                         if let Some(id) = state.fleet.details_id.clone() {
@@ -2816,7 +2816,7 @@ pub(crate) fn qr_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         );
     }
     let actions = row().w_full().child(el().grow(1.0)).child(
-        form_button("Close", theme)
+        modal_dialog::footer_button("Close", theme)
             .key("fleet-qr-close")
             .on_press(close_qr),
     );

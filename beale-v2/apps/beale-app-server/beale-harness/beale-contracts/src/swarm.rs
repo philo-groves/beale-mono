@@ -18,6 +18,24 @@ pub const MAX_BOARD_MESSAGE_BYTES: usize = 4_096;
 pub const MAX_BOARD_PAGE: usize = 50;
 pub const STEER_PATH: &str = "/v1/sessions/turns/{id}/steer";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageChannel {
+    Workspace,
+    #[default]
+    Session,
+    Shout,
+}
+impl MessageChannel {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Session => "session",
+            Self::Shout => "shout",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SteeringRequest {
@@ -40,7 +58,7 @@ pub struct SteeringNote {
     pub message: String,
 }
 
-/// Run-scoped coordination, separate from workspace findings.
+/// Swarm coordination payload, separate from workspace findings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardPost {
@@ -53,9 +71,47 @@ pub struct BoardPost {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct ChannelPost {
+    #[serde(default)]
+    pub channel: MessageChannel,
+    pub message: String,
+    #[serde(default)]
+    pub recipient_agent_id: Option<String>,
+    #[serde(default)]
+    pub reply_to_sequence: Option<u64>,
+}
+impl ChannelPost {
+    pub fn post(self) -> BoardPost {
+        BoardPost {
+            message: self.message,
+            recipient_agent_id: self.recipient_agent_id,
+            reply_to_sequence: self.reply_to_sequence,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BoardRead {
     pub after_sequence: u64,
     pub limit: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelRead {
+    #[serde(default)]
+    pub channel: MessageChannel,
+    pub after_sequence: u64,
+    pub limit: usize,
+}
+impl ChannelRead {
+    pub fn read(self) -> BoardRead {
+        BoardRead {
+            after_sequence: self.after_sequence,
+            limit: self.limit,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -193,6 +249,27 @@ impl Delegate {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct DelegateCall {
+    pub role: String,
+    pub task: String,
+    pub purpose: Purpose,
+    #[serde(default)]
+    pub allow_subdelegation: bool,
+    #[serde(default)]
+    pub parent_agent_id: Option<String>,
+}
+impl DelegateCall {
+    pub fn request(self) -> Delegate {
+        Delegate {
+            role: self.role,
+            task: self.task,
+            purpose: self.purpose,
+            allow_subdelegation: self.allow_subdelegation,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentSelection {
     pub agent_id: String,
 }
@@ -211,7 +288,51 @@ pub fn text(value: &str, limit: usize) -> bool {
 mod tests {
     use super::*;
     #[test]
+    fn message_channel_defaults_to_session_and_rejects_unknown_scope() {
+        let post: ChannelPost = serde_json::from_value(serde_json::json!({
+            "message": "Synthetic coordination note"
+        }))
+        .unwrap();
+        assert_eq!(post.channel, MessageChannel::Session);
+        let read: ChannelRead = serde_json::from_value(serde_json::json!({
+            "channel": "shout", "after_sequence": 0, "limit": 20
+        }))
+        .unwrap();
+        assert_eq!(read.channel, MessageChannel::Shout);
+        assert!(
+            serde_json::from_value::<ChannelPost>(serde_json::json!({
+                "channel": "global", "message": "Synthetic note"
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ChannelRead>(serde_json::json!({
+                "after_sequence": 0, "limit": 20, "workspace_id": "workspace-example"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn tool_inputs_are_bounded_and_cannot_choose_host_configuration() {
+        let approval: DelegateCall = serde_json::from_value(serde_json::json!({
+            "role": "reviewer",
+            "task": "Review synthetic evidence",
+            "purpose": "validation",
+            "parent_agent_id": "worker-example"
+        }))
+        .unwrap();
+        assert_eq!(approval.parent_agent_id.as_deref(), Some("worker-example"));
+        assert!(!approval.request().allow_subdelegation);
+        assert!(
+            serde_json::from_value::<DelegateCall>(serde_json::json!({
+                "role": "worker",
+                "task": "Example task",
+                "purpose": "discovery",
+                "runner_id": "other"
+            }))
+            .is_err()
+        );
         assert!(
             serde_json::from_str::<Delegate>(
                 r#"{"role":"worker","task":"Example task","runner_id":"other"}"#

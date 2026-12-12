@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use crate::{
     State, ThemeStyle,
     icons::{
-        AGENT, ARROW_LEFT, ARROW_RIGHT, CHAT_BUBBLE, CHECK, CLOCK, CLOSE, FINDINGS,
-        SESSION_CACHE_RATE, SESSION_TOKENS, STOP, TRACKING, VIEW,
+        AGENT, ARROW_LEFT, ARROW_RIGHT, CHAT_BUBBLE, CHECK, CLOCK, CLOSE, SESSION_CACHE_RATE,
+        SESSION_FINDINGS, SESSION_TOKENS, SESSION_TRACKING, STOP, VIEW,
     },
     in_place_menu, ui_font,
 };
@@ -168,6 +168,8 @@ pub(crate) struct ActivityViewer {
     history_loading: bool,
     history_error: String,
     hovered_sequence: Option<u64>,
+    hovered_row_sequence: Option<u64>,
+    popup_hovered: bool,
 }
 
 impl Default for ActivityViewer {
@@ -185,6 +187,8 @@ impl Default for ActivityViewer {
             history_loading: false,
             history_error: String::new(),
             hovered_sequence: None,
+            hovered_row_sequence: None,
+            popup_hovered: false,
         }
     }
 }
@@ -436,7 +440,10 @@ fn apply_execution_result(state: &mut State, result: Result<execution::Response,
                         .servers
                         .iter()
                         .flat_map(|server| &server.resources)
-                        .any(|resource| &resource.id == id)
+                        .any(|resource| {
+                            &resource.id == id
+                                || resource.agents.iter().any(|agent| &agent.id == id)
+                        })
             }) {
                 state.session_execution_popup = None;
             }
@@ -666,7 +673,7 @@ fn usage_row(menu: UsageMenu, active: bool, content: UsageRowContent, theme: The
             }
         })
         .hover_delays(Duration::ZERO, Duration::from_millis(250))
-        .child(icon(content.mark, 15.0).color(theme.color("#aaaaaa")))
+        .child(icon(content.mark, 16.0).color(theme.color("#aaaaaa")))
         .child(
             text(content.primary)
                 .key(content.key)
@@ -829,7 +836,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                         .radius(6.0)
                         .hover(theme.color("#303030"))
                         .on_press(crate::session_insights::open)
-                        .child(icon(&TRACKING, 14.0).color(theme.color("#aaaaaa"))),
+                        .child(icon(&SESSION_TRACKING, 16.0).color(theme.color("#aaaaaa"))),
                 )
                 .child(row().grow(1.0))
                 .child(
@@ -921,7 +928,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     }
                 })
                 .hover_delays(Duration::ZERO, Duration::from_millis(250))
-                .child(icon(&AGENT, 15.0).color(theme.color("#aaaaaa")))
+                .child(icon(&AGENT, 16.0).color(theme.color("#aaaaaa")))
                 .child(
                     text(format!("{count} Subagents"))
                         .key("session-sidenav-subagents")
@@ -988,7 +995,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     }
                 })
                 .hover_delays(Duration::ZERO, Duration::from_millis(250))
-                .child(icon(&FINDINGS, 15.0).color(theme.color("#aaaaaa")))
+                .child(icon(&SESSION_FINDINGS, 16.0).color(theme.color("#aaaaaa")))
                 .child(
                     text(if findings.error.is_empty() {
                         format!("{count} Findings")
@@ -1043,18 +1050,13 @@ fn activity_kind_icon(kind: activity::Kind) -> &'static Icon {
     }
 }
 
-fn activity_row(
-    entry: &activity::Entry,
-    agents: &[SessionSubagentSummary],
-    theme: ThemeStyle<'_>,
-    in_card: bool,
-) -> El {
+fn activity_title(entry: &activity::Entry, agents: &[SessionSubagentSummary]) -> String {
     let actor = activity_agent_label(&entry.actor_id, agents);
     let target = entry
         .target_id
         .as_deref()
         .map(|id| activity_agent_label(id, agents));
-    let title = match entry.kind {
+    match entry.kind {
         activity::Kind::Spawned => format!("Spawned {}", entry.detail),
         activity::Kind::CancellationRequested => {
             format!("Cancel requested for {}", target.unwrap_or_default())
@@ -1067,12 +1069,20 @@ fn activity_row(
         activity::Kind::Completed => format!("{actor} completed"),
         activity::Kind::Failed => format!("{actor} failed"),
         activity::Kind::Cancelled => format!("{actor} cancelled"),
-    };
+    }
+}
+
+fn activity_row(
+    entry: &activity::Entry,
+    agents: &[SessionSubagentSummary],
+    theme: ThemeStyle<'_>,
+    in_card: bool,
+) -> El {
     let show_detail = matches!(
         entry.kind,
         activity::Kind::Message | activity::Kind::Steered
     );
-    let title = text(title)
+    let title = text(activity_title(entry, agents))
         .min_w(0.0)
         .font(ui_font(12.0, 400.0))
         .color(theme.color("#e7e7e7"));
@@ -1119,13 +1129,20 @@ fn activity_row(
     }
     if in_card {
         let sequence = entry.sequence;
-        line = line.on_hover_change(move |state: &mut State, inside, _| {
-            if inside {
-                state.orchestrator_activity.hovered_sequence = Some(sequence);
-            } else if state.orchestrator_activity.hovered_sequence == Some(sequence) {
-                state.orchestrator_activity.hovered_sequence = None;
-            }
-        });
+        line = line
+            .on_hover_change(move |state: &mut State, inside, _| {
+                let viewer = &mut state.orchestrator_activity;
+                if inside {
+                    viewer.hovered_sequence = Some(sequence);
+                    viewer.hovered_row_sequence = Some(sequence);
+                } else if viewer.hovered_row_sequence == Some(sequence) {
+                    viewer.hovered_row_sequence = None;
+                    if !viewer.popup_hovered && viewer.hovered_sequence == Some(sequence) {
+                        viewer.hovered_sequence = None;
+                    }
+                }
+            })
+            .hover_delays(Duration::ZERO, Duration::from_millis(350));
     }
     line
 }
@@ -1142,7 +1159,28 @@ fn activity_time(at_ms: u64) -> String {
         )
 }
 
-pub(crate) fn activity_tooltip(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+fn activity_detail_row(label: &'static str, value: String, theme: ThemeStyle<'_>) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            text(label)
+                .w(64.0)
+                .font(ui_font(11.0, 400.0))
+                .color(theme.color("#929292")),
+        )
+        .child(
+            text(value)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .font(ui_font(11.0, 400.0))
+                .color(theme.color("#dddddd")),
+        )
+}
+
+pub(crate) fn activity_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     if state.orchestrator_activity.history_open {
         return None;
     }
@@ -1152,25 +1190,106 @@ pub(crate) fn activity_tooltip(state: &State, theme: ThemeStyle<'_>) -> Option<E
         .entries
         .iter()
         .find(|entry| entry.sequence == sequence)?;
+    let agents = subagent_entries(state.active_session.as_ref(), &state.session_live_events);
+    let kind = match entry.kind {
+        activity::Kind::Spawned => "Spawned",
+        activity::Kind::CancellationRequested => "Cancellation requested",
+        activity::Kind::Message => "Message",
+        activity::Kind::Steered => "Direction",
+        activity::Kind::Completed => "Completed",
+        activity::Kind::Failed => "Failed",
+        activity::Kind::Cancelled => "Cancelled",
+    };
+    let actor = format!(
+        "{} · {}",
+        activity_agent_label(&entry.actor_id, &agents),
+        entry.actor_id
+    );
+    let mut details = col()
+        .w_full()
+        .gap(9.0)
+        .child(activity_detail_row("Event", kind.to_owned(), theme))
+        .child(activity_detail_row(
+            "Time",
+            activity_time(entry.at_ms),
+            theme,
+        ))
+        .child(activity_detail_row("Actor", actor, theme));
+    if let Some(target_id) = entry.target_id.as_deref() {
+        details = details.child(activity_detail_row(
+            "Target",
+            format!("{} · {target_id}", activity_agent_label(target_id, &agents)),
+            theme,
+        ));
+    }
+    details = details
+        .child(activity_detail_row("Run", entry.run_id.clone(), theme))
+        .child(activity_detail_row(
+            "Sequence",
+            entry.sequence.to_string(),
+            theme,
+        ));
     Some(
-        el().key("orchestrator-activity-tooltip")
-            .inert()
-            .px(10.0)
-            .py(7.0)
-            .radius(8.0)
-            .fill(theme.color("#292929"))
-            .shadow(5.0, 16.0, Color::BLACK.alpha(0.45))
-            .child(
-                text(activity_time(entry.at_ms))
-                    .font(ui_font(11.0, 400.0))
-                    .color(theme.color("#dddddd")),
-            )
-            .anchored_fit(
-                format!("orchestrator-activity-{sequence}"),
-                Side::Left,
-                Align::Start,
-                12.0,
-            ),
+        sidenav_popup_surface(
+            col()
+                .key("orchestrator-activity-popup")
+                .role("dialog")
+                .label("Orchestrator event details")
+                .w(350.0)
+                .padding(14.0)
+                .gap(10.0)
+                .child(
+                    text(activity_title(entry, &agents))
+                        .w_full()
+                        .wrap()
+                        .font(ui_font(14.0, 550.0))
+                        .color(theme.color("#eeeeee")),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .max_h(420.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            details.child(
+                                col()
+                                    .w_full()
+                                    .gap(4.0)
+                                    .child(
+                                        text("Details")
+                                            .font(ui_font(11.0, 400.0))
+                                            .color(theme.color("#929292")),
+                                    )
+                                    .child(
+                                        text(entry.detail.clone())
+                                            .key("orchestrator-activity-popup-detail")
+                                            .w_full()
+                                            .wrap()
+                                            .font(ui_font(12.0, 400.0))
+                                            .color(theme.color("#dddddd")),
+                                    ),
+                            ),
+                        ),
+                ),
+            state,
+            theme,
+        )
+        .on_hover_change(|state: &mut State, inside, _| {
+            let viewer = &mut state.orchestrator_activity;
+            viewer.popup_hovered = inside;
+            if !inside && viewer.hovered_row_sequence.is_none() {
+                viewer.hovered_sequence = None;
+            }
+        })
+        .hover_delays(Duration::ZERO, Duration::from_millis(350))
+        .anchored_fit(
+            format!("orchestrator-activity-{sequence}"),
+            Side::Left,
+            Align::Start,
+            24.0,
+        ),
     )
 }
 
@@ -1222,7 +1341,7 @@ pub(crate) fn history_dialog(state: &State, theme: ThemeStyle<'_>, window_height
         },
         body.max_h((window_height - 220.0).clamp(180.0, 700.0)),
         row().w_full().child(el().grow(1.0)).child(
-            crate::form_button("Done", theme)
+            crate::modal_dialog::footer_button("Done", theme)
                 .key("orchestrator-history-done")
                 .on_press(close_history),
         ),
@@ -1270,10 +1389,17 @@ pub(crate) fn orchestrator_card(state: &State, theme: ThemeStyle<'_>) -> Option<
             el().key("orchestrator-show-more")
                 .role("button")
                 .label("Show full orchestrator activity")
-                .py(8.0)
+                .w_full()
+                .h(30.0)
+                .pl(25.0)
+                .center_y()
+                .radius(8.0)
+                .hover(theme.color("#303030"))
                 .on_press(|state: &mut State| {
                     state.orchestrator_activity.history_open = true;
                     state.orchestrator_activity.hovered_sequence = None;
+                    state.orchestrator_activity.hovered_row_sequence = None;
+                    state.orchestrator_activity.popup_hovered = false;
                     start_history_load(state);
                 })
                 .child(
@@ -1352,47 +1478,9 @@ pub(crate) fn stack(state: &State, theme: ThemeStyle<'_>) -> El {
     cards
 }
 
-pub(crate) fn resource_pie_sized(
-    active: usize,
-    capacity: u32,
-    diameter: f32,
-    theme: ThemeStyle<'_>,
-) -> El {
-    let center = diameter / 2.0;
-    let radius = center - 1.5;
-    let capacity = capacity.max(1) as usize;
-    let mut shape = Shape::new();
-    for index in 0..active.min(capacity) {
-        let from = index as f32 / capacity as f32;
-        let to = (index + 1) as f32 / capacity as f32;
-        let steps = ((to - from) * 64.0).ceil().max(3.0) as usize;
-        let mut points = vec![[center, center]];
-        for step in 0..=steps {
-            let angle = std::f32::consts::TAU * (from + (to - from) * step as f32 / steps as f32)
-                - std::f32::consts::FRAC_PI_2;
-            points.push([center + radius * angle.cos(), center + radius * angle.sin()]);
-        }
-        shape = shape.fill(points, theme.accent());
-    }
-    for index in 1..active.min(capacity) {
-        let angle =
-            std::f32::consts::TAU * index as f32 / capacity as f32 - std::f32::consts::FRAC_PI_2;
-        shape = shape.line(
-            [center, center],
-            [center + radius * angle.cos(), center + radius * angle.sin()],
-            1.0,
-            LineCap::Butt,
-            theme.color("#1b1b1b"),
-        );
-    }
-    let outline: Vec<_> = (0..48)
-        .map(|step| {
-            let angle = std::f32::consts::TAU * step as f32 / 48.0;
-            [center + radius * angle.cos(), center + radius * angle.sin()]
-        })
-        .collect();
-    shape = shape.stroke_with(outline, true, 1.3, LineCap::Round, theme.color("#aaaaaa"));
-    canvas(shape.view_box(diameter, diameter)).size(diameter, diameter)
+fn sidenav_popup_surface(panel: El, state: &State, theme: ThemeStyle<'_>) -> El {
+    in_place_menu::popup_surface(panel, crate::content_surface_background(&state.appearance))
+        .border(1.0, theme.color("#3a3a3a"))
 }
 
 pub(crate) fn execution_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
@@ -1401,7 +1489,9 @@ pub(crate) fn execution_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El
         .servers
         .iter()
         .flat_map(|server| &server.resources)
-        .find(|resource| &resource.id == id)?;
+        .find(|resource| {
+            &resource.id == id || resource.agents.iter().any(|agent| &agent.id == id)
+        })?;
     let mut content = col()
         .w_full()
         .gap(9.0)
@@ -1463,9 +1553,13 @@ pub(crate) fn execution_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El
             stick_bottom: false,
         }));
     Some(
-        in_place_menu::popup_surface(panel, theme.color("#242424"))
+        sidenav_popup_surface(panel, state, theme)
             .anchored_fit(
-                format!("session-execution-resource-{id}"),
+                if resource.id == *id {
+                    format!("session-execution-resource-{id}")
+                } else {
+                    format!("session-execution-agent-{id}")
+                },
                 Side::Left,
                 Align::Start,
                 24.0,
@@ -1622,6 +1716,7 @@ fn work_label(ms: u64) -> String {
 }
 
 fn subagent_popup(
+    state: &State,
     detail: Option<&SessionDetail>,
     live_events: &[SessionStreamEvent],
     expanded: [bool; 3],
@@ -1759,7 +1854,7 @@ fn subagent_popup(
         .child(content.max_h(480.0).scroll(ScrollSpec {
             stick_bottom: false,
         }));
-    in_place_menu::popup_surface(panel, theme.color("#242424"))
+    sidenav_popup_surface(panel, state, theme)
         .anchored_fit(
             UsageMenu::Subagents.anchor(),
             Side::Left,
@@ -1838,7 +1933,7 @@ fn findings_popup(state: &State, theme: ThemeStyle<'_>) -> El {
         .child(content.max_h(480.0).scroll(ScrollSpec {
             stick_bottom: false,
         }));
-    in_place_menu::popup_surface(panel, theme.color("#242424"))
+    sidenav_popup_surface(panel, state, theme)
         .anchored_fit(UsageMenu::Findings.anchor(), Side::Left, Align::Start, 24.0)
         .on_hover_change(|state: &mut State, inside, _| {
             state.session_usage_popup_hovered = inside;
@@ -1857,7 +1952,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
     let subagent_expanded = state.session_subagent_expanded;
     let elapsed_ms = state.session_role_live_ms();
     if menu == UsageMenu::Subagents {
-        return subagent_popup(detail, live_events, subagent_expanded, theme);
+        return subagent_popup(state, detail, live_events, subagent_expanded, theme);
     }
     if menu == UsageMenu::Findings {
         return findings_popup(state, theme);
@@ -2064,7 +2159,7 @@ pub(crate) fn popup(state: &State, menu: UsageMenu, theme: ThemeStyle<'_>) -> El
                     .color(theme.color("#aaaaaa")),
             );
     }
-    in_place_menu::popup_surface(panel, theme.color("#242424"))
+    sidenav_popup_surface(panel, state, theme)
         .anchored_fit(menu.anchor(), Side::Left, Align::Start, 24.0)
         .on_hover_change(|state: &mut State, inside, _| {
             state.session_usage_popup_hovered = inside;
@@ -2092,6 +2187,34 @@ mod tests {
     use super::*;
     use beale_contracts::v1::SessionModelUsage;
     use rune::{Env, Runtime, WheelEvent};
+
+    #[test]
+    fn switching_between_sessions_with_sidenavs_keeps_content_width() {
+        let mut state = crate::visual_preview::fixture("session");
+        state.session_sidenav_visible = true;
+        let mut next = state.active_session.clone().unwrap();
+        next.summary.as_mut().unwrap().id = "session-next-example".into();
+        next.has_campaign_activity = true;
+        let generation = state.session_generation;
+        let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let before = runtime.presented("content-surface").unwrap().0[2];
+        assert!(runtime.find("session-sidenav-slot").is_some());
+
+        runtime.state.active_session = None;
+        runtime.state.session_loading_id = Some("session-next-example".into());
+        runtime.state.session_busy = true;
+        runtime.frame(1.0 / 60.0);
+        let loading = runtime.presented("content-surface").unwrap().0[2];
+        assert!(runtime.find("session-sidenav-slot").is_some());
+        assert!((loading - before).abs() < 0.1);
+
+        runtime.state.finish_session_load(generation, Ok(next));
+        runtime.frame(2.0 / 60.0);
+        let after = runtime.presented("content-surface").unwrap().0[2];
+        assert!(runtime.find("session-sidenav-slot").is_some());
+        assert!((after - before).abs() < 0.1);
+    }
 
     #[test]
     fn session_findings_show_slim_ratings_and_open_a_sidenav_popup() {
@@ -2257,13 +2380,15 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_card_shows_five_events_with_full_history_dialog_and_time_tooltip() {
+    fn orchestrator_card_shows_five_events_with_full_history_dialog_and_event_popup() {
         let mut state = crate::visual_preview::fixture("session-orchestrator-activity");
         let example = state.orchestrator_activity.entries.last().unwrap().clone();
+        let full_detail = "Synthetic event detail with a complete explanation. ".repeat(5);
         for sequence in 4..=7 {
             state.orchestrator_activity.entries.push(activity::Entry {
                 sequence,
                 at_ms: 1_800_000_000_000 + sequence * 1_000,
+                detail: full_detail.clone(),
                 ..example.clone()
             });
         }
@@ -2277,7 +2402,22 @@ mod tests {
         let (x, y) = runtime.find("orchestrator-activity-7").unwrap();
         runtime.pointer_move(x, y);
         runtime.frame(0.0);
-        assert!(runtime.find("orchestrator-activity-tooltip").is_some());
+        assert!(runtime.find("orchestrator-activity-popup").is_some());
+        assert_eq!(
+            runtime
+                .elements()
+                .iter()
+                .find(|item| item.key.as_deref() == Some("orchestrator-activity-popup-detail"))
+                .and_then(|item| item.text.as_deref()),
+            Some(full_detail.as_str())
+        );
+        runtime.frame(0.2);
+        let (popup_x, popup_y) = runtime.find("orchestrator-activity-popup").unwrap();
+        runtime.pointer_move(popup_x, popup_y);
+        runtime.frame(0.05);
+        assert!(runtime.state.orchestrator_activity.popup_hovered);
+        runtime.frame(0.4);
+        assert!(runtime.find("orchestrator-activity-popup").is_some());
 
         let (x, y) = runtime.find("orchestrator-show-more").unwrap();
         runtime.pointer_down(x, y);
@@ -2289,7 +2429,7 @@ mod tests {
         assert!(runtime.find("orchestrator-history-dialog").is_some());
         assert!(runtime.find("orchestrator-history-1").is_some());
         assert!(runtime.find("orchestrator-history-7").is_some());
-        assert!(runtime.find("orchestrator-activity-tooltip").is_none());
+        assert!(runtime.find("orchestrator-activity-popup").is_none());
     }
 
     #[test]

@@ -43,6 +43,27 @@ fn compute_error(error: anyhow::Error) -> TurnError {
     internal(error)
 }
 
+fn session_started_detail(
+    state: &SessionState,
+    session: &StoredSession,
+    request: &SubmitSessionTurnRequest,
+    compute: &Selection,
+) -> Result<SessionDetail, TurnError> {
+    Ok(SessionDetail {
+        summary: Some(summary(&state.db, session)?),
+        provider: request.provider,
+        method: request.method,
+        model: request.model.clone(),
+        first_turn_number: 1,
+        compute: Some(compute.clone().into()),
+        swarm_max_agents: swarm_limit::get(&state.db, &session.id).map_err(internal)?,
+        time_limit_soft_ms: time_limit::get(&state.db, &session.id)
+            .map_err(internal)?
+            .map_or(0, |limit| limit.soft_ms.max(0) as u64),
+        ..Default::default()
+    })
+}
+
 fn commentary_event(
     turn: i64,
     sequence: i64,
@@ -875,17 +896,7 @@ pub(super) async fn run(
                 &format!("{}:session-started", session.id),
                 &SessionStreamEvent {
                     kind: SessionStreamKind::SessionStarted as i32,
-                    detail: Some(SessionDetail {
-                        summary: Some(summary(&state.db, &session)?),
-                        provider: request.provider,
-                        method: request.method,
-                        model: request.model.clone(),
-                        first_turn_number: 1,
-                        compute: Some(compute.clone().into()),
-                        swarm_max_agents: swarm_limit::get(&state.db, &session.id)
-                            .map_err(internal)?,
-                        ..Default::default()
-                    }),
+                    detail: Some(session_started_detail(state, &session, &request, &compute)?),
                     ..Default::default()
                 },
             )
@@ -1133,12 +1144,17 @@ pub(super) async fn run(
             .map_err(internal)?;
     }
     session.last_message_at_ms = u64::try_from(time_limit::now_ms()).map_err(internal)?;
+    let title_research_mode = state
+        .db
+        .registered_workspace_mode(&session.workspace_id)
+        .map_err(internal)?;
     let title_request = (turn_number == 1).then(|| session_title::TitleRequest {
         client: state.provider.clone(),
         credentials: state.credentials.clone(),
         provider: _provider,
         mode: _mode,
         model: request.model.clone(),
+        research_mode: title_research_mode,
         prompt: request.prompt.clone(),
         recovery: recovery.clone(),
         session_id: session.id.clone(),
@@ -1335,6 +1351,36 @@ mod tests {
         inference::{InferenceCall, InferenceUsage},
         runner::{Infer, Operation, OperationContext, ToolResult},
     };
+
+    #[test]
+    fn session_started_detail_includes_the_durable_deadline() {
+        let root = std::env::temp_dir().join(format!(
+            "beale-session-start-example-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let workspaces = WorkspaceStore::at(root.clone()).unwrap();
+        let state = build_state("example-token".into(), workspaces).unwrap();
+        let session = StoredSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: uuid::Uuid::new_v4().to_string(),
+            title: "Synthetic research".into(),
+            agent_name: "Main Agent".into(),
+            created_at_ms: 1_000,
+            last_message_at_ms: 1_000,
+        };
+        swarm_limit::set_initial(&state.db, &session.id, swarm_limit::DEFAULT).unwrap();
+        time_limit::set(&state.db, &session.id, session.created_at_ms, 20).unwrap();
+        let request = SubmitSessionTurnRequest {
+            time_limit_minutes: 20,
+            ..Default::default()
+        };
+        let initial =
+            session_started_detail(&state, &session, &request, &Selection::default()).unwrap();
+        assert_eq!(initial.time_limit_soft_ms, 1_201_000);
+        assert_eq!(initial.summary.unwrap().id, session.id);
+        drop(state);
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn cancellation_is_reported_as_stopping_until_the_runner_finishes() {

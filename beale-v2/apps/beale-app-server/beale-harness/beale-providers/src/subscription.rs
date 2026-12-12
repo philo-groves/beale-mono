@@ -368,6 +368,7 @@ mod tests {
             instructions: None,
             reasoning_effort: None,
             workspace_root: None,
+            research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
         })
         .unwrap();
         assert!(prompt.contains("Example"));

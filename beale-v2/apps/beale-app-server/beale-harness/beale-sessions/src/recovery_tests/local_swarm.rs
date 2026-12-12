@@ -152,6 +152,7 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
             "Review synthetic scope. {} Final example constraint.",
             "Inspect the example repository carefully. ".repeat(12)
         );
+        request.time_limit_minutes = 20;
         request.compute = Some(
             beale_contracts::compute::Selection {
                 swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
@@ -239,13 +240,15 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
             id: id.to_string(),
         };
         let (events, _) = live.events(0).unwrap();
+        let saved_deadline = crate::time_limit::get(&state.db, &detail.summary.as_ref().unwrap().id)
+            .unwrap()
+            .unwrap()
+            .soft_ms as u64;
         assert!(events.iter().any(|event| {
             event.kind == SessionStreamKind::SessionStarted as i32
-                && event
-                    .detail
-                    .as_ref()
-                    .and_then(|detail| detail.summary.as_ref())
-                    .is_some()
+                && event.detail.as_ref().is_some_and(|initial| {
+                    initial.summary.is_some() && initial.time_limit_soft_ms == saved_deadline
+                })
         }));
         assert!(
             events

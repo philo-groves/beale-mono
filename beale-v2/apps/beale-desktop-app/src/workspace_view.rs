@@ -588,12 +588,12 @@ pub(crate) fn name_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("saved-workspace-name-dialog-cancel")
                 .on_press(close_name_dialog),
         )
         .child(
-            form_button("Apply", theme)
+            modal_dialog::footer_button("Apply", theme)
                 .key("saved-workspace-name-dialog-apply")
                 .on_press(apply_name_dialog),
         );
@@ -1152,9 +1152,9 @@ pub(crate) fn relationship_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 
         .w_full()
         .gap(8.0)
         .child(el().grow(1.0))
-        .child(form_button("Cancel", theme).on_press(close_relationship_dialog))
+        .child(modal_dialog::footer_button("Cancel", theme).on_press(close_relationship_dialog))
         .child(
-            form_button("Add Connection", theme)
+            modal_dialog::footer_button("Add Connection", theme)
                 .key("workspace-surface-relationship-add")
                 .on_press(commit_relationship),
         );
@@ -1332,12 +1332,12 @@ pub(crate) fn rule_delete_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("saved-workspace-rule-delete-cancel")
                 .on_press(close_rule_delete_dialog),
         )
         .child(
-            form_button("Remove Rule", theme)
+            modal_dialog::footer_button("Remove Rule", theme)
                 .key("saved-workspace-rule-delete-confirm")
                 .fill(theme.color("#e07676").alpha(0.14))
                 .hover(theme.color("#e07676").alpha(0.22))
@@ -1387,12 +1387,12 @@ pub(crate) fn rule_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("saved-workspace-rule-dialog-cancel")
                 .on_press(close_rule_dialog),
         )
         .child(
-            form_button("Add Rule", theme)
+            modal_dialog::footer_button("Add Rule", theme)
                 .key("saved-workspace-rule-dialog-add")
                 .on_press(add_rule),
         );
@@ -1748,12 +1748,12 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("saved-workspace-surface-dialog-cancel")
                 .on_press(close_surface_dialog),
         )
         .child(
-            form_button(
+            modal_dialog::footer_button(
                 if editing {
                     "Save Changes"
                 } else {
@@ -1855,12 +1855,12 @@ pub(crate) fn surface_delete_dialog(state: &State, theme: ThemeStyle<'_>) -> [El
         .gap(8.0)
         .child(el().grow(1.0))
         .child(
-            form_button("Cancel", theme)
+            modal_dialog::footer_button("Cancel", theme)
                 .key("saved-workspace-surface-delete-cancel")
                 .on_press(close_surface_delete_dialog),
         )
         .child(
-            form_button(state.workspace_mode().map_remove_label(), theme)
+            modal_dialog::footer_button(state.workspace_mode().map_remove_label(), theme)
                 .key("saved-workspace-surface-delete-confirm")
                 .fill(theme.color("#e07676").alpha(0.14))
                 .hover(theme.color("#e07676").alpha(0.22))
