@@ -10,10 +10,12 @@ const NAME: &str = "SYSTEM.md";
 const DEFAULT: &str = include_str!("../SYSTEM.windows.md");
 #[cfg(not(windows))]
 const DEFAULT: &str = include_str!("../SYSTEM.default.md");
-const COMMENTARY_GUIDANCE: &str = "While working, write brief, user-visible progress commentary before tool work and when results change your plan. Keep it separate from private reasoning. Give a final answer when the task is complete.";
-const CLI_GUIDANCE: &str = "CLI programs depend on the machine running your shell. Check availability there before relying on one. When the user permits tool installation or use in the session prompt or workspace AGENTS.md, set up and use the tools needed for research in the actual execution environment. Shell calls include the workspace's .beale/tools/bin on PATH across calls; a package manager is also an option. For reusable shared container tools, prefer an operator-approved Dockerfile. An explicit Hive VM command has its own environment. Verify the executable and version after setup. Follow configured Auto-Review and Guardian rules; no separate tool-install list is required. Do not silently retry a failed research command or assume host tools exist in a guest. If setup cannot work, explain the missing capability.";
+const COMMENTARY_GUIDANCE: &str = "While working, give brief progress commentary before tool work and when a result, blocker, or change of approach matters. Report observations and next actions, not private reasoning or routine call-by-call narration. Finish with the outcome, supporting evidence, and unresolved limitations or blockers. Stop when the user asks or the harness directs you to wrap up.";
+const CLI_GUIDANCE: &str = "CLI programs depend on the machine running your shell. Check availability there before relying on one. When the user permits tool installation or use in the session prompt or workspace AGENTS.md, set up needed tools in the actual execution environment. Shell calls include the workspace's .beale/tools/bin on PATH across calls; a package manager is also an option. For reusable shared container tools, prefer an operator-approved Dockerfile. An explicit Hive VM command has its own environment. Verify executable availability and version after setup. Follow configured Auto-Review and Guardian rules. After a failure, inspect the error and distinguish invalid arguments, missing prerequisites, transient failure, and an unknown execution outcome. Retry only when safe and justified by that diagnosis; inspect state before repeating an operation that may have changed it. Do not bypass a denied review. Report an unresolved blocker and its effect on the task.";
+const USER_INPUT_GUIDANCE: &str = "Use request_user_input for an unanswered user fact, preference, or decision that materially blocks your next step. Provide a concise question and two to six distinct choices; the UI adds Other with text input. Only your agent waits for the answer. Leave independent Swarm agents running; do not stop the swarm to ask. Tool approvals go through Auto-Review and Guardian automatically; Guardian escalates concrete actions here only when user input is required, then reviews the answer against the same recorded scope. Do not request secrets or use questions to bypass denied actions.";
 // Migration-only snapshots; never included in model prompts.
 const LEGACY_DEFAULTS: &[&str] = &[
+    include_str!("../SYSTEM.workflow.legacy.md"),
     include_str!("../SYSTEM.default.execution.legacy.md"),
     include_str!("../SYSTEM.windows.execution.legacy.md"),
     include_str!("../SYSTEM.default.catalog.legacy.md"),
@@ -131,6 +133,11 @@ pub(crate) fn load(root: &Path, runtime_sections: &[&str]) -> Result<String> {
     if !prompt.contains(CLI_GUIDANCE) {
         prompt.push_str("\n\n");
         prompt.push_str(CLI_GUIDANCE);
+    }
+
+    if !prompt.contains(USER_INPUT_GUIDANCE) {
+        prompt.push_str("\n\n");
+        prompt.push_str(USER_INPUT_GUIDANCE);
     }
 
     for section in runtime_sections {
@@ -264,7 +271,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n## Active tools\n\nRead files."
+                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n{USER_INPUT_GUIDANCE}\n\n## Active tools\n\nRead files."
             )
         );
         assert_eq!(
@@ -274,7 +281,9 @@ mod tests {
         fs::write(root.join(NAME), "# Updated").unwrap();
         assert_eq!(
             load(&root, &[]).unwrap(),
-            format!("# Updated\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}")
+            format!(
+                "# Updated\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n{USER_INPUT_GUIDANCE}"
+            )
         );
         fs::remove_dir_all(root).unwrap();
     }

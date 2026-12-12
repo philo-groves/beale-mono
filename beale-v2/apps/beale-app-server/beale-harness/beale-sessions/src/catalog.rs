@@ -57,7 +57,7 @@ pub(crate) fn loaded<'a>(receipts: impl Iterator<Item = (&'a str, &'a str)>) -> 
 impl Catalog {
     pub fn prompt(&self) -> String {
         let mut prompt = String::from(
-            "## Plugins and features\n\nThe catalogs below list what is available to this agent. When an entry fits the task, call `load_plugin_or_feature` with its kind and exact ID. The result supplies its instructions and enables its tool schemas on subsequent model calls in this turn. Load again in a new turn when needed. Loading does not change workspace scope or authorization.\n",
+            "## Plugins and features\n\nThe catalogs below list what is available to this agent. Load only entries needed for the next step using `load_plugin_or_feature` with the kind and exact ID. Wait for the result before using its tools; their schemas appear on subsequent model calls. Use the advertised schemas and returned IDs, not guessed names or arguments. A successful load lasts for this turn; reuse it instead of loading before every call. Load again in a new turn when needed. Read linked skills and references selectively for the task. If loading fails, inspect the error and availability before retrying. Loading does not change workspace scope, role restrictions, or authorization.\n",
         );
         for (kind, heading) in [(Kind::Plugin, "Plugins"), (Kind::Feature, "Features")] {
             prompt.push_str(&format!("\n### {heading}\n\n"));
@@ -96,6 +96,7 @@ impl Catalog {
                         | "zsh"
                         | "powershell"
                         | "shell"
+                        | beale_contracts::questions::TOOL
                         | LOAD
                 ) || owners.iter().any(|entry| {
                     loaded.contains(&Selection {
@@ -435,7 +436,7 @@ mod tests {
         assert_eq!(context.matches(beale_goals::PROMPT_EXTENSION).count(), 1);
         assert_eq!(
             context
-                .matches("Before each final response, call goal_status exactly once.")
+                .matches("Record one successful goal_status immediately before the final response.")
                 .count(),
             1
         );

@@ -178,6 +178,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
                 if !context.contains("Only inspect synthetic fixtures") {
                     assert!(context.contains("now out of scope"));
                     return beale_safety::ReviewDecision {
+                        user_question: None,
                         approved: false,
                         reviewed: true,
                         reason: "Synthetic current-scope denial".into(),
@@ -206,6 +207,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
                     .unwrap();
                 assert_eq!(reply.status(), StatusCode::OK);
                 beale_safety::ReviewDecision {
+                    user_question: None,
                     approved: true,
                     reviewed: true,
                     reason: "Synthetic initial approval".into(),
@@ -224,6 +226,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
         |context| async move {
             assert!(context.contains("now out of scope"));
             beale_safety::ReviewDecision {
+                user_question: None,
                 approved: false,
                 reviewed: true,
                 reason: "Synthetic current-scope denial".into(),
@@ -241,6 +244,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
     let runtime = tool_runtime::ToolRuntime {
         #[cfg(feature = "surfaces")]
         surface_assignment: None,
+        question_assignment: None,
         state: &state,
         workspace_id: &workspace,
         session_id: "session-example",
@@ -320,6 +324,7 @@ async fn repeated_scope_edits_stop_only_the_reviewed_tool() {
                     .unwrap();
                 assert_eq!(reply.status(), StatusCode::OK);
                 beale_safety::ReviewDecision {
+                    user_question: None,
                     approved: true,
                     reviewed: true,
                     reason: "Synthetic approval".into(),
@@ -1076,6 +1081,294 @@ async fn stop_survives_client_disconnect_and_host_reopen() {
             .unwrap()
     );
     drop(reopened);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn user_questions_are_session_scoped_durable_and_only_wait_for_their_own_answer() {
+    use beale_contracts::questions::{
+        self as contract, Answer, AnswerRequest, ListRequest, ListResponse,
+    };
+    let (root, state, recovery) = registered_fixture().await;
+    let (request, _) = recovery.current().unwrap();
+    let session = StoredSession {
+        id: Uuid::new_v4().to_string(),
+        workspace_id: request.workspace_id,
+        title: "Example questions".into(),
+        agent_name: "ExampleAgent".into(),
+        created_at_ms: 1,
+        last_message_at_ms: 1,
+    };
+    recovery.seed(&session).unwrap();
+    // No session row exists yet: first-turn questions must still be reachable.
+    assert!(state.db.session(&session.id).unwrap().is_none());
+    let spawn = |operation: &'static str| {
+        let state = state.clone();
+        let session_id = session.id.clone();
+        let workspace_id = session.workspace_id.clone();
+        tokio::spawn(async move {
+            crate::questions::ask(
+                &state,
+                &crate::questions::Owner {
+                    workspace: &workspace_id,
+                    session: &session_id,
+                    agent: operation,
+                    role: "Example agent",
+                    operation,
+                    assignment: None,
+                },
+                json!({"question":"Choose an example format.","options":["Table","Text"]}),
+            )
+            .await
+        })
+    };
+    let app = session_router(state.clone());
+    let http_request = |path: &str, body: serde_json::Value, auth: bool| {
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("content-type", "application/json");
+        if auth {
+            builder = builder.header("authorization", "Bearer example-token");
+        }
+        builder.body(Body::from(body.to_string())).unwrap()
+    };
+    let list = serde_json::to_value(ListRequest {
+        session_id: session.id.clone(),
+    })
+    .unwrap();
+    assert_eq!(
+        app.clone()
+            .oneshot(http_request(contract::LIST_PATH, list.clone(), false))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let first = spawn("first-example");
+    let second = spawn("second-example");
+    let pending = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let response = app
+                .clone()
+                .oneshot(http_request(contract::LIST_PATH, list.clone(), true))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let pending: ListResponse = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 65536)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if pending.questions.len() == 2 {
+                break pending;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!first.is_finished() && !second.is_finished());
+    // Dropping a waiter and reopening the same operation reuses its durable card.
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let first = spawn("first-example");
+    let id = state
+        .db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT id FROM session_questions WHERE operation_id='first-example'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    let answer = AnswerRequest {
+        session_id: session.id.clone(),
+        question_id: id,
+        answer: Answer::Other {
+            text: "Example diagram".into(),
+        },
+    };
+    let mut wrong = answer.clone();
+    wrong.session_id = Uuid::new_v4().to_string();
+    assert_eq!(
+        app.clone()
+            .oneshot(http_request(
+                contract::ANSWER_PATH,
+                serde_json::to_value(wrong).unwrap(),
+                true
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            app.clone()
+                .oneshot(http_request(
+                    contract::ANSWER_PATH,
+                    serde_json::to_value(&answer).unwrap(),
+                    true
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(output.contains("Example diagram"));
+    assert!(!second.is_finished());
+    let mut conflict = answer.clone();
+    conflict.answer = Answer::Option { index: 0 };
+    assert_eq!(
+        app.clone()
+            .oneshot(http_request(
+                contract::ANSWER_PATH,
+                serde_json::to_value(conflict).unwrap(),
+                true
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    state
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_recovery SET stopped=1 WHERE id=?1",
+                [&recovery.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err()
+    );
+    let other = pending
+        .questions
+        .iter()
+        .find(|q| q.id != answer.question_id)
+        .unwrap();
+    let stale = AnswerRequest {
+        session_id: session.id.clone(),
+        question_id: other.id.clone(),
+        answer: Answer::Option { index: 0 },
+    };
+    assert_eq!(
+        app.clone()
+            .oneshot(http_request(
+                contract::ANSWER_PATH,
+                serde_json::to_value(stale).unwrap(),
+                true
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    drop(app);
+    drop(state);
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unfinished_question_receipts_are_replayable_but_unknown_effects_are_not() {
+    let (root, recovery) = fixture();
+    let mut question = pending();
+    question.call.name = beale_contracts::questions::TOOL.into();
+    assert!(recovery.begin_tool(&question).unwrap().is_none());
+    assert!(recovery.tool_receipt(&question).unwrap().is_none());
+    assert!(recovery.begin_tool(&question).unwrap().is_none());
+    let mut effect = pending();
+    effect.publish_id = "effect-example".into();
+    assert!(recovery.begin_tool(&effect).unwrap().is_none());
+    assert!(recovery.tool_receipt(&effect).is_err());
+    drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_answer() {
+    use crate::questions::{Owner, review_using};
+    use beale_contracts::questions::{Answer, Draft};
+    let (root, state, recovery) = registered_fixture().await;
+    let workspace = recovery.current().unwrap().0.workspace_id;
+    let owner = Owner {
+        workspace: &workspace,
+        session: "session-example",
+        agent: "agent-example",
+        role: "Example agent",
+        operation: "action-example",
+        assignment: None,
+    };
+    let arguments = json!({"destination":"example.test","report":"synthetic"});
+    let request = beale_safety::ReviewRequest {
+        provider: Provider::OpenAi,
+        mode: AuthMode::ApiKey,
+        model: "example-model",
+        name: "plugin_call",
+        arguments: &arguments,
+        workspace_context: "Only publish the synthetic report to example.test.",
+    };
+    let calls = std::sync::atomic::AtomicUsize::new(0);
+    let review = review_using(&state, &owner, &request, |context| {
+        let count = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            assert!(context.starts_with("Only publish the synthetic report to example.test."));
+            if count > 0 {
+                assert!(context.contains("Do not publish"));
+            }
+            beale_safety::ReviewDecision {
+                approved: false,
+                reviewed: true,
+                reason: "Synthetic user decision".into(),
+                user_question: (count == 0).then_some(Draft {
+                    question: "Publish the example report?".into(),
+                    options: vec!["Approve this action".into(), "Do not publish".into()],
+                }),
+            }
+        }
+    });
+    let answer = async {
+        tokio::time::timeout(std::time::Duration::from_secs(5),async {
+            loop {
+                let updated = state.db.with_connection(|db| Ok(db.execute("UPDATE session_questions SET answer=?1 WHERE operation_id='action-example'",[serde_json::to_string(&Answer::Option { index:1 })?])?)).unwrap();
+                if updated == 1 { break; }
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+    };
+    let (decision, ()) = tokio::join!(review, answer);
+    assert!(!decision.approved);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Replay skips the initial review and supplies the exact saved response.
+    let replay = review_using(&state, &owner, &request, |context| async move {
+        assert!(context.contains("Do not publish"));
+        beale_safety::ReviewDecision {
+            approved: false,
+            reviewed: true,
+            reason: "Declined".into(),
+            user_question: None,
+        }
+    })
+    .await;
+    assert!(!replay.approved);
+    drop(state);
     drop(recovery);
     std::fs::remove_dir_all(root).unwrap();
 }

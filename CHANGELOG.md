@@ -6,6 +6,8 @@
 
 #### Added
 
+- V2 session questions and Guardian decisions replace the composer with explicit choices and an Other text answer. Only the requesting agent waits; independent Swarm agents continue. Pending questions survive reconnects and preserve the unsent composer draft.
+
 - V2 OpenAI supports GPT-6.3 Astra when Daybreak is None. The Daybreak Mode form has a research-mode selector; Security defaults to Blue and other modes to None. The existing Security choice is retained, and inference routing uses each workspace's saved mode across app servers. Protocol 3.46 requires updating Desktop and participating app servers together.
 
 - V2 Swarm Status animates active agent hexagon edges and shows directional hexagon transfers for successful findings, surfaces, artifacts, and messages tool activity. Agent hexagons briefly grow for writes and shrink for nonempty reads; inference calls remain outside the visualization.
@@ -781,6 +783,8 @@
 
 #### Added
 
+- V2 adds the core `request_user_input` tool and Guardian user escalation with review after answering. Session-questions schema 1 stores bounded, session-scoped questions and idempotent answers; runner recovery distinguishes waiting for users from unknown execution outcomes. Question API version 1 and protocol 3.49 require Desktop and app-server updates together.
+
 - Bundled Agent Plugin packages are discoverable alongside user-installed packages. Bundled package names take precedence over same-named user packages; plugin MCP execution stays with the session owner while guest runners receive only model-readable plugin resources.
 
 - Feature Details responses include separate workspace-mode tool names and guidance; feature summaries include tool-count ranges. Update the app server to use mode tabs and card ranges.
@@ -798,6 +802,8 @@
 #### Changed
 
 - V2 research prompts list plugins and features with use cases. `load_plugin_or_feature` loads guidance and exposes scoped tool schemas on demand across ordinary, Local Only, and guest agents; successful loads survive turn recovery. Active Goal Mode instructions appear once.
+
+- V2 prompt guidance clarifies selective tool loading, diagnosed retries, Goal Mode status sequencing, and concise evidence-backed results. Findings and Swarm guidance is organized by task, with revision-conflict handling, bounded delegation, and result collection before finalizing.
 
 - V2 agent prompts use assigned execution tools, keep main identity and Goal Mode off delegated workers, and preserve shared Swarm guidance alongside role instructions. Assigned inference refreshes system instructions across provider transports. Feature guidance now matches verifier placement, available result files, and deferred plugin schemas; exact stock system prompts upgrade while operator edits remain intact.
 

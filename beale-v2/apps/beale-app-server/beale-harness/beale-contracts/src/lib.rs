@@ -8,6 +8,7 @@ pub mod hive;
 pub mod inference;
 pub mod inference_route;
 pub mod plugins;
+pub mod questions;
 pub mod research;
 pub mod runner;
 pub mod runner_package;
@@ -1954,7 +1955,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 48;
+pub const PROTOCOL_MINOR: u32 = 49;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;

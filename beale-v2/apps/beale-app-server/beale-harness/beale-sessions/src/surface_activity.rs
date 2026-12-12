@@ -246,6 +246,7 @@ mod tests {
         let plugins = HashSet::new();
         let redactor = beale_tools::Redactor::new(Vec::new());
         let runtime = crate::tool_runtime::ToolRuntime {
+            question_assignment: None,
             state: &state,
             surface_assignment: None,
             workspace_id: &workspace.id,

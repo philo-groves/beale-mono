@@ -2111,3 +2111,56 @@ async fn execution_authorization_is_fresh_and_bound_to_its_operation_and_policy(
     assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
     f.cleanup();
 }
+
+#[test]
+fn pending_user_decisions_resume_after_restart_but_started_effects_do_not() {
+    use super::journal::Begin;
+    let mut f = Fixture::new(FakeBackend::default());
+    let request = f.tool();
+    let context = f.context("tool-example");
+    assert!(matches!(
+        f.proxy
+            .journal
+            .begin(&f.principal, &context, &request, now())
+            .unwrap(),
+        Begin::New(..)
+    ));
+    f.proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE runner_operations SET state='waiting_user' WHERE id='tool-example'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // A concurrent call cannot run while the original waiter is still alive.
+    assert!(matches!(
+        f.proxy
+            .journal
+            .begin(&f.principal, &context, &request, now())
+            .unwrap(),
+        Begin::Replay(Response::Error { .. })
+    ));
+    f.proxy.journal.uncertain(&context, 0);
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert!(matches!(
+        f.proxy
+            .journal
+            .begin(&f.principal, &context, &request, now())
+            .unwrap(),
+        Begin::New(..)
+    ));
+    // The retried operation is now executing; another restart must not replay it.
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert!(matches!(
+        f.proxy
+            .journal
+            .begin(&f.principal, &context, &request, now())
+            .unwrap(),
+        Begin::Replay(Response::Error { .. })
+    ));
+    f.cleanup();
+}

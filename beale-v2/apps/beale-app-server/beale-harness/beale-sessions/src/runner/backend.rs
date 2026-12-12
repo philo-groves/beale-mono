@@ -554,6 +554,27 @@ impl Backend for HostBackend {
                         Err(_) => result("Unable to load the selected plugin or feature. Check the catalog ID and availability.".into(), true, false),
                     }));
                 }
+                if call.name == beale_contracts::questions::TOOL {
+                    let output = crate::questions::ask(
+                        &self.0,
+                        &crate::questions::Owner {
+                            workspace: &assignment.workspace_id,
+                            session: &assignment.session_id,
+                            agent: &assignment.agent_id,
+                            role: &assignment.role,
+                            operation: &pending.publish_id,
+                            assignment: Some(assignment),
+                        },
+                        arguments,
+                    )
+                    .await;
+                    return Ok(Action::Reply(match output {
+                        Ok(output) => result(output, false, false),
+                        Err(error) => {
+                            result(format!("User question unavailable: {error}"), true, false)
+                        }
+                    }));
+                }
                 if let ToolOwner::Feature(id) = &binding.owner {
                     ensure_code(
                         crate::features::applies(&self.0.db, id, &assignment.workspace_id)?,
@@ -671,10 +692,16 @@ impl Backend for HostBackend {
                             let model = &model;
                             let arguments = &arguments;
                             async move {
-                                beale_safety::review(
-                                    &self.0.db,
-                                    &self.0.provider,
-                                    &self.0.credentials,
+                                crate::questions::review(
+                                    &self.0,
+                                    &crate::questions::Owner {
+                                        workspace: &assignment.workspace_id,
+                                        session: &assignment.session_id,
+                                        agent: &assignment.agent_id,
+                                        role: &assignment.role,
+                                        operation: &pending.publish_id,
+                                        assignment: Some(assignment),
+                                    },
                                     beale_safety::ReviewRequest {
                                         provider,
                                         mode,
@@ -732,6 +759,7 @@ impl Backend for HostBackend {
                 let runtime = ToolRuntime {
                     #[cfg(feature = "surfaces")]
                     surface_assignment: Some(assignment),
+                    question_assignment: Some(assignment),
                     state: &self.0,
                     workspace_id: &assignment.workspace_id,
                     session_id: &assignment.session_id,
@@ -758,7 +786,7 @@ impl Backend for HostBackend {
                 let mut stop = None;
                 if binding.location == ToolLocation::AppServerWithGuestExecution {
                     if let Some(blocked) = runtime
-                        .gate(&call.name, Some(&arguments), &mut stop)
+                        .gate(&pending.publish_id, &call.name, Some(&arguments), &mut stop)
                         .await
                         .blocked()
                     {

@@ -1,5 +1,7 @@
 # Beale App Server
 
+The core `request_user_input` tool asks one multiple-choice question with two to six choices; Desktop adds Other with text input. Only the requesting agent waits. Guardian can escalate a concrete action when a user fact or consent is required, and the answer passes through review again against the same recorded scope. Review queues and workspace mutation locks are released while waiting. Authenticated JSON `POST /v1/sessions/questions/list` and `/v1/sessions/questions/answer` use question API version 1. Session-questions schema 1 persists questions and answers, including first-turn sessions; stopped work rejects outstanding answers. Runner recovery resumes unanswered decisions without replaying effects whose outcome is unknown. Protocol 3.49 requires Desktop and app-server updates together.
+
 The app server embeds bundled Agent Plugins from `extensions/plugins` and materializes them in its plugin data directory alongside user-installed packages. For a session, the primary app server owns MCP processes and plugin tool calls, including calls from agent loops on local and remote virtualization hosts. Guest runners receive only the model-readable resource snapshot, without MCP launch configuration. The bundled `opencode-browse` wrapper uses the `browse mcp` executable installed and paired on that primary server; see the [plugin setup](../../extensions/plugins/README.md).
 
 Hive cluster app-server members route guest and Swarm model inference. The first session turn checks that every selected inference server can access its model. Each selected server uses its own provider credentials; the owning server tries another selected peer after an unavailable or failed response, then runs inference locally. VM and container members place agent loops. Local Only keeps agent loops and inference on the owning app server. Protocol 3.45 requires updating Desktop and participating app servers together.
@@ -94,6 +96,8 @@ The default build includes Hive, Tracking, Goal Mode, Surfaces, Findings, Webfet
 Ordinary, Local Only, and guest-assigned research agents receive separate plugin and feature catalogs in the system prompt. Each entry includes an ID and use case. Initial inference exposes base tools and `load_plugin_or_feature`; loading an entry supplies its guidance and exposes only its scoped tools on subsequent calls in the turn. Successful loader receipts survive checkpoint recovery. New turns load needed entries again. Plugin resources remain portable and skill files are read on demand. Active Goal Mode policy and limits are included once on the main agent, independently of feature loading; delegated agents report results to their parent and do not control the session goal.
 
 Execution guidance names the command tools and interpreters assigned to the agent's actual host or guest. Delegated agents receive their own identity and role. Swarm role instructions supplement shared feature guidance, including messaging and artifact exchange. Each assigned inference refreshes the effective system instructions for its provider transport, preserving conversation and tool history. Exact stock `SYSTEM.md` versions upgrade automatically; operator edits remain intact.
+
+Stock guidance calls for evidence-driven next steps, selective feature loading, diagnosis before retries, and concise outcomes with limitations. Goal Mode explains loading and recording its end-of-turn status and respects stop and wrap-up instructions. Findings and Swarm load task-oriented guidance from their `FEATURE.md` files, covering revision conflicts, state completion, bounded delegation, result collection, and message-channel selection. These are model instructions; tool validation and execution policies remain enforced by the existing harness.
 
 
 ## Checks
@@ -200,7 +204,7 @@ Feature tool catalogs use enabled, workspace-scoped descriptors. Findings and
 Surfaces keep their separate read and mutation tools; Swarm exposes delegation,
 status, steering, cancellation, and shared artifact tools for assigned agents.
 Session detail and stream fields expose only current features. Desktop and app servers
-use protocol 3.48; workspace object counts use API version 3.
+use protocol 3.49; workspace object counts use API version 3.
 
 ### Candidate ratings and session heat
 

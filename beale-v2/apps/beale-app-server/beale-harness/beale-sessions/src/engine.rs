@@ -467,6 +467,7 @@ async fn assemble_catalog(
         .map_err(|_| TurnError::Internal)?;
     let mut definitions = definitions();
     definitions.push(crate::catalog::definition());
+    definitions.push(beale_contracts::questions::definition());
     let mut catalog = crate::catalog::Catalog::default();
 
     for feature in features::native_features() {

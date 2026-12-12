@@ -443,6 +443,7 @@ impl AgentPorts for EnginePorts<'_> {
         let runtime = tool_runtime::ToolRuntime {
             #[cfg(feature = "surfaces")]
             surface_assignment: None,
+            question_assignment: None,
             state: self.state,
             workspace_id: self.workspace_id,
             session_id: self.session_id,
@@ -462,22 +463,48 @@ impl AgentPorts for EnginePorts<'_> {
             progress: self.progress.as_ref(),
         };
         let gate = runtime
-            .gate(&call.name, args.as_ref().ok(), &mut self.stop)
+            .gate(&id, &call.name, args.as_ref().ok(), &mut self.stop)
             .await;
+        // Human questions are replayable reads of a durable answer, not effects.
+        // Keep the effect-intent boundary after the wait so restart can resume it.
+        let question = if call.name == beale_contracts::questions::TOOL {
+            match args.as_ref() {
+                Ok(arguments) => Some(
+                    crate::questions::ask(
+                        self.state,
+                        &crate::questions::Owner {
+                            workspace: self.workspace_id,
+                            session: self.session_id,
+                            agent: &self.active_model.node_id,
+                            role: &self.active_model.node_id,
+                            operation: &id,
+                            assignment: None,
+                        },
+                        arguments.clone(),
+                    )
+                    .await,
+                ),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         anyhow::ensure!(
             self.recovery.begin_tool(pending)?.is_none(),
             "tool execution ownership changed"
         );
         let mut review_unavailable = false;
         let (output, is_error) = match gate {
-            tool_runtime::Gate::Run(approval) => match args {
-                Ok(args) if call.name == crate::catalog::LOAD => {
+            tool_runtime::Gate::Run(approval) => match (args, question) {
+                (_, Some(Ok(output))) => (output, false),
+                (_, Some(Err(error))) => (format!("User question unavailable: {error}"), true),
+                (Ok(args), _) if call.name == crate::catalog::LOAD => {
                     match self.catalog.load(self.state, self.workspace_id, self.session_id, false, args).await {
                         Ok(output) => (output, false),
                         Err(_) => ("Unable to load the selected plugin or feature. Check the catalog ID and availability.".into(), true),
                     }
                 }
-                Ok(args) if call.name == beale_goals::TOOL_NAME && self.goal_active => {
+                (Ok(args), _) if call.name == beale_goals::TOOL_NAME && self.goal_active => {
                     if self.goal_signal.is_some() {
                         (
                             "Goal status was already recorded for this turn.".to_owned(),
@@ -493,7 +520,7 @@ impl AgentPorts for EnginePorts<'_> {
                         }
                     }
                 }
-                args => {
+                (args, _) => {
                     let result = runtime
                         .execute(
                             &id,

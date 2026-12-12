@@ -341,7 +341,7 @@ impl AgentPorts for Ports {
         ).optional()?))?;
         match saved.as_deref() {
             None => Ok(None),
-            Some("committed") => self.run_tool(state, call, None).await.map(Some),
+            Some("committed" | "user_retry") => self.run_tool(state, call, None).await.map(Some),
             _ => anyhow::bail!("host tool outcome is uncertain; reconcile before continuing"),
         }
     }

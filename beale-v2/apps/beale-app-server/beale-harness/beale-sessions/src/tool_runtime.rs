@@ -11,7 +11,7 @@ use beale_providers::{AuthMode, Provider};
 use beale_safety::{ReviewDecision, ReviewRequest};
 use beale_storage::ToolCallRow;
 use beale_tools::{PluginCallArgs, Redactor, execute};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{Mutex, mpsc, watch};
 
 use super::{SessionState, review_failed, until_stopped};
@@ -25,18 +25,13 @@ pub(crate) fn unix_ms() -> i64 {
         })
 }
 
-/// Whether a tool call needs Auto-Review before it runs. Plugin calls are
-/// reviewed per selected server tool inside execution instead.
+/// Whether a tool call needs Auto-Review before it runs, including plugin calls.
 pub(crate) fn requires_call_review(name: &str) -> bool {
-    matches!(name, "read" | "write" | "edit")
+    matches!(name, "read" | "write" | "edit" | "plugin_call")
         || beale_tools::is_command_tool(name)
         || super::features::reviews(name)
 }
 
-/// These tools perform their own reviews before acquiring the workspace lock.
-fn defers_mutation_lock(name: &str) -> bool {
-    name == "plugin_call"
-}
 async fn await_tool_review(
     future: impl std::future::Future<Output = ReviewDecision>,
     stop: &mut Option<watch::Receiver<bool>>,
@@ -64,7 +59,7 @@ fn takes_mutation_lock(name: &str) -> bool {
     if beale_webfetch::is_tool(name) {
         return false;
     }
-    name != "read"
+    !matches!(name, "read" | beale_contracts::questions::TOOL)
 }
 
 /// The redactor for one turn: host credential values plus credential-named
@@ -132,7 +127,7 @@ pub(crate) fn append_operator_prompts(
 }
 
 fn scope_unavailable() -> ReviewDecision {
-    ReviewDecision { approved: false, reviewed: false,
+    ReviewDecision { user_question: None, approved: false, reviewed: false,
         reason: "Review unavailable: workspace scope changed or could not be loaded. Retry with current scope.".into() }
 }
 
@@ -141,6 +136,7 @@ const SCOPE_CHANGED_REASON: &str =
 
 fn scope_changed() -> ReviewDecision {
     ReviewDecision {
+        user_question: None,
         approved: false,
         reviewed: true,
         reason: SCOPE_CHANGED_REASON.into(),
@@ -230,6 +226,7 @@ impl ToolResult {
 /// are read only by optional features.
 #[allow(dead_code)]
 pub(crate) struct ToolRuntime<'a> {
+    pub question_assignment: Option<&'a beale_contracts::runner::Assignment>,
     #[cfg(feature = "surfaces")]
     pub surface_assignment: Option<&'a beale_contracts::runner::Assignment>,
     pub state: &'a SessionState,
@@ -257,17 +254,28 @@ impl ToolRuntime<'_> {
         self.definitions.iter().any(|tool| tool["name"] == name)
     }
 
-    pub(crate) async fn review_call(&self, name: &str, arguments: &Value) -> ReviewDecision {
+    pub(crate) async fn review_call(
+        &self,
+        call_id: &str,
+        name: &str,
+        arguments: &Value,
+    ) -> ReviewDecision {
         review_current_scope(
             self.state,
             self.workspace_id,
             self.session_id,
             self.current_user_prompt,
             |context| async move {
-                beale_safety::review(
-                    &self.state.db,
-                    &self.state.provider,
-                    &self.state.credentials,
+                crate::questions::review(
+                    self.state,
+                    &crate::questions::Owner {
+                        workspace: self.workspace_id,
+                        session: self.session_id,
+                        agent: self.agent_id,
+                        role: self.agent_role,
+                        operation: call_id,
+                        assignment: self.question_assignment,
+                    },
                     ReviewRequest {
                         provider: self.review.provider,
                         mode: self.review.mode,
@@ -287,6 +295,7 @@ impl ToolRuntime<'_> {
     /// unavailable tools are not reviewed; execution reports them instead.
     pub(crate) async fn gate(
         &self,
+        call_id: &str,
         name: &str,
         arguments: Option<&Value>,
         stop: &mut Option<watch::Receiver<bool>>,
@@ -300,14 +309,14 @@ impl ToolRuntime<'_> {
         let Ok(context) = live_review_context(self.state, self.workspace_id) else {
             return Gate::Unavailable(scope_unavailable().reason);
         };
-        match until_stopped(self.review_call(name, arguments), stop).await {
-            None => Gate::Stopped,
-            Some(decision) if decision.approved => Gate::Run(Approval {
+        match await_tool_review(self.review_call(call_id, name, arguments), stop).await {
+            Err(_) => Gate::Stopped,
+            Ok(decision) if decision.approved => Gate::Run(Approval {
                 reviewed: decision.reviewed,
                 context: Some(context),
             }),
-            Some(decision) if review_failed(&decision) => Gate::Unavailable(decision.reason),
-            Some(decision) => Gate::Denied(decision.reason),
+            Ok(decision) if review_failed(&decision) => Gate::Unavailable(decision.reason),
+            Ok(decision) => Gate::Denied(decision.reason),
         }
     }
 
@@ -321,7 +330,9 @@ impl ToolRuntime<'_> {
         pending: &[ToolCallRow],
         stop: &mut Option<watch::Receiver<bool>>,
     ) -> ToolResult {
-        let gate = self.gate(name, arguments.as_ref().ok(), stop).await;
+        let gate = self
+            .gate(call_id, name, arguments.as_ref().ok(), stop)
+            .await;
         let approval = match gate {
             Gate::Run(approval) => approval,
             blocked => {
@@ -354,9 +365,11 @@ impl ToolRuntime<'_> {
             return ToolResult::error("Tool error: unavailable to this agent".to_owned());
         }
         let _guard = match self.mutation_lock {
-            Some(lock) if takes_mutation_lock(name) && !defers_mutation_lock(name) => {
-                Some(lock.lock().await)
-            }
+            Some(lock) if takes_mutation_lock(name) => match until_stopped(lock.lock(), stop).await
+            {
+                Some(guard) => Some(guard),
+                None => return ToolResult::error("Tool stopped by user.".into()),
+            },
             _ => None,
         };
         if let Some(context) = approval.context {
@@ -427,7 +440,7 @@ impl ToolRuntime<'_> {
             };
         }
         if name == "plugin_call" {
-            return self.run_plugin(arguments, stop, review_stop).await;
+            return self.run_plugin(arguments, stop).await;
         }
 
         #[cfg(feature = "findings")]
@@ -545,45 +558,14 @@ impl ToolRuntime<'_> {
         &self,
         arguments: Value,
         stop: &mut Option<watch::Receiver<bool>>,
-        review_stop: &mut Option<watch::Receiver<bool>>,
     ) -> ToolResult {
-        let mut review_unavailable = false;
         let result = async {
-            let scope = live_review_context(self.state, self.workspace_id)?;
             let parsed: PluginCallArgs = serde_json::from_value(arguments)?;
             anyhow::ensure!(parsed.arguments.is_object(), "arguments must be an object");
             anyhow::ensure!(
                 self.callable_plugins.contains(&parsed.plugin),
                 "plugin tools are unavailable in this workspace"
             );
-            let review_args = json!({"plugin":parsed.plugin,"server":parsed.server,
-                "tool":parsed.tool,"arguments":parsed.arguments});
-            let decision =
-                await_tool_review(self.review_call("plugin_call", &review_args), review_stop)
-                    .await?;
-            if !decision.approved {
-                if review_failed(&decision) {
-                    review_unavailable = true;
-                    anyhow::bail!("{}", decision.reason);
-                }
-                anyhow::bail!("plugin tool denied by review: {}", decision.reason);
-            }
-            let _guard = match self.mutation_lock {
-                Some(lock) => Some(
-                    until_stopped(lock.lock(), review_stop)
-                        .await
-                        .ok_or_else(|| anyhow::anyhow!("Tool stopped by user."))?,
-                ),
-                None => None,
-            };
-            match live_review_context(self.state, self.workspace_id) {
-                Ok(current) if current == scope => {}
-                Ok(_) => anyhow::bail!(SCOPE_CHANGED_REASON),
-                Err(_) => {
-                    review_unavailable = true;
-                    anyhow::bail!(scope_unavailable().reason);
-                }
-            }
             let value = self
                 .state
                 .plugins
@@ -600,13 +582,11 @@ impl ToolRuntime<'_> {
                 value["isError"].as_bool().unwrap_or(false),
             ))
         };
-        let mut result = match until_stopped(result, stop).await {
+        match until_stopped(result, stop).await {
             Some(Ok((output, is_error))) => ToolResult::new(output, is_error),
             Some(Err(error)) => ToolResult::error(format!("Plugin tool error: {error}")),
             None => ToolResult::error("Plugin tool stopped by user.".to_owned()),
-        };
-        result.review_unavailable = review_unavailable;
-        result
+        }
     }
 
     #[cfg(feature = "findings")]
@@ -727,7 +707,7 @@ mod tests {
         ] {
             assert!(requires_call_review(name), "{name}");
         }
-        assert!(!requires_call_review("plugin_call"));
+        assert!(requires_call_review("plugin_call"));
 
         #[cfg(feature = "findings")]
         assert!(requires_call_review(beale_findings::VERIFY));
@@ -755,8 +735,6 @@ mod tests {
         ] {
             assert!(!takes_mutation_lock(name), "{name}");
         }
-        assert!(defers_mutation_lock("plugin_call"));
-        assert!(!defers_mutation_lock(beale_tools::COMMAND_TOOL_NAME));
     }
 
     #[tokio::test]
@@ -782,6 +760,7 @@ mod tests {
         let decision = await_tool_review(
             async {
                 ReviewDecision {
+                    user_question: None,
                     approved: true,
                     reviewed: true,
                     reason: "Synthetic approval".into(),

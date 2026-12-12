@@ -105,7 +105,10 @@ pub(crate) async fn decode<T: Message + Default>(response: reqwest::Response) ->
 
 /// Reads a reply body chunk by chunk and stops once it exceeds `limit`, so an
 /// oversized reply is never buffered whole.
-async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+pub(crate) async fn read_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
     const TOO_LARGE: &str = "Session response is too large";
     if response
         .content_length()

@@ -2,6 +2,7 @@ mod dockerfile_draft;
 mod metrics;
 #[cfg(feature = "swarm")]
 mod object_counts;
+mod questions;
 mod recovery;
 pub mod runner;
 pub mod runner_contract;
@@ -655,6 +656,11 @@ impl SessionRuntime {
 
 fn session_router(state: SessionState) -> Router {
     let router = Router::new()
+        .route(beale_contracts::questions::LIST_PATH, post(questions::list))
+        .route(
+            beale_contracts::questions::ANSWER_PATH,
+            post(questions::answer),
+        )
         .route(SESSIONS_PATH, get(list))
         .route(SESSION_DETAIL_PATH, get(details))
         .route(SESSION_METRICS_PATH, get(metrics::get))
@@ -756,6 +762,7 @@ fn build_state_with_runtime(
     let db = HostDatabase::open(workspaces.root())?;
     features::migrate(&db)?;
     recovery::migrate(&db)?;
+    questions::migrate(&db)?;
     time_limit::migrate(&db)?;
     swarm_limit::migrate(&db)?;
     system_prompt::ensure_file(workspaces.root())?;
@@ -1950,11 +1957,13 @@ mod tests {
     #[test]
     fn disabled_review_rules_do_not_stop_approved_tools() {
         assert!(!review_failed(&beale_safety::ReviewDecision {
+            user_question: None,
             approved: true,
             reviewed: false,
             reason: "No active review rules".to_owned(),
         }));
         assert!(review_failed(&beale_safety::ReviewDecision {
+            user_question: None,
             approved: false,
             reviewed: false,
             reason: "Review unavailable".to_owned(),
@@ -2239,10 +2248,11 @@ mod tests {
         }
 
         assert!(tool_runtime::requires_call_review(beale_goals::TOOL_NAME));
+        assert!(tool_runtime::requires_call_review("plugin_call"));
         let unreviewed: Vec<&str> = vec![
             #[cfg(feature = "agent-feedback")]
             beale_agent_feedback::TOOL_NAME,
-            "plugin_call",
+            beale_contracts::questions::TOOL,
         ];
         for name in unreviewed {
             assert!(!tool_runtime::requires_call_review(name), "{name}");

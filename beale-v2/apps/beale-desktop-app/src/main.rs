@@ -38,6 +38,7 @@ mod quick_chat;
 mod research_header;
 mod session_heat;
 mod session_insights;
+mod session_questions;
 mod session_recovery;
 mod session_sidenav;
 mod sessions;
@@ -640,6 +641,7 @@ impl ViewHistory {
 }
 
 struct State {
+    session_questions: session_questions::Questions,
     primary_view: PrimaryView,
     automations: automations_view::AutomationState,
     tracking: tracking_view::TrackingState,
@@ -982,6 +984,7 @@ impl SidenavScrolls {
 impl Default for State {
     fn default() -> Self {
         Self {
+            session_questions: session_questions::Questions::default(),
             primary_view: PrimaryView::Settings,
             automations: automations_view::AutomationState::default(),
             tracking: tracking_view::TrackingState::default(),
@@ -8304,6 +8307,7 @@ fn main() -> std::process::ExitCode {
             });
             handle.update(|state, _| {
                 if in_session(state) {
+                    session_questions::start_load(state);
                     session_sidenav::start_execution_load(state);
                     swarm_graph::start_object_counts_load(state);
                     swarm_graph::start_board_load(state);

@@ -41,7 +41,10 @@ pub(crate) fn fixture(variant: &str) -> State {
         "chat-rich" => "chat",
         "home-collapsed" => "home",
         "home-usage" => "home",
-        "session-insights"
+        "session-question"
+        | "session-question-other"
+        | "session-approval"
+        | "session-insights"
         | "session-swarm"
         | "session-swarm-graph"
         | "session-swarm-graph-many"
@@ -1603,6 +1606,54 @@ pub(crate) fn fixture(variant: &str) -> State {
             QuickChatMessage { role: SessionRole::User as i32, text: "Summarize the example review notes and next steps.".into() },
             QuickChatMessage { role: SessionRole::Assistant as i32, text: "## Review notes\n\nThe **example scope** contains a saved artifact and one open question.\n\n- Check the recorded evidence.\n- Keep assumptions separate from observations.\n\n`example.test` is a synthetic placeholder.".into() },
         ];
+    }
+
+    if matches!(
+        variant,
+        "session-question" | "session-question-other" | "session-approval"
+    ) {
+        use beale_contracts::questions::{Draft, Kind, Question};
+        let session_id = s
+            .active_session
+            .as_ref()
+            .unwrap()
+            .summary
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let review = variant == "session-approval";
+        s.session_questions.session = Some(session_id.clone());
+        s.session_questions.records = vec![Question {
+            id: "question-example".into(),
+            session_id,
+            agent_role: "Investigator".into(),
+            kind: if review { Kind::Review } else { Kind::Question },
+            draft: Draft {
+                question: if review {
+                    "Approve publishing this example report?"
+                } else {
+                    "Which format should I use for the example report?"
+                }
+                .into(),
+                options: if review {
+                    vec!["Approve this action".into(), "Do not publish".into()]
+                } else {
+                    vec!["Markdown document".into(), "Comparison table".into()]
+                },
+            },
+            action: if review {
+                "Tool: plugin_call\nArguments: {\"tool\":\"publish_report\",\"destination\":\"example.test\"}\nGuardian: Publication requires your confirmation.".into()
+            } else {
+                String::new()
+            },
+        }];
+        s.session_busy = true;
+        s.session_stop_id = Some("turn-example".into());
+        if variant == "session-question-other" {
+            s.session_questions.selected = Some(2);
+            s.session_questions.other = TextEdit::new("A diagram with short notes");
+        }
     }
 
     s

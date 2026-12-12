@@ -631,6 +631,7 @@ async fn prepare(
     let mut enabled = Vec::new();
     let mut definitions = beale_tools::definitions();
     definitions.push(crate::catalog::definition());
+    definitions.push(beale_contracts::questions::definition());
     for feature in features::native_features() {
         if feature.id == beale_goals::FEATURE_ID
             || feature.id == beale_fleet::FEATURE_ID

@@ -267,6 +267,7 @@ impl Recovery {
                 None => Ok(None),
                 Some((request,result)) => {
                     ensure!(request == serde_json::to_string(pending)?, "tool identity conflict");
+                    if result.is_none() && pending.call.name == beale_contracts::questions::TOOL { return Ok(None); }
                     Ok(Some(serde_json::from_str(&result.ok_or_else(|| anyhow::Error::new(Uncertain))?)?))
                 }
             }
@@ -283,6 +284,7 @@ impl Recovery {
             let saved: Option<(String,Option<String>)> = tx.query_row("SELECT request,result FROM session_recovery_tools WHERE job=?1 AND operation=?2", params![self.id,pending.publish_id], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
             if let Some((old,result)) = saved {
                 ensure!(old == request, "tool identity conflict");
+                if result.is_none() && pending.call.name == beale_contracts::questions::TOOL { return Ok(None); }
                 let result = result.ok_or_else(|| anyhow::Error::new(Uncertain))?;
                 return Ok(Some(serde_json::from_str(&result)?));
             }

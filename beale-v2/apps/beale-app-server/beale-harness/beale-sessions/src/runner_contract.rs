@@ -148,6 +148,9 @@ pub fn catalog_for_mode(
         }
         let (owner, location, review) = match name {
             crate::catalog::LOAD => (ToolOwner::Base, ToolLocation::AppServer, Review::Exempt),
+            beale_contracts::questions::TOOL => {
+                (ToolOwner::Base, ToolLocation::AppServer, Review::Exempt)
+            }
             "read" | "write" | "edit" | "bash" | "sh" | "zsh" | "powershell" | "shell" => {
                 (ToolOwner::Base, ToolLocation::Guest, Review::Required)
             }
@@ -259,11 +262,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_loader_is_host_owned_on_every_executor_os() {
+    fn catalog_loader_and_questions_are_host_owned_on_every_executor_os() {
         for os in [GuestOs::Linux, GuestOs::Windows, GuestOs::Macos] {
             let catalog = worker_catalog_for_mode(
                 beale_contracts::workspace_mode::WorkspaceMode::Security,
-                &[crate::catalog::definition()],
+                &[
+                    crate::catalog::definition(),
+                    beale_contracts::questions::definition(),
+                ],
                 &[],
                 os,
             )
@@ -273,6 +279,11 @@ mod tests {
             assert_eq!(tool.owner, ToolOwner::Base);
             assert_eq!(tool.location, ToolLocation::AppServer);
             assert_eq!(tool.review, Review::Exempt);
+            let question = &catalog.tools[1];
+            assert_eq!(question.name, beale_contracts::questions::TOOL);
+            assert_eq!(question.owner, ToolOwner::Base);
+            assert_eq!(question.location, ToolLocation::AppServer);
+            assert_eq!(question.review, Review::Exempt);
         }
     }
     #[test]

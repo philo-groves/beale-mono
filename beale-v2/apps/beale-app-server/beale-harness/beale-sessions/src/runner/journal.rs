@@ -121,6 +121,10 @@ fn secret() -> String {
 }
 
 fn replayable_intent(request: &Request) -> bool {
+    if matches!(request, Request::CallTool(op) if op.payload.call.name == beale_contracts::questions::TOOL)
+    {
+        return true;
+    }
     if matches!(
         request,
         Request::Checkpoint(_) | Request::Progress(_) | Request::Complete(_)
@@ -462,6 +466,16 @@ impl Journal {
             });
             db.execute("UPDATE runner_operations SET state='committed',response=?1 WHERE kind='infer' AND state IN ('running','indeterminate')", [encode(&interrupted)?])?;
             db.execute("UPDATE runner_operations SET state='indeterminate' WHERE state IN ('running','executing')", [])?;
+            // No action can execute while a question is waiting. Resume its
+            // durable answer lookup; other unknown effects remain fenced.
+            db.execute("UPDATE runner_operations SET state='user_retry' WHERE state='waiting_user'", [])?;
+            let mut query = db.prepare("SELECT assignment_id,id,request FROM runner_operations WHERE state='indeterminate' AND kind='call_tool'")?;
+            let records = query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
+            for (assignment, id, request) in records {
+                if matches!(serde_json::from_str::<Request>(&request), Ok(Request::CallTool(op)) if op.payload.call.name == beale_contracts::questions::TOOL) {
+                    db.execute("UPDATE runner_operations SET state='user_retry' WHERE assignment_id=?1 AND id=?2 AND state='indeterminate'", params![assignment,id])?;
+                }
+            }
             Ok(())
         })?;
         Ok(Self { db })
@@ -929,7 +943,7 @@ impl Journal {
             ensure_code(assignment.config_revision == context.config_revision, ErrorCode::ConfigChanged)?;
             if let Some((old,state,response)) = operation_row(&tx,context,attempt)? {
                 ensure_code(old == fingerprint, ErrorCode::OperationConflict)?;
-                if state == "indeterminate" && replayable_intent(request) {
+                if state == "user_retry" || (state == "indeterminate" && replayable_intent(request)) {
                     ensure_code(!completed, ErrorCode::RevisionConflict)?;
                     tx.execute("UPDATE runner_operations SET state='running' WHERE assignment_id=?1 AND id=?2 AND attempt=?3", params![context.lease.assignment_id,context.operation_id,attempt])?;
                     tx.commit()?;
@@ -981,6 +995,7 @@ impl Journal {
 
     pub(super) fn uncertain(&self, context: &OperationContext, attempt: u32) {
         let _ = self.db.with_connection(|db| {
+            db.execute("UPDATE runner_operations SET state='user_retry' WHERE assignment_id=?1 AND id=?2 AND attempt=?3 AND state='waiting_user'", params![context.lease.assignment_id,context.operation_id,attempt])?;
             db.execute("UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND id=?2 AND attempt=?3 AND state='running'",
                 params![context.lease.assignment_id,context.operation_id,attempt])?; Ok(())
         });

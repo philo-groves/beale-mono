@@ -2924,10 +2924,14 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .w_full()
         .max_w(750.0)
         .self_center();
-    if show_ribbon {
-        composer_stack = composer_stack.child(col().w_full().px(20.0).child(ribbon));
+    if let Some(question) = crate::session_questions::view(state, theme) {
+        composer_stack = composer_stack.child(question);
+    } else {
+        if show_ribbon {
+            composer_stack = composer_stack.child(col().w_full().px(20.0).child(ribbon));
+        }
+        composer_stack = composer_stack.child(composer);
     }
-    composer_stack = composer_stack.child(composer);
     col()
         .key("new-research-view")
         .min_w(0.0)
