@@ -94,7 +94,7 @@ impl QuickAccessGroup {
     fn options(self) -> &'static [QuickAccessDestination] {
         use QuickAccessDestination as D;
         match self {
-            Self::Workspaces => &[D::NewWorkspace, D::NewResearch, D::QuickChat],
+            Self::Workspaces => &[D::NewWorkspace],
             Self::Automations => &[D::ScheduleJob, D::ListenForEvent],
             Self::Hive => &[D::AppServers, D::Clusters, D::Virtualization],
             Self::Settings => &[
@@ -425,10 +425,47 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
     let mut groups = col()
         .key("header-quick-access-groups")
         .role("menu")
-        .label("Quick access categories")
+        .label("Quick access actions and categories")
         .w(166.0)
         .padding(7.0)
         .gap(2.0);
+    for destination in [
+        QuickAccessDestination::NewResearch,
+        QuickAccessDestination::QuickChat,
+    ] {
+        groups = groups.child(
+            row()
+                .key(format!("header-quick-access-action-{}", destination.key()))
+                .role("menuitem")
+                .label(destination.label())
+                .w_full()
+                .h(34.0)
+                .px(9.0)
+                .center_y()
+                .gap(8.0)
+                .radius(7.0)
+                .hover(theme.color("#424242"))
+                .on_hover(|state: &mut State| {
+                    state.header_quick_access_workspace_id = None;
+                    state.header_quick_access_automation_list = None;
+                })
+                .on_press(move |state: &mut State| destination.open(state))
+                .child(icon(destination.glyph(), 16.0).color(theme.color("#bdbdbd")))
+                .child(
+                    text(destination.label())
+                        .font(ui_font(13.5, 400.0))
+                        .color(theme.color("#eeeeee")),
+                ),
+        );
+    }
+    groups = groups.child(
+        el().key("header-quick-access-action-divider")
+            .w_full()
+            .h(1.0)
+            .my(5.0)
+            .fill(theme.color("#3a3a3a"))
+            .inert(),
+    );
     for choice in QuickAccessGroup::ALL {
         groups = groups.child(
             row()
@@ -461,7 +498,7 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                 .child(
                     text(choice.label())
                         .grow(1.0)
-                        .font(ui_font(13.5, if group == choice { 550.0 } else { 400.0 }))
+                        .font(ui_font(13.5, 400.0))
                         .color(theme.color("#eeeeee")),
                 )
                 .child(icon(&icons::CHEVRON_RIGHT, 13.0).color(theme.color("#969696"))),
@@ -650,9 +687,9 @@ pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
             );
         }
     }
-    let groups = quick_access_surface(groups.h(158.0), state, theme);
+    let groups = quick_access_surface(groups.h(243.0), state, theme);
     let options_height = if group == QuickAccessGroup::Workspaces {
-        135.0 + workspace_list_height
+        63.0 + workspace_list_height
     } else if group == QuickAccessGroup::Automations {
         205.0
     } else {
@@ -1198,6 +1235,27 @@ mod tests {
         runtime.frame(0.0);
         click(&mut runtime, "header-quick-access");
         runtime.frame(0.2);
+        let research = runtime
+            .find("header-quick-access-action-new-research")
+            .unwrap();
+        let chat = runtime
+            .find("header-quick-access-action-quick-chat")
+            .unwrap();
+        let divider = runtime.find("header-quick-access-action-divider").unwrap();
+        let workspaces = runtime
+            .find("header-quick-access-group-workspaces")
+            .unwrap();
+        assert!(research.1 < chat.1 && chat.1 < divider.1 && divider.1 < workspaces.1);
+        assert!(
+            runtime
+                .find("header-quick-access-option-new-research")
+                .is_none()
+        );
+        assert!(
+            runtime
+                .find("header-quick-access-option-quick-chat")
+                .is_none()
+        );
         for group in QuickAccessGroup::ALL {
             assert!(
                 runtime
@@ -1215,11 +1273,6 @@ mod tests {
                     .is_some()
             );
         }
-        assert!(
-            runtime
-                .find("header-quick-access-option-new-research")
-                .is_some()
-        );
         click(&mut runtime, "header-quick-access-group-hive");
         runtime.frame(0.2);
         for destination in QuickAccessGroup::Hive.options() {
@@ -1279,8 +1332,14 @@ mod tests {
 
         click(&mut runtime, "header-quick-access");
         runtime.frame(0.2);
-        click(&mut runtime, "header-quick-access-option-quick-chat");
+        click(&mut runtime, "header-quick-access-action-quick-chat");
         assert!(runtime.state.quick_chat_open);
+        assert!(!runtime.state.header_quick_access_open);
+
+        click(&mut runtime, "header-quick-access");
+        runtime.frame(0.2);
+        click(&mut runtime, "header-quick-access-action-new-research");
+        assert_eq!(runtime.state.primary_view, PrimaryView::NewResearch);
         assert!(!runtime.state.header_quick_access_open);
     }
 
@@ -1420,13 +1479,13 @@ mod tests {
             runtime.state.header_quick_access_group,
             QuickAccessGroup::Workspaces
         );
-        let (quick_chat, _) = runtime
-            .presented("header-quick-access-option-quick-chat")
+        let (new_workspace, _) = runtime
+            .presented("header-quick-access-option-new-workspace")
             .unwrap();
         let (divider, _) = runtime
             .presented("header-quick-access-workspace-divider")
             .unwrap();
-        assert!(divider[1] >= quick_chat[1] + quick_chat[3]);
+        assert!(divider[1] >= new_workspace[1] + new_workspace[3]);
         assert!(
             runtime
                 .find("header-quick-access-option-new-workspace")
@@ -1522,7 +1581,7 @@ mod tests {
         assert!(runtime.state.header_quick_access_open);
         let (groups, _) = runtime.presented("header-quick-access-groups").unwrap();
         let (options, _) = runtime.presented("header-quick-access-options").unwrap();
-        assert!(options[3] > groups[3]);
+        assert!(groups[3] > options[3]);
 
         let (x, y) = runtime.find("header-quick-access-group-settings").unwrap();
         runtime.pointer_move(x, y);

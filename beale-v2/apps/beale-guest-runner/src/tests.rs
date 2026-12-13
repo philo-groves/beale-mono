@@ -162,6 +162,7 @@ impl Backend for Fake {
         Box::pin(async move {
             let first = self.infer.fetch_add(1, Ordering::SeqCst) == 0;
             Ok(Response::Inference(InferenceResult::Completed {
+                continue_after_answer: None,
                 text: if first {
                     String::new()
                 } else {

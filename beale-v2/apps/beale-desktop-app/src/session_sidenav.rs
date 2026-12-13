@@ -940,7 +940,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     text(if state.session_stop_pending {
                         "Stop pending".to_owned()
                     } else if unconfirmed_subagents > 0 {
-                        format!("{unconfirmed_subagents} Unconfirmed")
+                        format!("{active_subagents} Active, {unconfirmed_subagents} Unconfirmed")
                     } else {
                         format!("{active_subagents} Active")
                     })
@@ -2614,9 +2614,26 @@ mod tests {
                 status: "active".into(),
                 completed_at_ms: 0,
             });
+        state
+            .active_session
+            .as_mut()
+            .unwrap()
+            .subagents
+            .push(SessionSubagentSummary {
+                id: "agent-example-2".into(),
+                parent_role: "main".into(),
+                role: "Example reviewer".into(),
+                task: "Review synthetic results".into(),
+                status: "uncertain".into(),
+                completed_at_ms: 0,
+            });
         let mut runtime = Runtime::new(state, crate::view, (1200.0, 800.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find("session-sidenav-subagents").is_some());
+        assert!(runtime.elements().iter().any(|item| {
+            item.key.as_deref() == Some("session-sidenav-subagents-active")
+                && item.text.as_deref() == Some("1 Active, 1 Unconfirmed")
+        }));
         runtime.state.session_stop_pending = true;
         runtime.state.session_busy = true;
         runtime.state.session_stop_id = Some(uuid::Uuid::new_v4().to_string());

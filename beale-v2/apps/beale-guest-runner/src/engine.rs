@@ -274,12 +274,14 @@ impl AgentPorts for Ports {
             .await?;
         match response {
             Response::Inference(InferenceResult::Completed {
+                continue_after_answer,
                 text,
                 calls,
                 continuation,
                 reasoning_summaries,
                 usage,
             }) => Ok(InferOutcome::Completed(ModelStep {
+                continue_after_answer,
                 text,
                 calls,
                 continuation,

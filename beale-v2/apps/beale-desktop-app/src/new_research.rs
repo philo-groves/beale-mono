@@ -300,6 +300,13 @@ fn choices(state: &State) -> Vec<ModelChoice> {
         .filter_map(|provider| {
             let status = &state.auth_status[provider.index()];
             let method = effective_model_method(status);
+            let index = catalog_index(provider, method);
+            if provider == Provider::OpenAi
+                && state.model_catalog_research_modes[index]
+                    .is_some_and(|mode| mode != state.model_research_mode())
+            {
+                return None;
+            }
             let configured = match method {
                 AuthMethod::Subscription => status.subscription,
                 AuthMethod::ApiKey => status.api_key,
@@ -404,11 +411,10 @@ fn provider_label<'a>(state: &'a State, selection: &ModelSelection) -> &'a str {
 }
 
 fn selected<'a>(state: &State, choices: &'a [ModelChoice]) -> Option<&'a ModelChoice> {
-    state
-        .new_research_model
-        .as_ref()
-        .and_then(|selection| choices.iter().find(|choice| &choice.selection == selection))
-        .or_else(|| default_choice(state, choices))
+    match &state.new_research_model {
+        Some(selection) => choices.iter().find(|choice| &choice.selection == selection),
+        None => default_choice(state, choices),
+    }
 }
 
 fn default_choice<'a>(state: &State, choices: &'a [ModelChoice]) -> Option<&'a ModelChoice> {
@@ -1145,6 +1151,51 @@ pub(crate) fn transcript_message_compact(
     theme: ThemeStyle<'_>,
 ) -> El {
     transcript_message_sized(key, content, user, streaming, theme, true)
+}
+
+fn response_time(at_ms: u64) -> Option<String> {
+    use chrono::Timelike;
+    if at_ms == 0 {
+        return None;
+    }
+    let instant = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at_ms.try_into().ok()?)?;
+    let local = instant.with_timezone(&chrono::Local);
+    let hour = local.hour();
+    Some(response_clock(hour, local.minute()))
+}
+
+fn response_clock(hour: u32, minute: u32) -> String {
+    format!(
+        "{}:{:02}{}",
+        if hour % 12 == 0 { 12 } else { hour % 12 },
+        minute,
+        if hour < 12 { "a" } else { "p" }
+    )
+}
+
+fn response_footer(key: String, content: String, at_ms: u64, theme: ThemeStyle<'_>) -> El {
+    let copy_key = format!("{key}-copy");
+    row()
+        .key(key)
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .child(
+            el().key(copy_key)
+                .role("button")
+                .label("Copy response")
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .hover(theme.color("#303030"))
+                .on_press_tx(move |_: &mut State, tx| tx.copy(content.clone()))
+                .child(icon(&crate::icons::COPY, 14.0).color(theme.color("#969696"))),
+        )
+        .children(response_time(at_ms).map(|time| {
+            text(time)
+                .font(ui_font(14.0, 400.0))
+                .color(theme.color("#969696"))
+        }))
 }
 
 fn transcript_message_sized(
@@ -2313,6 +2364,9 @@ fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     let selected = selected(state, &choices);
     let model_label = selected.map_or_else(
         || {
+            if let Some(saved) = &state.new_research_model {
+                return format!("{} · unavailable", saved.id.replace('-', " "));
+            }
             if let Some(provider) = state
                 .lead_provider
                 .filter(|_| has_configured_provider(state))
@@ -2723,13 +2777,23 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                     }
                 }
             }
-            {
-                transcript = transcript.child(transcript_message(
-                    format!("session-message-{index}"),
-                    message.text.clone(),
-                    user,
-                    false,
-                    theme,
+            let response = transcript_message(
+                format!("session-message-{index}"),
+                message.text.clone(),
+                user,
+                false,
+                theme,
+            );
+            if user {
+                transcript = transcript.child(response);
+            } else {
+                transcript = transcript.child(col().w_full().gap(10.0).child(response).child(
+                    response_footer(
+                        format!("session-response-footer-{index}"),
+                        message.text.clone(),
+                        message.completed_at_ms,
+                        theme,
+                    ),
                 ));
             }
         }
@@ -2959,13 +3023,23 @@ mod tests {
     use super::{
         ComputePurpose, MenuSection, SwarmConfiguration, choices, combined_tool_series_label,
         compute_menu_items, has_configured_provider, is_web_link, normalize_positive_limit,
-        options, reconcile_compute_selections, select_compute_cluster, select_swarm_configuration,
-        selected_model, series_tool, swarm_enabled, swarm_menu_items, time_left_shorthand,
-        time_left_value, tool_single_label, work_duration,
+        options, reconcile_compute_selections, response_clock, response_time,
+        select_compute_cluster, select_swarm_configuration, selected_model, series_tool,
+        swarm_enabled, swarm_menu_items, time_left_shorthand, time_left_value, tool_single_label,
+        work_duration,
     };
     use crate::{AuthStatus, Provider, State, view, visual_preview};
     use beale_contracts::v1::{CustomProvider, ModelEntry, SessionToolSummary};
     use rune::{Env, Runtime, TextEdit};
+
+    #[test]
+    fn response_clock_uses_short_local_time() {
+        assert_eq!(response_clock(0, 0), "12:00a");
+        assert_eq!(response_clock(3, 30), "3:30a");
+        assert_eq!(response_clock(12, 0), "12:00p");
+        assert_eq!(response_clock(15, 30), "3:30p");
+        assert_eq!(response_time(0), None);
+    }
 
     fn compute_fixture() -> State {
         use crate::hive_inventory::{Cluster, Member, MemberId, WorkspaceScope};
@@ -3890,6 +3964,39 @@ mod tests {
             state.composer_menu_navigation.section,
             MenuSection::Provider
         );
+    }
+
+    #[test]
+    fn saved_model_never_silently_falls_back_to_the_catalog_default() {
+        use super::ModelSelection;
+        use beale_contracts::v1::AuthMethod;
+        let mut state = State {
+            lead_provider: Some(Provider::OpenAi),
+            ..State::default()
+        };
+        state.auth_status[Provider::OpenAi.index()].subscription = true;
+        state.new_research_model = Some(ModelSelection {
+            provider: Provider::OpenAi,
+            method: AuthMethod::Subscription,
+            id: "example-model-alpha".into(),
+        });
+        let index = crate::catalog_index(Provider::OpenAi, AuthMethod::Subscription);
+        state.model_catalogs[index] = Some(crate::provider_models::ModelCatalog {
+            models: vec![crate::provider_models::ModelEntry {
+                id: "example-model-beta".into(),
+                name: "Example Model Beta".into(),
+            }],
+            lead: "example-model-beta".into(),
+            small: "example-model-beta".into(),
+        });
+        assert!(selected_model(&state).is_none());
+        state.model_catalogs[index].as_mut().unwrap().models.push(
+            crate::provider_models::ModelEntry {
+                id: "example-model-alpha".into(),
+                name: "Example Model Alpha".into(),
+            },
+        );
+        assert_eq!(selected_model(&state).unwrap().id, "example-model-alpha");
     }
 
     #[test]

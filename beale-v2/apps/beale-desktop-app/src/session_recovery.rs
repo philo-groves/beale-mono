@@ -102,6 +102,7 @@ fn request(
                             request,
                             recovery.turn_id,
                             recovery.after_event,
+                            (recovery.work_turn_number, recovery.work_elapsed_ms),
                         );
                     }
                 }

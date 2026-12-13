@@ -3,7 +3,13 @@
 Pending session questions replace the composer with a question, explicit choices, and Other with text input. Guardian decisions also show the concrete tool action before submission. Multiple pending requests can be cycled independently. Only the requesting agent waits; other Swarm agents continue. The panel retains Stop session, preserves the unsent composer draft, and refreshes after reconnecting. No option is selected or submitted automatically. Question API version 1 requires protocol 3.49; rebuild Desktop and the app server together.
 
 
-The client requires app-server protocol 3.49 and workspace object-count API 3.
+The client requires app-server protocol 3.51 and workspace object-count API 3.
+
+Saved agent responses show a muted copy button and a local completion time in short 12-hour format. Older turns without a recorded completion time show the copy button only; the latest turn in each existing session receives its saved last-message time during the host migration.
+
+Header quick access shows New Research and Quick Chat as first-tier actions above a divider and the Workspaces, Automations, Hive, and Settings categories. Workspaces opens New Workspace and the workspace list in the second tier.
+
+Reopening a session restores its saved model even before its first transcript turn is committed. Model catalogs follow the session workspace's research mode; an unavailable saved selection is shown explicitly instead of silently selecting the provider default. The session sidenav timer resumes the host's saved current-turn work duration and adds committed turn durations once. It measures elapsed session work, including model/tool waits, rather than summed parallel worker time. Navigation, reconnects, and older replayed events do not reset it. Update Desktop and app servers together for protocol 3.50.
 
 New Research shows a Swarm selector above Compute. During an active Classic Subagents turn, the composer can send direction to the main agent while keeping Stop available. When Swarm is enabled for the selected workspace, choose None for standalone work or Classic Subagents. With Swarm disabled, the selector remains visible, muted, and disabled with a Feature Disabled value. Standalone work shows Agent Compute; Classic Subagents shows Lead Compute, Discovery Compute, and Validation Compute. The first session request includes the selected mode and compute clusters. Local Only runs the main agent and subagents on the app-server host, including Classic Subagents sessions. Lead Compute is independent from Discovery and Validation Compute. Only explicit VM/container selections use guest runners through the app-server proxy; Swarm itself does not require guest setup. Local standalone work retains the app-server session loop.
 

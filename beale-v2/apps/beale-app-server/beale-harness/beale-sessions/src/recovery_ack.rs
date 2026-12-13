@@ -48,7 +48,15 @@ pub(crate) fn view(
         }
         Ok((tools, u64::try_from(after.unwrap_or(0))?))
     }).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let (work_turn_number, work_elapsed_ms) = Recovery {
+        db: state.db.clone(),
+        id: id.into(),
+    }
+    .work_time()
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(SessionRecovery {
+        work_turn_number,
+        work_elapsed_ms,
         turn_id: id.into(),
         request: Some(
             SubmitSessionTurnRequest::decode(saved.0.as_slice())

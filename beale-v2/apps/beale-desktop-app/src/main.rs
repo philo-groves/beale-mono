@@ -41,6 +41,7 @@ mod session_insights;
 mod session_questions;
 mod session_recovery;
 mod session_sidenav;
+mod session_ui;
 mod sessions;
 mod settings_scroll;
 mod subagent_canvas;
@@ -720,6 +721,7 @@ struct State {
     header_quick_access_workspace_id: Option<String>,
     header_quick_access_automation_list: Option<automations_view::AutomationList>,
     session_elapsed_ms: u64,
+    session_elapsed_base_ms: u64,
     session_turn_started: Option<Instant>,
     session_agent_started_at: std::collections::HashMap<String, Instant>,
     session_sidenav_visible: bool,
@@ -1067,6 +1069,7 @@ impl Default for State {
             header_quick_access_workspace_id: None,
             header_quick_access_automation_list: None,
             session_elapsed_ms: 0,
+            session_elapsed_base_ms: 0,
             session_turn_started: None,
             session_agent_started_at: std::collections::HashMap::new(),
             session_sidenav_visible: false,
@@ -1530,6 +1533,7 @@ impl State {
                     self.fleet.inventory_view.load();
                 }
                 new_research::reconcile_compute_selections(self);
+                self.reconcile_model_catalog_scope();
             }
             ViewLocation::WorkspaceCreation(tab) => {
                 self.primary_view = PrimaryView::WorkspaceCreation;
@@ -1747,6 +1751,7 @@ impl State {
         self.session_agent_role = "main".to_owned();
         self.session_agent_tab_manual = false;
         self.session_elapsed_ms = 0;
+        self.session_elapsed_base_ms = 0;
         self.session_turn_started = None;
         self.session_agent_started_at.clear();
         self.session_sidenav_visible = false;
@@ -1817,6 +1822,7 @@ impl State {
         self.session_turn_started = None;
         self.session_agent_started_at.clear();
         self.session_elapsed_ms = 0;
+        self.session_elapsed_base_ms = 0;
         match result {
             Ok(detail) => {
                 self.open_session_sidenav_for_activity(&detail);
@@ -1881,17 +1887,7 @@ impl State {
                 if let Some(summary) = &detail.summary {
                     self.new_research_workspace_id = Some(summary.workspace_id.clone());
                 }
-                if let (Ok(provider), Ok(method)) = (
-                    ProviderId::try_from(detail.provider),
-                    AuthMethod::try_from(detail.method),
-                ) && let Some(provider) = Provider::from_id(provider)
-                {
-                    self.new_research_model = Some(new_research::ModelSelection {
-                        provider,
-                        method,
-                        id: detail.model.clone(),
-                    });
-                }
+                self.restore_session_model(detail.provider, detail.method, &detail.model);
                 self.active_session = Some(detail);
                 self.canvas_subagent = None;
                 self.set_session_sidenav_after_load(has_activity);
@@ -1935,11 +1931,10 @@ impl State {
             {
                 return;
             }
-            if event.turn_number > self.session_stream_turn {
-                self.session_stream_turn = event.turn_number;
-                self.session_turn_started = Some(Instant::now());
-                self.session_elapsed_ms = 0;
+            if event.turn_number < self.session_stream_turn {
+                return;
             }
+            self.advance_work_clock(event.turn_number);
         }
 
         if event.kind == SessionStreamKind::Recovering as i32 {
@@ -1982,6 +1977,11 @@ impl State {
             ) => {
                 let completed_role = event.agent_role.clone();
                 if let Some(detail) = event.detail {
+                    if self.active_session.as_ref().is_some_and(|current| {
+                        current.committed_turn_number > detail.committed_turn_number
+                    }) {
+                        return;
+                    }
                     if let Some(summary) = &detail.summary {
                         self.session_summaries.retain(|item| item.id != summary.id);
                         self.session_summaries.insert(0, summary.clone());
@@ -2071,7 +2071,7 @@ impl State {
                     && let Some(view) = self.canvas_subagent.as_mut()
                     && view.summary.id == summary.id
                 {
-                    view.summary = summary.clone();
+                    view.update_summary(summary);
                 }
                 self.session_live_events.push(event);
                 self.activate_session_sidenav();
@@ -2083,6 +2083,7 @@ impl State {
                     self.clear_tool_detail();
                     self.session_live_events.clear();
                     self.session_elapsed_ms = 0;
+                    self.session_elapsed_base_ms = 0;
                     self.session_agent_started_at.clear();
                     self.session_turn_started = Some(Instant::now());
                     self.session_pending_prompt = None;
@@ -2268,6 +2269,7 @@ impl State {
                     self.workspaces.push(summary);
                 }
                 self.workspace_list_loaded = true;
+                self.reconcile_model_catalog_scope();
                 new_research::reconcile_compute_selections(self);
                 self.workspace_list_error.clear();
                 if self.primary_view == PrimaryView::WorkspaceCreation {
@@ -2341,6 +2343,7 @@ impl State {
                         .map(|item| item.id.clone());
                 }
                 self.workspace_list_loaded = true;
+                self.reconcile_model_catalog_scope();
                 new_research::reconcile_compute_selections(self);
                 self.workspace_list_error.clear();
             }
@@ -2795,7 +2798,7 @@ fn start_session_turn(state: &mut State) {
 }
 
 fn begin_session_stream(state: &mut State, request: SubmitSessionTurnRequest, turn_id: String) {
-    begin_session_stream_after(state, request, turn_id, 0);
+    begin_session_stream_after(state, request, turn_id, 0, (0, 0));
 }
 
 fn begin_session_stream_after(
@@ -2803,10 +2806,13 @@ fn begin_session_stream_after(
     request: SubmitSessionTurnRequest,
     turn_id: String,
     after_event: u64,
+    work_time: (u64, u64),
 ) {
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
         return;
     };
+    state.new_research_workspace_id = Some(request.workspace_id.clone());
+    state.restore_session_model(request.provider, request.method, &request.model);
     let prompt = request.prompt.clone();
     state.session_generation = state.session_generation.wrapping_add(1);
     let generation = state.session_generation;
@@ -2827,13 +2833,14 @@ fn begin_session_stream_after(
         state.session_live_events.clear();
         state.session_agent_tab_manual = false;
         state.session_elapsed_ms = 0;
+        state.session_elapsed_base_ms = 0;
         state.session_turn_started = Some(Instant::now());
         state.session_agent_started_at.clear();
         state.session_pending_turn = state
             .active_session
             .as_ref()
             .map_or(1, |d| d.committed_turn_number.saturating_add(1));
-        state.session_stream_turn = 0;
+        state.restore_work_clock(work_time.0, work_time.1);
         state.session_pending_prompt = Some(prompt);
         state.session_steering_messages.clear();
         state.session_pending_role = if request.agent_role.is_empty() {
@@ -2857,9 +2864,11 @@ fn begin_session_stream_after(
             }
             timer_handle.update(move |state, _| {
                 if state.session_generation == generation && state.session_busy {
-                    state.session_elapsed_ms = state.session_turn_started.map_or(0, |started| {
-                        started.elapsed().as_millis().min(u64::MAX as u128) as u64
-                    });
+                    state.session_elapsed_ms = state.session_elapsed_base_ms.saturating_add(
+                        state.session_turn_started.map_or(0, |started| {
+                            started.elapsed().as_millis().min(u64::MAX as u128) as u64
+                        }),
+                    );
                 }
             });
         }
@@ -3116,6 +3125,7 @@ fn start_session_load(state: &mut State, id: String) {
     state.session_insights_compare_error.clear();
     state.session_turn_started = None;
     state.session_elapsed_ms = 0;
+    state.session_elapsed_base_ms = 0;
     state.session_error.clear();
     state.session_pending_prompt = None;
     state.session_steering_messages.clear();
@@ -3190,6 +3200,7 @@ fn start_session_load(state: &mut State, id: String) {
                             request,
                             recovery.turn_id,
                             recovery.after_event,
+                            (recovery.work_turn_number, recovery.work_elapsed_ms),
                         );
                         if stop_requested {
                             state.session_stop_pending = true;
@@ -3826,21 +3837,7 @@ fn start_model_list(state: &mut State, provider: Provider, method: AuthMethod) {
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
         return;
     };
-    let research_mode =
-        if provider == Provider::OpenAi && state.primary_view == PrimaryView::NewResearch {
-            state
-                .workspaces
-                .iter()
-                .find(|workspace| {
-                    state.new_research_workspace_id.as_deref() == Some(workspace.id.as_str())
-                })
-                .and_then(|workspace| {
-                    beale_contracts::workspace_mode::WorkspaceMode::try_from(workspace.mode).ok()
-                })
-                .unwrap_or_default()
-        } else {
-            state.daybreak_research_mode
-        };
+    let research_mode = state.model_research_mode();
     let requested_daybreak_mode = (provider == Provider::OpenAi)
         .then_some((research_mode, state.daybreak_modes[research_mode as usize]));
     state.model_loading[index] = true;
@@ -3864,21 +3861,7 @@ fn start_model_list(state: &mut State, provider: Provider, method: AuthMethod) {
         })();
         handle.update(move |state, _| {
             state.model_loading[index] = false;
-            let current_research_mode = if state.primary_view == PrimaryView::NewResearch {
-                state
-                    .workspaces
-                    .iter()
-                    .find(|workspace| {
-                        state.new_research_workspace_id.as_deref() == Some(workspace.id.as_str())
-                    })
-                    .and_then(|workspace| {
-                        beale_contracts::workspace_mode::WorkspaceMode::try_from(workspace.mode)
-                            .ok()
-                    })
-                    .unwrap_or_default()
-            } else {
-                state.daybreak_research_mode
-            };
+            let current_research_mode = state.model_research_mode();
             if requested_daybreak_mode.is_some_and(|(research_mode, mode)| {
                 research_mode != current_research_mode
                     || mode != state.daybreak_modes[research_mode as usize]

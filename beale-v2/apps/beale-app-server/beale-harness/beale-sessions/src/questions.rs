@@ -175,6 +175,15 @@ pub(crate) async fn wait(
     owner: &Owner<'_>,
     request: Request,
 ) -> Result<String> {
+    let (question, answer) = wait_answer(state, owner, request).await?;
+    Ok(serde_json::json!({"question_id":question.id,"question":question.draft.question,"answer":answer.text(&question.draft)}).to_string())
+}
+
+pub(crate) async fn wait_answer(
+    state: &SessionState,
+    owner: &Owner<'_>,
+    request: Request,
+) -> Result<(Question, Answer)> {
     let stored = create(state, owner, request)?;
     loop {
         let stopped = state.db.session_archived(owner.session)?
@@ -201,7 +210,7 @@ pub(crate) async fn wait(
             if stored.question.kind == Kind::Question {
                 resume_operation(state, owner)?;
             }
-            return Ok(serde_json::json!({"question_id":stored.question.id,"question":stored.question.draft.question,"answer":answer.text(&stored.question.draft)}).to_string());
+            return Ok((stored.question, answer));
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }

@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 mod backend;
 #[cfg(feature = "swarm")]
+mod host_recovery;
+#[cfg(feature = "swarm")]
 pub(crate) mod local;
 
 // This identity has no transport credential and is never enrolled as a guest.
@@ -54,6 +56,14 @@ pub enum Action {
 /// Adapters own provider calls, existing review/feature dispatch and redaction.
 /// Returning an error means an effect's outcome is uncertain, not retryable.
 pub trait Backend: Send + Sync {
+    /// Ask about unknown host effects without occupying an execution slot.
+    #[cfg(feature = "swarm")]
+    fn recover_host<'a>(
+        &'a self,
+        _assignment: &'a Assignment,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Host-only paths for in-process artifact IO; never serialized to a worker.
     #[cfg(feature = "swarm")]
     fn host_paths(

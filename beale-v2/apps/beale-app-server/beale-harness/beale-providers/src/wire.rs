@@ -17,6 +17,8 @@ use tokio_tungstenite::{
 };
 
 mod anthropic;
+mod cache;
+mod recovery;
 
 const MAX_EVENT_BYTES: usize = 1_048_576;
 const MAX_OUTPUT_BYTES: usize = 2_097_152;
@@ -42,6 +44,8 @@ struct ProviderFailure {
     kind: FailureKind,
     code: Option<String>,
     param: Option<String>,
+    issue: recovery::RequestIssue,
+    response_id: Option<String>,
 }
 
 impl fmt::Display for ProviderFailure {
@@ -170,6 +174,9 @@ fn terminal_failure(event: &Value, kind: FailureKind) -> ProviderFailure {
             kind
         },
         code: safe_code(code),
+        issue: recovery::RequestIssue::classify(event, code),
+        response_id: safe_diagnostic_id(event.pointer("/response/id").and_then(Value::as_str))
+            .map(str::to_owned),
         param: safe_param(
             event
                 .pointer("/response/error/param")
@@ -208,6 +215,12 @@ fn rejected_failure(status: u16, body: &[u8]) -> ProviderFailure {
         } else {
             FailureKind::Http(status)
         },
+        issue: detail
+            .as_ref()
+            .map_or(recovery::RequestIssue::Unspecified, |value| {
+                recovery::RequestIssue::classify(value, code.as_deref())
+            }),
+        response_id: None,
         code,
         param,
     }
@@ -461,14 +474,37 @@ pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow
         return "Daybreak access is not enabled for this Codex account and selected model."
             .to_owned();
     }
+    if matches!(failure.kind, FailureKind::Failed)
+        && provider == Provider::OpenAi
+        && failure.code.is_none()
+        && failure.param.as_deref() == Some("input")
+    {
+        return "OpenAI rejected this session's conversation input. Retry the turn; if it persists, start a new session.".to_owned();
+    }
+    if matches!(
+        failure.kind,
+        FailureKind::Failed | FailureKind::Http(400 | 413 | 422)
+    ) && let Some(message) = failure.issue.message()
+    {
+        return message.to_owned();
+    }
     match failure.kind {
-        FailureKind::Safeguard => "The provider stopped this request with a safety safeguard.".into(),
-        FailureKind::Http(401) if provider == Provider::OpenAi && mode == AuthMode::Subscription => {
+        FailureKind::Safeguard => {
+            "The provider stopped this request with a safety safeguard.".into()
+        }
+        FailureKind::Http(401)
+            if provider == Provider::OpenAi && mode == AuthMode::Subscription =>
+        {
             "Codex sign-in was rejected. Sign in to Codex again, then retry.".to_owned()
         }
-        FailureKind::Http(401) => "The provider sign-in was rejected. Reconnect this provider.".to_owned(),
-        FailureKind::Http(403) if provider == Provider::OpenAi && mode == AuthMode::Subscription => {
-            "OpenAI denied this Codex request. Check the Codex account, model, and Daybreak access.".to_owned()
+        FailureKind::Http(401) => {
+            "The provider sign-in was rejected. Reconnect this provider.".to_owned()
+        }
+        FailureKind::Http(403)
+            if provider == Provider::OpenAi && mode == AuthMode::Subscription =>
+        {
+            "OpenAI denied this Codex request. Check the Codex account, model, and Daybreak access."
+                .to_owned()
         }
         FailureKind::Http(403) => {
             "The provider denied this request for the selected account or model.".to_owned()
@@ -482,9 +518,6 @@ pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow
         FailureKind::Http(status) => format!("The provider rejected this request (HTTP {status})."),
         FailureKind::Failed => match failure.code.as_deref() {
             Some("server_error") => "The provider had a server error. Try again.".to_owned(),
-            None if provider == Provider::OpenAi && failure.param.as_deref() == Some("input") => {
-                "OpenAI rejected this session's conversation input. Retry the turn; if it persists, start a new session.".to_owned()
-            }
             Some(code) => format!("The provider ended the response with error code {code}."),
             None => "The provider ended the response with an error.".to_owned(),
         },
@@ -882,7 +915,16 @@ pub struct ProviderClient {
 pub struct OpenAiConnection {
     socket: Option<WebSocketStream<MaybeTlsStream<TcpStream>>>,
     previous_response_id: Option<String>,
-    known_input_len: usize,
+    known_input: Vec<Value>,
+    known_tools: Vec<Value>,
+}
+
+impl OpenAiConnection {
+    fn can_continue(&self, input: &[Value], tools: &[Value]) -> bool {
+        self.previous_response_id.is_some()
+            && input.starts_with(&self.known_input)
+            && tools == self.known_tools
+    }
 }
 
 fn websocket_body(mut body: Value, input: &[Value], previous_response_id: Option<&str>) -> Value {
@@ -1018,6 +1060,19 @@ fn codex_request_body(request: ToolStepRequest<'_>, cyber_program: Option<&str>)
     body["text"] = json!({"verbosity":"low"});
     body["tool_choice"] = json!("auto");
     body["parallel_tool_calls"] = json!(true);
+    if let Some(key) = cache::codex_affinity(request.model, request.input) {
+        body["prompt_cache_key"] = json!(key);
+    }
+    let (input, tools) = cache::prepare(
+        request.model,
+        request.input,
+        body["tools"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    );
+    body["input"] = json!(input);
+    body["tools"] = json!(tools);
     if let Some(fields) = body.as_object_mut() {
         fields.remove("context_management");
     }
@@ -1041,6 +1096,12 @@ impl ProviderClient {
         if mode == AuthMode::Subscription {
             return self.codex_tool_step(request, store, progress).await;
         }
+        let (input, tools) = cache::prepare(request.model, request.input, request.tools);
+        let request = ToolStepRequest {
+            input: &input,
+            tools: &tools,
+            ..request
+        };
         let cyber_program = request_cyber_program(
             Provider::OpenAi,
             mode,
@@ -1070,12 +1131,12 @@ impl ProviderClient {
                     })?;
                     connection.socket = Some(socket);
                     connection.previous_response_id = None;
-                    connection.known_input_len = 0;
+                    connection.known_input.clear();
+                    connection.known_tools.clear();
                 }
-                let incremental = connection.previous_response_id.is_some()
-                    && connection.known_input_len <= request.input.len();
+                let incremental = connection.can_continue(request.input, request.tools);
                 let new_input = if incremental {
-                    &request.input[connection.known_input_len..]
+                    &request.input[connection.known_input.len()..]
                 } else {
                     request.input
                 };
@@ -1112,7 +1173,9 @@ impl ProviderClient {
             .await;
             match step {
                 Ok(step) => {
-                    connection.known_input_len = request.input.len() + step.continuation.len();
+                    connection.known_input = request.input.to_vec();
+                    connection.known_input.extend(step.continuation.clone());
+                    connection.known_tools = request.tools.to_vec();
                     connection.previous_response_id = step.response_id.clone();
                     return Ok(step);
                 }
@@ -1137,58 +1200,78 @@ impl ProviderClient {
         store: &CredentialStore,
         progress: Option<&mpsc::Sender<ProviderProgress>>,
     ) -> Result<ProviderStep> {
-        async {
-            let credential = crate::codex::credential()?;
-            let model = request.model;
-            let cyber_program = request_cyber_program(
-                Provider::OpenAi,
-                AuthMode::Subscription,
-                model,
-                store,
-                request.research_mode,
-            )?;
-            let body = codex_request_body(request, cyber_program);
-            let client_request_id = uuid::Uuid::new_v4().to_string();
-            let response = self
-                .http
-                .post(route(Provider::OpenAi, AuthMode::Subscription).endpoint)
-                .bearer_auth(&credential.access_token)
-                .header("ChatGPT-Account-Id", &credential.account_id)
-                .header("originator", "pi")
-                .header("x-client-request-id", &client_request_id)
-                .header("OpenAI-Beta", "responses=experimental")
-                .header("Accept", "text/event-stream")
-                .json(&body)
-                .send()
-                .await
-                .context("Codex provider request failed")?;
-            if !response.status().is_success() {
-                return Err(rejected_response(response).await.into());
+        let credential = crate::codex::credential()?;
+        let model = request.model;
+        let cyber_program = request_cyber_program(
+            Provider::OpenAi,
+            AuthMode::Subscription,
+            model,
+            store,
+            request.research_mode,
+        )?;
+        let body = codex_request_body(request, cyber_program);
+        recovery::subscription_step(|attempt| {
+            let body = &body;
+            let credential = &credential;
+            async move {
+                let client_request_id = uuid::Uuid::new_v4().to_string();
+                let response = self
+                    .http
+                    .post(route(Provider::OpenAi, AuthMode::Subscription).endpoint)
+                    .bearer_auth(&credential.access_token)
+                    .header("ChatGPT-Account-Id", &credential.account_id)
+                    .header("originator", "pi")
+                    .header("x-client-request-id", &client_request_id)
+                    .header("OpenAI-Beta", "responses=experimental")
+                    .header("Accept", "text/event-stream")
+                    .headers(cache::codex_headers(body))
+                    .json(body)
+                    .send()
+                    .await
+                    .context("Codex provider request failed")?;
+                let upstream_request_id = response
+                    .headers()
+                    .get("x-request-id")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| safe_diagnostic_id(Some(value)))
+                    .map(str::to_owned);
+                if !response.status().is_success() {
+                    let error = rejected_response(response).await.into();
+                    recovery::log_failure(
+                        &error,
+                        attempt,
+                        &client_request_id,
+                        upstream_request_id.as_deref(),
+                        body,
+                    );
+                    return Err(error);
+                }
+                let result = read_tool_stream_with_program(
+                    response,
+                    WireShape::Responses,
+                    progress,
+                    cyber_program,
+                )
+                .await;
+                if let Err(error) = &result {
+                    recovery::log_failure(
+                        error,
+                        attempt,
+                        &client_request_id,
+                        upstream_request_id.as_deref(),
+                        body,
+                    );
+                    log_daybreak_mismatch(
+                        error,
+                        "codex_sse",
+                        model,
+                        Some(&client_request_id),
+                        upstream_request_id.as_deref(),
+                    );
+                }
+                result
             }
-            let upstream_request_id = response
-                .headers()
-                .get("x-request-id")
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| safe_diagnostic_id(Some(value)))
-                .map(str::to_owned);
-            let result = read_tool_stream_with_program(
-                response,
-                WireShape::Responses,
-                progress,
-                cyber_program,
-            )
-            .await;
-            if let Err(error) = &result {
-                log_daybreak_mismatch(
-                    error,
-                    "codex_sse",
-                    model,
-                    Some(&client_request_id),
-                    upstream_request_id.as_deref(),
-                );
-            }
-            result
-        }
+        })
         .await
     }
 
@@ -1303,6 +1386,9 @@ impl ProviderClient {
         let mut input = input_messages(&request.messages);
         if provider == Provider::OpenAi {
             input.retain(|item| item["role"] != "system");
+            if !instructions.is_empty() {
+                input.insert(0, json!({"role":"developer","content":instructions}));
+            }
         }
         Ok(self
             .tool_step(
@@ -1312,7 +1398,8 @@ impl ProviderClient {
                     model: &request.model,
                     input: &input,
                     tools: &[],
-                    instructions: (!instructions.is_empty()).then_some(instructions.as_str()),
+                    instructions: (provider != Provider::OpenAi && !instructions.is_empty())
+                        .then_some(instructions.as_str()),
                     reasoning_effort: None,
                     workspace_root: None,
                     research_mode: request.research_mode,
@@ -1716,6 +1803,8 @@ where
             kind: FailureKind::StreamEnded,
             code: None,
             param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
         }
         .into());
     }
@@ -1877,7 +1966,7 @@ fn calls_from_response(output: &[Value]) -> Result<Vec<ToolCall>> {
             ensure!(
                 item.get("namespace")
                     .and_then(Value::as_str)
-                    .is_none_or(|value| value == "beale"),
+                    .is_none_or(|value| value == "beale" || Some(value) == item["name"].as_str()),
                 "unexpected provider tool namespace"
             );
             calls.push(ToolCall {
@@ -1923,6 +2012,8 @@ fn apply_chat_event(
             kind: FailureKind::Safeguard,
             code: Some("content_filter".into()),
             param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
         }
         .into());
     }
@@ -2303,6 +2394,8 @@ mod tests {
                 kind: FailureKind::Http(status),
                 code: None,
                 param: None,
+                issue: recovery::RequestIssue::Unspecified,
+                response_id: None,
             }
             .into();
             assert!(provider_error_retryable(&error));
@@ -2312,6 +2405,8 @@ mod tests {
                 kind: FailureKind::Http(status),
                 code: None,
                 param: None,
+                issue: recovery::RequestIssue::Unspecified,
+                response_id: None,
             }
             .into();
             assert!(!provider_error_retryable(&error));
@@ -2323,6 +2418,8 @@ mod tests {
             kind: FailureKind::StreamEnded,
             code: None,
             param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
         }
         .into();
         assert!(provider_error_retryable(&stream_ended));
@@ -2411,6 +2508,8 @@ mod tests {
             kind: FailureKind::Http(429),
             code: None,
             param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
         }
         .into();
         assert_eq!(
@@ -2422,6 +2521,8 @@ mod tests {
             kind: FailureKind::Failed,
             code: Some("rate_limit_exceeded".into()),
             param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
         }
         .into();
         assert!(provider_error_rate_limited(&coded));
@@ -2710,6 +2811,20 @@ mod tests {
 
     #[test]
     fn websocket_continuation_uses_only_new_items_and_preserves_store_false() {
+        let known = vec![json!({"role":"developer","content":"Stable example guidance"})];
+        let tools = vec![json!({"type":"function","name":"example_read"})];
+        let connection = OpenAiConnection {
+            previous_response_id: Some("response-example".into()),
+            known_input: known.clone(),
+            known_tools: tools.clone(),
+            ..Default::default()
+        };
+        let mut extended = known.clone();
+        extended.push(json!({"role":"user","content":"Next example step"}));
+        assert!(connection.can_continue(&extended, &tools));
+        extended[0]["content"] = json!("Changed guidance of the same item count");
+        assert!(!connection.can_continue(&extended, &tools));
+        assert!(!connection.can_continue(&known, &[]));
         let base = json!({"model":"model-example","input":[{"role":"user","content":"First"}],"store":false,"stream":true});
         let full = websocket_body(
             base.clone(),
@@ -2842,6 +2957,8 @@ mod tests {
             kind: FailureKind::StreamEnded,
             code: None,
             param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
         }
         .into();
         assert!(recoverable_socket_error(&disconnected));
@@ -2855,6 +2972,8 @@ mod tests {
             kind: FailureKind::Failed,
             code: Some("invalid_request_error".to_owned()),
             param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
         }
         .into();
         assert!(!recoverable_socket_error(&rejected));

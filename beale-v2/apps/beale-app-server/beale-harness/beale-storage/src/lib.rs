@@ -828,6 +828,18 @@ impl HostDatabase {
         })
     }
 
+    pub fn session_turn_completed_at(&self, session_id: &str, turn_number: i64) -> Result<i64> {
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT completed_at_ms FROM session_turns WHERE session_id=?1 AND number=?2",
+                    params![session_id, turn_number],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+        })
+    }
+
     pub fn provider_context(&self, session_id: &str) -> Result<Option<String>> {
         self.with_connection(|connection| {
             connection
@@ -1773,9 +1785,9 @@ impl HostDatabase {
                 )?;
             }
             transaction.execute(
-                "INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer, duration_ms, internal_prompt, agent_role, model_prompt)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![session.id, turn.number, turn.provider, turn.method, turn.model, turn.prompt, turn.answer, turn.duration_ms, turn.internal_prompt, agent_role, model_prompt],
+                "INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer, duration_ms, internal_prompt, agent_role, model_prompt, completed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![session.id, turn.number, turn.provider, turn.method, turn.model, turn.prompt, turn.answer, turn.duration_ms, turn.internal_prompt, agent_role, model_prompt, session.last_message_at_ms],
             )?;
             if let Some(model_usage) = model_usage {
                 for (ordinal, item) in model_usage.iter().enumerate() {
@@ -2098,7 +2110,10 @@ impl HostDatabase {
                 "SELECT COALESCE(t.agent_role,'main'),c.agent_id,c.role,c.task,c.is_error,c.status,c.completed_at_ms
                  FROM session_child_turns c
                  LEFT JOIN session_turns t ON t.session_id=c.session_id AND t.number=c.parent_turn
-                 WHERE c.session_id=?1 ORDER BY c.completed_at_ms DESC,c.agent_id LIMIT 1024",
+                 WHERE c.session_id=?1 AND NOT EXISTS (
+                   SELECT 1 FROM session_child_turns newer WHERE newer.session_id=c.session_id
+                     AND newer.agent_id=c.agent_id AND newer.parent_turn>c.parent_turn)
+                 ORDER BY c.completed_at_ms DESC,c.agent_id LIMIT 1024",
             )?;
             statement.query_map(params![session_id], |row| Ok(SessionChildSummaryRow {
                 parent_role: row.get(0)?, agent_id: row.get(1)?, role: row.get(2)?,
@@ -2120,7 +2135,7 @@ impl HostDatabase {
                         c.is_error,c.status,c.messages_json,c.reasoning_json,c.completed_at_ms
                  FROM session_child_turns c
                  LEFT JOIN session_turns t ON t.session_id=c.session_id AND t.number=c.parent_turn
-                 WHERE c.session_id=?1 AND c.agent_id=?2",
+                 WHERE c.session_id=?1 AND c.agent_id=?2 ORDER BY c.parent_turn DESC LIMIT 1",
                     params![session_id, agent_id],
                     session_child_row,
                 )
@@ -2899,6 +2914,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(example_markers(&db), ["first-turn"]);
+        assert_eq!(db.session_turn_completed_at(&session.id, 1).unwrap(), 1);
         assert!(db.append_turn(&session, &first, false).is_err());
         let second = TurnRow {
             number: 2,
@@ -2934,6 +2950,7 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(db.session_turn_completed_at(&session.id, 2).unwrap(), 42);
         assert_eq!(
             db.provider_context(&session.id).unwrap().as_deref(),
             Some(context)
@@ -3173,6 +3190,54 @@ mod tests {
                 context
             );
         }
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stable_coordinator_identity_returns_only_latest_turn() {
+        let root = root();
+        let db = HostDatabase::open(&root).unwrap();
+        let session = SessionRow {
+            agent_name: String::new(),
+            id: "session-example".into(),
+            workspace_id: "workspace-example".into(),
+            title: "Example".into(),
+            created_at_ms: 1,
+            last_message_at_ms: 1,
+        };
+        for number in [1, 2] {
+            db.append_turn(
+                &session,
+                &TurnRow {
+                    number,
+                    provider: 1,
+                    method: 1,
+                    model: "model-example".into(),
+                    prompt: "Example".into(),
+                    answer: "Example".into(),
+                    duration_ms: 1,
+                    internal_prompt: false,
+                },
+                number == 1,
+            )
+            .unwrap();
+            db.with_connection(|db| {
+                db.execute("INSERT INTO session_child_turns(session_id,parent_turn,agent_id,role,task,result,is_error,status,messages_json,reasoning_json,completed_at_ms) VALUES(?1,?2,'coordinator-example','orchestrator','Example task',?3,0,'completed','[]','[]',?4)", params![session.id,number,format!("Example result {number}"),10-number])?;
+                Ok(())
+            }).unwrap();
+        }
+        let summaries = db.session_children(&session.id).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].completed_at_ms, 8);
+        assert_eq!(
+            db.session_child(&session.id, "coordinator-example")
+                .unwrap()
+                .unwrap()
+                .turn
+                .result,
+            "Example result 2"
+        );
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
     }

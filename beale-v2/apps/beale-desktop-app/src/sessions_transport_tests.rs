@@ -10,6 +10,67 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[test]
+fn legacy_truncated_turn_activity_remains_readable() {
+    use beale_contracts::v1::{
+        SessionCommentary, SessionMessage, SessionReasoningSummary, SessionToolSummary,
+    };
+    let mut event = SessionStreamEvent {
+        kind: SessionStreamKind::TurnCompleted as i32,
+        detail: Some(SessionDetail {
+            summary: Some(SessionSummary {
+                id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: uuid::Uuid::new_v4().to_string(),
+                title: "Example session".into(),
+                last_message_at_ms: 1,
+                ..Default::default()
+            }),
+            provider: 1,
+            method: 1,
+            model: "example-model".into(),
+            first_turn_number: 1,
+            committed_turn_number: 1,
+            messages: vec![SessionMessage {
+                role: SessionRole::Assistant as i32,
+                text: "Example answer".into(),
+                tools: vec![
+                    SessionToolSummary {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: "example_tool".into(),
+                        summary: "Example result".into(),
+                        ..Default::default()
+                    };
+                    SESSION_DETAIL_MAX_TOOL_SUMMARIES
+                ],
+                commentary: vec![SessionCommentary {
+                    text: "Example progress".into(),
+                    after_tool_count: (SESSION_DETAIL_MAX_TOOL_SUMMARIES + 4) as u32,
+                    ..Default::default()
+                }],
+                reasoning_summaries: vec![SessionReasoningSummary {
+                    text: "Example reasoning".into(),
+                    after_tool_count: (SESSION_DETAIL_MAX_TOOL_SUMMARIES + 5) as u32,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(!valid_stream_event(&event));
+    normalize_legacy_truncated_activity(&mut event);
+    assert!(valid_stream_event(&event));
+    let message = &event.detail.as_ref().unwrap().messages[0];
+    assert_eq!(message.commentary[0].after_tool_count, 4096);
+    assert_eq!(message.reasoning_summaries[0].after_tool_count, 4096);
+
+    event.detail.as_mut().unwrap().messages[0].tools.pop();
+    event.detail.as_mut().unwrap().messages[0].commentary[0].after_tool_count = 4096;
+    normalize_legacy_truncated_activity(&mut event);
+    assert!(!valid_stream_event(&event));
+}
+
 #[tokio::test]
 async fn reconnect_uses_stable_identity_and_skips_consumed_events() {
     let calls = Arc::new(AtomicUsize::new(0));

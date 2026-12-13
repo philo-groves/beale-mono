@@ -34,6 +34,7 @@ impl Backend for Answer {
                 return Ok(Response::Inference(InferenceResult::Safeguard));
             }
             Ok(Response::Inference(InferenceResult::Completed {
+                continue_after_answer: None,
                 text: "Example completed".into(),
                 calls: vec![],
                 continuation: vec![],

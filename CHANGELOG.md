@@ -6,6 +6,8 @@
 
 #### Added
 
+- V2 saved agent responses show a muted copy button and local completion time. Older responses without a recorded time still support copying; the latest response in each existing session uses its saved last-message time. Protocol 3.51 requires updating Desktop and app servers together.
+
 - V2 session questions and Guardian decisions replace the composer with explicit choices and an Other text answer. Only the requesting agent waits; independent Swarm agents continue. Pending questions survive reconnects and preserve the unsent composer draft.
 
 - V2 OpenAI supports GPT-6.3 Astra when Daybreak is None. The Daybreak Mode form has a research-mode selector; Security defaults to Blue and other modes to None. The existing Security choice is retained, and inference routing uses each workspace's saved mode across app servers. Protocol 3.46 requires updating Desktop and participating app servers together.
@@ -24,7 +26,7 @@
 
 - V2 session sidenav shows active findings created by the session with a compact rating breakdown; hovering opens their titles and ratings in a popout beside the sidenav.
 
-- V2 header quick access opens Workspaces, Hive, and Settings menus with matching navigation icons. Workspaces includes creation, research, chat, and a third tier of session titles for each workspace; hover panels remain stable while the pointer rests on the trigger.
+- V2 header quick access opens Workspaces, Hive, and Settings menus with matching navigation icons. Workspaces includes creation and a third tier of session titles for each workspace; hover panels remain stable while the pointer rests on the trigger.
 
 - V2 OpenAI subscription model picker includes GPT-6.1 Sol, GPT-6.1 Terra, GPT-6.2 Sol, and GPT-6.2 Astra when the selected Daybreak mode permits them. GPT-6 Astra is also available in Blue mode for approved Codex alpha accounts.
 
@@ -39,6 +41,8 @@
 - V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Status groups active subagents by selected compute cluster.
 
 #### Changed
+
+- V2 header quick access places New Research and Quick Chat above the category rows in the first tier, separated by a divider. Workspaces now begins its second tier with New Workspace.
 
 - V2 New Research keeps workspace selection in the main content area and places Capacity and Time Left in the composer ribbon. Time Left displays the saved session deadline as a live shorthand countdown or ∞ when unset. Session detail protocol 3.47 requires Desktop and app-server updates together.
 
@@ -334,7 +338,15 @@
 
 #### Fixed
 
+- V2 orchestrator transcripts select the latest turn for a persistent agent identity, and Desktop invalidates cached detail when that agent's status or completion changes.
+
 - V2 Desktop keeps the session sidenav slot in place while switching between sessions, preventing the main content from widening and snapping back during a load.
+
+- V2 Desktop restores saved session models on reconnect, refreshes catalogs for the workspace research mode, and no longer silently substitutes a provider default. Session work timers resume host-recorded elapsed time across navigation and reconnects. Protocol 3.50 requires updating Desktop and app servers together.
+
+- V2 Desktop session sidenav shows active and unconfirmed subagent counts together when any subagent is uncertain or stopping.
+
+- V2 Desktop accepts older saved turn-completion events whose commentary and reasoning positions exceed the capped visible tool list, allowing session streams to replay through those turns.
 
 - V2 Hive refreshes containers from connected app servers under their canonical host IDs, so they appear in Virtualization and cluster member choices. Failed remote reads are reported in those views.
 
@@ -783,6 +795,8 @@
 
 #### Added
 
+- V2 host schema 10 records each completed turn's timestamp and backfills the latest existing turn from the session's last-message time. Session detail includes the timestamp for Desktop display (protocol 3.51).
+
 - V2 adds the core `request_user_input` tool and Guardian user escalation with review after answering. Session-questions schema 1 stores bounded, session-scoped questions and idempotent answers; runner recovery distinguishes waiting for users from unknown execution outcomes. Question API version 1 and protocol 3.49 require Desktop and app-server updates together.
 
 - Bundled Agent Plugin packages are discoverable alongside user-installed packages. Bundled package names take precedence over same-named user packages; plugin MCP execution stays with the session owner while guest runners receive only model-readable plugin resources.
@@ -988,6 +1002,28 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 Auto-Review and Guardian use the recorded workspace research mode for model selection and Daybreak routing. Non-Security sessions no longer fail tool review because a different mode’s Daybreak setting rejects their selected model.
+
+- V2 interrupted host agents ask for reconciliation through the session question UI. Continue records an unknown tool outcome without replaying the action; Other adds operator observations, and Stop affects only the requesting agent.
+
+- V2 Goal Mode coordinators retain batch summaries as progress and continue while the main turn remains active. Stop, cancellation, and time limits still take precedence. Guest protocol 1.11 requires matching app-server and guest builds.
+
+- V2 orchestrated Goal Mode leads retain intermediate answers as progress within the existing swarm. Eligible already-joining local leads recover without interrupting descendants or replaying tools. Host schema `swarm-goal-recovery` 1 preserves recovery checkpoints; a maintenance helper supports recovery alongside an older running server.
+
+- V2 session work-clock schema 1 persists active-turn duration independently of Desktop attachments and preserves it in completed turns. Recovery exposes the current work counter; legacy assigned turns seed it from host operation receipts.
+
+- V2 host Swarm workers recover expired inference receipts as retryable failures without replaying tools. Uncertain agent logs distinguish expired leases from unresolved inference and effect counts; tool effects still require reconciliation.
+
+- V2 Swarm guidance keeps routine Goal Mode reporting separate from final wrap-up and asks coordinators to explain concurrency below the user's requested breadth with concrete blockers and next actions. Desired breadth remains prompt-driven within the enforced session maximum.
+
+- V2 OpenAI subscription inference retries ambiguous streamed invalid-request failures once without replaying tools. Known request and safeguard failures remain terminal; sanitized error categories and request metadata improve diagnosis without logging research content.
+
+- V2 OpenAI requests place reusable guidance in the first developer input and keep changing steering separate. GPT-6 deferred tool schemas appear at their discovery point instead of changing the initial tool list. WebSocket continuation now requires an unchanged input prefix and tool set.
+
+- V2 OpenAI subscription requests send matching, stable cache-key and session-routing headers derived from the agent's developer prefix, preserving cache affinity as its conversation and loaded tools grow.
+
+- V2 Swarm placement tries other eligible cluster resources when a candidate lacks a guest return endpoint. Persisted reservations remain pinned to their original owner to prevent duplicate dispatch after a lost reply.
 
 - V2 guest sessions include the saved time-limit deadline in their initial session event, so Time Left begins counting down when research starts.
 

@@ -3,6 +3,8 @@
 pub mod allocation;
 mod artifacts;
 mod execution;
+pub(crate) mod goal;
+pub use goal::recover_joining_lead;
 pub(crate) mod execution_http;
 pub(crate) mod host;
 mod launch;
@@ -506,6 +508,7 @@ impl Service {
     ) -> Result<Self> {
         crate::time_limit::migrate(&db)?;
         crate::swarm_limit::migrate(&db)?;
+        goal::migrate(&db)?;
         Ok(Self {
             store: Store::open(db.clone(), flows)?,
             allocator: allocation::Allocator::new(db.clone(), journal.clone(), hosts)?,
@@ -667,6 +670,39 @@ impl Service {
     }
     pub fn get(&self, id: &str) -> Result<Run> {
         self.store.get(id)
+    }
+
+    pub(crate) fn answer_continuation(&self, assignment: &Assignment) -> Result<Option<String>> {
+        if assignment.role == "main" {
+            return goal::continuation(self, assignment);
+        }
+        if assignment.role != "orchestrator" {
+            return Ok(None);
+        }
+        let (id, agent) = self.store.owner(&assignment.lease.assignment_id)?;
+        let run = self.store.get(&id)?;
+        let template: Template = serde_json::from_value(self.store.host_config(&id)?)?;
+        if run.flow != FlowId::orchestrated()
+            || !template.root.features.iter().any(|feature| {
+                feature.id == beale_goals::FEATURE_ID && !feature.guidance.is_empty()
+            })
+            || run.agent(&agent).is_none_or(|agent| agent.cancel_requested)
+            || run
+                .agent(&run.root_agent_id)
+                .is_none_or(|root| root.cancel_requested || root.status.terminal())
+            || crate::time_limit::get(&self.db, &run.session_id)?
+                .is_some_and(|limit| limit.soft(crate::time_limit::now_ms()))
+        {
+            return Ok(None);
+        }
+        if self
+            .journal
+            .observation(&template.root.lease.assignment_id, crate::runner::now())?
+            .is_none_or(|root| root.completed)
+        {
+            return Ok(None);
+        }
+        Ok(Some("The overall Goal Mode turn is still active. Your batch report has been retained as progress. Inspect current evidence and steering, choose a useful next step, and continue coordinating bounded work toward the objective. Completed workers and routine progress reports do not establish goal completion or require draining independent work. If concurrency is below the user's requested breadth, report the concrete reason and the next action or condition for widening to the lead; distinguish active workers from queued work and cumulative completions. Do not invent resource or provider constraints. If progress needs user input, ask through request_user_input so only you wait. The main agent owns final goal status; explicit final wrap-up, stop, and time-limit instructions take precedence.".into()))
     }
     pub fn cancel(&self, id: &str) -> Result<()> {
         let _guard = self
@@ -992,9 +1028,11 @@ impl Service {
                     "truncated":truncated,
                     "max_concurrent_agents":crate::swarm_limit::get(&self.db, &run.session_id)?,
                     "guidance": if run.flow == FlowId::orchestrated() && agent == run.root_agent_id {
-                        "Inspect orchestrator progress and new user steering. Relay direction with swarm_steer; only the orchestrator admits workers."
+                        "Inspect orchestrator progress and new user steering. Relay direction with swarm_steer; only the orchestrator admits workers. During Goal Mode, request progress reports while useful research continues; reporting alone does not require a final wrap-up. When concurrency is below the user's requested breadth, obtain the concrete reason and next action from the orchestrator and explain them to the user."
                     } else if run.flow == FlowId::orchestrated() && run.agent(&agent).is_some_and(|member| member.role != "orchestrator") {
                         "Request a child with a directed swarm_message_post to orchestrator_agent_id. Only the orchestrator can approve and create it under your lineage. Inspect descendants with swarm_status."
+                    } else if run.flow == FlowId::orchestrated() {
+                        "Read new Swarm board messages at useful checkpoints. During Goal Mode, report progress without draining useful independent work; honor explicit final wrap-up, stop, and time limits. When concurrency is below the user's requested breadth, tell the lead the concrete reason and next action or condition for widening. Distinguish active workers from queued work and cumulative completions; a truncated or descendant-only view is incomplete. Cite observed tool results or errors for resource or provider constraints instead of inferring them from low occupancy; if the reason is unknown, say so and investigate."
                     } else {
                         "Query a descendant directly to inspect its subtree. Read new Swarm board messages at useful checkpoints. The harness admits delegated agents gradually up to the session maximum."
                     }
@@ -1109,6 +1147,7 @@ impl Service {
         Ok(pending)
     }
     async fn prepare(&self, id: &str) -> Result<Vec<Directive>> {
+        goal::recover_with_store(&self.db, &self.store, id)?;
         let run = self.store.get(id)?;
         let limit = crate::time_limit::get(&self.db, &run.session_id)?;
         if !crate::features::applies(&self.db, beale_swarm::FEATURE_ID, &run.workspace_id)?
@@ -1214,6 +1253,19 @@ impl Service {
                             );
                         }
                     }
+                }
+                if observation.uncertain && agent.status != AgentStatus::Uncertain {
+                    let (inference, effects) = self
+                        .journal
+                        .uncertain_operation_counts(&agent.assignment_id)?;
+                    beale_host_log::error!(
+                        "Swarm agent became uncertain: assignment={}, runner={}, lease_expired={}, unresolved_inference={}, unresolved_effects={}",
+                        agent.assignment_id,
+                        observation.assignment.runner_id,
+                        observation.assignment.lease_expires_at_ms <= crate::runner::now(),
+                        inference,
+                        effects,
+                    );
                 }
                 if !observation.completed
                     && let Err(error) = self.allocator.dispatched(&agent.assignment_id).await

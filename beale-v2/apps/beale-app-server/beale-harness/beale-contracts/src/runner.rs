@@ -33,7 +33,7 @@ pub struct Version {
 }
 pub const VERSION: Version = Version {
     major: 1,
-    minor: 10,
+    minor: 11,
 };
 
 /// Injected once by the owning app server, never by per-agent setup. The
@@ -327,6 +327,9 @@ pub enum InferenceResult {
     /// Explicit provider safeguard; the shared loop must reassess context.
     Safeguard,
     Completed {
+        /// Host lifecycle decision; a batch answer need not end a coordinator.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        continue_after_answer: Option<String>,
         text: String,
         calls: Vec<inference::InferenceCall>,
         continuation: Vec<Value>,

@@ -87,6 +87,7 @@ impl Backend for Scripted {
                         .any(|tool| tool["name"] == crate::catalog::LOAD)
                 );
                 return Ok(Response::Inference(InferenceResult::Completed {
+                    continue_after_answer: None,
                     text: String::new(),
                     calls: vec![InferenceCall {
                         id: "load-swarm-example".into(),
@@ -167,6 +168,7 @@ impl Backend for Scripted {
                 vec![]
             };
             Ok(Response::Inference(InferenceResult::Completed {
+                continue_after_answer: None,
                 text: if calls.is_empty() {
                     "Synthetic task complete.".into()
                 } else {

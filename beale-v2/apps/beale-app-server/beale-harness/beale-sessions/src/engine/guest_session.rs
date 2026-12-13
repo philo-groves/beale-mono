@@ -812,6 +812,7 @@ pub(super) async fn run(
     _mode: AuthMode,
     turn_number: i64,
     automatic: bool,
+    work_clock: &recovery::WorkClock,
 ) -> Result<SessionDetail, TurnError> {
     let service = state.swarm.get().ok_or(TurnError::ComputeUnavailable)?;
     let assignment_key = format!("{}.{}", recovery.id, turn_number);
@@ -980,7 +981,6 @@ pub(super) async fn run(
             }
         }
     }
-    let started = Instant::now();
     let mut stop_sent = false;
     let (mut answer, ending) = loop {
         service
@@ -1148,13 +1148,14 @@ pub(super) async fn run(
         session.title = title;
     }
     turns.push(StoredTurn {
+        completed_at_ms: session.last_message_at_ms,
         number: turn_number,
         provider: request.provider,
         method: request.method,
         model: request.model.clone(),
         prompt: request.prompt.clone(),
         answer,
-        duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        duration_ms: work_clock.elapsed(),
         internal_prompt: automatic,
         agent_role: "main".into(),
     });
@@ -1236,7 +1237,21 @@ pub(super) async fn run(
         .as_mut()
         .filter(|saved| saved.status == GoalStatus::Active as i32)
     {
-        saved.turns_used = saved.turns_used.checked_add(1).ok_or(TurnError::Conflict)?;
+        let continued = if is_swarm {
+            state
+                .db
+                .with_connection(|db| {
+                    crate::swarm::goal::boundaries(db, assignment_id).map(|(count, _)| count)
+                })
+                .map_err(internal)?
+        } else {
+            0
+        };
+        saved.turns_used = saved
+            .turns_used
+            .checked_add(i64::try_from(continued).map_err(internal)?)
+            .and_then(|count| count.checked_add(1))
+            .ok_or(TurnError::Conflict)?;
         saved.active_ms = saved
             .active_ms
             .saturating_add(i64::try_from(latest.duration_ms).map_err(internal)?);
@@ -1500,6 +1515,7 @@ mod tests {
             custom_provider_id: String::new(),
         };
         let response = RunnerResponse::Inference(InferenceResult::Completed {
+            continue_after_answer: None,
             text: String::new(),
             calls: Vec::new(),
             continuation: Vec::new(),
@@ -1580,6 +1596,7 @@ mod tests {
             },
         });
         let inferred = RunnerResponse::Inference(InferenceResult::Completed {
+            continue_after_answer: None,
             text: "Inspecting the example fixture".into(),
             calls: vec![InferenceCall {
                 id: "call-example".into(),

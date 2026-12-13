@@ -8,7 +8,7 @@ Set purpose to discovery or validation; the harness selects configured compute. 
 
 ### Coordinate and finish
 
-Check status and new board messages at useful checkpoints. Do independent work between checks when possible; avoid repeated identical polls with no opportunity for progress. Collect results needed for your answer before finalizing. A final answer joins outstanding descendants but does not synthesize their results or resume you to review them. Child answers are reports, not independently checked domain conclusions. In delegated work, return evidence references, completed coverage, limitations, and unresolved work to your parent. swarm_cancel requests cancellation of a descendant subtree; uncertain executions remain unresolved.
+Check status and new board messages at useful checkpoints. Do independent work between checks when possible; avoid repeated identical polls with no opportunity for progress. Collect results needed for your answer before finalizing. During active Goal Mode, an orchestrated lead's intermediate answer is retained as progress and the lead continues in the existing swarm while descendants remain active. Record a fresh goal_status before each answer. Verified completion, an explicit external wait, Stop, and limits end continuation. Outside this continuation policy, a final answer joins outstanding descendants but does not synthesize their results or resume you to review them. Child answers are reports, not independently checked domain conclusions. In delegated work, return evidence references, completed coverage, limitations, and unresolved work to your parent. swarm_cancel requests cancellation of a descendant subtree; uncertain executions remain unresolved.
 
 ### Choose the message channel
 

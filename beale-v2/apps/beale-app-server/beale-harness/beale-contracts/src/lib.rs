@@ -807,6 +807,8 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionMessage {
+        #[prost(uint64, tag = "8")]
+        pub completed_at_ms: u64,
         #[prost(enumeration = "SessionRole", tag = "1")]
         pub role: i32,
         #[prost(string, tag = "2")]
@@ -949,6 +951,11 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionRecovery {
+        /// Current host work turn and its durable elapsed time at observation.
+        #[prost(uint64, tag = "6")]
+        pub work_turn_number: u64,
+        #[prost(uint64, tag = "7")]
+        pub work_elapsed_ms: u64,
         #[prost(string, tag = "1")]
         pub turn_id: String,
         #[prost(message, optional, tag = "2")]
@@ -1955,7 +1962,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 49;
+pub const PROTOCOL_MINOR: u32 = 51;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;
@@ -2080,14 +2087,18 @@ mod tracking_tests {
         let recovery = SessionRecovery {
             turn_id: "turn-example".into(),
             stop_requested: true,
+            work_turn_number: 3,
+            work_elapsed_ms: 3_600_000,
             ..Default::default()
         };
+        let restored = SessionRecovery::decode(recovery.encode_to_vec().as_slice()).unwrap();
         assert_eq!(
-            SessionRecovery::decode(recovery.encode_to_vec().as_slice())
-                .unwrap()
-                .stop_requested,
-            true
+            (restored.work_turn_number, restored.work_elapsed_ms),
+            (3, 3_600_000)
         );
+        let legacy = SessionRecovery::decode(&[][..]).unwrap();
+        assert_eq!((legacy.work_turn_number, legacy.work_elapsed_ms), (0, 0));
+        assert!(restored.stop_requested);
     }
 
     #[test]

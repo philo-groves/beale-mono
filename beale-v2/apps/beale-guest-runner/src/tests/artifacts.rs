@@ -31,6 +31,7 @@ impl Backend for ArtifactBackend {
                 _=>vec![],
             };
             Ok(Response::Inference(InferenceResult::Completed {
+                continue_after_answer: None,
                 text: if calls.is_empty() {
                     "Example complete".into()
                 } else {

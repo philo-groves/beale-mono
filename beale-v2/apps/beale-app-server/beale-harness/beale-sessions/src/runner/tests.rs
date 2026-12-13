@@ -473,6 +473,7 @@ impl Backend for FakeBackend {
                 }));
             }
             Ok(Response::Inference(InferenceResult::Completed {
+                continue_after_answer: None,
                 text: "Example answer".into(),
                 calls: Vec::new(),
                 continuation: Vec::new(),
@@ -981,6 +982,49 @@ async fn checkpoint_cas_receipts_and_completion_survive_lost_acknowledgements() 
             .assignments(&f.principal.runner_id, now())
             .unwrap()
             .is_empty()
+    );
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn coordinator_continuation_receipt_cannot_justify_answer_completion() {
+    let f = Fixture::new(FakeBackend::default());
+    let mut reply = f.call(f.infer()).await;
+    if let Response::Inference(InferenceResult::Completed {
+        continue_after_answer,
+        ..
+    }) = &mut reply
+    {
+        *continue_after_answer = Some("Continue the synthetic objective.".into());
+    }
+    f.proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE runner_operations SET response=?1 WHERE id='infer-example'",
+                [serde_json::to_string(&reply)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut checkpoint = f.assignment.checkpoint.clone();
+    checkpoint.revision = 1;
+    checkpoint.state.finish(
+        beale_contracts::agent_state::Ending::Answer,
+        "Example answer".into(),
+    );
+    error(
+        &f.call(Request::Checkpoint(Operation {
+            context: f.context("checkpoint-example"),
+            payload: SaveCheckpoint {
+                expected_revision: 0,
+                checkpoint,
+                incorporated_operations: vec!["infer-example".into()],
+            },
+        }))
+        .await,
+        ErrorCode::OperationConflict,
     );
     f.cleanup();
 }
@@ -1616,6 +1660,71 @@ async fn cancelled_host_task_stays_indeterminate_without_redispatch() {
 }
 
 #[test]
+fn expired_host_worker_recovers_only_inference_receipts() {
+    let f = Fixture::new(FakeBackend::default());
+    let mut assignment = f.assignment.clone();
+    assignment.runner_id = HOST_RUNNER.into();
+    assignment.lease_expires_at_ms = now() + LEASE_MS;
+    let id = &assignment.lease.assignment_id;
+    f.proxy.journal.db.with_connection(|db| {
+        db.execute("UPDATE runner_assignments SET runner_id=?2,document=?3 WHERE id=?1",
+            beale_storage::rusqlite::params![id, HOST_RUNNER, serde_json::to_string(&assignment)?])?;
+        for (operation, kind, state) in [("infer-example", "infer", "indeterminate"),
+            ("infer-running-example", "infer", "running"),
+            ("tool-example", "call_tool", "executing")] {
+            db.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,request) VALUES(?1,?2,0,?3,'example',?4,'{}')",
+                beale_storage::rusqlite::params![id, operation, kind, state])?;
+        }
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        f.proxy.journal.uncertain_operation_counts(id).unwrap(),
+        (2, 1)
+    );
+    assert_eq!(
+        f.proxy.journal.recover_host_inference(id, now()).unwrap(),
+        0
+    );
+    assignment.lease_expires_at_ms = now() - 1;
+    f.proxy
+        .journal
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE runner_assignments SET document=?2 WHERE id=?1",
+                beale_storage::rusqlite::params![id, serde_json::to_string(&assignment)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        f.proxy.journal.recover_host_inference(id, now()).unwrap(),
+        2
+    );
+    assert_eq!(
+        f.proxy.journal.recover_host_inference(id, now()).unwrap(),
+        0
+    );
+    assert_eq!(
+        f.proxy.journal.uncertain_operation_counts(id).unwrap(),
+        (0, 1)
+    );
+    let (state, response): (String, String) = f.proxy.journal.db.with_connection(|db| {
+        Ok(db.query_row("SELECT state,response FROM runner_operations WHERE assignment_id=?1 AND id='infer-example'",
+            [id], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }).unwrap();
+    assert_eq!(state, "committed");
+    assert!(matches!(
+        serde_json::from_str::<Response>(&response).unwrap(),
+        Response::Inference(InferenceResult::Failed {
+            retryable: true,
+            ..
+        })
+    ));
+    f.cleanup();
+}
+
+#[test]
 fn expired_host_checkpoint_commits_once_before_recovery_fence() {
     let f = Fixture::new(FakeBackend::default());
     let mut assignment = f.assignment.clone();
@@ -1694,6 +1803,28 @@ fn expired_host_checkpoint_commits_once_before_recovery_fence() {
             .unwrap()
             .uncertain
     );
+    f.cleanup();
+}
+
+#[cfg(feature = "swarm")]
+#[tokio::test]
+async fn stopped_host_with_unknown_effect_does_not_restart_question_waiter() {
+    let f = Fixture::new(FakeBackend::default());
+    let mut assignment = f.assignment.clone();
+    assignment.runner_id = HOST_RUNNER.into();
+    f.proxy.journal.db.with_connection(|db| {
+        db.execute("UPDATE runner_assignments SET runner_id=?2,document=?3 WHERE id=?1", beale_storage::rusqlite::params![assignment.lease.assignment_id, HOST_RUNNER, serde_json::to_string(&assignment)?])?;
+        db.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,request) VALUES(?1,'unknown-example',0,'call_tool','example','indeterminate','{}')", [&assignment.lease.assignment_id])?;
+        Ok(())
+    }).unwrap();
+    f.proxy
+        .journal
+        .control(&assignment.lease, Control::Stop)
+        .unwrap();
+    let executor = super::local::Executor::new(f.proxy.clone());
+    executor.start(&assignment.lease.assignment_id).unwrap();
+    assert!(executor.running_guard().unwrap().is_empty());
+    drop(executor);
     f.cleanup();
 }
 

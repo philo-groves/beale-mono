@@ -233,9 +233,16 @@ impl AgentPorts for EnginePorts<'_> {
         let mode = self.mode;
 
         let soft_limit = limit.is_some_and(|limit| limit.soft(crate::time_limit::now_ms()));
-        let instructions =
-            soft_limit.then(|| format!("{}\n\n{}", self.system, crate::time_limit::SOFT_NOTICE));
         let mut updated_input = None;
+        if provider == Provider::OpenAi {
+            let mut value: Vec<_> = input
+                .iter()
+                .filter(|item| item["role"] != "system")
+                .cloned()
+                .collect();
+            value.insert(0, json!({"role":"developer","content":self.system}));
+            updated_input = Some(value);
+        }
         if soft_limit && provider != Provider::OpenAi {
             let mut value = input.to_vec();
             if let Some(first) = value.first_mut()
@@ -261,8 +268,8 @@ impl AgentPorts for EnginePorts<'_> {
             model: &self.active_model.model,
             input: updated_input.as_deref().unwrap_or(input),
             tools: &definitions,
-            instructions: (provider == Provider::OpenAi)
-                .then_some(instructions.as_deref().unwrap_or(self.system)),
+            instructions: (provider == Provider::OpenAi && soft_limit)
+                .then_some(crate::time_limit::SOFT_NOTICE),
             reasoning_effort: self.reasoning_effort,
             workspace_root: Some(self.workspace),
             research_mode: state.db.registered_workspace_mode(self.workspace_id)?,
@@ -312,6 +319,7 @@ impl AgentPorts for EnginePorts<'_> {
                 }
             }
             Some(Ok(step)) => InferOutcome::Completed(ModelStep {
+                continue_after_answer: None,
                 text: step.text,
                 calls: step
                     .calls

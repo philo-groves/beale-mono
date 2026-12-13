@@ -472,6 +472,7 @@ struct StoredSession {
 }
 
 struct StoredTurn {
+    completed_at_ms: u64,
     number: i64,
     provider: i32,
     method: i32,
@@ -877,7 +878,12 @@ fn load_persisted(
                 .session_turn_role(&id.to_string(), row.number)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
                 .unwrap_or_else(|| "main".into());
+            let completed_at_ms = db
+                .session_turn_completed_at(&id.to_string(), row.number)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok(StoredTurn {
+                completed_at_ms: u64::try_from(completed_at_ms)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                 number: row.number,
                 provider: row.provider,
                 method: row.method,
@@ -1014,6 +1020,7 @@ fn detail(
         }
         if !turn.internal_prompt {
             messages.push(SessionMessage {
+                completed_at_ms: 0,
                 role: SessionRole::User as i32,
                 text: turn.prompt.clone(),
                 tools: Vec::new(),
@@ -1048,6 +1055,7 @@ fn detail(
             })
             .collect::<Result<Vec<_>, _>>()?;
         messages.push(SessionMessage {
+            completed_at_ms: turn.completed_at_ms,
             role: SessionRole::Assistant as i32,
             text: turn.answer.clone(),
             tools: turn_tools
@@ -2614,6 +2622,8 @@ mod tests {
         assert_eq!(transcript.messages.len(), 2);
         assert_eq!(transcript.messages[0].text, "Echo example");
         assert_eq!(transcript.messages[1].role, SessionRole::Assistant as i32);
+        assert_eq!(transcript.messages[0].completed_at_ms, 0);
+        assert_eq!(transcript.messages[1].completed_at_ms, 1);
         assert_eq!(transcript.total_duration_ms, 1_234);
         assert!(!transcript.has_campaign_activity);
         let tokens = transcript.token_usage.unwrap();

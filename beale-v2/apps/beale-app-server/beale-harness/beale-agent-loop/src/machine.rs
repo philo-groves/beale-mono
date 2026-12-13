@@ -65,6 +65,8 @@ impl LoopConfig {
 /// One provider step.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelStep {
+    #[serde(default)]
+    pub continue_after_answer: Option<String>,
     pub text: String,
     pub calls: Vec<InferenceCall>,
     pub continuation: Vec<Value>,
@@ -357,6 +359,13 @@ async fn infer_step<P: AgentPorts>(
                             Ending::Interrupted,
                             answers::interrupted(answers::EMPTY_ANSWER_DETAIL),
                         );
+                    } else if let Some(notice) = step.continue_after_answer {
+                        state
+                            .input
+                            .push(json!({"role":if state.format == beale_contracts::inference::MessageFormat::Responses { "developer" } else { "user" },"content":notice}));
+                        state.phase = Phase::Infer {
+                            operation_id: Uuid::new_v4().to_string(),
+                        };
                     } else {
                         state.finish(Ending::Answer, step.text);
                     }

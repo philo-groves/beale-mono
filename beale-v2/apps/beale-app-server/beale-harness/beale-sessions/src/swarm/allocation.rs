@@ -595,9 +595,20 @@ impl Allocator {
                 snapshots,
             )?
         };
+        let mut endpoint_failure = None;
         for candidate in choices.drain(..) {
             // Validate the host-wide return route before provisioning anything.
-            let endpoint = self.hosts.endpoint(&candidate.host, &candidate.resource)?;
+            // An unconfigured route must not starve other eligible resources.
+            // Once placement is persisted, keep replaying that owner: a lost
+            // reservation reply may already have committed a remote effect.
+            let endpoint = match self.hosts.endpoint(&candidate.host, &candidate.resource) {
+                Ok(endpoint) => endpoint,
+                Err(error) if saved.is_none() => {
+                    endpoint_failure = Some(error);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let candidate:Candidate=self.db.with_connection(|db| { db.execute("INSERT OR IGNORE INTO swarm_compute_placements(assignment_id,candidate,renewed_at) VALUES(?1,?2,?3)", params![id,serde_json::to_string(&candidate)?,i64::try_from(crate::runner::now())?])?;
                 let saved:String=db.query_row("SELECT candidate FROM swarm_compute_placements WHERE assignment_id=?1 AND released=0",[id],|r|r.get(0))?;Ok(serde_json::from_str(&saved)?) })?;
             let response = self
@@ -724,6 +735,9 @@ impl Allocator {
                 );
             }
             return Ok(self.journal.ready(&runner)?.then_some(runner));
+        }
+        if let Some(error) = endpoint_failure {
+            return Err(error);
         }
         Ok(None)
     }

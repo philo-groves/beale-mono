@@ -362,6 +362,7 @@ pub struct ReviewRequest<'a> {
     pub provider: Provider,
     pub mode: AuthMode,
     pub model: &'a str,
+    pub research_mode: beale_contracts::workspace_mode::WorkspaceMode,
     pub name: &'a str,
     pub arguments: &'a Value,
     pub workspace_context: &'a str,
@@ -477,7 +478,12 @@ async fn review_inner(
                 (defaults.small, defaults.lead)
             } else {
                 let catalog = client
-                    .list_models(request.provider, request.mode, credentials)
+                    .list_models_for(
+                        request.provider,
+                        request.mode,
+                        credentials,
+                        request.research_mode,
+                    )
                     .await?;
                 (catalog.small_model, catalog.lead_model)
             }
@@ -553,6 +559,28 @@ async fn ask(
     input: &Value,
     prior_denial: Option<&str>,
 ) -> Result<ReviewDecision> {
+    let (stage, inference) = reviewer_inference(request, model, rules, input, prior_denial);
+    let queue = review_queue(request.provider, request.mode)?;
+    let _guard = queue.lock().await;
+    let mut decision = retry_review_inference(|| {
+        client.infer(request.provider, request.mode, &inference, credentials)
+    })
+    .await?;
+    if stage != "Guardian" {
+        decision.user_question = None;
+    }
+    Ok(decision)
+}
+
+/// Auto-Review, Guardian, and user-answer re-review use the same trusted
+/// workspace mode as main inference. Never select a separate Daybreak policy.
+fn reviewer_inference(
+    request: &ReviewRequest<'_>,
+    model: &str,
+    rules: &[&PermissionRule],
+    input: &Value,
+    prior_denial: Option<&str>,
+) -> (&'static str, InferenceRequest) {
     let rules_text = rules
         .iter()
         .map(|rule| format!("- {}: {}", rule.title, rule.instruction))
@@ -587,7 +615,7 @@ async fn ask(
     let user = json!({"request": input, "auto_review_denial": prior_denial}).to_string();
     let inference = InferenceRequest {
         model: model.to_owned(),
-        research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
+        research_mode: request.research_mode,
         messages: vec![
             TextMessage {
                 role: TextRole::System,
@@ -599,16 +627,7 @@ async fn ask(
             },
         ],
     };
-    let queue = review_queue(request.provider, request.mode)?;
-    let _guard = queue.lock().await;
-    let mut decision = retry_review_inference(|| {
-        client.infer(request.provider, request.mode, &inference, credentials)
-    })
-    .await?;
-    if stage != "Guardian" {
-        decision.user_question = None;
-    }
-    Ok(decision)
+    (stage, inference)
 }
 
 async fn retry_review_inference<F, Fut>(infer: F) -> Result<ReviewDecision>
@@ -676,6 +695,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_review_stages_preserve_workspace_mode_and_scope() {
+        use beale_contracts::workspace_mode::WorkspaceMode;
+        let arguments = json!({"path":"example-notes.md"});
+        let auto = default_rule(&RULES[0]);
+        let guardian = default_rule(&RULES[3]);
+        for research_mode in WorkspaceMode::ALL {
+            for (rule, prior, expected_stage) in [
+                (&auto, None, "Auto-Review"),
+                (&guardian, None, "Guardian"),
+                (
+                    &guardian,
+                    Some("Synthetic decision needs review."),
+                    "Guardian",
+                ),
+            ] {
+                let request = ReviewRequest {
+                    provider: Provider::OpenAi,
+                    mode: AuthMode::Subscription,
+                    model: "gpt-6.3-astra",
+                    research_mode,
+                    name: "read",
+                    arguments: &arguments,
+                    workspace_context: "Inspect only synthetic example notes. Operator response: read the notes.",
+                };
+                let input = review_input(&request).unwrap();
+                let (stage, inference) =
+                    reviewer_inference(&request, request.model, &[rule], &input, prior);
+                assert_eq!(stage, expected_stage);
+                assert_eq!(inference.research_mode, research_mode);
+                assert_eq!(inference.model, request.model);
+                let payload: Value = serde_json::from_str(&inference.messages[1].text).unwrap();
+                assert_eq!(
+                    payload["request"]["workspace_context"],
+                    request.workspace_context
+                );
+                assert_eq!(payload["request"]["arguments"], arguments);
+                assert_eq!(payload["auto_review_denial"], json!(prior));
+            }
+        }
+    }
+
+    #[test]
     fn guardian_question_is_structured_and_never_an_approval() {
         let decision = parse_review(r#"{"decision":"needs_user","reason":"Output destination is missing.","question":{"question":"Where should the example report go?","options":["Workspace","Temporary folder"]}}"#).unwrap();
         assert!(!decision.approved);
@@ -701,6 +762,7 @@ mod tests {
             provider: Provider::OpenAi,
             mode: AuthMode::ApiKey,
             model: "model-example",
+            research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
             name: "write",
             arguments: &arguments,
             workspace_context: &scope,
@@ -904,6 +966,7 @@ mod tests {
                 provider: Provider::OpenAi,
                 mode: AuthMode::Subscription,
                 model: "gpt-example",
+                research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
                 name: "bash",
                 arguments: &json!({"command":"echo example"}),
                 workspace_context: "example workspace",

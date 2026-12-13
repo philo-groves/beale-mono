@@ -57,6 +57,12 @@ pub(crate) static PLUS: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14"/>"#,
 };
 
+pub(crate) static COPY: Icon = Icon {
+    name: "lucide-copy",
+    view: 24.0,
+    body: r#"<rect x="8" y="8" width="13" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
 pub(crate) static MENU: Icon = Icon {
     name: "lucide-menu",
     view: 24.0,

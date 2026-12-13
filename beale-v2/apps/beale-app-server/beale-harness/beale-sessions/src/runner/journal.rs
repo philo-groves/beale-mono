@@ -289,7 +289,7 @@ fn check_checkpoint_receipts(
         let already_done = matches!(&old.phase,Phase::Done { answer: prior,ending: Ending::Answer,.. } if prior == answer);
         ensure_code(
             already_done || receipts.iter().any(|(id, _, response)| {
-                matches!(response,Response::Inference(InferenceResult::Completed {text,calls,..})
+                matches!(response,Response::Inference(InferenceResult::Completed {text,calls,continue_after_answer:None,..})
                 if text == answer && calls.is_empty() && save.incorporated_operations.contains(id))
             }),
             ErrorCode::OperationConflict,
@@ -907,6 +907,39 @@ impl Journal {
             let unresolved:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND state='indeterminate')",[id],|r|r.get(0))?;
             let uncertain=!completed && (unresolved || assignment.lease_expires_at_ms<=time);
             Ok(Some(AssignmentObservation {assignment,completed,uncertain}))
+        })
+    }
+
+    /// Recover an inference receipt after its host worker has exited. Model
+    /// inference has no tool effect; the saved loop can make a fresh attempt.
+    pub(crate) fn recover_host_inference(&self, id: &str, now: u64) -> anyhow::Result<u64> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (assignment, _, completed) = saved_assignment(&tx, id)?;
+            if completed || assignment.runner_id != HOST_RUNNER || assignment.lease_expires_at_ms > now {
+                return Ok(0);
+            }
+            let interrupted = Response::Inference(InferenceResult::Failed {
+                retryable: true,
+                message: "Host worker stopped during inference; retrying from the saved conversation.".into(),
+            });
+            let changed = tx.execute(
+                "UPDATE runner_operations SET state='committed',response=?2 WHERE assignment_id=?1 AND kind='infer' AND state IN ('running','indeterminate')",
+                params![id, encode(&interrupted)?],
+            )?;
+            tx.commit()?;
+            Ok(changed as u64)
+        })
+    }
+
+    pub(crate) fn uncertain_operation_counts(&self, id: &str) -> anyhow::Result<(u64, u64)> {
+        self.db.with_connection(|db| {
+            let (inference, effects): (i64, i64) = db.query_row(
+                "SELECT count(*) FILTER (WHERE kind='infer'),count(*) FILTER (WHERE kind!='infer') FROM runner_operations WHERE assignment_id=?1 AND state IN ('running','indeterminate','executing')",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok((u64::try_from(inference)?, u64::try_from(effects)?))
         })
     }
 

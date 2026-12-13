@@ -138,6 +138,7 @@ async fn step_handler(
         .await;
     let result = match step {
         Ok(step) => InferenceResult::Completed {
+            continue_after_answer: None,
             text: step.text,
             calls: step
                 .calls

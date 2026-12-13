@@ -210,6 +210,13 @@ before answering. Failed descendants propagate failure to their parents. A
 stopped or interrupted parent requests cancellation of descendants. Feature
 disablement or session archival also requests cancellation.
 
+The app-server keeps an orchestrated Goal Mode lead's intermediate answers as
+progress and continues the same assignment while descendants remain active.
+Successful completion or external-wait signals, Stop, and limits take precedence.
+The host can recover an already-joining local lead atomically without changing
+descendant assignments or replaying tools; guest leads and unresolved operations
+are excluded from this recovery.
+
 Stop is a request, not proof of termination. Queued work can be cancelled without
 dispatch. Dispatched work remains unresolved until the guest journal establishes
 its outcome. Lease expiry or an indeterminate operation never creates a new

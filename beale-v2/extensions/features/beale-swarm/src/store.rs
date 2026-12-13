@@ -89,6 +89,45 @@ pub struct Store {
     flows: Registry,
 }
 impl Store {
+    /// Reopen only a joining root, atomically with the execution owner's
+    /// checkpoint recovery. Descendant lineage and outcomes are untouched.
+    pub fn recover_joining_root(
+        &self,
+        id: &str,
+        recover: impl FnOnce(&Connection, &Run, &Agent) -> Result<bool>,
+    ) -> Result<bool> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut run = read(&tx, id)?;
+            let root = run.agent(&run.root_agent_id).context("missing root")?;
+            if run.flow != FlowId::orchestrated()
+                || root.status != AgentStatus::Joining
+                || root.cancel_requested
+                || !root
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|o| o.ending == Ending::Answer)
+                || !run
+                    .agents
+                    .iter()
+                    .any(|a| a.id != root.id && !a.status.terminal())
+                || !recover(&tx, &run, root)?
+            {
+                return Ok(false);
+            }
+            let root = run
+                .agents
+                .iter_mut()
+                .find(|a| a.id == run.root_agent_id)
+                .context("missing root")?;
+            root.status = AgentStatus::Running;
+            root.outcome = None;
+            save(&tx, &mut run)?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     pub fn open(db: HostDatabase, flows: Registry) -> Result<Self> {
         migrate(&db)?;
         Ok(Self { db, flows })

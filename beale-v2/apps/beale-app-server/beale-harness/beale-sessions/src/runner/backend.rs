@@ -33,6 +33,35 @@ impl beale_feature_api::ReferenceResolver for SnapshotReferences<'_> {
 
 pub(crate) struct HostBackend(pub(crate) SessionState);
 
+impl HostBackend {
+    fn finish_inference(
+        &self,
+        assignment: &Assignment,
+        mut result: InferenceResult,
+    ) -> anyhow::Result<Response> {
+        if let InferenceResult::Completed {
+            calls,
+            text,
+            continue_after_answer,
+            ..
+        } = &mut result
+        {
+            // Only the execution owner decides lifecycle, including when a
+            // paired server performed inference on its behalf.
+            *continue_after_answer = None;
+            #[cfg(feature = "swarm")]
+            if calls.is_empty()
+                && !text.trim().is_empty()
+                && let Some(swarm) = self.0.swarm.get()
+            {
+                *continue_after_answer = swarm.answer_continuation(assignment)?;
+            }
+            let _ = (assignment, calls, text);
+        }
+        Ok(Response::Inference(result))
+    }
+}
+
 fn current_session_prompt(
     state: &SessionState,
     assignment_id: &str,
@@ -101,6 +130,10 @@ fn model(profile: &Profile, provider: Provider) -> anyhow::Result<String> {
     }
 }
 impl Backend for HostBackend {
+    #[cfg(feature = "swarm")]
+    fn recover_host<'a>(&'a self, assignment: &'a Assignment) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(super::host_recovery::recover(&self.0, assignment))
+    }
     fn prepare_report(
         &self,
         assignment: &Assignment,
@@ -343,6 +376,7 @@ impl Backend for HostBackend {
             );
             instructions.push_str("\n\n");
             instructions.push_str(&catalog.prompt());
+            let stable_instructions = instructions.clone();
             if limit.is_some_and(|limit| limit.soft(crate::time_limit::now_ms())) {
                 instructions.push_str("\n\n");
                 instructions.push_str(crate::time_limit::SOFT_NOTICE);
@@ -381,9 +415,20 @@ impl Backend for HostBackend {
                 }
             }
             let current_request = Infer {
-                input: inference_input(&request.input, provider, &instructions),
+                input: inference_input(
+                    &request.input,
+                    provider,
+                    if provider == Provider::OpenAi {
+                        &stable_instructions
+                    } else {
+                        &instructions
+                    },
+                ),
                 attempt: request.attempt,
             };
+            if provider == Provider::OpenAi {
+                instructions = instructions[stable_instructions.len()..].trim().to_owned();
+            }
             let request = &current_request;
             #[cfg(feature = "swarm")]
             let monitor = super::local::monitor_stop(self.0.db.clone(), assignment);
@@ -419,7 +464,7 @@ impl Backend for HostBackend {
             )
             .await;
             match remote {
-                Some(Ok(Some(result))) => return Ok(Response::Inference(result)),
+                Some(Ok(Some(result))) => return self.finish_inference(assignment, result),
                 Some(Ok(None)) => {}
                 None | Some(Err(_)) => return Ok(Response::Inference(InferenceResult::Stopped)),
             }
@@ -463,38 +508,42 @@ impl Backend for HostBackend {
             let Some(step) = step else {
                 return Ok(Response::Inference(InferenceResult::Stopped));
             };
-            Ok(Response::Inference(match step {
-                Ok(step) => InferenceResult::Completed {
-                    text: step.text,
-                    calls: step
-                        .calls
-                        .into_iter()
-                        .map(|call| beale_contracts::inference::InferenceCall {
-                            id: call.id,
-                            name: call.name,
-                            arguments: call.arguments,
-                        })
-                        .collect(),
-                    continuation: step.continuation,
-                    reasoning_summaries: step.reasoning_summaries,
-                    usage: step.usage.map(|u| InferenceUsage {
-                        input_tokens: u.input_tokens,
-                        output_tokens: u.output_tokens,
-                        cache_read_tokens: u.cache_read_tokens,
-                    }),
+            self.finish_inference(
+                assignment,
+                match step {
+                    Ok(step) => InferenceResult::Completed {
+                        continue_after_answer: None,
+                        text: step.text,
+                        calls: step
+                            .calls
+                            .into_iter()
+                            .map(|call| beale_contracts::inference::InferenceCall {
+                                id: call.id,
+                                name: call.name,
+                                arguments: call.arguments,
+                            })
+                            .collect(),
+                        continuation: step.continuation,
+                        reasoning_summaries: step.reasoning_summaries,
+                        usage: step.usage.map(|u| InferenceUsage {
+                            input_tokens: u.input_tokens,
+                            output_tokens: u.output_tokens,
+                            cache_read_tokens: u.cache_read_tokens,
+                        }),
+                    },
+                    Err(error) if beale_providers::provider_error_safeguard(&error) => {
+                        InferenceResult::Safeguard
+                    }
+                    Err(error) => InferenceResult::Failed {
+                        retryable: beale_providers::provider_error_retryable(&error),
+                        message: host_redactor(&self.0)
+                            .redact(&beale_providers::provider_error_message(
+                                provider, mode, &error,
+                            ))
+                            .into_owned(),
+                    },
                 },
-                Err(error) if beale_providers::provider_error_safeguard(&error) => {
-                    InferenceResult::Safeguard
-                }
-                Err(error) => InferenceResult::Failed {
-                    retryable: beale_providers::provider_error_retryable(&error),
-                    message: host_redactor(&self.0)
-                        .redact(&beale_providers::provider_error_message(
-                            provider, mode, &error,
-                        ))
-                        .into_owned(),
-                },
-            }))
+            )
         })
     }
 
@@ -683,6 +732,10 @@ impl Backend for HostBackend {
                     &assignment.session_id,
                 )?;
                 if binding.location == ToolLocation::Guest {
+                    let research_mode = self
+                        .0
+                        .db
+                        .registered_workspace_mode(&assignment.workspace_id)?;
                     let decision = crate::tool_runtime::review_current_scope(
                         &self.0,
                         &assignment.workspace_id,
@@ -706,6 +759,7 @@ impl Backend for HostBackend {
                                         provider,
                                         mode,
                                         model,
+                                        research_mode,
                                         name: &call.name,
                                         arguments,
                                         workspace_context: &review_context,
@@ -902,20 +956,15 @@ impl Backend for HostBackend {
     }
 }
 
-/// OpenAI uses a separate instructions field; other adapters consume a
-/// system message. Replace stale saved system text without changing tool turns.
+/// Stable OpenAI guidance belongs in the first developer input; other adapters
+/// consume a system message. Replace stale system text without changing tool turns.
 fn inference_input(input: &[Value], provider: Provider, instructions: &str) -> Vec<Value> {
     let mut current: Vec<_> = input
         .iter()
         .filter(|item| item["role"] != "system")
         .cloned()
         .collect();
-    if provider != Provider::OpenAi {
-        current.insert(
-            0,
-            serde_json::json!({"role":"system","content":instructions}),
-        );
-    }
+    current.insert(0, serde_json::json!({"role":if provider == Provider::OpenAi { "developer" } else { "system" },"content":instructions}));
     current
 }
 
@@ -990,7 +1039,8 @@ mod tests {
                     .contains("Stale example role")
             );
             if provider == Provider::OpenAi {
-                assert_eq!(current, input[1..]);
+                assert_eq!(current[0]["role"], "developer");
+                assert_eq!(current[1..], input[1..]);
             } else {
                 assert_eq!(current[0]["content"], "Current example catalog and role");
                 assert_eq!(current[1..], input[1..]);

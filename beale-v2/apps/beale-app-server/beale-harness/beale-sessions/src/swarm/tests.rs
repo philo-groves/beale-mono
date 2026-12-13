@@ -5,6 +5,7 @@ use prost::Message;
 use tower::ServiceExt;
 mod artifact_cleanup;
 mod compute;
+mod goal;
 
 fn test_container() -> beale_contracts::compute::Container {
     beale_contracts::compute::Container {
@@ -1916,4 +1917,69 @@ async fn disabling_swarm_cancels_existing_lineage_and_stale_or_foreign_callers_f
             .unwrap()
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn coordinator_goal_continuation_depends_on_the_root_lifecycle() {
+    for goal in [false, true] {
+        let f = Fixture::new().await;
+        let mut compute = f.service.db.session_compute(&f.root.session_id).unwrap();
+        compute.lead = compute.discovery;
+        f.service
+            .db
+            .with_connection(|db| {
+                db.execute(
+                    "UPDATE session_compute SET document=?2 WHERE session_id=?1",
+                    params![f.root.session_id, serde_json::to_string(&compute)?],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut root = f.root.clone();
+        root.lease.assignment_id = "goal-run-example".into();
+        root.agent_id = "main-goal-example".into();
+        root.role = "main".into();
+        root.checkpoint.revision = 0;
+        if goal {
+            root.features.push(FeatureBinding {
+                id: beale_goals::FEATURE_ID.into(),
+                guidance: beale_goals::PROMPT_EXTENSION.into(),
+                subagents: false,
+            });
+        }
+        let run = f
+            .service
+            .start(
+                root.clone(),
+                profile(),
+                FlowId::orchestrated(),
+                "Complete the synthetic objective.".into(),
+            )
+            .unwrap();
+        f.service.tick().await.unwrap();
+        let coordinator = f.assignment(&run.agents[1].assignment_id);
+        assert_eq!(
+            f.service
+                .answer_continuation(&coordinator)
+                .unwrap()
+                .is_some(),
+            goal
+        );
+        f.service
+            .db
+            .with_connection(|db| {
+                db.execute(
+                    "UPDATE runner_assignments SET completed=1 WHERE id=?1",
+                    [&root.lease.assignment_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            f.service
+                .answer_continuation(&coordinator)
+                .unwrap()
+                .is_none()
+        );
+    }
 }

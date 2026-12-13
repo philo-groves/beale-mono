@@ -260,6 +260,9 @@ impl ToolRuntime<'_> {
         name: &str,
         arguments: &Value,
     ) -> ReviewDecision {
+        let Ok(research_mode) = self.state.db.registered_workspace_mode(self.workspace_id) else {
+            return scope_unavailable();
+        };
         review_current_scope(
             self.state,
             self.workspace_id,
@@ -280,6 +283,7 @@ impl ToolRuntime<'_> {
                         provider: self.review.provider,
                         mode: self.review.mode,
                         model: self.review.model,
+                        research_mode,
                         name,
                         arguments,
                         workspace_context: &context,

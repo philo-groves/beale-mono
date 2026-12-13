@@ -1439,7 +1439,7 @@ fn header(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
                 .key("session-swarm-view-title-wrap")
                 .ml(-18.0)
                 .pl(18.0)
-                .pr(36.0)
+                .pr(10.0)
                 .h(56.0)
                 .center_y()
                 .child(
@@ -1663,7 +1663,20 @@ mod tests {
         let status = runtime.find("session-swarm-status-tab").unwrap();
         let channels = runtime.find("session-swarm-message-channels").unwrap();
         assert!(title.0 < status.0);
-        assert!(status.0 - title.0 > 90.0);
+        let (swarm_title, _) = runtime.presented("session-swarm-view-title").unwrap();
+        let (swarm_tabs, _) = runtime.presented("session-swarm-view-tabs").unwrap();
+        let swarm_gap = swarm_tabs[0] - (swarm_title[0] + swarm_title[2]);
+        let mut findings = Runtime::new(
+            visual_preview::fixture("findings"),
+            crate::view,
+            (1040.0, 720.0),
+            Env::new(true, 1.0),
+        );
+        findings.frame(0.0);
+        let (findings_title, _) = findings.presented("workspace-view-title").unwrap();
+        let (findings_tabs, _) = findings.presented("findings-view-toggle").unwrap();
+        let findings_gap = findings_tabs[0] - (findings_title[0] + findings_title[2]);
+        assert!((swarm_gap - findings_gap).abs() < 2.0);
         assert!(channels.0 > status.0 + 150.0);
         assert!(title.1 < 100.0);
         assert!(runtime.find("session-swarm-message-refresh").is_none());

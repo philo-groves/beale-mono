@@ -222,6 +222,122 @@ fn shared_container_candidates_rank_available_app_servers() {
     assert!(candidates.iter().all(|candidate| matches!(&candidate.resource, Resource::Container { definition } if definition.id == container.id)));
 }
 
+struct MissingGuestRoute {
+    inner: Arc<dyn allocation::Hosts>,
+    local_available: bool,
+}
+
+impl allocation::Hosts for MissingGuestRoute {
+    fn call<'a>(
+        &'a self,
+        host: &'a str,
+        request: Request,
+    ) -> futures_util::future::BoxFuture<'a, Result<Response>> {
+        Box::pin(async move {
+            // Rank the unroutable peer ahead of the usable local resource.
+            if host == "server-example" && matches!(request, Request::Snapshot) {
+                return Ok(Response::Snapshot(snapshot(4096, 8192)));
+            }
+            assert!(host != "server-example", "unroutable peer was provisioned");
+            self.inner.call(host, request).await
+        })
+    }
+    fn endpoint(&self, host: &str, resource: &Resource) -> Result<String> {
+        if host != LOCAL_HOST || !self.local_available {
+            return Err(SetupError::Endpoint.into());
+        }
+        self.inner.endpoint(host, resource)
+    }
+}
+
+#[tokio::test]
+async fn missing_guest_route_falls_back_only_before_placement_is_persisted() {
+    for (local_available, pinned) in [(true, false), (false, false), (true, true)] {
+        let mut f = Fixture::with_limit(2).await;
+        let remote = Container {
+            id: uuid::Uuid::from_u128(3),
+            host: "server-example".into(),
+            ..test_container()
+        };
+        for edit in [
+            Edit::SaveContainer(remote.clone()),
+            Edit::SaveCluster(cluster(vec![
+                MemberId::Container { id: remote.id },
+                MemberId::Container {
+                    id: test_container().id,
+                },
+            ])),
+        ] {
+            f.service
+                .db
+                .edit_compute_inventory(Mutation {
+                    expected_revision: f.service.db.compute_inventory().unwrap().revision,
+                    edit,
+                })
+                .unwrap();
+        }
+        f.service.allocator.hosts = Arc::new(MissingGuestRoute {
+            inner: f.service.allocator.hosts.clone(),
+            local_available,
+        });
+        let mut assignment = f.root.clone();
+        assignment.lease.assignment_id = "route-fallback-example".into();
+        if pinned {
+            let candidate = allocation::Candidate {
+                host: remote.host.clone(),
+                resource: Resource::Container { definition: remote },
+            };
+            f.service
+                .db
+                .with_connection(|db| {
+                    db.execute(
+                    "INSERT INTO swarm_compute_placements(assignment_id,candidate) VALUES(?1,?2)",
+                    params![assignment.lease.assignment_id, serde_json::to_string(&candidate)?],
+                )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let result = f.service.allocator.allocate(&assignment).await;
+        if local_available && !pinned {
+            assert_eq!(result.unwrap(), Some(f.root.runner_id.clone()));
+        } else {
+            assert!(matches!(
+                result.unwrap_err().downcast_ref::<SetupError>(),
+                Some(SetupError::Endpoint)
+            ));
+        }
+        let placement: Option<String> = f
+            .service
+            .db
+            .with_connection(|db| {
+                Ok(db
+                    .query_row(
+                        "SELECT candidate FROM swarm_compute_placements WHERE assignment_id=?1",
+                        [&assignment.lease.assignment_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?)
+            })
+            .unwrap();
+        let owner = placement.map(|encoded| {
+            serde_json::from_str::<allocation::Candidate>(&encoded)
+                .unwrap()
+                .host
+        });
+        assert_eq!(
+            owner.as_deref(),
+            if pinned {
+                Some("server-example")
+            } else if local_available {
+                Some(LOCAL_HOST)
+            } else {
+                None
+            }
+        );
+    }
+}
+
 struct LostReserve {
     inner: Arc<dyn allocation::Hosts>,
     lost: std::sync::atomic::AtomicBool,

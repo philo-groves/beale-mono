@@ -124,6 +124,14 @@ impl Executor {
         if observation.completed || observation.assignment.runner_id != HOST_RUNNER {
             return Ok(());
         }
+        if observation.assignment.lease_expires_at_ms <= now() {
+            let recovered = self.journal.recover_host_inference(id, now())?;
+            if recovered > 0 {
+                beale_host_log::info!(
+                    "Recovered {recovered} interrupted host inference receipt(s) for assignment {id}"
+                );
+            }
+        }
         let mut assignment = observation.assignment;
         if self.journal.reconcile_host_checkpoint(id, now())? {
             assignment = self
@@ -137,6 +145,30 @@ impl Executor {
             [id], |row| row.get(0),
         )?))?;
         if unresolved {
+            // Stopped work stays available for explicit turn settlement. Do
+            // not recreate a cancelled recovery question on every dispatch.
+            if self
+                .journal
+                .controls(HOST_RUNNER)?
+                .iter()
+                .any(|(lease, control)| {
+                    lease == &assignment.lease && matches!(control, Control::Stop)
+                })
+            {
+                return Ok(());
+            }
+            let backend = self.backend.upgrade().context("host executor stopped")?;
+            running.insert(id.into());
+            let active = self.running.clone();
+            let id = id.to_owned();
+            tokio::spawn(async move {
+                if let Err(error) = backend.recover_host(&assignment).await {
+                    beale_host_log::error!("Host agent recovery pending: {error:#}");
+                }
+                if let Ok(mut running) = active.lock() {
+                    running.remove(&id);
+                }
+            });
             return Ok(());
         }
         if assignment.lease_expires_at_ms <= now() {
@@ -284,12 +316,14 @@ impl AgentPorts for Ports {
             .await?;
         match response {
             Response::Inference(InferenceResult::Completed {
+                continue_after_answer,
                 text,
                 calls,
                 continuation,
                 reasoning_summaries,
                 usage,
             }) => Ok(InferOutcome::Completed(ModelStep {
+                continue_after_answer,
                 text,
                 calls,
                 continuation,

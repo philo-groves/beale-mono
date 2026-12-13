@@ -8,9 +8,12 @@ use serde::{Deserialize, Serialize};
 
 #[path = "recovery_ack.rs"]
 mod acknowledgement;
+#[path = "recovery_clock.rs"]
+mod clock;
 #[cfg(test)]
 pub(super) use acknowledgement::view;
 pub(super) use acknowledgement::{acknowledge, lookup_turn};
+pub(crate) use clock::WorkClock;
 
 const SCHEMA: &str = "
 CREATE TABLE session_recovery(id TEXT PRIMARY KEY, request BLOB NOT NULL, current BLOB NOT NULL,
@@ -25,7 +28,8 @@ CREATE TABLE session_recovery_tools(job TEXT NOT NULL REFERENCES session_recover
 ";
 
 pub(super) fn migrate(db: &HostDatabase) -> Result<()> {
-    db.migrate_schema("session-recovery", &[SCHEMA, "CREATE TABLE session_recovery_acknowledgements(job TEXT PRIMARY KEY REFERENCES session_recovery(id), at_ms INTEGER NOT NULL, tool_ids TEXT NOT NULL, after_event INTEGER NOT NULL);", "CREATE TABLE session_recovery_guest_progress(job TEXT NOT NULL REFERENCES session_recovery(id), assignment_id TEXT NOT NULL, last_sequence INTEGER NOT NULL, PRIMARY KEY(job,assignment_id));", "CREATE TABLE session_recovery_guest_events(job TEXT NOT NULL REFERENCES session_recovery(id), event_key TEXT NOT NULL, PRIMARY KEY(job,event_key));"])
+    db.migrate_schema("session-recovery", &[SCHEMA, "CREATE TABLE session_recovery_acknowledgements(job TEXT PRIMARY KEY REFERENCES session_recovery(id), at_ms INTEGER NOT NULL, tool_ids TEXT NOT NULL, after_event INTEGER NOT NULL);", "CREATE TABLE session_recovery_guest_progress(job TEXT NOT NULL REFERENCES session_recovery(id), assignment_id TEXT NOT NULL, last_sequence INTEGER NOT NULL, PRIMARY KEY(job,assignment_id));", "CREATE TABLE session_recovery_guest_events(job TEXT NOT NULL REFERENCES session_recovery(id), event_key TEXT NOT NULL, PRIMARY KEY(job,event_key));"])?;
+    clock::migrate(db)
 }
 
 #[derive(Debug)]

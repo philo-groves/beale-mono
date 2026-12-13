@@ -642,6 +642,27 @@ fn normalize_legacy_assigned_commentary(event: &mut SessionStreamEvent, cursor: 
     }
 }
 
+fn normalize_legacy_truncated_activity(event: &mut SessionStreamEvent) {
+    let Some(detail) = event.detail.as_mut() else {
+        return;
+    };
+    for message in &mut detail.messages {
+        if message.tools.len() != SESSION_DETAIL_MAX_TOOL_SUMMARIES {
+            continue;
+        }
+        // Older hosts capped the visible tool list but retained absolute
+        // positions for commentary and reasoning. Keep those entries visible
+        // after the last retained tool when their original position is lost.
+        let visible = message.tools.len() as u32;
+        for item in &mut message.commentary {
+            item.after_tool_count = item.after_tool_count.min(visible);
+        }
+        for item in &mut message.reasoning_summaries {
+            item.after_tool_count = item.after_tool_count.min(visible);
+        }
+    }
+}
+
 pub(crate) async fn load_tool_page(
     client: &Client,
     addr: SocketAddr,
@@ -1092,6 +1113,7 @@ async fn submit_authenticated_stream(
                     continue;
                 }
                 normalize_legacy_assigned_commentary(&mut event, cursor);
+                normalize_legacy_truncated_activity(&mut event);
                 if !valid_stream_event(&event) {
                     return Err("Invalid app-server session stream event".to_owned());
                 }

@@ -16,6 +16,20 @@ pub(crate) struct SubagentCanvas {
     pub generation: u64,
 }
 
+impl SubagentCanvas {
+    pub(crate) fn update_summary(&mut self, summary: &SessionSubagentSummary) {
+        if summary.status != self.summary.status
+            || summary.completed_at_ms != self.summary.completed_at_ms
+        {
+            self.detail = None;
+            self.loading = false;
+            self.error.clear();
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.summary = summary.clone();
+    }
+}
+
 pub(crate) fn open(state: &mut State, summary: SessionSubagentSummary) {
     state.canvas_surface.deactivate();
     let Some(session_id) = state
@@ -60,9 +74,18 @@ pub(crate) fn refresh(state: &mut State) {
             .iter()
             .find(|item| item.id == view.summary.id)
     });
-    let has_saved_detail = saved.is_some();
-    if let Some(saved) = saved {
-        view.summary = saved.clone();
+    let live = state
+        .session_live_events
+        .iter()
+        .rev()
+        .filter_map(|event| event.subagent.as_ref())
+        .find(|summary| summary.id == view.summary.id);
+    let current = live.or(saved);
+    let has_saved_detail = saved.zip(current).is_some_and(|(saved, current)| {
+        saved.status == current.status && saved.completed_at_ms == current.completed_at_ms
+    });
+    if let Some(current) = current {
+        view.update_summary(current);
     }
     if matches!(
         view.summary.status.as_str(),
@@ -421,4 +444,34 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
                 .scroll(ScrollSpec { stick_bottom: true })
                 .child(transcript),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restarted_coordinator_discards_old_detail_and_fences_pending_pages() {
+        let mut view = SubagentCanvas {
+            session_id: "session-example".into(),
+            summary: SessionSubagentSummary {
+                id: "coordinator-example".into(),
+                status: "completed".into(),
+                completed_at_ms: 10,
+                ..Default::default()
+            },
+            detail: Some(SessionSubagentDetail::default()),
+            loading: true,
+            error: "Old page error".into(),
+            generation: 5,
+        };
+        let mut current = view.summary.clone();
+        current.status = "active".into();
+        current.completed_at_ms = 0;
+        view.update_summary(&current);
+        assert!(view.detail.is_none() && !view.loading && view.error.is_empty());
+        assert_eq!(view.generation, 6);
+        view.update_summary(&current);
+        assert_eq!(view.generation, 6);
+    }
 }

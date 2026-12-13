@@ -529,3 +529,32 @@ fn version_2_worker_phases_still_deserialize() {
         .is_err()
     );
 }
+
+#[tokio::test]
+async fn coordinator_batch_answer_continues_and_survives_checkpoint_reopen() {
+    let mut state = LoopState::new(MessageFormat::Responses, user());
+    let mut script = Script::default();
+    script
+        .outcomes
+        .push_back(InferOutcome::Completed(ModelStep {
+            text: "Example batch complete; more work remains.".into(),
+            continue_after_answer: Some("Continue the synthetic objective.".into()),
+            ..Default::default()
+        }));
+    let config = LoopConfig::session(false);
+    assert!(!step(&mut state, &config, &mut script).await.unwrap());
+    assert!(matches!(state.phase, Phase::Infer { .. }));
+    let mut reopened: LoopState =
+        serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+    script
+        .outcomes
+        .push_back(completed("Example final report", vec![], vec![]));
+    assert!(step(&mut reopened, &config, &mut script).await.unwrap());
+    assert_eq!(script.observed, 2);
+    assert!(
+        reopened
+            .input
+            .iter()
+            .any(|item| item["content"] == "Continue the synthetic objective.")
+    );
+}

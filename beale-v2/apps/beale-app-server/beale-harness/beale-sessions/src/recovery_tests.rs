@@ -1321,6 +1321,7 @@ async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_ans
         provider: Provider::OpenAi,
         mode: AuthMode::ApiKey,
         model: "example-model",
+        research_mode: beale_contracts::workspace_mode::WorkspaceMode::Security,
         name: "plugin_call",
         arguments: &arguments,
         workspace_context: "Only publish the synthetic report to example.test.",
@@ -1371,4 +1372,184 @@ async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_ans
     drop(state);
     drop(recovery);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "swarm")]
+#[tokio::test]
+async fn interrupted_host_agent_questions_survive_restart_and_never_replay_tools() {
+    use crate::runner::{Backend, HOST_RUNNER, HostBackend, Journal, Profile};
+    use beale_contracts::{
+        questions::{self as contract, Answer, AnswerRequest, ListResponse},
+        runner::*,
+    };
+    for answer in [
+        Answer::Option { index: 0 },
+        Answer::Option { index: 1 },
+        Answer::Other {
+            text: "Inspected the synthetic output; its outcome remains unknown.".into(),
+        },
+    ] {
+        let (root, state, recovery) = registered_fixture().await;
+        let (request, _) = recovery.current().unwrap();
+        let session = StoredSession {
+            id: Uuid::new_v4().to_string(),
+            workspace_id: request.workspace_id,
+            title: "Example recovery".into(),
+            agent_name: "ExampleAgent".into(),
+            created_at_ms: 1,
+            last_message_at_ms: 1,
+        };
+        recovery.seed(&session).unwrap();
+        let call = pending();
+        let mut loop_state = LoopState::new(
+            MessageFormat::Responses,
+            vec![json!({"role":"user","content":"Synthetic task"})],
+        );
+        loop_state.phase = beale_agent_loop::Phase::Tools {
+            calls: vec![call.clone()],
+            batch: vec![],
+            prior_input_len: Some(1),
+        };
+        let assignment = Assignment {
+            lease: Lease {
+                assignment_id: "assignment-example".into(),
+                epoch: 1,
+            },
+            runner_id: HOST_RUNNER.into(),
+            lease_expires_at_ms: crate::runner::now() + 300_000,
+            workspace_id: session.workspace_id.clone(),
+            session_id: session.id.clone(),
+            agent_id: "agent-example".into(),
+            parent_agent_id: None,
+            role: "orchestrator".into(),
+            turn_number: 1,
+            purpose: Purpose::Discovery,
+            config_revision: 1,
+            inference_profile_id: "profile-example".into(),
+            instructions: "Synthetic instructions".into(),
+            tools: vec![],
+            features: vec![],
+            plugins: vec![],
+            workspace_revision: "snapshot-example".into(),
+            files: vec![],
+            required_capabilities: vec![LOOP_CAPABILITY.into()],
+            checkpoint: Checkpoint {
+                schema_version: beale_contracts::agent_state::SCHEMA_VERSION,
+                revision: 0,
+                state: loop_state,
+            },
+        };
+        let journal = Journal::open(state.db.clone()).unwrap();
+        journal
+            .assign_once(
+                &assignment,
+                &Profile {
+                    id: "profile-example".into(),
+                    provider: 1,
+                    method: 1,
+                    model: "model-example".into(),
+                    reasoning_effort: 0,
+                    custom_provider_id: String::new(),
+                },
+            )
+            .unwrap();
+        let operation = Operation {
+            context: OperationContext {
+                lease: assignment.lease.clone(),
+                config_revision: 1,
+                operation_id: call.publish_id.clone(),
+            },
+            payload: call.clone(),
+        };
+        state.db.with_connection(|db| {
+            db.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,request) VALUES(?1,?2,0,'call_tool','synthetic-fingerprint','indeterminate',?3)", beale_storage::rusqlite::params![assignment.lease.assignment_id,call.publish_id,serde_json::to_string(&Request::CallTool(operation))?])?;
+            Ok(())
+        }).unwrap();
+        let spawn = || {
+            let backend = HostBackend(state.clone());
+            let assignment = assignment.clone();
+            tokio::spawn(async move { backend.recover_host(&assignment).await })
+        };
+        let waiter = spawn();
+        let app = session_router(state.clone());
+        let send = |path: &str, body: Value| {
+            axum::http::Request::post(path)
+                .header("authorization", "Bearer example-token")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+        let question = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let response = app
+                    .clone()
+                    .oneshot(send(contract::LIST_PATH, json!({"session_id":session.id})))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let list: ListResponse = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 65_536)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                if let Some(question) = list.questions.into_iter().next() {
+                    break question;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(question.action.contains(&call.call.name));
+        waiter.abort();
+        let _ = waiter.await;
+        let waiter = spawn();
+        let response = app
+            .oneshot(send(
+                contract::ANSWER_PATH,
+                serde_json::to_value(AnswerRequest {
+                    session_id: session.id.clone(),
+                    question_id: question.id,
+                    answer: answer.clone(),
+                })
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (status, encoded): (String, String) = state
+            .db
+            .with_connection(|db| {
+                Ok(db.query_row(
+                    "SELECT state,response FROM runner_operations WHERE assignment_id=?1 AND id=?2",
+                    beale_storage::rusqlite::params![
+                        assignment.lease.assignment_id,
+                        call.publish_id
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(status, "committed");
+        let Response::ToolResult(result) = serde_json::from_str(&encoded).unwrap() else {
+            panic!("expected unknown outcome receipt")
+        };
+        assert!(result.is_error && result.model_output.contains("Outcome unknown"));
+        assert_eq!(result.committed_operations, [call.publish_id]);
+        assert_eq!(
+            state.db.with_connection(|db| Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM runner_controls WHERE assignment_id=?1 AND command=?2)", beale_storage::rusqlite::params![assignment.lease.assignment_id,serde_json::to_string(&Control::Stop)?], |row| row.get::<_, bool>(0))?)).unwrap(),
+            matches!(answer, Answer::Option { index: 1 })
+        );
+        assert!(!root.join("example.txt").exists());
+        drop(state);
+        drop(journal);
+        drop(recovery);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

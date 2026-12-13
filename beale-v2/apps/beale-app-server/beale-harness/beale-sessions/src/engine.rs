@@ -697,6 +697,9 @@ pub(crate) async fn run_one_turn(
     let next_turn_number = turns.last().map_or(Ok(1), |turn| {
         turn.number.checked_add(1).ok_or(TurnError::Conflict)
     })?;
+    let work_clock = recovery
+        .start_work_clock(next_turn_number)
+        .map_err(|_| TurnError::Internal)?;
 
     #[cfg(feature = "swarm")]
     if compute.agent.is_some()
@@ -717,6 +720,7 @@ pub(crate) async fn run_one_turn(
             mode,
             next_turn_number,
             automatic,
+            &work_clock,
         )
         .await;
     }
@@ -979,7 +983,7 @@ pub(crate) async fn run_one_turn(
     recovery
         .save(&ports.snapshot(&loop_state))
         .map_err(|_| TurnError::Internal)?;
-    let (finished, generated_title, main_finished_at) = {
+    let (finished, generated_title) = {
         let main_turn = beale_agent_loop::run(&mut loop_state, &loop_config, &mut ports);
         tokio::pin!(main_turn);
         let title = async {
@@ -991,7 +995,6 @@ pub(crate) async fn run_one_turn(
         tokio::pin!(title);
         tokio::select! {
             result = &mut main_turn => {
-                let main_finished_at = Instant::now();
                 let generated = if result.is_ok() {
                     if let Some(limit) = limit {
                         let remaining_ms = limit.hard_ms.saturating_sub(time_limit::now_ms());
@@ -1003,20 +1006,15 @@ pub(crate) async fn run_one_turn(
                         title.await
                     }
                 } else { None };
-                (result, generated, main_finished_at)
+                (result, generated)
             }
             generated = &mut title => {
                 let result = main_turn.await;
-                (result, generated, Instant::now())
+                (result, generated)
             },
         }
     };
-    let elapsed_ms = ports.elapsed_before_ms.saturating_add(
-        main_finished_at
-            .saturating_duration_since(ports.started)
-            .as_millis()
-            .min(u64::MAX as u128) as u64,
-    );
+    let elapsed_ms = work_clock.elapsed();
     let ports::EnginePorts {
         stop: loop_stop,
         goal_signal,
@@ -1112,7 +1110,15 @@ pub(crate) async fn run_one_turn(
             goal.status = GoalStatus::Paused as i32;
         }
     }
+    session.last_message_at_ms = u64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| TurnError::Internal)?
+            .as_millis(),
+    )
+    .map_err(|_| TurnError::Internal)?;
     turns.push(StoredTurn {
+        completed_at_ms: session.last_message_at_ms,
         number: next_turn_number,
         provider: active_model.provider,
         method: active_model.method,
@@ -1144,13 +1150,6 @@ pub(crate) async fn run_one_turn(
         } else {
             None
         };
-    session.last_message_at_ms = u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| TurnError::Internal)?
-            .as_millis(),
-    )
-    .map_err(|_| TurnError::Internal)?;
     if let Some(generated) = generated_title {
         session.title = generated;
     }
