@@ -639,6 +639,50 @@ fn profile() -> Profile {
 }
 
 #[tokio::test]
+async fn terminal_turns_are_excluded_from_live_swarm_scheduling() {
+    let fixture = Fixture::new().await;
+    assert_eq!(
+        fixture.service.schedulable_runs().unwrap(),
+        ["assignment-example"]
+    );
+    let old_revision = fixture.service.get("assignment-example").unwrap().revision;
+    fixture.service.db.with_connection(|db| {
+        db.execute(
+            "INSERT INTO session_recovery(id,request,current,session_key,done)
+             VALUES('assignment-example',x'00',x'00','session-example',1)",
+            [],
+        )?;
+        db.execute(
+            "INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config,finished)
+             SELECT 'assignment-example.1',workspace_id,session_id,
+                    json_set(document,'$.id','assignment-example.1'),initial,host_config,finished
+             FROM swarm_runs WHERE id='assignment-example'",
+            [],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(fixture.service.store.active().unwrap().len(), 2);
+    assert!(fixture.service.schedulable_runs().unwrap().is_empty());
+    fixture.service.tick().await.unwrap();
+    assert_eq!(
+        fixture.service.get("assignment-example").unwrap().revision,
+        old_revision
+    );
+    fixture
+        .service
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_recovery SET done=0 WHERE id='assignment-example'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(fixture.service.schedulable_runs().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn stopped_turn_settlement_requires_expired_guest_leases_and_fences_them() {
     let f = Fixture::new().await;
     crate::recovery::migrate(&f.service.db).unwrap();

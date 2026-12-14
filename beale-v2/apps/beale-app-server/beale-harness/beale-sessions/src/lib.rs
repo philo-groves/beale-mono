@@ -604,6 +604,7 @@ impl SessionRuntime {
         Ok(tokio::spawn(async move {
             let scheduling = async {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tick.tick().await;
                     if let Err(error) = service.tick().await {

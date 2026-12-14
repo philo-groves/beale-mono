@@ -161,9 +161,13 @@ async fn serve() -> Result<()> {
     let scheduler = sessions.start_automation_scheduler();
     #[cfg(feature = "swarm")]
     let swarm_scheduler = sessions.start_swarm_scheduler()?;
+    let recovery_abort = recovery_worker.abort_handle();
+    let automation_abort = scheduler.abort_handle();
+    #[cfg(feature = "swarm")]
+    let swarm_abort = swarm_scheduler.abort_handle();
 
     let result = axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             #[cfg(windows)]
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {},
@@ -171,6 +175,10 @@ async fn serve() -> Result<()> {
             }
             #[cfg(not(windows))]
             let _ = tokio::signal::ctrl_c().await;
+            recovery_abort.abort();
+            automation_abort.abort();
+            #[cfg(feature = "swarm")]
+            swarm_abort.abort();
         })
         .await;
     recovery_worker.abort();

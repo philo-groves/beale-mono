@@ -815,6 +815,8 @@
 
 #### Changed
 
+- V2 Swarm scheduling excludes unfinished run history after its owning session turn has ended, retaining uncertain evidence without restarting those workers. Background schedulers stop when app-server shutdown begins, and missed ticks no longer replay in bursts.
+
 - V2 research prompts list plugins and features with use cases. `load_plugin_or_feature` loads guidance and exposes scoped tool schemas on demand across ordinary, Local Only, and guest agents; successful loads survive turn recovery. Active Goal Mode instructions appear once.
 
 - V2 prompt guidance clarifies selective tool loading, diagnosed retries, Goal Mode status sequencing, and concise evidence-backed results. Findings and Swarm guidance is organized by task, with revision-conflict handling, bounded delegation, and result collection before finalizing.

@@ -158,8 +158,7 @@ impl Service {
         );
         let prefix = format!("{turn_id}.");
         let run_id = self
-            .store
-            .active()?
+            .schedulable_runs()?
             .into_iter()
             .find(|id| id == turn_id || id.starts_with(&prefix))
             .context("active Swarm turn is unavailable")?;
@@ -506,6 +505,7 @@ impl Service {
         flows: Registry,
         hosts: Arc<dyn allocation::Hosts>,
     ) -> Result<Self> {
+        crate::recovery::migrate(&db)?;
         crate::time_limit::migrate(&db)?;
         crate::swarm_limit::migrate(&db)?;
         goal::migrate(&db)?;
@@ -1052,6 +1052,7 @@ impl Service {
     }
     pub async fn tick(&self) -> Result<()> {
         let _guard = self.scheduler.lock().await;
+        let active = self.schedulable_runs()?;
         // One run or peer must not stop reconciliation and dispatch for
         // the rest of the host. Every step records its first failure and the
         // pass continues with the remaining work.
@@ -1064,8 +1065,8 @@ impl Service {
             }
         };
         let mut pending = Vec::new();
-        for id in self.store.active()? {
-            match self.planned(&id).await {
+        for id in &active {
+            match self.planned(id).await {
                 Ok(effects) => pending.extend(effects),
                 Err(error) => note(Err(error)),
             }
@@ -1083,8 +1084,8 @@ impl Service {
             .keys()
             .cloned()
             .collect::<std::collections::BTreeSet<_>>();
-        for run_id in self.store.active()? {
-            let run = self.store.get(&run_id)?;
+        for run_id in &active {
+            let run = self.store.get(run_id)?;
             for agent in run.agents.iter().filter(|agent| !agent.status.terminal()) {
                 let executing =
                     matches!(agent.status, AgentStatus::Running | AgentStatus::Uncertain)
@@ -1128,6 +1129,23 @@ impl Service {
         // those intents independently of the active-run list on every tick.
         note(self.allocator.reap().await);
         failure.map_or(Ok(()), Err)
+    }
+    /// A terminal session turn retains unresolved Swarm evidence, but cannot
+    /// dispatch or resume workers. Recovery state, not member status, owns the
+    /// decision to include a run in live scheduling.
+    fn schedulable_runs(&self) -> Result<Vec<String>> {
+        self.db.with_connection(|db| {
+            let mut query = db.prepare(
+                "SELECT s.id FROM swarm_runs AS s
+                 LEFT JOIN session_recovery AS r
+                   ON r.id = substr(s.id, 1, instr(s.id || '.', '.') - 1)
+                 WHERE s.finished = 0 AND COALESCE(r.done, 0) = 0
+                 ORDER BY s.id",
+            )?;
+            Ok(query
+                .query_map([], |row| row.get(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?)
+        })
     }
     /// Reconciles one run and returns its directives with their dispatch order.
     async fn planned(&self, id: &str) -> Result<Vec<PendingEffect>> {
