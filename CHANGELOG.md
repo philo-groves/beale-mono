@@ -6,6 +6,8 @@
 
 #### Added
 
+- V2 OpenCode Browse remains disabled until enabled in Plugins. Its setup dialog provides copyable install and pairing commands, explains when pairing is complete, checks for Browse on the app-server host before enabling, and can be reopened from an enabled plugin card to connect a browser. The Windows pairing command uses Browse's installed path so it works in a terminal opened before installation. Protocol 3.52 adds host-reported Browse availability; rebuild Desktop and app-server together.
+
 - V2 saved agent responses show a muted copy button and local completion time. Older responses without a recorded time still support copying; the latest response in each existing session uses its saved last-message time. Protocol 3.51 requires updating Desktop and app servers together.
 
 - V2 session questions and Guardian decisions replace the composer with explicit choices and an Other text answer. Only the requesting agent waits; independent Swarm agents continue. Pending questions survive reconnects and preserve the unsent composer draft.
@@ -337,6 +339,8 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 New Workspace loads the default large model for the draft's research domain when opening Import or changing domains, so a model catalog from another view does not block import.
 
 - V2 orchestrator transcripts select the latest turn for a persistent agent identity, and Desktop invalidates cached detail when that agent's status or completion changes.
 
@@ -1004,6 +1008,14 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 main-session Auto-Review and Guardian receive a bounded record of the same agent's recent successful tool calls, so checks can account for immediately preceding scope or terms reads. Tool content remains untrusted; recorded scope and rules still control authorization.
+
+- V2 subscription Auto-Review uses the provider's configured small model and Guardian uses its configured large model, independent of the active session model. Both retain the workspace research mode and Daybreak selection.
+
+- V2 Auto-Review retries once when OpenAI selects Standard for a requested Daybreak program, and treats OpenAI `server_is_overloaded` as transient. A repeated mismatch still blocks the tool; no tool runs without a valid review.
+
+- V2 plugin listing and enablement return saved status without waiting for MCP startup. A slow or unpaired Browse process no longer times out Desktop's plugin requests; tools still initialize when a session loads the plugin.
 
 - V2 Auto-Review and Guardian use the recorded workspace research mode for model selection and Daybreak routing. Non-Security sessions no longer fail tool review because a different mode’s Daybreak setting rejects their selected model.
 

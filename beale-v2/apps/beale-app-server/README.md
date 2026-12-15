@@ -66,7 +66,19 @@ and safety rules, including after reconnect. Update app servers and packaged
 runners together; legacy pending executions without an approval fingerprint
 cannot start. See [guest authorization](docs/guest-runner.md#guest-tool-authorization).
 
-Auto-Review accepts up to 512 KiB for the complete serialized tool request and workspace context, including JSON escaping. Review retains all supplied scope and arguments. Larger inputs fail closed with guidance to split the operation while preserving authorization scope; provider context limits can still cause review to be unavailable. Reviewer calls using the same provider and authentication mode run in sequence; provider rate limits trigger bounded backoff before review fails closed. An unavailable review pauses Goal Mode after saving the affected turn.
+Auto-Review uses the active provider's configured small model; Guardian uses
+that provider's configured large model. Neither stage inherits the session
+model. Both use the workspace research mode for Daybreak selection. For OpenAI
+subscriptions, saved defaults are checked against the local mode-filtered model
+catalog before review.
+
+Main-session reviews include up to four recent successful calls by the same
+agent from the current turn. Their arguments and redacted outputs are bounded
+and treated as untrusted evidence of preceding activity, not as instructions
+or a new authorization source. If the review request is near its size limit,
+older activity is omitted before scope or the proposed call is truncated.
+
+Auto-Review accepts up to 512 KiB for the complete serialized tool request and workspace context, including JSON escaping. Review retains all supplied scope and arguments. Larger inputs fail closed with guidance to split the operation while preserving authorization scope; provider context limits can still cause review to be unavailable. Reviewer calls using the same provider and authentication mode run in sequence; provider rate limits trigger bounded backoff before review fails closed. OpenAI overloads also receive a bounded retry. If OpenAI selects Standard for an explicit Daybreak request, Beale discards that response and retries once; a second mismatch leaves review unavailable and the tool unrun. An unavailable review pauses Goal Mode after saving the affected turn.
 
 Protocol 3.41 reports Swarm agents with a pending Stop request as stopping and exposes the durable stop state on recovery lookup. After all unfinished guest leases expire, an authenticated operator action may fence those assignments and record interrupted outcomes so the stopped turn can close. This does not establish that external guest processes exited. Update Desktop and app servers together.
 

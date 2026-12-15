@@ -1552,6 +1552,8 @@ pub mod v1 {
         pub mcp_prompt_count: u32,
         #[prost(uint32, tag = "14")]
         pub mcp_resource_count: u32,
+        #[prost(bool, tag = "15")]
+        pub browse_available: bool,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1962,7 +1964,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 51;
+pub const PROTOCOL_MINOR: u32 = 52;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;
@@ -2361,5 +2363,22 @@ mod finding_rating_wire_tests {
                 event
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod browse_availability_tests {
+    use super::v1::PluginSummary;
+    use prost::Message;
+
+    #[test]
+    fn plugin_summary_round_trips_browse_availability() {
+        let summary = PluginSummary {
+            name: "opencode-browse".into(),
+            browse_available: true,
+            ..Default::default()
+        };
+        let decoded = PluginSummary::decode(summary.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded.browse_available);
     }
 }

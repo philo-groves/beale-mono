@@ -936,6 +936,7 @@ message PluginSummary {
   uint32 asset_count = 12;
   uint32 mcp_prompt_count = 13;
   uint32 mcp_resource_count = 14;
+  bool browse_available = 15;
 }
 
 message ListPluginsResponse {

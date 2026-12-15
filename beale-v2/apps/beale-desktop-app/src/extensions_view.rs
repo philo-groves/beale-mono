@@ -22,7 +22,8 @@ use crate::{
     connection,
     form_controls::{icon_action_button, toggle_button},
     icons::{
-        CHEVRON_DOWN, CHEVRON_UP, FEATURES, INFO, OPENCODE_BROWSE, PLUGINS, PLUS, RESEARCH_KITS,
+        CHEVRON_DOWN, CHEVRON_UP, COPY, FEATURES, INFO, OPENCODE_BROWSE, PLUGINS, PLUS,
+        RESEARCH_KITS,
     },
     in_place_menu, modal_dialog, ui_font,
     workspace_creation::field,
@@ -124,6 +125,7 @@ pub(crate) struct PluginEntry {
     pub(crate) name: String,
     pub(crate) description: String,
     pub(crate) installed: bool,
+    pub(crate) browse_available: bool,
     pub(crate) skills: usize,
     pub(crate) mcp_servers: usize,
     pub(crate) workspace_ids: Vec<String>,
@@ -265,6 +267,7 @@ fn from_wire(plugin: PluginSummary) -> Result<PluginEntry, String> {
                 || plugin.mcp_resource_count != 0))
         || !valid_workspace_ids(&plugin.workspace_ids)
         || (plugin.all_workspaces && !plugin.workspace_ids.is_empty())
+        || (plugin.name != "opencode-browse" && plugin.browse_available)
     {
         return Err("Invalid plugin catalog".to_owned());
     }
@@ -272,6 +275,7 @@ fn from_wire(plugin: PluginSummary) -> Result<PluginEntry, String> {
         name: plugin.name,
         description: plugin.description,
         installed: plugin.installed,
+        browse_available: plugin.browse_available,
         skills: plugin.skill_count as usize,
         mcp_servers: plugin.mcp_server_count as usize,
         workspace_ids: plugin.workspace_ids,
@@ -480,22 +484,23 @@ async fn set_workspace_scope(
 
 async fn install(client: &Client, addr: SocketAddr, name: &str) -> Result<PluginEntry, String> {
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
-    let response: PluginSummary = decode(
-        client
-            .post(format!("http://{addr}{PLUGIN_INSTALL_PATH}"))
-            .bearer_auth(token)
-            .header("content-type", PROTOBUF_CONTENT_TYPE)
-            .body(
-                InstallPluginRequest {
-                    name: name.to_owned(),
-                }
-                .encode_to_vec(),
-            )
-            .send()
-            .await
-            .map_err(|_| "Could not install plugin".to_owned())?,
-    )
-    .await?;
+    let reply = client
+        .post(format!("http://{addr}{PLUGIN_INSTALL_PATH}"))
+        .bearer_auth(token)
+        .header("content-type", PROTOBUF_CONTENT_TYPE)
+        .body(
+            InstallPluginRequest {
+                name: name.to_owned(),
+            }
+            .encode_to_vec(),
+        )
+        .send()
+        .await
+        .map_err(|_| "Could not install plugin".to_owned())?;
+    if name == "opencode-browse" && reply.status() == StatusCode::PRECONDITION_FAILED {
+        return Err("Browse is not installed on the app server.".to_owned());
+    }
+    let response: PluginSummary = decode(reply).await?;
     if response.name != name || !response.installed {
         return Err("Invalid install response".to_owned());
     }
@@ -1151,10 +1156,177 @@ fn start_install(state: &mut State, name: String) {
                         state.plugins.push(plugin);
                     }
                 }
+                Err(error)
+                    if name == "opencode-browse"
+                        && error == "Browse is not installed on the app server." =>
+                {
+                    state.plugin_browse_setup_open = true;
+                    state.plugin_error.clear();
+                    start_load(state);
+                }
                 Err(error) => state.plugin_error = error,
             }
         });
     });
+}
+
+#[cfg(windows)]
+const BROWSE_INSTALL_COMMAND: &str =
+    "& ([scriptblock]::Create((irm https://opencode.ai/browse/install.ps1))) --agent none";
+#[cfg(not(windows))]
+const BROWSE_INSTALL_COMMAND: &str =
+    "curl -fsSL https://opencode.ai/browse/install | bash -s -- --agent none";
+#[cfg(windows)]
+const BROWSE_PAIR_COMMAND: &str = "& \"$env:USERPROFILE\\.local\\bin\\browse.exe\" pair";
+#[cfg(not(windows))]
+const BROWSE_PAIR_COMMAND: &str = "browse pair";
+
+fn open_browse_setup(state: &mut State) {
+    state.plugin_browse_setup_open = true;
+    start_load(state);
+}
+
+fn close_browse_setup(state: &mut State) {
+    state.plugin_browse_setup_open = false;
+}
+
+fn browse_ready(state: &State) -> bool {
+    !state.plugin_loading
+        && state.plugin_error.is_empty()
+        && state.plugin_installing.is_none()
+        && matches!(state.connection, ConnectionStatus::Connected { .. })
+        && state
+            .plugins
+            .iter()
+            .any(|plugin| plugin.name == "opencode-browse" && plugin.browse_available)
+}
+
+pub(crate) fn browse_setup_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
+    let ready = browse_ready(state);
+    let installed = state
+        .plugins
+        .iter()
+        .any(|plugin| plugin.name == "opencode-browse" && plugin.installed);
+    let status = if state.plugin_loading {
+        "Checking Browse on the app server…"
+    } else if !state.plugin_error.is_empty() {
+        "Could not check Browse. Try again."
+    } else if ready {
+        "Browse is installed on the app server. Browser connection is checked separately."
+    } else {
+        "Browse is not installed on the app server."
+    };
+    let body = col()
+        .w_full()
+        .gap(14.0)
+        .child(
+            text("Run this command on the app-server host. The installer guides browser extension pairing. Beale configures the MCP connection, so no other agent needs to be selected.")
+                .font(ui_font(14.0, 400.0))
+                .color(theme.color("#b8b8b8"))
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(theme.color("#282828"))
+                .child(
+                    text(BROWSE_INSTALL_COMMAND)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .selectable(true)
+                        .font(ui_font(13.0, 400.0))
+                        .color(theme.color("#e2e2e2"))
+                        .wrap(),
+                )
+                .child(
+                    icon_action_button("browse-install-copy", "Copy Browse install command", &COPY, theme)
+                        .on_press_tx(|_: &mut State, tx| tx.copy(BROWSE_INSTALL_COMMAND)),
+                ),
+        )
+        .child(
+            text("If the installer says 'Connected to your browser', pairing is complete. If the extension still says it is not paired, run the command below on the app-server host and enter its code in the extension. Keep that browser open when a session uses Browse.")
+                .font(ui_font(13.0, 400.0))
+                .color(theme.color("#b8b8b8"))
+                .wrap(),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .padding(10.0)
+                .radius(8.0)
+                .fill(theme.color("#282828"))
+                .child(
+                    text(BROWSE_PAIR_COMMAND)
+                        .grow(1.0)
+                        .selectable(true)
+                        .font(ui_font(13.0, 400.0))
+                        .color(theme.color("#e2e2e2")),
+                )
+                .child(
+                    icon_action_button("browse-pair-copy", "Copy Browse pair command", &COPY, theme)
+                        .on_press_tx(|_: &mut State, tx| tx.copy(BROWSE_PAIR_COMMAND)),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .child(
+                    text(status)
+                        .grow(1.0)
+                        .font(ui_font(13.0, 400.0))
+                        .color(theme.color(if ready { "#a8d5a8" } else { "#b8b8b8" })),
+                )
+                .child(
+                    crate::form_button("Check Again", theme)
+                        .key("browse-install-check")
+                        .disabled(state.plugin_loading)
+                        .on_press(start_load),
+                ),
+        );
+    let mut enable =
+        modal_dialog::footer_button(if installed { "Done" } else { "Enable Browse" }, theme)
+            .key("browse-install-enable")
+            .disabled(!installed && !ready);
+    if installed {
+        enable = enable.on_press(close_browse_setup);
+    } else if ready {
+        enable = enable.on_press(|state: &mut State| {
+            if browse_ready(state) {
+                close_browse_setup(state);
+                start_install(state, "opencode-browse".to_owned());
+            }
+        });
+    }
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .child(el().grow(1.0))
+        .child(
+            modal_dialog::footer_button("Cancel", theme)
+                .key("browse-install-cancel")
+                .on_press(close_browse_setup),
+        )
+        .child(enable);
+    modal_dialog::render(
+        modal_dialog::DialogSpec {
+            key: "browse-install-dialog",
+            title: "Set Up OpenCode Browse",
+            width: 600.0,
+            focus_return: "plugin-toggle-opencode-browse",
+        },
+        body,
+        actions,
+        theme,
+        close_browse_setup,
+    )
 }
 
 fn start_uninstall(state: &mut State, name: String) {
@@ -1546,6 +1718,8 @@ fn plugin_card(
         action = action.on_press(move |state: &mut State| {
             if installed {
                 start_uninstall(state, name.clone());
+            } else if name == "opencode-browse" {
+                open_browse_setup(state);
             } else {
                 start_install(state, name.clone());
             }
@@ -1561,7 +1735,7 @@ fn plugin_card(
         let id = plugin.name.clone();
         move |state: &mut State| start_manifest(state, id.clone())
     });
-    col()
+    let mut card = col()
         .key(format!("plugin-item-{}", plugin.name))
         .w_full()
         .min_w(0.0)
@@ -1625,7 +1799,16 @@ fn plugin_card(
                     el().size(0.0, 0.0)
                 })
                 .child(el().grow(1.0)),
-        )
+        );
+    if plugin.name == "opencode-browse" && plugin.installed {
+        card = card.child(
+            crate::form_button("Connect Browser", theme)
+                .key("browse-connect-browser")
+                .mt(8.0)
+                .on_press(open_browse_setup),
+        );
+    }
+    card
 }
 
 /// Card mark (40) plus its gap (10) beside a card title.
@@ -2451,6 +2634,52 @@ mod tests {
     }
 
     #[test]
+    fn browse_setup_waits_for_host_detection_before_enabling() {
+        #[cfg(windows)]
+        assert_eq!(
+            BROWSE_PAIR_COMMAND,
+            "& \"$env:USERPROFILE\\.local\\bin\\browse.exe\" pair"
+        );
+        let mut state = crate::visual_preview::fixture("plugins");
+        state.connection = ConnectionStatus::Connected {
+            major: beale_contracts::PROTOCOL_MAJOR,
+            minor: beale_contracts::PROTOCOL_MINOR,
+        };
+        state.plugins.push(PluginEntry {
+            name: "opencode-browse".into(),
+            description: "Example browser plugin".into(),
+            installed: false,
+            browse_available: false,
+            skills: 1,
+            mcp_servers: 1,
+            workspace_ids: Vec::new(),
+            all_workspaces: true,
+        });
+        state.plugin_browse_setup_open = true;
+        assert!(!browse_ready(&state));
+        let mut runtime = Runtime::new(state, crate::view, (900.0, 800.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("browse-install-copy").is_some());
+        assert!(runtime.find("browse-pair-copy").is_some());
+        assert!(runtime.find("browse-install-cancel").is_some());
+        let (x, y) = runtime.find("browse-install-enable").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        assert!(runtime.state.plugin_browse_setup_open);
+
+        runtime.state.plugins[0].browse_available = true;
+        assert!(browse_ready(&runtime.state));
+        runtime.state.plugin_loading = true;
+        assert!(!browse_ready(&runtime.state));
+
+        runtime.state.plugin_loading = false;
+        runtime.state.plugin_browse_setup_open = false;
+        runtime.state.plugins[0].installed = true;
+        runtime.frame(0.0);
+        assert!(runtime.find("browse-connect-browser").is_some());
+    }
+
+    #[test]
     fn plugin_tabs_partition_the_full_catalog() {
         let mut state = State {
             plugins: vec![
@@ -2458,6 +2687,7 @@ mod tests {
                     name: "example-one".to_owned(),
                     description: "First example".to_owned(),
                     installed: false,
+                    browse_available: false,
                     skills: 1,
                     mcp_servers: 0,
                     workspace_ids: Vec::new(),
@@ -2467,6 +2697,7 @@ mod tests {
                     name: "example-two".to_owned(),
                     description: "Second example".to_owned(),
                     installed: true,
+                    browse_available: false,
                     skills: 1,
                     mcp_servers: 0,
                     workspace_ids: Vec::new(),
@@ -2562,6 +2793,7 @@ mod tests {
             name: "example-plugin".to_owned(),
             description: "Example plugin".to_owned(),
             installed: true,
+            browse_available: false,
             skills: 0,
             mcp_servers: 0,
             workspace_ids: Vec::new(),

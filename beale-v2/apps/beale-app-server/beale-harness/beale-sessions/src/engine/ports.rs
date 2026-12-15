@@ -464,6 +464,7 @@ impl AgentPorts for EnginePorts<'_> {
                 mode: self.mode,
                 model: &self.active_model.model,
             },
+            review_history: &self.tool_rows,
             definitions: self.definitions,
             callable_plugins: self.callable_plugins,
             redactor: self.redactor,

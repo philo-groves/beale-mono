@@ -12,6 +12,8 @@ impl State {
                 })
                 .and_then(|workspace| WorkspaceMode::try_from(workspace.mode).ok())
                 .unwrap_or_default()
+        } else if self.primary_view == PrimaryView::WorkspaceCreation {
+            self.workspace_draft.mode
         } else {
             self.daybreak_research_mode
         }
@@ -117,6 +119,57 @@ mod tests {
         assert!(state.model_catalog_research_modes[index].is_none());
         assert_eq!(state.daybreak_research_mode, WorkspaceMode::Security);
         assert_eq!(state.model_research_mode(), WorkspaceMode::Ciphers);
+    }
+
+    #[test]
+    fn workspace_import_uses_the_draft_mode_for_model_catalogs() {
+        let mut state = State {
+            primary_view: PrimaryView::NewResearch,
+            new_research_workspace_id: Some("workspace-example".into()),
+            workspaces: vec![WorkspaceSummary {
+                id: "workspace-example".into(),
+                mode: WorkspaceMode::Ciphers as i32,
+                ..Default::default()
+            }],
+            daybreak_research_mode: WorkspaceMode::Ciphers,
+            lead_provider: Some(Provider::OpenAi),
+            ..State::default()
+        };
+        state.auth_status[Provider::OpenAi.index()].subscription = true;
+        let index = catalog_index(Provider::OpenAi, AuthMethod::Subscription);
+        state.model_catalog_research_modes[index] = Some(WorkspaceMode::Ciphers);
+        state.model_catalogs[index] = Some(provider_models::ModelCatalog {
+            models: vec![provider_models::ModelEntry {
+                id: "example-model".into(),
+                name: "Example Model".into(),
+            }],
+            lead: "example-model".into(),
+            small: "example-model".into(),
+        });
+        assert_eq!(state.model_research_mode(), WorkspaceMode::Ciphers);
+        state.start_workspace_creation();
+        assert_eq!(state.model_research_mode(), WorkspaceMode::Security);
+        assert!(state.model_catalogs[index].is_none());
+        assert!(state.model_catalog_research_modes[index].is_none());
+
+        state.model_catalogs[index] = Some(provider_models::ModelCatalog {
+            models: vec![provider_models::ModelEntry {
+                id: "example-model".into(),
+                name: "Example Model".into(),
+            }],
+            lead: "example-model".into(),
+            small: "example-model".into(),
+        });
+        state.model_catalog_research_modes[index] = Some(WorkspaceMode::Security);
+        assert_eq!(
+            new_research::default_model(&state).unwrap().id,
+            "example-model"
+        );
+
+        state.workspace_draft.select_mode(WorkspaceMode::History);
+        state.reconcile_model_catalog_scope();
+        assert_eq!(state.model_research_mode(), WorkspaceMode::History);
+        assert!(state.model_catalogs[index].is_none());
     }
 
     #[test]

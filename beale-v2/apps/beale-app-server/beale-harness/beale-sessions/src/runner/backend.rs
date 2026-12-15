@@ -763,6 +763,7 @@ impl Backend for HostBackend {
                                         name: &call.name,
                                         arguments,
                                         workspace_context: &review_context,
+                                        recent_tool_calls: &[],
                                     },
                                 )
                                 .await
@@ -826,6 +827,7 @@ impl Backend for HostBackend {
                         mode,
                         model: &model,
                     },
+                    review_history: &[],
                     definitions: &definitions,
                     callable_plugins: &callable_plugins,
                     redactor: &redactor,

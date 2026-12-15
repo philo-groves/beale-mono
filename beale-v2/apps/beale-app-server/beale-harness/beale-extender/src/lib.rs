@@ -361,6 +361,8 @@ impl Catalog {
             asset_count,
             mcp_prompt_count: 0,
             mcp_resource_count: 0,
+            browse_available: expected_name == "opencode-browse"
+                && mcp_runtime::browse_executable().is_some(),
             workspace_ids: Vec::new(),
             all_workspaces: true,
         })
@@ -468,9 +470,10 @@ impl Catalog {
         Ok(count)
     }
 
-    async fn mcp_detail_counts(&self, name: &str) -> (u32, u32) {
+    async fn mcp_counts(&self, name: &str) -> (u32, u32, u32) {
         let servers = self.active_servers(name).await;
         (
+            servers.values().map(|s| s.tool_count).sum(),
             servers.values().map(|s| s.prompt_count).sum(),
             servers.values().map(|s| s.resource_count).sum(),
         )
@@ -523,21 +526,11 @@ impl Catalog {
         Vec::new()
     }
 
-    async fn retain_installed(&self, installed: &HashSet<&str>) {
-        let removed = self
-            .active
-            .lock()
-            .await
-            .keys()
-            .filter(|name| !installed.contains(name.as_str()))
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in removed {
-            self.deactivate(&name).await;
-        }
-    }
-
     fn install(&self, db: &HostDatabase, name: &str) -> Result<Option<PluginSummary>> {
+        ensure!(
+            name != "opencode-browse" || mcp_runtime::browse_executable().is_some(),
+            "Browse is not installed on this app server"
+        );
         let Some(root) = self.package(name)? else {
             return Ok(None);
         };
@@ -683,27 +676,13 @@ async fn list_route(
         .catalog
         .list(&state.db)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let installed = plugins
-        .iter()
-        .filter(|plugin| plugin.installed)
-        .map(|plugin| plugin.name.as_str())
-        .collect();
-    state.catalog.retain_installed(&installed).await;
     for plugin in &mut plugins {
         if plugin.installed && plugin.has_mcp_server {
-            plugin.mcp_tool_count = 0;
-            plugin.mcp_prompt_count = 0;
-            plugin.mcp_resource_count = 0;
-            if let Ok(Ok(count)) = timeout(
-                Duration::from_secs(25),
-                state.catalog.activate(&plugin.name),
-            )
-            .await
-            {
-                plugin.mcp_tool_count = count;
-                (plugin.mcp_prompt_count, plugin.mcp_resource_count) =
-                    state.catalog.mcp_detail_counts(&plugin.name).await;
-            }
+            (
+                plugin.mcp_tool_count,
+                plugin.mcp_prompt_count,
+                plugin.mcp_resource_count,
+            ) = state.catalog.mcp_counts(&plugin.name).await;
         }
     }
     Ok((
@@ -728,26 +707,14 @@ async fn install_route(
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let request = InstallPluginRequest::decode(body).map_err(|_| StatusCode::BAD_REQUEST)?;
-    let mut plugin = state
+    if request.name == "opencode-browse" && mcp_runtime::browse_executable().is_none() {
+        return Err(StatusCode::PRECONDITION_FAILED);
+    }
+    let plugin = state
         .catalog
         .install(&state.db, &request.name)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
-    if plugin.has_mcp_server {
-        plugin.mcp_tool_count = 0;
-        plugin.mcp_prompt_count = 0;
-        plugin.mcp_resource_count = 0;
-        if let Ok(Ok(count)) = timeout(
-            Duration::from_secs(25),
-            state.catalog.activate(&plugin.name),
-        )
-        .await
-        {
-            plugin.mcp_tool_count = count;
-            (plugin.mcp_prompt_count, plugin.mcp_resource_count) =
-                state.catalog.mcp_detail_counts(&plugin.name).await;
-        }
-    }
     Ok((
         [(header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)],
         plugin.encode_to_vec(),
@@ -905,6 +872,10 @@ mod tests {
         let browse = &plugins[0];
         assert_eq!(browse.name, "opencode-browse");
         assert!(!browse.installed);
+        assert_eq!(
+            browse.browse_available,
+            mcp_runtime::browse_executable().is_some()
+        );
         assert_eq!((browse.skill_count, browse.mcp_server_count), (1, 1));
         let package = catalog.package("opencode-browse").unwrap().unwrap();
         assert!(package.starts_with(&catalog.root));
@@ -1040,7 +1011,7 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         .await
         .unwrap();
         assert_eq!(catalog.activate("example-tools").await.unwrap(), 2);
-        assert_eq!(catalog.mcp_detail_counts("example-tools").await, (1, 2));
+        assert_eq!(catalog.mcp_counts("example-tools").await, (2, 1, 2));
         let runtime = PluginRuntime {
             catalog: catalog.clone(),
             db: db.clone(),
@@ -1165,7 +1136,9 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         )
         .unwrap();
         let db = HostDatabase::open(&root).unwrap();
-        let app = router("example-token".to_owned(), db.clone(), root.clone()).unwrap();
+        let runtime = PluginRuntime::new(db.clone(), root.clone()).unwrap();
+        let runtime_catalog = runtime.catalog.clone();
+        let app = router_with_runtime("example-token".to_owned(), runtime).unwrap();
         let unauthorized = app
             .clone()
             .oneshot(
@@ -1245,6 +1218,40 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
         assert_eq!(plugin.name, "example-tools");
         assert!(plugin.installed);
         assert_eq!(db.installed_plugin_names().unwrap(), ["example-tools"]);
+        assert!(
+            runtime_catalog
+                .active_plugin("example-tools")
+                .await
+                .is_none()
+        );
+        let listed_after_install = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(PLUGINS_PATH)
+                    .header(header::AUTHORIZATION, "Bearer example-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed_after_install.status(), StatusCode::OK);
+        let bytes = to_bytes(listed_after_install.into_body(), 64_000)
+            .await
+            .unwrap();
+        let listed = ListPluginsResponse::decode(bytes).unwrap();
+        assert!(
+            listed
+                .plugins
+                .iter()
+                .any(|plugin| plugin.name == "example-tools" && plugin.installed)
+        );
+        assert!(
+            runtime_catalog
+                .active_plugin("example-tools")
+                .await
+                .is_none()
+        );
 
         db.replace_workspaces(&[WorkspaceRow {
             mode: Some(beale_contracts::workspace_mode::WorkspaceMode::Security),

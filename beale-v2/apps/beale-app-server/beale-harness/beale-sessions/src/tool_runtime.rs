@@ -240,6 +240,8 @@ pub(crate) struct ToolRuntime<'a> {
     pub agent_role: &'a str,
     pub workspace: &'a Path,
     pub review: ReviewTarget<'a>,
+    /// Completed calls from the current turn, before the proposed call.
+    pub review_history: &'a [ToolCallRow],
     /// Tool definitions offered to this agent; anything else is unavailable.
     pub definitions: &'a [Value],
     pub callable_plugins: &'a HashSet<String>,
@@ -263,33 +265,38 @@ impl ToolRuntime<'_> {
         let Ok(research_mode) = self.state.db.registered_workspace_mode(self.workspace_id) else {
             return scope_unavailable();
         };
+        let recent = recent_review_calls(self.review_history, self.agent_role, self.redactor);
         review_current_scope(
             self.state,
             self.workspace_id,
             self.session_id,
             self.current_user_prompt,
-            |context| async move {
-                crate::questions::review(
-                    self.state,
-                    &crate::questions::Owner {
-                        workspace: self.workspace_id,
-                        session: self.session_id,
-                        agent: self.agent_id,
-                        role: self.agent_role,
-                        operation: call_id,
-                        assignment: self.question_assignment,
-                    },
-                    ReviewRequest {
-                        provider: self.review.provider,
-                        mode: self.review.mode,
-                        model: self.review.model,
-                        research_mode,
-                        name,
-                        arguments,
-                        workspace_context: &context,
-                    },
-                )
-                .await
+            |context| {
+                let recent = &recent;
+                async move {
+                    crate::questions::review(
+                        self.state,
+                        &crate::questions::Owner {
+                            workspace: self.workspace_id,
+                            session: self.session_id,
+                            agent: self.agent_id,
+                            role: self.agent_role,
+                            operation: call_id,
+                            assignment: self.question_assignment,
+                        },
+                        ReviewRequest {
+                            provider: self.review.provider,
+                            mode: self.review.mode,
+                            model: self.review.model,
+                            research_mode,
+                            name,
+                            arguments,
+                            workspace_context: &context,
+                            recent_tool_calls: recent,
+                        },
+                    )
+                    .await
+                }
             },
         )
         .await
@@ -696,9 +703,64 @@ impl ToolRuntime<'_> {
     }
 }
 
+fn recent_review_calls(
+    history: &[ToolCallRow],
+    agent_role: &str,
+    redactor: &Redactor,
+) -> Vec<ToolCallRow> {
+    let mut recent = history
+        .iter()
+        .rev()
+        .filter(|row| !row.is_error && row.agent_role == agent_role)
+        .take(4)
+        .cloned()
+        .collect::<Vec<_>>();
+    recent.reverse();
+    for row in &mut recent {
+        row.arguments = redactor.redact(&row.arguments).into_owned();
+    }
+    recent
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_review_calls_use_only_successful_same_agent_receipts() {
+        let row = |ordinal: i64, role: &str, is_error: bool| ToolCallRow {
+            id: format!("call-example-{ordinal}"),
+            turn_number: 1,
+            ordinal,
+            name: "plugin_call".into(),
+            summary: "Synthetic page read".into(),
+            arguments: r#"{"input":"secret-example"}"#.into(),
+            output: "Synthetic page content".into(),
+            is_error,
+            agent_role: role.into(),
+            created_at_ms: ordinal,
+        };
+        let history = vec![
+            row(0, "main", false),
+            row(1, "other", false),
+            row(2, "main", true),
+            row(3, "main", false),
+            row(4, "main", false),
+            row(5, "main", false),
+            row(6, "main", false),
+        ];
+        let redactor = Redactor::new(vec!["secret-example".into()]);
+        let recent = recent_review_calls(&history, "main", &redactor);
+        assert_eq!(
+            recent.iter().map(|row| row.ordinal).collect::<Vec<_>>(),
+            [3, 4, 5, 6]
+        );
+        assert!(
+            recent
+                .iter()
+                .all(|row| !row.arguments.contains("secret-example"))
+        );
+    }
 
     #[test]
     fn review_policy_covers_base_and_feature_tools_but_not_orchestration() {

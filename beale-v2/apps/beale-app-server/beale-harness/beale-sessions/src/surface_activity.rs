@@ -260,6 +260,7 @@ mod tests {
                 mode: beale_providers::AuthMode::ApiKey,
                 model: "example-model",
             },
+            review_history: &[],
             definitions: &definitions,
             callable_plugins: &plugins,
             redactor: &redactor,

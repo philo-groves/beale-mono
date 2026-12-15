@@ -870,6 +870,7 @@ struct State {
     feature_details_error: String,
     feature_details_generation: u64,
     plugin_add_dialog_open: bool,
+    plugin_browse_setup_open: bool,
     plugin_source_edit: TextEdit,
     plugin_manifest_name: Option<String>,
     plugin_manifest_text: String,
@@ -1218,6 +1219,7 @@ impl Default for State {
             feature_details_error: String::new(),
             feature_details_generation: 0,
             plugin_add_dialog_open: false,
+            plugin_browse_setup_open: false,
             plugin_source_edit: TextEdit::new(""),
             plugin_manifest_name: None,
             plugin_manifest_text: String::new(),
@@ -1544,6 +1546,7 @@ impl State {
                 } else {
                     tab
                 };
+                self.reconcile_model_catalog_scope();
             }
             ViewLocation::Workspace(id, tab) => {
                 self.primary_view = PrimaryView::Workspace;
@@ -1625,6 +1628,7 @@ impl State {
         }
         self.check_open_workspace_tab();
         self.plugin_add_dialog_open = false;
+        self.plugin_browse_setup_open = false;
         self.plugin_source_edit.clear();
         self.plugin_manifest_name = None;
         self.plugin_manifest_text.clear();
@@ -3651,7 +3655,13 @@ fn start_workspace_import(state: &mut State) {
         return;
     }
     let Some(model) = new_research::default_model(state) else {
-        state.workspace_draft.error = Some("Configure a default large model before importing.");
+        state.workspace_draft.error = Some(if state.model_loading.iter().any(|loading| *loading) {
+            "Loading provider models. Try importing again in a moment."
+        } else if state.model_errors.iter().any(|error| !error.is_empty()) {
+            "Could not load provider models. Check Providers and retry."
+        } else {
+            "Configure a default large model before importing."
+        });
         return;
     };
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
@@ -4465,6 +4475,9 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
                 && let Ok(mode) = beale_contracts::workspace_mode::WorkspaceMode::try_from(value)
             {
                 state.workspace_draft.select_mode(mode);
+                if state.primary_view == PrimaryView::WorkspaceCreation {
+                    state.reconcile_model_catalog_scope();
+                }
             }
         }
         SelectionMenu::ResearchKit => {
@@ -7546,6 +7559,11 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.primary_view == PrimaryView::Extensions && state.plugin_add_dialog_open {
         for layer in extensions_view::add_dialog(state, theme) {
+            window = window.child(layer);
+        }
+    }
+    if state.primary_view == PrimaryView::Extensions && state.plugin_browse_setup_open {
+        for layer in extensions_view::browse_setup_dialog(state, theme) {
             window = window.child(layer);
         }
     }

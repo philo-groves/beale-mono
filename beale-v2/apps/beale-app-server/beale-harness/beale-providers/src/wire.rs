@@ -354,6 +354,7 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
             failure.code.as_deref(),
             Some(
                 "server_error"
+                    | "server_is_overloaded"
                     | "rate_limit_exceeded"
                     | "overloaded_error"
                     | "api_error"
@@ -379,6 +380,11 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
                 | "OpenAI WebSocket send failed"
         )
     })
+}
+
+/// Whether OpenAI selected a different Cyber program than the explicit request.
+pub fn provider_error_daybreak_mismatch(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<DaybreakSelectionError>().is_some()
 }
 
 pub fn provider_error_rate_limited(error: &anyhow::Error) -> bool {
@@ -2435,6 +2441,15 @@ mod tests {
             .into();
             assert!(provider_error_retryable(&error));
         }
+        let overloaded: anyhow::Error = ProviderFailure {
+            kind: FailureKind::Failed,
+            code: Some("server_is_overloaded".into()),
+            param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: None,
+        }
+        .into();
+        assert!(provider_error_retryable(&overloaded));
         for code in [
             "insufficient_quota",
             "billing_hard_limit_reached",
@@ -2896,6 +2911,8 @@ mod tests {
         let mismatch = error.downcast_ref::<DaybreakSelectionError>().unwrap();
         assert_eq!(mismatch.phase, "done");
         assert!(mismatch.response_id.is_none());
+        assert!(provider_error_daybreak_mismatch(&error));
+        assert!(!provider_error_retryable(&error));
         assert!(safe_diagnostic_id(Some("unsafe\nrequest")).is_none());
         assert!(safe_diagnostic_id(Some(&"x".repeat(129))).is_none());
     }
@@ -3130,6 +3147,17 @@ mod tests {
                 Provider::OpenAi,
                 AuthMode::Subscription,
                 "gpt-5.6-sol",
+                &store,
+                beale_contracts::workspace_mode::WorkspaceMode::Security,
+            )
+            .unwrap(),
+            Some("daybreak_blue")
+        );
+        assert_eq!(
+            request_cyber_program(
+                Provider::OpenAi,
+                AuthMode::Subscription,
+                "gpt-6-luna",
                 &store,
                 beale_contracts::workspace_mode::WorkspaceMode::Security,
             )

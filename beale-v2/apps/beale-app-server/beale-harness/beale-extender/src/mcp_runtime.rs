@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
+    ffi::OsStr,
     net::IpAddr,
     path::{Path, PathBuf},
     time::Duration,
@@ -22,6 +23,81 @@ const LEGACY_VERSION: &str = "2025-11-25";
 const MAX_MESSAGE_BYTES: usize = 1_048_576;
 const MAX_TOOLS: usize = 4_096;
 const MAX_LIST_ENTRIES: usize = 4_096;
+
+fn browse_candidate(directory: &Path) -> Option<PathBuf> {
+    let path = directory.join(if cfg!(windows) {
+        "browse.exe"
+    } else {
+        "browse"
+    });
+    let metadata = std::fs::metadata(&path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    path.canonicalize().ok()
+}
+
+pub(crate) fn browse_executable() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH");
+    let search = path.as_deref().map(std::env::split_paths);
+    let directories = search.into_iter().flatten().chain(
+        std::env::var_os("XDG_BIN_HOME")
+            .filter(|path| Path::new(path).is_absolute())
+            .map(PathBuf::from),
+    );
+    #[cfg(windows)]
+    let directories = directories
+        .chain(std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".local/bin")));
+    #[cfg(not(windows))]
+    let directories = directories
+        .chain(std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/bin")));
+    directories
+        .into_iter()
+        .find_map(|directory| browse_candidate(&directory))
+}
+
+#[cfg(test)]
+mod browse_detection_tests {
+    use super::*;
+
+    #[test]
+    fn detects_an_installed_browse_binary() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "beale-browse-example-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        assert!(browse_candidate(&directory).is_none());
+        let binary = directory.join(if cfg!(windows) {
+            "browse.exe"
+        } else {
+            "browse"
+        });
+        std::fs::write(&binary, b"example executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            browse_candidate(&directory),
+            Some(binary.canonicalize().unwrap())
+        );
+        std::fs::remove_file(binary).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+}
 
 pub(super) struct RunningServer {
     transport: Transport,
@@ -500,7 +576,13 @@ async fn stdio(root: &Path, data_root: &Path, config: &Value) -> Result<Transpor
             !command.contains('/') && !command.contains('\\'),
             "invalid MCP executable token"
         );
-        command.into()
+        if command == "browse" {
+            browse_executable()
+                .map(PathBuf::into_os_string)
+                .unwrap_or_else(|| OsStr::new(command).to_os_string())
+        } else {
+            command.into()
+        }
     };
     let mut process = Command::new(executable);
     process.kill_on_drop(true);

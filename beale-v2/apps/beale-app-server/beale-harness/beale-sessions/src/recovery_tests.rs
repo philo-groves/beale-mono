@@ -257,6 +257,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
             mode: AuthMode::ApiKey,
             model: "model-example",
         },
+        review_history: &[],
         definitions: &definitions,
         callable_plugins: &plugins,
         redactor: &redactor,
@@ -1325,6 +1326,7 @@ async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_ans
         name: "plugin_call",
         arguments: &arguments,
         workspace_context: "Only publish the synthetic report to example.test.",
+        recent_tool_calls: &[],
     };
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let review = review_using(&state, &owner, &request, |context| {
