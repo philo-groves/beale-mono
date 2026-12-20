@@ -2,6 +2,7 @@
 //! lineage, allocation, guest startup, durable dispatch and control.
 pub mod allocation;
 mod artifacts;
+mod coverage;
 mod execution;
 pub(crate) mod goal;
 pub use goal::recover_joining_lead;
@@ -578,7 +579,12 @@ impl Service {
                 && !self.db.session_archived(&root.session_id)?,
             "Swarm session workspace is unavailable"
         );
-        for definition in beale_swarm::definitions() {
+        let oai948 = self.db.session_compute(&root.session_id)?.is_oai948();
+        let mut definitions = beale_swarm::definitions();
+        if oai948 {
+            definitions.push(beale_contracts::coverage::definition());
+        }
+        for definition in definitions {
             let name = definition["name"]
                 .as_str()
                 .context("missing Swarm tool name")?
@@ -609,11 +615,17 @@ impl Service {
                 .push(swarm::artifacts::CAPABILITY.into());
         }
         root.features.retain(|f| f.id != beale_swarm::FEATURE_ID);
-        let guidance = format!(
+        let mut guidance = format!(
             "{} This session permits up to {} concurrent Swarm agents, including the lead. Delegate independent, authorized work in small batches and avoid duplicate or speculative assignments. The harness admits queued agents gradually. This maximum can change during the session.",
             beale_swarm::GUIDANCE,
             crate::swarm_limit::get(&self.db, &root.session_id)?,
         );
+        if oai948 {
+            guidance = format!(
+                "{} Use Swarm status and messaging for coordination, and artifact tools to retain evidence. The host schedules scouts within the session capacity.",
+                crate::coverage::GUIDANCE
+            );
+        }
         root.features.push(FeatureBinding {
             id: beale_swarm::FEATURE_ID.into(),
             guidance,
@@ -673,6 +685,9 @@ impl Service {
     }
 
     pub(crate) fn answer_continuation(&self, assignment: &Assignment) -> Result<Option<String>> {
+        if self.db.session_compute(&assignment.session_id)?.is_oai948() {
+            return self.coverage_continuation(assignment);
+        }
         if assignment.role == "main" {
             return goal::continuation(self, assignment);
         }
@@ -908,6 +923,28 @@ impl Service {
                 && !self.db.session_archived(&run.session_id)?,
             "Swarm tools are unavailable"
         );
+        if self.db.session_compute(&run.session_id)?.is_oai948() {
+            ensure!(
+                name != beale_swarm::DELEGATE,
+                "OAI 948 workers are scheduled by the host"
+            );
+            if name == beale_contracts::coverage::TOOL {
+                ensure!(
+                    !run.agent(&agent)
+                        .is_none_or(|a| a.cancel_requested || a.status.terminal()),
+                    "Coverage assignment stopped"
+                );
+                let command = serde_json::from_value(arguments)?;
+                if matches!(command, beale_contracts::coverage::Command::Claim {}) {
+                    ensure!(
+                        !crate::time_limit::get(&self.db, &run.session_id)?
+                            .is_some_and(|limit| limit.soft(crate::time_limit::now_ms())),
+                        "Session time limit reached"
+                    );
+                }
+                return crate::coverage::command(&self.db, assignment, operation, command);
+            }
+        }
         if name == beale_swarm::DELEGATE {
             ensure!(
                 !crate::time_limit::get(&self.db, &run.session_id)?
@@ -1094,7 +1131,7 @@ impl Service {
                         || self
                             .journal
                             .observation(&agent.assignment_id, crate::runner::now())?
-                            .is_some();
+                            .is_some_and(|observation| !observation.completed);
                 if executing {
                     *occupied.entry(run.session_id.clone()).or_default() += 1;
                 }
@@ -1111,7 +1148,7 @@ impl Service {
                         || self
                             .journal
                             .observation(&agent.assignment_id, crate::runner::now())?
-                            .is_some();
+                            .is_some_and(|observation| !observation.completed);
                 if !already_occupied {
                     let limit = crate::swarm_limit::get(&self.db, &run.session_id)?;
                     let used = occupied.entry(run.session_id.clone()).or_default();
@@ -1320,6 +1357,7 @@ impl Service {
                     .observe(id, &agent.id, outcome, observation.uncertain)?;
             }
         }
+        self.schedule_coverage(id)?;
         self.store.plan(id)
     }
     async fn apply(&self, id: &str, effect: Directive) -> Result<()> {
@@ -1388,6 +1426,12 @@ impl Service {
                         }
                         _ => {}
                     }
+                }
+                if self.db.session_compute(&run.session_id)?.is_oai948() {
+                    assignment
+                        .tools
+                        .retain(|tool| tool.name != beale_swarm::DELEGATE);
+                    orchestrated_guidance(&mut assignment, crate::coverage::GUIDANCE);
                 }
                 // Never change a dispatched contract. Old queued templates can
                 // shed adapters the shipped worker cannot execute.

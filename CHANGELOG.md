@@ -6,6 +6,10 @@
 
 #### Added
 
+- V2 New Research adds OAI 948 with a single Find Audit Targets phase, durable coverage inspection, and explicit failed-item retries. Capacity, time limits, and compute selection reuse Classic Subagents.
+
+- V2 macOS Desktop launches from a Beale app bundle with its Dock icon and name. Source launches also apply the Dock image after native window creation. The monochrome menu-bar icon opens Beale, copies the local app-server endpoint, and opens the authenticator QR.
+
 - V2 OpenCode Browse remains disabled until enabled in Plugins. Its setup dialog provides copyable install and pairing commands, explains when pairing is complete, checks for Browse on the app-server host before enabling, and can be reopened from an enabled plugin card to connect a browser. The Windows pairing command uses Browse's installed path so it works in a terminal opened before installation. Protocol 3.52 adds host-reported Browse availability; rebuild Desktop and app-server together.
 
 - V2 saved agent responses show a muted copy button and local completion time. Older responses without a recorded time still support copying; the latest response in each existing session uses its saved last-message time. Protocol 3.51 requires updating Desktop and app servers together.
@@ -14,9 +18,9 @@
 
 - V2 OpenAI supports GPT-6.3 Astra when Daybreak is None. The Daybreak Mode form has a research-mode selector; Security defaults to Blue and other modes to None. The existing Security choice is retained, and inference routing uses each workspace's saved mode across app servers. Protocol 3.46 requires updating Desktop and participating app servers together.
 
-- V2 Swarm Status animates active agent hexagon edges and shows directional hexagon transfers for successful findings, surfaces, artifacts, and messages tool activity. Agent hexagons briefly grow for writes and shrink for nonempty reads; inference calls remain outside the visualization.
+- V2 Swarm Graph pulses outlined active agent hexagons and shows directional hexagon transfers for successful findings, surfaces, artifacts, and messages tool activity. Agent hexagons briefly grow for writes and shrink for nonempty reads; inference calls remain outside the visualization.
 
-- V2 Swarm Status Findings, Surfaces, and Artifacts cards show workspace totals and counts created in the selected session. Object-count API version 2 adds session-scoped counts; update Desktop and app servers together.
+- V2 Swarm Graph Findings, Surfaces, and Artifacts cards show workspace totals and counts created in the selected session. Object-count API version 2 adds session-scoped counts; update Desktop and app servers together.
 
 - V2 Swarm messaging has Workspace, Session, and Shout channels. Workspace preserves reusable notes across sessions; Session coordinates agents across runs in one session; Shout reaches agents sharing a Local Only host, VM, or container across workspaces and primary app servers. Recent peer Shouts are supplied before inference. Swarm schema 21 and app-server Swarm-compute schema 8 add channel and resource ownership; peer protocol 6 requires participating app servers to update together.
 
@@ -34,15 +38,21 @@
 
 - V2 session sidenav shows a separate Orchestrator activity card for orchestrated Swarms, with live spawn, cancellation, messaging, steering, and completion events.
 
-- V2 Swarm view places its title beside Status and Messaging tabs. Messaging shows the session's public and directed agent board messages in a flat list, loads earlier history on demand, and refreshes while open.
+- V2 Swarm view places its title beside Graph and Messaging tabs. Messaging shows the session's public and directed agent board messages in a flat list, loads earlier history on demand, and refreshes while open.
 
 - V2 command execution offers an installed-shell selector for POSIX `sh`, Bash, zsh, fish, PowerShell 7, Windows PowerShell, and Command Prompt. Linux guest images can use `sh` or zsh without Bash. macOS hosts and guests, and Linux guests with zsh as their login shell, use zsh for native commands. Protocol 3.36 and guest protocol 1.9 require updating Desktop, app servers, and guest runners together.
 
-- V2 Swarm Status stacks Inference, Findings, Surfaces, Artifacts, and Messages cards beside cluster honeycombs. Agent hexagons and the legend show their execution app-server colors; an adaptive grid places cluster labels immediately above their honeycombs. Execution snapshot API version 2 adds selected cluster identity and requires Desktop and app servers to update together.
+- V2 Swarm Graph stacks Inference, Findings, Surfaces, Artifacts, and Messages cards beside cluster honeycombs. Each cluster shows a centered machine legend between its label and hexagons. Completed agents remain in a muted, still cluster. Execution snapshot API version 3 adds completed agents with their last app server and requires Desktop and app servers to update together.
 
-- V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Status groups active subagents by selected compute cluster.
+- V2 Desktop shows a Swarm header tab when Subagents is selected and enabled. Graph groups active subagents by selected compute cluster.
 
 #### Changed
+
+- V2 macOS Desktop places the sidenav toggle beside the window controls and before the left header label. Collapsing the sidenav also hides that label and the header history buttons while window controls are visible.
+
+- V2 surface maps load categories first, page current records and history, cache graph topology, and apply incremental updates. Saves use per-record conflicts; bulk edits expose durable progress and resume/cancel controls. Explicit map export/import supplies portability. Protocol 3.56 requires Desktop and app-server updates together.
+
+- V2 workspaces support up to 8,192 active surfaces, 8 MB requests, and 64 MB manifests/client snapshots, with matching Desktop validation and activity tracking. Protocol 3.55 requires updating Desktop and app-server together; the larger document bound accommodates retained metadata-edit history.
 
 - V2 header quick access places New Research and Quick Chat above the category rows in the first tier, separated by a divider. Workspaces now begins its second tier with New Workspace.
 
@@ -339,6 +349,12 @@
 - V2 New Scan places Discovery and Validation Compute selectors in a form below models. Each allows one configuration and defaults to Locally; container registration stays in Fleet. Current Swarms use Discovery for all subagents; Validation is a draft choice for the planned replacement.
 
 #### Fixed
+
+- V2 New Research clears stale session errors when returning to a blank draft and detaches pending first-turn results when starting fresh. Provider model refresh loads only the selected sign-in method, avoiding API-key requests while Subscription is selected.
+
+- Completed leads waiting on descendants no longer consume a Swarm execution slot, allowing capacity-one sessions to advance to their orchestrator.
+
+- V2 Swarm sidebars distinguish local server timeouts from invalid health responses and protocol mismatches instead of recommending an update for every failed health check.
 
 - V2 New Workspace loads the default large model for the draft's research domain when opening Import or changing domains, so a model catalog from another view does not block import.
 
@@ -799,6 +815,8 @@
 
 #### Added
 
+- OAI 948 freezes session surface membership in SQLite, schedules scouts, records revision-bound triage outcomes and evidence, and resumes interrupted coverage. Unanswered questions delegate to the configured Guardian model after five minutes, with distinct advisory provenance and bounded fallback. Protocol 3.57 requires updating Desktop and app servers together.
+
 - V2 host schema 10 records each completed turn's timestamp and backfills the latest existing turn from the session's last-message time. Session detail includes the timestamp for Desktop display (protocol 3.51).
 
 - V2 adds the core `request_user_input` tool and Guardian user escalation with review after answering. Session-questions schema 1 stores bounded, session-scoped questions and idempotent answers; runner recovery distinguishes waiting for users from unknown execution outcomes. Question API version 1 and protocol 3.49 require Desktop and app-server updates together.
@@ -818,6 +836,8 @@
 - Swarm agents can post public or directed run-scoped coordination messages and read them by sequence cursor. Messages are separate from Findings and artifacts; the app server verifies assignment identity, bounds posts and pages, and persists the board through Swarm schema 19. Update participating app servers.
 
 #### Changed
+
+- V2 surfaces, relationships, approval state, retired records, immutable history, threat models, and retry receipts move to app-server SQLite. Legacy migration verifies record equivalence and retains file/database backups before reducing `workspace.json` to schema 11. Bounded query/edit/change APIs, durable bulk jobs, frozen coverage sets, and staged checksummed import/export replace whole-map work in normal paths. Copying a workspace directory alone no longer transfers canonical surfaces.
 
 - V2 Swarm scheduling excludes unfinished run history after its owning session turn has ended, retaining uncertain evidence without restarting those workers. Background schedulers stop when app-server shutdown begins, and missed ticks no longer replay in bursts.
 
@@ -1008,6 +1028,16 @@
 - The v2 Windows tray menu can show the local Fleet authenticator QR code in a native window, using the same authenticated provisioning endpoint as Beale Desktop.
 
 #### Fixed
+
+- V2 sessions retry transient Auto-Review outages automatically and show a recovery notice. After restart, Swarm agents can resume pending reviews without repeating completed tools.
+- V2 Ciphers sessions and Swarm agents can continue when Auto-Review is unavailable. The affected tool stays blocked, and the review error alone no longer pauses Goal Mode.
+
+- V2 session recovery no longer restores an old failed request after a newer turn completes; pending work and unresolved tool effects remain visible.
+- V2 stopped and completed assigned turns rebuild historical tool labels from one surface-name snapshot on a blocking worker, keeping long transcript finalization off request-serving threads. Authorization still uses fresh scope.
+
+- V2 surface metadata and relationship edits preserve scope approval state instead of promoting candidates or downgrading approved surfaces based on tool review. Target identity and scope changes retain their existing review behavior. Large manifests use compact JSON when formatting alone would exceed the existing document bound, preserving all history and receipts.
+
+- V2 session startup excludes host manifest history from runner transfers and bounds large-map navigation context. Large tool-review scopes share locator prefixes without dropping records. Invalid startup files now show a durable failure; transient host retries display recovery status without discarding saved work.
 
 - V2 main-session Auto-Review and Guardian receive a bounded record of the same agent's recent successful tool calls, so checks can account for immediately preceding scope or terms reads. Tool content remains untrusted; recorded scope and rules still control authorization.
 

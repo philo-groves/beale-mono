@@ -25,6 +25,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "0ec97aa4b764b35196ba8
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0ec97aa4b764b35196ba8f4d133c9722f4b37a6c", default-features = false, features = ["markdown"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -33,6 +34,10 @@ uuid.workspace = true
 raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.5.3"
+objc2-app-kit = { version = "0.2.2", features = ["NSApplication", "NSButton", "NSControl", "NSImage", "NSMenu", "NSMenuItem", "NSPasteboard", "NSResponder", "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSView"] }
+objc2-foundation = { version = "0.2.2", features = ["NSData", "NSProcessInfo", "NSString"] }
 
 [dev-dependencies]
 axum.workspace = true

@@ -2,6 +2,7 @@
 
 pub mod agent_state;
 pub mod compute;
+pub mod coverage;
 pub mod evidence;
 pub mod findings;
 pub mod hive;
@@ -12,6 +13,7 @@ pub mod questions;
 pub mod research;
 pub mod runner;
 pub mod runner_package;
+pub mod surfaces;
 pub mod swarm;
 pub mod workspace_logo;
 pub mod workspace_mode;
@@ -29,6 +31,8 @@ pub mod v1 {
         pub lead_cluster_id: String,
         #[prost(string, tag = "5")]
         pub swarm_configuration: String,
+        #[prost(string, tag = "6")]
+        pub phase: String,
     }
     /// `proto/beale/v1/host.proto` is the source wire schema. Field tags and
     /// types must change together here and in that file.
@@ -1964,7 +1968,13 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 52;
+pub const PROTOCOL_MINOR: u32 = 57;
+/// Maximum active surface records in a workspace; byte limits apply independently.
+pub const MAX_WORKSPACE_SURFACES: usize = 8_192;
+/// Workspace request bodies, independent of the surface-count bound.
+pub const MAX_WORKSPACE_REQUEST_BYTES: usize = 8_000_000;
+/// Workspace manifests and client snapshots, including record history.
+pub const MAX_WORKSPACE_DOCUMENT_BYTES: usize = 64_000_000;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
 pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;

@@ -692,6 +692,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                                 },
                             ],
                         }],
+                        completed: vec![],
                     });
                     if matches!(
                         variant,
@@ -737,6 +738,30 @@ pub(crate) fn fixture(variant: &str) -> State {
                                     .collect(),
                             }],
                         });
+                        if variant == "session-swarm-graph" {
+                            snapshot.completed = vec![
+                                execution::CompletedAgent {
+                                    agent: execution::Agent {
+                                        id: "agent-example-completed-local".into(),
+                                        role: "worker".into(),
+                                        last_message: String::new(),
+                                        cluster_id: Some(uuid::Uuid::from_u128(1)),
+                                        cluster_name: Some("Example Cluster".into()),
+                                    },
+                                    server_id: "local".into(),
+                                },
+                                execution::CompletedAgent {
+                                    agent: execution::Agent {
+                                        id: "agent-example-completed-remote".into(),
+                                        role: "reviewer".into(),
+                                        last_message: String::new(),
+                                        cluster_id: Some(uuid::Uuid::from_u128(2)),
+                                        cluster_name: Some("Second Cluster".into()),
+                                    },
+                                    server_id: "server-example".into(),
+                                },
+                            ];
+                        }
                         if variant == "session-swarm-graph-many" {
                             snapshot.servers[1].resources[0].max_concurrent_agents = 128;
                             for cluster in 3..=10 {

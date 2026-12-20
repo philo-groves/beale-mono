@@ -13,7 +13,7 @@ Reopening a session restores its saved model even before its first transcript tu
 
 New Research shows a Swarm selector above Compute. During an active Classic Subagents turn, the composer can send direction to the main agent while keeping Stop available. When Swarm is enabled for the selected workspace, choose None for standalone work or Classic Subagents. With Swarm disabled, the selector remains visible, muted, and disabled with a Feature Disabled value. Standalone work shows Agent Compute; Classic Subagents shows Lead Compute, Discovery Compute, and Validation Compute. The first session request includes the selected mode and compute clusters. Local Only runs the main agent and subagents on the app-server host, including Classic Subagents sessions. Lead Compute is independent from Discovery and Validation Compute. Only explicit VM/container selections use guest runners through the app-server proxy; Swarm itself does not require guest setup. Local standalone work retains the app-server session loop.
 
-When Classic Subagents is enabled and selected, a Swarm header tab opens Status and Messaging. Status groups active subagents into cluster honeycombs, with each agent colored by its execution app server. A moving edge marks active agents. Successful resource writes make the agent hexagon grow briefly and send a small hexagon to the matching Findings, Surfaces, Artifacts, or Messages card; nonempty reads send one back and briefly shrink the agent hexagon. Inference calls are omitted from these transfers. A server legend sits below the title; cluster labels sit directly above their honeycombs. An adaptive grid distributes cluster groups across the available width and scrolls when they do not fit vertically. Inference, Findings, Surfaces, Artifacts, and Messages cards stack on the right; Findings, Surfaces, and Artifacts show both workspace totals and objects created in the selected session. Messages opens the channel view. Agent hexagons open the resource popout with current roles and commentary. The cluster area scrolls independently, and the view refreshes its execution snapshot and workspace totals while visible. Execution snapshot API version 2 includes each agent's selected cluster, and object-count API version 2 adds session-scoped resource counts; update Desktop and app servers together.
+When Classic Subagents is enabled and selected, a Swarm header tab opens Graph and Messaging. Graph groups active subagents into cluster honeycombs and retains completed agents in a Completed cluster. Machine-colored hexagon borders pulse gently for active agents; completed borders are muted and still. Successful resource writes make the agent hexagon grow briefly and send a small hexagon to the matching Findings, Surfaces, Artifacts, or Messages card; nonempty reads send one back and briefly shrink the agent hexagon. Inference calls are omitted from these transfers. Each cluster shows a centered legend for the app servers represented by its agents, between its label and honeycomb. An adaptive grid distributes cluster groups across the available width and scrolls when they do not fit vertically. Inference, Findings, Surfaces, Artifacts, and Messages cards stack on the right; Findings, Surfaces, and Artifacts show both workspace totals and objects created in the selected session. Messages opens the channel view. Agent hexagons open the resource popout with roles and available commentary. The cluster area scrolls independently, and the view refreshes its execution snapshot and workspace totals while visible. Execution snapshot API version 3 includes completed agents with their last app server; object-count API version 2 adds session-scoped resource counts. Update Desktop and app servers together.
 
 Swarm Messaging places Workspace, Session, and Shout selection in the header. Messages scroll within the main content area with a visible scrollbar when they overflow. Directed messages show the recipient's role name, including Main Agent and Orchestrator, supplied by board API version 3. Update Desktop and the app server together for that API change.
 
@@ -62,7 +62,7 @@ Settings content scrolls within its panel. A scrollbar appears flush with the pa
 
 Navigation, settings, and header icons use the Lucide shapes from v1 at pixel-aligned sizes. Their license is in [src/LUCIDE-LICENSE](src/LUCIDE-LICENSE).
 
-The desktop uses the v1 Beale app icon from `assets/app-icon.png`. Windows embeds an `.ico` variant with tighter transparent bounds in the executable and loads it for the window and taskbar; macOS uses the original PNG for the Dock and app switcher.
+The desktop uses the v1 Beale app icon from `assets/app-icon.png`. Windows embeds an `.ico` variant with tighter transparent bounds in the executable and loads it for the window and taskbar. On macOS, launch with `python3 apps/beale-desktop-app/scripts/run-macos.py` from `beale-v2/`: the script builds `target/debug/Beale.app`, embeds a multi-size Dock icon and the Beale bundle name, then starts it with the current environment. Pass `--release` for a release build or `--package-only` to leave the app bundle ready to open. The desktop also shows a monochrome Beale menu-bar icon with local app-server endpoint, copy, authenticator QR, and app actions.
 
 On Windows, the desktop saves its restored window position and size plus maximized state in `desktop-window.json` beside `desktop-appearance.json`. Closing and reopening restores the saved placement. A saved position on a disconnected display falls back to the default window placement.
 
@@ -80,7 +80,7 @@ The Home sidebar has a Workspaces label above its collection area. It shows the 
 
 For a Swarm-enabled session, the Status view shows one hexagon per active subagent. Agents selected for the same compute cluster form a compact honeycomb, including when they run on different app servers. The legend uses app-server colored hexagons, while cluster labels show names without markers. Local Only appears as its own group. Hovering an agent opens its resource popout; the session sidenav retains the subagent count. Protocol 3.27 and peer compute protocol 4 require updating Desktop and participating app servers together.
 
-The Swarm view places its title at the workspace-title position, beside Status and Messaging tabs. Status shows the topology. Messaging shows a flat, read-only list of public and directed agent coordination messages for the selected session, including previous Swarm runs. It refreshes while open and can page to earlier messages. The Desktop reads through an authenticated app-server route; posting stays with Swarm agents.
+The Swarm view places its title at the workspace-title position, beside Graph and Messaging tabs. Graph shows the topology. Messaging shows a flat, read-only list of public and directed agent coordination messages for the selected session, including previous Swarm runs. It refreshes while open and can page to earlier messages. The Desktop reads through an authenticated app-server route; posting stays with Swarm agents.
 
 When a session has an orchestrator, a separate Orchestrator card appears below the session sidenav card. It polls the app-server activity feed while visible and shows worker spawns, cancellation requests, board messages, steering, and agent outcomes. The card keeps the newest events in a scrollable list and is absent for Classic Subagents sessions.
 
@@ -101,7 +101,8 @@ Settings sections, their view renderers, and form headings and rows are defined 
 Run from `beale-v2/`:
 
 ```text
-cargo run -p beale-desktop-app
+cargo run -p beale-desktop-app # Windows and Linux
+python3 apps/beale-desktop-app/scripts/run-macos.py # macOS
 ```
 
 Rune can render a headless snapshot for layout review:
@@ -228,3 +229,31 @@ draft or graph editor is open. Unsaved edits are preserved. Protocol 3.22 requir
 updated Desktop and app-server builds; activity is not stored in workspace files.
 
 Findings displays reference applicability independently of lifecycle status and shows recorded target snapshots. Surface edits preserve snapshots supplied by research tools. These contracts require protocol 3.24; rebuild Desktop and app servers together.
+
+Swarm sidebar connection errors distinguish an unresponsive local server from an invalid health response or an actual protocol mismatch. Only a reported incompatible version asks the operator to update Desktop and app-server together.
+
+
+Surface maps use protocol 3.56. Desktop shows top-level categories first, loads the remaining current records in bounded background pages, fetches recent history when opening a surface, and applies incremental changes when there is no local draft. Drafts retain their original record revision preconditions. Graph topology is cached between renders; inventory and graph pages remain bounded. Startup/migration and background-load failures are visible, with reload available.
+
+Save sends only changed records. Larger edits of existing records use durable bulk jobs with committed progress and Resume/Cancel controls; cancellation retains committed batches. Export Map writes a streamed, checksummed bundle. Import Map Copy requires an empty workspace and explicitly forks the map; external artifacts are referenced separately. Surface imports do not import findings or sessions.
+
+
+### OAI 948 coverage
+
+New Research offers OAI 948 alongside Classic Subagents when Swarm is enabled.
+Its Phase field currently contains only Find Audit Targets. Each session keeps one
+immutable phase and the same capacity, deadline, and Local Only/cluster selectors
+as Classic Subagents. Initial exploration classifies surfaces without changing scope
+approval or declaring vulnerabilities.
+
+The session composer shows durable coverage totals and an Inspect coverage control.
+The inspector pages 50 records at a time, showing outcomes, attempts, inspected
+revisions, rationale, evidence, reachability and limitations. Retry failed items
+requeues exhausted work; use the existing session resume control to execute a stopped
+session. Completed reports survive stops and app-server restarts. The first-turn
+surface membership stays fixed, so additions require a new session.
+
+After five minutes without a response, OAI 948 questions delegate to Guardian.
+Guardian advice is explicitly distinguished from a user answer and cannot grant
+consent. Unresolved questions become limitations for the affected work rather than
+blocking independent coverage. Protocol 3.57 requires a matching app-server update.

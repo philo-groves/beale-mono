@@ -26,6 +26,8 @@ mod home_view;
 mod icons;
 mod in_place_menu;
 mod input_history;
+#[cfg(target_os = "macos")]
+mod macos_status;
 mod modal_dialog;
 mod new_research;
 mod permission_settings;
@@ -36,6 +38,7 @@ mod provider_models;
 mod provider_usage;
 mod quick_chat;
 mod research_header;
+mod session_coverage;
 mod session_heat;
 mod session_insights;
 mod session_questions;
@@ -47,6 +50,8 @@ mod settings_scroll;
 mod subagent_canvas;
 mod surface_activity;
 mod surface_canvas;
+mod surface_transfer;
+mod surface_transport;
 mod swarm_client;
 mod swarm_graph;
 mod token_charts;
@@ -66,9 +71,8 @@ use appearance::{
 use beale_contracts::v1::{
     ArchiveEntry, AuthMethod, DaybreakMode, ProviderId, SessionDetail, SessionStreamEvent,
     SessionStreamKind, SessionSummary, SessionToolDetailPage, SubmitSessionTurnRequest,
-    UpdateWorkspaceFoundationRequest, UpdateWorkspaceRulesRequest, UpdateWorkspaceSurfacesRequest,
-    WorkspaceDetails, WorkspaceFoundation, WorkspaceRules, WorkspaceSummary, WorkspaceSurface,
-    WorkspaceSurfaceInput, WorkspaceSurfaces,
+    UpdateWorkspaceFoundationRequest, UpdateWorkspaceRulesRequest, WorkspaceDetails,
+    WorkspaceFoundation, WorkspaceRules, WorkspaceSummary, WorkspaceSurface,
 };
 use color_picker::Hsv;
 use connection::ConnectionStatus;
@@ -256,6 +260,7 @@ enum SelectionMenu {
     ResearchWorkspace,
     ResearchWorkspaceHeading,
     ResearchSwarm,
+    ResearchPhase,
     ResearchCompute(new_research::ComputePurpose),
     QuickChatWorkspace,
     AutomationList,
@@ -330,6 +335,28 @@ fn effective_model_method(status: &AuthStatus) -> AuthMethod {
     } else {
         AuthMethod::Subscription
     }
+}
+
+fn active_model_method(status: &AuthStatus, method: AuthMethod) -> bool {
+    method == effective_model_method(status)
+        && match method {
+            AuthMethod::Subscription => status.subscription,
+            AuthMethod::ApiKey => status.api_key,
+            _ => false,
+        }
+}
+
+#[cfg(test)]
+#[test]
+fn subscription_catalog_is_the_only_background_openai_catalog_when_selected() {
+    let status = AuthStatus {
+        subscription: true,
+        api_key: true,
+        source_priority: AuthMethod::Subscription,
+        ..AuthStatus::default()
+    };
+    assert!(active_model_method(&status, AuthMethod::Subscription));
+    assert!(!active_model_method(&status, AuthMethod::ApiKey));
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -556,6 +583,15 @@ const NAVIGATION_SHELL_INSET: f32 = 6.0;
 const NAVIGATION_HEADER_HEIGHT: f32 = 44.0;
 const UNFOCUSED_HEADER_OPACITY: f32 = 0.76;
 const MACOS_TRAFFIC_LIGHT_ORIGIN: (f32, f32) = (15.0, 18.0);
+const MACOS_SIDENAV_TOGGLE_SIZE: f32 = 30.0;
+const MACOS_SIDENAV_TOGGLE_LEFT: f32 = MACOS_TRAFFIC_LIGHT_ORIGIN.0
+    + 3.0 * rune::Chrome::TRAFFIC_PITCH
+    + (rune::Chrome::TRAFFIC_LIGHT - MACOS_SIDENAV_TOGGLE_SIZE) / 2.0;
+// Balance the inset before the first traffic light against the inset after the toggle glyph.
+const MACOS_COLLAPSED_HEADER_WIDTH: f32 = MACOS_SIDENAV_TOGGLE_LEFT
+    + MACOS_SIDENAV_TOGGLE_SIZE / 2.0
+    + 16.0 / 2.0
+    + (MACOS_TRAFFIC_LIGHT_ORIGIN.0 - NAVIGATION_SHELL_INSET);
 const HEADER_TITLE_INSET: f32 = 5.0;
 const SIDENAV_BOTTOM_GAP: f32 = 6.0;
 const SIDENAV_CORNER_RADIUS: f32 = 12.0;
@@ -643,6 +679,7 @@ impl ViewHistory {
 
 struct State {
     session_questions: session_questions::Questions,
+    session_coverage: session_coverage::Viewer,
     primary_view: PrimaryView,
     automations: automations_view::AutomationState,
     tracking: tracking_view::TrackingState,
@@ -784,6 +821,11 @@ struct State {
     workspace_details_generation: u64,
     workspace_foundation_revision: u64,
     workspace_surfaces_revision: u64,
+    workspace_surface_revisions: std::collections::HashMap<String, u64>,
+    workspace_surface_cursor: u64,
+    workspace_surface_loading: bool,
+    workspace_surface_job: Option<beale_contracts::surfaces::Job>,
+    workspace_surface_topology: workspace_surface_layout::TopologyCache,
     workspace_rules_revision: u64,
     workspace_name_edit: TextEdit,
     workspace_logo_edit: Vec<u8>,
@@ -988,6 +1030,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             session_questions: session_questions::Questions::default(),
+            session_coverage: session_coverage::Viewer::default(),
             primary_view: PrimaryView::Settings,
             automations: automations_view::AutomationState::default(),
             tracking: tracking_view::TrackingState::default(),
@@ -1133,6 +1176,11 @@ impl Default for State {
             workspace_details_generation: 0,
             workspace_foundation_revision: 0,
             workspace_surfaces_revision: 0,
+            workspace_surface_revisions: Default::default(),
+            workspace_surface_cursor: 0,
+            workspace_surface_loading: false,
+            workspace_surface_job: None,
+            workspace_surface_topology: Default::default(),
             workspace_rules_revision: 0,
             workspace_name_edit: TextEdit::new(""),
             workspace_logo_edit: Vec::new(),
@@ -1774,9 +1822,16 @@ impl State {
         self.session_work_expanded.clear();
         let had_session = self.active_session.take().is_some();
         let was_loading = self.session_loading_id.take().is_some();
-        if had_session || was_loading || had_recovery || !self.session_error.is_empty() {
+        if had_session
+            || was_loading
+            || had_recovery
+            || self.session_busy
+            || self.session_submission.is_some()
+            || !self.session_error.is_empty()
+        {
             self.session_generation = self.session_generation.wrapping_add(1);
             self.session_busy = false;
+            self.session_submission = None;
             self.session_stop_id = None;
             self.session_stopping = false;
             self.session_stop_pending = false;
@@ -2376,6 +2431,8 @@ impl State {
                 let _ = sections.campaign.enabled_feature_ids;
                 self.workspace_foundation_revision = sections.foundation_revision;
                 self.workspace_surfaces_revision = sections.surfaces_revision;
+                self.workspace_surface_revisions = sections.surface_revisions;
+                self.workspace_surface_cursor = sections.surface_cursor;
                 self.workspace_rules_revision = sections.rules_revision;
                 self.workspace_name_edit = TextEdit::new(
                     sections
@@ -2409,10 +2466,16 @@ impl State {
                 {
                     *item = summary.clone();
                 }
+                let remaining = sections.surface_total > sections.details.surfaces.len() as u64;
+                self.workspace_surface_loading = false;
+                self.workspace_surface_job = sections.surface_job;
                 self.workspace_details = Some(sections.details);
                 self.workspace_details_error.clear();
                 self.workspace_save_error.clear();
                 self.workspace_save_message.clear();
+                if remaining {
+                    surface_transport::start_background_load(self, id, generation);
+                }
             }
             Err(error) => self.workspace_details_error = error,
         }
@@ -2458,7 +2521,10 @@ impl State {
                 .to_owned();
             }
             Ok(WorkspaceSaveResult::Surfaces(saved)) => {
+                self.workspace_surface_job = None;
                 self.workspace_surfaces_revision = saved.revision;
+                self.workspace_surface_revisions = saved.revisions;
+                self.workspace_surface_cursor = saved.cursor;
                 self.workspace_surface_edits = saved.surfaces.clone();
                 surface_canvas::sync(self);
                 if let Some(details) = &mut self.workspace_details {
@@ -2766,11 +2832,17 @@ fn start_session_turn(state: &mut State) {
         compute: session_id.is_empty().then(|| {
             if new_research::subagents_selected(state) {
                 beale_contracts::compute::Selection {
+                    phase: (state.new_research_swarm == new_research::SwarmConfiguration::Oai948)
+                        .then_some(beale_contracts::coverage::Phase::FindAuditTargets),
                     lead: state.new_research_compute[1],
                     discovery: state.new_research_compute[2],
                     validation: state.new_research_compute[3],
                     swarm_configuration: Some(
-                        beale_contracts::compute::SwarmConfiguration::Subagents,
+                        if state.new_research_swarm == new_research::SwarmConfiguration::Oai948 {
+                            beale_contracts::compute::SwarmConfiguration::Oai948
+                        } else {
+                            beale_contracts::compute::SwarmConfiguration::Subagents
+                        },
                     ),
                     ..Default::default()
                 }
@@ -3491,7 +3563,7 @@ enum FoundationSaveTarget {
 
 enum WorkspaceSaveResult {
     Foundation(WorkspaceFoundation, FoundationSaveTarget),
-    Surfaces(WorkspaceSurfaces),
+    Surfaces(surface_transport::Snapshot),
     Rules(WorkspaceRules),
 }
 
@@ -3572,19 +3644,25 @@ fn start_workspace_save(state: &mut State, tab: workspace_view::WorkspaceTab) {
     };
     let foundation = (tab == workspace_view::WorkspaceTab::Foundation)
         .then(|| foundation_request(state, foundation_target));
-    let surfaces =
-        (tab == workspace_view::WorkspaceTab::Surfaces).then(|| UpdateWorkspaceSurfacesRequest {
-            expected_revision: state.workspace_surfaces_revision,
-            surfaces: state
-                .workspace_surface_edits
-                .iter()
-                .map(|surface| WorkspaceSurfaceInput {
-                    id: surface.id.clone(),
-                    relationships: surface.relationships.clone(),
-                    definition: surface.definition.clone(),
-                })
-                .collect(),
-        });
+    if tab == workspace_view::WorkspaceTab::Surfaces && state.workspace_surface_loading {
+        state.workspace_save_error = "Wait for the map to finish loading before saving.".into();
+        return;
+    }
+    let surfaces = if tab == workspace_view::WorkspaceTab::Surfaces {
+        match surface_transport::changes(
+            &state.workspace_details.as_ref().unwrap().surfaces,
+            &state.workspace_surface_edits,
+            &state.workspace_surface_revisions,
+        ) {
+            Ok(commands) => Some(commands),
+            Err(error) => {
+                state.workspace_save_error = error;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let rules = (tab == workspace_view::WorkspaceTab::Rules).then(|| UpdateWorkspaceRulesRequest {
         expected_revision: state.workspace_rules_revision,
         rules: state.workspace_rule_edits.clone(),
@@ -3607,7 +3685,7 @@ fn start_workspace_save(state: &mut State, tab: workspace_view::WorkspaceTab) {
                         .await
                         .map(|saved| WorkspaceSaveResult::Foundation(saved, foundation_target))
                 } else if let Some(request) = surfaces {
-                    workspaces::save_surfaces(&client, addr, id, request)
+                    surface_transport::save(&client, addr, id, request)
                         .await
                         .map(WorkspaceSaveResult::Surfaces)
                 } else if let Some(request) = rules {
@@ -3841,7 +3919,10 @@ fn start_auth_action(state: &mut State, action: Action) {
 
 fn start_model_list(state: &mut State, provider: Provider, method: AuthMethod) {
     let index = catalog_index(provider, method);
-    if state.model_loading[index] || !state.auth_loaded {
+    if state.model_loading[index]
+        || !state.auth_loaded
+        || !active_model_method(&state.auth_status[provider.index()], method)
+    {
         return;
     }
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
@@ -3880,12 +3961,9 @@ fn start_model_list(state: &mut State, provider: Provider, method: AuthMethod) {
                 start_model_list(state, provider, method);
                 return;
             }
-            let authenticated = match method {
-                AuthMethod::Subscription => state.auth_status[provider.index()].subscription,
-                AuthMethod::ApiKey => state.auth_status[provider.index()].api_key,
-                _ => false,
-            };
-            if !state.auth_loaded || !authenticated {
+            if !state.auth_loaded
+                || !active_model_method(&state.auth_status[provider.index()], method)
+            {
                 return;
             }
             match result {
@@ -3905,9 +3983,7 @@ fn refresh_openai_model_catalogs(state: &mut State) {
         state.model_catalogs[index] = None;
         state.model_catalog_research_modes[index] = None;
         let status = &state.auth_status[Provider::OpenAi.index()];
-        if (method == AuthMethod::Subscription && status.subscription)
-            || (method == AuthMethod::ApiKey && status.api_key)
-        {
+        if active_model_method(status, method) {
             start_model_list(state, Provider::OpenAi, method);
         }
     }
@@ -4029,7 +4105,12 @@ fn start_source_save(state: &mut State, provider: Provider, method: AuthMethod) 
         handle.update(move |state, _| {
             state.source_saving[index] = false;
             match result {
-                Ok(()) => state.auth_status[index].source_priority = method,
+                Ok(()) => {
+                    state.auth_status[index].source_priority = method;
+                    if state.model_catalogs[catalog_index(provider, method)].is_none() {
+                        start_model_list(state, provider, method);
+                    }
+                }
                 Err(error) => state.source_errors[index] = error,
             }
         });
@@ -4082,16 +4163,8 @@ fn start_daybreak_save(state: &mut State, mode: DaybreakMode) {
                     for method in [AuthMethod::Subscription, AuthMethod::ApiKey] {
                         let index = catalog_index(Provider::OpenAi, method);
                         state.model_catalogs[index] = None;
-                        let configured = match method {
-                            AuthMethod::Subscription => {
-                                state.auth_status[Provider::OpenAi.index()].subscription
-                            }
-                            AuthMethod::ApiKey => {
-                                state.auth_status[Provider::OpenAi.index()].api_key
-                            }
-                            _ => false,
-                        };
-                        if configured {
+                        if active_model_method(&state.auth_status[Provider::OpenAi.index()], method)
+                        {
                             start_model_list(state, Provider::OpenAi, method);
                         }
                     }
@@ -4180,6 +4253,12 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
             })
             .collect(),
         SelectionMenu::ResearchCompute(purpose) => new_research::compute_menu_items(state, purpose),
+        SelectionMenu::ResearchPhase => vec![in_place_menu::MenuItem {
+            value: "find_audit_targets".into(),
+            label: "Find Audit Targets".into(),
+            detail: None,
+            selected: true,
+        }],
         SelectionMenu::ResearchSwarm => new_research::swarm_menu_items(state),
         SelectionMenu::ClusterMembers(field) => {
             hive_inventory_view::cluster_member_items(state, field)
@@ -4361,6 +4440,7 @@ fn selection_menu_anchor(menu: SelectionMenu) -> String {
     match menu {
         SelectionMenu::ResearchCompute(purpose) => purpose.key(),
         SelectionMenu::ResearchSwarm => "new-research-swarm-control",
+        SelectionMenu::ResearchPhase => "new-research-phase-control",
         SelectionMenu::PluginWorkspaces { index } => return format!("plugin-scope-{index}"),
         SelectionMenu::FeatureWorkspaces { index } => return format!("feature-scope-{index}"),
         SelectionMenu::ClusterWorkspaces { id } => {
@@ -4418,6 +4498,7 @@ fn toggle_selection_menu(state: &mut State, menu: SelectionMenu) {
         menu,
         SelectionMenu::ResearchWorkspace
             | SelectionMenu::ResearchWorkspaceHeading
+            | SelectionMenu::ResearchPhase
             | SelectionMenu::ResearchSwarm
             | SelectionMenu::ResearchCompute(_)
             | SelectionMenu::QuickChatWorkspace
@@ -4497,6 +4578,7 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
         SelectionMenu::ResearchCompute(purpose) => {
             new_research::select_compute_cluster(state, purpose, &value);
         }
+        SelectionMenu::ResearchPhase => {}
         SelectionMenu::ResearchSwarm => {
             new_research::select_swarm_configuration(state, &value);
         }
@@ -4700,6 +4782,7 @@ fn header_icon_button(
     label: &'static str,
     glyph: &'static Icon,
     theme: ThemeStyle<'_>,
+    icon_y_offset: f32,
 ) -> El {
     let color = |value| theme.color(value);
     el().key(key)
@@ -4715,7 +4798,7 @@ fn header_icon_button(
             icon(glyph, 16.0)
                 .key("header-sidebar-toggle-icon")
                 .color(color(NAVIGATION_ICON_COLOR))
-                .offset(0.0, -1.0),
+                .offset(0.0, icon_y_offset),
         )
 }
 
@@ -4841,7 +4924,11 @@ fn navigation_content_offset(state: &State) -> f32 {
 
 fn navigation_header_prefix_width(state: &State, macos_controls_visible: bool) -> f32 {
     if macos_controls_visible {
-        NAVIGATION_SHELL_INSET + NAVIGATION_RAIL_WIDTH + state.sidenav_width
+        if state.sidenav_visible {
+            NAVIGATION_SHELL_INSET + NAVIGATION_RAIL_WIDTH + state.sidenav_width
+        } else {
+            MACOS_COLLAPSED_HEADER_WIDTH
+        }
     } else {
         navigation_content_offset(state)
     }
@@ -4855,24 +4942,23 @@ fn canvas_width(window_width: f32, navigation_width: f32) -> f32 {
 fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_visible: bool) -> El {
     let theme = state.appearance.style();
     let color = |value| theme.color(value);
-    let show_sidenav_header = state.sidenav_visible || macos_controls_visible;
+    let show_sidenav_header = state.sidenav_visible;
     let mut left = row()
         .key("header-leading")
         .w_full()
         .h_full()
         .center_y()
         .gap(2.0)
-        .pt(8.0)
+        .pt(if macos_controls_visible { 6.0 } else { 8.0 })
         .pl(if macos_controls_visible {
-            // Match the Home sidebar's primary-action label start.
-            100.0
+            MACOS_SIDENAV_TOGGLE_LEFT
         } else if state.sidenav_visible {
             8.0 + NAVIGATION_SHELL_INSET
         } else {
             NAVIGATION_SHELL_INSET
         })
         .pr(if show_sidenav_header { 8.0 } else { 0.0 });
-    if !show_sidenav_header {
+    if !show_sidenav_header && !macos_controls_visible {
         left = left.justify_center();
     }
     let toggle = header_icon_button(
@@ -4884,6 +4970,7 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         },
         &SIDEBAR,
         theme,
+        if macos_controls_visible { 0.0 } else { -1.0 },
     )
     .on_press(|s: &mut State| {
         s.close_sidenav_flyout();
@@ -4891,9 +4978,12 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         s.sidenav_visible = !s.sidenav_visible;
         s.sidenav_auto_collapsed = false;
     });
-    if !macos_controls_visible {
-        left = left.child(toggle.clone());
-    }
+    let toggle = if macos_controls_visible {
+        toggle.size(MACOS_SIDENAV_TOGGLE_SIZE, MACOS_SIDENAV_TOGGLE_SIZE)
+    } else {
+        toggle
+    };
+    left = left.child(toggle);
     if show_sidenav_header {
         let sidenav_title = match state.primary_view {
             PrimaryView::Settings => "Settings",
@@ -4903,9 +4993,7 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
             PrimaryView::Tracking => "Tracking",
             _ => "Beale",
         };
-        if !macos_controls_visible {
-            left = left.child(el().w(16.0));
-        }
+        left = left.child(el().w(if macos_controls_visible { 8.0 } else { 16.0 }));
         left = left.child(
             text(sidenav_title)
                 .key("header-sidenav-title")
@@ -4917,9 +5005,6 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
                 .offset(0.0, -1.0),
         );
         left = left.child(el().grow(1.0));
-        if macos_controls_visible {
-            left = left.child(toggle);
-        }
         left = left
             .child(history_button(
                 HistoryDirection::Back,
@@ -5157,6 +5242,82 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         );
     }
     bar
+}
+
+#[cfg(test)]
+#[test]
+fn macos_header_toggle_follows_traffic_lights_and_collapses_with_sidenav() {
+    use rune::{Env, Runtime};
+
+    for view in [
+        PrimaryView::Home,
+        PrimaryView::Settings,
+        PrimaryView::Fleet,
+        PrimaryView::Automations,
+        PrimaryView::Tracking,
+    ] {
+        let mut state = visual_preview::fixture("home");
+        state.primary_view = view;
+        state.sidenav_visible = true;
+        let mut runtime = Runtime::new(
+            state,
+            |state, _| {
+                col().size(1040.0, 720.0).child(header(
+                    state,
+                    navigation_header_prefix_width(state, true),
+                    1040.0,
+                    true,
+                ))
+            },
+            (1040.0, 720.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let toggle = runtime.presented("header-sidebar-toggle").unwrap().0;
+        let toggle_icon = runtime.presented("header-sidebar-toggle-icon").unwrap().0;
+        let title = runtime.presented("header-sidenav-title").unwrap().0;
+        let traffic_center = MACOS_TRAFFIC_LIGHT_ORIGIN.0
+            + 3.0 * rune::Chrome::TRAFFIC_PITCH
+            + rune::Chrome::TRAFFIC_LIGHT / 2.0;
+        assert!((toggle[0] + toggle[2] / 2.0 - traffic_center).abs() < 1.0);
+        assert!(
+            (toggle[1] + toggle[3] / 2.0
+                - (MACOS_TRAFFIC_LIGHT_ORIGIN.1 + rune::Chrome::TRAFFIC_LIGHT / 2.0))
+                .abs()
+                < 1.0,
+            "toggle rect: {toggle:?}"
+        );
+        assert!(toggle[0] + toggle[2] < title[0]);
+        assert!(
+            (toggle_icon[1] + toggle_icon[3] / 2.0
+                - (MACOS_TRAFFIC_LIGHT_ORIGIN.1 + rune::Chrome::TRAFFIC_LIGHT / 2.0))
+                .abs()
+                < 1.0,
+            "toggle icon rect: {toggle_icon:?}"
+        );
+        let back = runtime.presented("header-back").unwrap().0;
+        assert!(title[0] + title[2] <= back[0]);
+        assert!(runtime.find("header-forward").is_some());
+
+        runtime.update(|state, _| state.sidenav_visible = false);
+        runtime.frame(0.0);
+        assert!(runtime.find("header-sidebar-toggle").is_some());
+        assert!(runtime.find("header-sidenav-title").is_none());
+        assert!(runtime.find("header-back").is_none());
+        assert!(runtime.find("header-forward").is_none());
+        assert_eq!(
+            navigation_header_prefix_width(&runtime.state, true),
+            MACOS_COLLAPSED_HEADER_WIDTH
+        );
+        let toggle_icon = runtime.presented("header-sidebar-toggle-icon").unwrap().0;
+        let right_inset = MACOS_COLLAPSED_HEADER_WIDTH - toggle_icon[0] - toggle_icon[2];
+        let left_inset = MACOS_TRAFFIC_LIGHT_ORIGIN.0 - NAVIGATION_SHELL_INSET;
+        assert!((right_inset - left_inset).abs() < 1.0);
+        if view == PrimaryView::Settings {
+            let main_title = runtime.presented("header-title").unwrap().0;
+            assert!(main_title[0] >= MACOS_COLLAPSED_HEADER_WIDTH);
+        }
+    }
 }
 
 fn with_sidenav_hover(
@@ -7330,7 +7491,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             el().key("navigation-header-shell")
                 .absolute(NAVIGATION_SHELL_INSET, NAVIGATION_SHELL_INSET)
                 .size(
-                    NAVIGATION_RAIL_WIDTH + state.sidenav_width,
+                    header_prefix_width - NAVIGATION_SHELL_INSET,
                     NAVIGATION_HEADER_HEIGHT - NAVIGATION_SHELL_INSET,
                 )
                 .corners([18.0, 18.0, 0.0, 0.0])
@@ -7688,7 +7849,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             SelectionMenu::ResearchWorkspaceHeading | SelectionMenu::ResearchCompute(_) => {
                 state.primary_view == PrimaryView::NewResearch && state.active_session.is_none()
             }
-            SelectionMenu::ResearchSwarm => {
+            SelectionMenu::ResearchSwarm | SelectionMenu::ResearchPhase => {
                 state.primary_view == PrimaryView::NewResearch
                     && state.active_session.is_none()
                     && new_research::swarm_enabled(state)
@@ -7747,6 +7908,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::ResearchWorkspaceHeading => ("Workspace", 280.0),
                     SelectionMenu::ResearchCompute(purpose) => (purpose.label(), 280.0),
                     SelectionMenu::ResearchSwarm => ("Swarm", 220.0),
+                    SelectionMenu::ResearchPhase => ("Phase", 240.0),
                     SelectionMenu::QuickChatWorkspace => ("Quick Chat workspace", 280.0),
                     SelectionMenu::SurfaceKind => ("Surface Type", 178.0),
                     SelectionMenu::WorkspaceSurfaceKind => ("Surface Type", 178.0),
@@ -7900,6 +8062,8 @@ fn main() -> std::process::ExitCode {
     if let Err(error) = rune::set_app_icon(include_bytes!("../assets/app-icon.png")) {
         beale_host_log::error!("Beale app icon could not be loaded: {error}");
     }
+    #[cfg(target_os = "macos")]
+    macos_status::set_process_name();
     let font_spec = desktop_fonts::v1_font_spec();
     let saved_font = visual_preview::initial_state().appearance.interface_font;
     let spec = AppSpec {
@@ -8039,6 +8203,8 @@ fn main() -> std::process::ExitCode {
         },
         ..rune::Chrome::DEFAULT
     });
+    #[cfg(target_os = "macos")]
+    let app = app.on_window(|_| macos_status::install());
     #[cfg(target_os = "windows")]
     let app = app
         .on_close(|_, _| with_windows_window(window_state::save_now))
@@ -8276,7 +8442,7 @@ fn main() -> std::process::ExitCode {
                                 state.model_errors[index].clear();
                             }
                             if auth_loaded
-                                && current
+                                && active_model_method(&state.auth_status[provider.index()], method)
                                 && state.model_catalogs[index].is_none()
                                 && !state.model_loading[index]
                                 && state.model_errors[index].is_empty()
@@ -8309,6 +8475,7 @@ fn main() -> std::process::ExitCode {
             handle.update(|state, _| {
                 if in_session(state) {
                     session_questions::start_load(state);
+                    session_coverage::start_load(state);
                     session_sidenav::start_execution_load(state);
                     swarm_graph::start_object_counts_load(state);
                     swarm_graph::start_board_load(state);

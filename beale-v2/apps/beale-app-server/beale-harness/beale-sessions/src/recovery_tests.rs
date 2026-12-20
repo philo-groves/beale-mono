@@ -171,7 +171,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
         &workspace,
         "session-example",
         None,
-        |context| {
+        |_, context| {
             let app = app.clone();
             let path = path.clone();
             async move {
@@ -215,7 +215,8 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
             }
         },
     )
-    .await;
+    .await
+    .unwrap();
     assert!(!decision.approved && decision.reviewed);
     assert_eq!(decision.reason, "Synthetic current-scope denial");
     let decision = tool_runtime::review_current_scope(
@@ -223,7 +224,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
         &workspace,
         "session-example",
         None,
-        |context| async move {
+        |_, context| async move {
             assert!(context.contains("now out of scope"));
             beale_safety::ReviewDecision {
                 user_question: None,
@@ -233,7 +234,8 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
             }
         },
     )
-    .await;
+    .await
+    .unwrap();
     assert!(!decision.approved && decision.reviewed);
     // An approval obtained before waiting for another tool must not run after
     // a scope edit, even when the current model would otherwise have permission.
@@ -288,6 +290,36 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
 }
 
 #[tokio::test]
+async fn cipher_review_still_stops_if_scope_disappears_during_review() {
+    let (root, state, recovery) =
+        registered_fixture_for_mode(beale_contracts::workspace_mode::WorkspaceMode::Ciphers).await;
+    let workspace = recovery.current().unwrap().0.workspace_id;
+    let manifest = root.join("workspace/workspace.json");
+    let blocked = tool_runtime::review_current_scope(
+        &state,
+        &workspace,
+        "session-example",
+        None,
+        |_, _| async {
+            std::fs::rename(&manifest, manifest.with_extension("unavailable")).unwrap();
+            beale_safety::ReviewDecision {
+                user_question: None,
+                approved: false,
+                reviewed: false,
+                reason: "Synthetic reviewer outage".into(),
+            }
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(blocked.is_error && blocked.review_unavailable);
+    assert!(blocked.output.contains("workspace scope"));
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn repeated_scope_edits_stop_only_the_reviewed_tool() {
     let (root, state, recovery) = registered_fixture().await;
     let workspace = recovery.current().unwrap().0.workspace_id;
@@ -299,7 +331,7 @@ async fn repeated_scope_edits_stop_only_the_reviewed_tool() {
         &workspace,
         "session-example",
         None,
-        |context| {
+        |_, context| {
             let app = app.clone();
             let path = path.clone();
             let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
@@ -333,7 +365,8 @@ async fn repeated_scope_edits_stop_only_the_reviewed_tool() {
             }
         },
     )
-    .await;
+    .await
+    .unwrap();
     assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     assert!(!decision.approved && decision.reviewed);
     assert!(decision.reason.contains("Retry this tool"));
@@ -485,11 +518,18 @@ fn pending() -> PendingCall {
 }
 
 async fn registered_fixture() -> (std::path::PathBuf, SessionState, Recovery) {
+    registered_fixture_for_mode(beale_contracts::workspace_mode::WorkspaceMode::Security).await
+}
+
+pub(crate) async fn registered_fixture_for_mode(
+    mode: beale_contracts::workspace_mode::WorkspaceMode,
+) -> (std::path::PathBuf, SessionState, Recovery) {
     let root =
         std::env::temp_dir().join(format!("beale-recovery-engine-example-{}", Uuid::new_v4()));
     let workspaces = WorkspaceStore::at(root.join("host")).unwrap();
     let app = beale_workspaces::router("example-token".into(), workspaces.clone());
     let request = beale_contracts::v1::CreateWorkspaceRequest {
+        mode: mode as i32,
         name: "Example Workspace".into(),
         directory: root.join("workspace").to_string_lossy().into(),
         guidance: "Inspect synthetic fixtures only. The operator permits CLI tool installation for this workspace.".into(),
@@ -520,6 +560,69 @@ async fn registered_fixture() -> (std::path::PathBuf, SessionState, Recovery) {
     request.workspace_id = workspace.id;
     let recovery = Recovery::admit(&state.db, &Uuid::new_v4().to_string(), &request).unwrap();
     (root, state, recovery)
+}
+
+#[tokio::test]
+async fn review_outage_notice_survives_reconnect_and_stays_on_the_active_session() {
+    let (root, state, recovery) = registered_fixture().await;
+    let session = StoredSession {
+        id: Uuid::new_v4().to_string(),
+        workspace_id: recovery.current().unwrap().0.workspace_id,
+        title: "Synthetic fixture".into(),
+        agent_name: "ExampleAgent".into(),
+        created_at_ms: 1,
+        last_message_at_ms: 1,
+    };
+    recovery.seed(&session).unwrap();
+    Recovery::review_notice(&state.db, "session-other").unwrap();
+    assert!(recovery.events(0).unwrap().0.is_empty());
+    Recovery::review_notice(&state.db, &session.id).unwrap();
+    Recovery::review_notice(&state.db, &session.id).unwrap();
+    let reopened = Recovery {
+        db: HostDatabase::open(state.workspaces.root()).unwrap(),
+        id: recovery.id.clone(),
+    };
+    let (events, done) = reopened.events(0).unwrap();
+    assert!(!done);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, SessionStreamKind::Recovering as i32);
+    assert!(events[0].text.contains("Auto-Review"));
+    assert!(events[0].text.contains("has not run"));
+    drop(reopened);
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn transient_host_failure_notice_is_durable_deduplicated_and_nonterminal() {
+    let (root, state, recovery) = registered_fixture().await;
+    recovery.recovering_notice().unwrap();
+    recovery.recovering_notice().unwrap();
+    let (events, done) = recovery.events(0).unwrap();
+    assert!(!done);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].kind, SessionStreamKind::Recovering as i32);
+    assert!(events[0].text.starts_with("Recovery:"));
+    let reopened = Recovery {
+        db: state.db.clone(),
+        id: recovery.id.clone(),
+    };
+    assert_eq!(reopened.events(0).unwrap(), (events, false));
+    recovery
+        .append(
+            &SessionStreamEvent {
+                kind: SessionStreamKind::MessageDelta as i32,
+                text: "Example progress".into(),
+                segment_index: 1,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    recovery.recovering_notice().unwrap();
+    assert_eq!(recovery.events(0).unwrap().0.len(), 3);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -658,6 +761,79 @@ async fn engine_refuses_unknown_execution_and_keeps_first_turn_discoverable() {
     AgentFiles::remove_session(&summaries[0].id).unwrap();
     drop(state);
     drop(recovery);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn recovery_lookup_does_not_restore_superseded_failures_but_keeps_unknown_effects() {
+    let (root, state, old) = registered_fixture().await;
+    let session_id = Uuid::new_v4().to_string();
+    let (mut request, _) = old.current().unwrap();
+    request.session_id = session_id.clone();
+    state
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_recovery SET session_key=?2,done=1,error_status=400 WHERE id=?1",
+                params![old.id, session_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let app = session_router(state.clone());
+    let load = || async {
+        let reply = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(beale_contracts::SESSION_RECOVERY_PATH.replace("{id}", &session_id))
+                    .header("authorization", "Bearer example-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        beale_contracts::v1::SessionRecovery::decode(
+            axum::body::to_bytes(reply.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(load().await.turn_id, old.id);
+    let newer = Recovery::admit(&state.db, &Uuid::new_v4().to_string(), &request).unwrap();
+    assert_eq!(load().await.turn_id, newer.id);
+    state
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_recovery SET done=1,committed=?2 WHERE id=?1",
+                params![newer.id, session_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(load().await.request.is_none());
+    // Even an older receipt with an unknown tool effect must remain visible.
+    old.begin_tool(&pending()).unwrap();
+    state
+        .db
+        .with_connection(|db| {
+            db.execute(
+                "UPDATE session_recovery SET error_status=412 WHERE id=?1",
+                [&old.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let unresolved = load().await;
+    assert_eq!(unresolved.turn_id, old.id);
+    assert_eq!(unresolved.unresolved_tools.len(), 1);
+    drop(newer);
+    drop(old);
+    drop(state);
+    drop(app);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1555,3 +1731,6 @@ async fn interrupted_host_agent_questions_survive_restart_and_never_replay_tools
         std::fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[path = "recovery_tests/coverage.rs"]
+mod coverage_tests;

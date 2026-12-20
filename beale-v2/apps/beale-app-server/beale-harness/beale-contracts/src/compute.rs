@@ -419,6 +419,7 @@ pub struct Mutation {
 pub enum SwarmConfiguration {
     None,
     Subagents,
+    Oai948,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -432,8 +433,19 @@ pub struct Selection {
     pub validation: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_configuration: Option<SwarmConfiguration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<crate::coverage::Phase>,
 }
 impl Selection {
+    pub fn is_swarm(&self) -> bool {
+        matches!(
+            self.swarm_configuration,
+            Some(SwarmConfiguration::Subagents | SwarmConfiguration::Oai948)
+        )
+    }
+    pub fn is_oai948(&self) -> bool {
+        self.swarm_configuration == Some(SwarmConfiguration::Oai948)
+    }
     pub fn for_purpose(cluster_id: Option<Uuid>, purpose: crate::runner::Purpose) -> Self {
         match purpose {
             crate::runner::Purpose::Discovery => Self {
@@ -448,13 +460,20 @@ impl Selection {
     }
 
     pub fn validate(&self, inventory: &Inventory, workspace: &str) -> io::Result<()> {
+        if self.is_oai948() != self.phase.is_some() {
+            return Err(invalid(
+                "OAI 948 requires exactly one phase; other swarms cannot select a phase.",
+            ));
+        }
         match self.swarm_configuration {
             Some(SwarmConfiguration::None)
                 if self.lead.is_some() || self.discovery.is_some() || self.validation.is_some() =>
             {
                 return Err(invalid("Standalone sessions cannot select Swarm compute."));
             }
-            Some(SwarmConfiguration::Subagents) if self.agent.is_some() => {
+            Some(SwarmConfiguration::Subagents | SwarmConfiguration::Oai948)
+                if self.agent.is_some() =>
+            {
                 return Err(invalid("Subagents sessions cannot select Agent Compute."));
             }
             None if self.agent.is_some() || self.lead.is_some() => {
@@ -502,6 +521,16 @@ impl TryFrom<crate::v1::ComputeSelection> for Selection {
             }
         }
         Ok(Self {
+            phase: match value.phase.as_str() {
+                "" if value.swarm_configuration == "oai_948" => {
+                    Some(crate::coverage::Phase::FindAuditTargets)
+                }
+                "" => None,
+                "find_audit_targets" if value.swarm_configuration == "oai_948" => {
+                    Some(crate::coverage::Phase::FindAuditTargets)
+                }
+                _ => return Err(invalid("Invalid phase for Swarm configuration.")),
+            },
             agent: id(&value.agent_cluster_id)?,
             lead: id(&value.lead_cluster_id)?,
             discovery: id(&value.discovery_cluster_id)?,
@@ -510,6 +539,7 @@ impl TryFrom<crate::v1::ComputeSelection> for Selection {
                 "" => None,
                 "none" => Some(SwarmConfiguration::None),
                 "subagents" => Some(SwarmConfiguration::Subagents),
+                "oai_948" => Some(SwarmConfiguration::Oai948),
                 _ => return Err(invalid("Invalid Swarm configuration.")),
             },
         })
@@ -518,6 +548,10 @@ impl TryFrom<crate::v1::ComputeSelection> for Selection {
 impl From<Selection> for crate::v1::ComputeSelection {
     fn from(value: Selection) -> Self {
         Self {
+            phase: value
+                .phase
+                .map(|phase| phase.key().to_owned())
+                .unwrap_or_default(),
             agent_cluster_id: value.agent.map(|id| id.to_string()).unwrap_or_default(),
             lead_cluster_id: value.lead.map(|id| id.to_string()).unwrap_or_default(),
             discovery_cluster_id: value.discovery.map(|id| id.to_string()).unwrap_or_default(),
@@ -529,6 +563,7 @@ impl From<Selection> for crate::v1::ComputeSelection {
                 None => String::new(),
                 Some(SwarmConfiguration::None) => "none".into(),
                 Some(SwarmConfiguration::Subagents) => "subagents".into(),
+                Some(SwarmConfiguration::Oai948) => "oai_948".into(),
             },
         }
     }

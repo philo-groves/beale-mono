@@ -10,6 +10,73 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[tokio::test]
+async fn startup_notices_reach_ui_and_terminal_failure_does_not_reconnect() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let failure = "Session startup could not stage workspace guidance or plugin files.";
+    let mut bytes = beale_contracts::session_stream_frame(&SessionStreamEvent {
+        kind: SessionStreamKind::Recovering as i32,
+        text: "Recovery: a host operation failed; retrying automatically.".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    bytes.extend(
+        beale_contracts::session_stream_frame(&SessionStreamEvent {
+            kind: SessionStreamKind::Failed as i32,
+            text: failure.into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let count = calls.clone();
+    let app = Router::new().route(
+        SESSION_TURN_STREAM_PATH,
+        post(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            let bytes = bytes.clone();
+            async move {
+                (
+                    [
+                        (CONTENT_TYPE.as_str(), PROTOBUF_STREAM_CONTENT_TYPE),
+                        (beale_contracts::SESSION_RECOVERY_HEADER, "1"),
+                    ],
+                    bytes,
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let mut notices = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        submit_authenticated_stream(
+            &stream_client().unwrap(),
+            addr,
+            SubmitSessionTurnRequest {
+                workspace_id: uuid::Uuid::new_v4().to_string(),
+                prompt: "Example task".into(),
+                ..Default::default()
+            },
+            &uuid::Uuid::new_v4().to_string(),
+            SubmissionControl::default(),
+            "example-token".into(),
+            |event| notices.push(event),
+            |_| {},
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.unwrap_err(), failure);
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, SessionStreamKind::Recovering as i32);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
 #[test]
 fn legacy_truncated_turn_activity_remains_readable() {
     use beale_contracts::v1::{

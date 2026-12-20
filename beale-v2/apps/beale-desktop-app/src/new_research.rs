@@ -11,8 +11,8 @@ use rune_kit::{Markdown, MarkdownStyle};
 use crate::{
     Provider, SelectionMenu, State, ThemeStyle, catalog_index, effective_model_method,
     icons::{
-        AGENT, ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CHEVRON_UP, CLOCK,
-        HEXAGON_FILLED, STOP, TARGET, TERMINAL, WRENCH,
+        AGENT, ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, HEXAGON_FILLED, STOP,
+        TARGET, TERMINAL, WRENCH,
     },
     in_place_menu, input_history, load_tool_detail_page, start_session_turn, toggle_selection_menu,
     toggle_tool_detail, ui_font, update_session_swarm_limit,
@@ -30,15 +30,17 @@ pub(crate) enum SwarmConfiguration {
     #[default]
     None,
     Subagents,
+    Oai948,
 }
 
 impl SwarmConfiguration {
-    const ALL: [Self; 2] = [Self::None, Self::Subagents];
+    const ALL: [Self; 3] = [Self::None, Self::Subagents, Self::Oai948];
 
     fn key(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Subagents => "subagents",
+            Self::Oai948 => "oai_948",
         }
     }
 
@@ -46,6 +48,7 @@ impl SwarmConfiguration {
         match self {
             Self::None => "None",
             Self::Subagents => "Classic Subagents",
+            Self::Oai948 => "OAI 948",
         }
     }
 }
@@ -63,7 +66,7 @@ pub(crate) fn swarm_enabled(state: &State) -> bool {
 }
 
 pub(crate) fn subagents_selected(state: &State) -> bool {
-    swarm_enabled(state) && state.new_research_swarm == SwarmConfiguration::Subagents
+    swarm_enabled(state) && state.new_research_swarm != SwarmConfiguration::None
 }
 
 pub(crate) fn swarm_menu_items(state: &State) -> Vec<in_place_menu::MenuItem> {
@@ -90,7 +93,7 @@ pub(crate) fn select_swarm_configuration(state: &mut State, value: &str) {
         .find(|configuration| configuration.key() == value)
     {
         state.new_research_swarm = configuration;
-        if configuration != SwarmConfiguration::Subagents {
+        if configuration == SwarmConfiguration::None {
             state.new_research_capacity_open = false;
         }
     }
@@ -1105,10 +1108,32 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 theme,
             )
         });
-    let compute = crate::settings_form_card(std::iter::once(swarm_row).chain(compute_rows), theme)
-        .key("new-research-compute")
-        .max_w(640.0)
-        .self_center();
+    let phase_row = (swarm_available && state.new_research_swarm == SwarmConfiguration::Oai948)
+        .then(|| {
+            crate::workspace_creation::row_with_control(
+                "Phase",
+                "One phase per session. Coverage and evidence resume with this session.",
+                crate::selection_button(
+                    "Find Audit Targets",
+                    state.selection_menu == Some(SelectionMenu::ResearchPhase),
+                    |state| toggle_selection_menu(state, SelectionMenu::ResearchPhase),
+                    theme,
+                )
+                .key("new-research-phase-control")
+                .role("button")
+                .label("Phase: Find Audit Targets"),
+                theme,
+            )
+        });
+    let compute = crate::settings_form_card(
+        std::iter::once(swarm_row)
+            .chain(phase_row)
+            .chain(compute_rows),
+        theme,
+    )
+    .key("new-research-compute")
+    .max_w(640.0)
+    .self_center();
     let mut content = col()
         .key("new-research-setup")
         .w_full()
@@ -2122,7 +2147,10 @@ pub(crate) fn show_composer_model_selector(_state: &State) -> bool {
 
 fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     let detail = state.active_session.as_ref()?;
-    if detail.compute.as_ref()?.swarm_configuration != "subagents" {
+    if !matches!(
+        detail.compute.as_ref()?.swarm_configuration.as_str(),
+        "subagents" | "oai_948"
+    ) {
         return None;
     }
     let value = if detail.swarm_max_agents == 0 {
@@ -2176,17 +2204,6 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
                 text(format!("{value} Agents"))
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#888888")),
-            )
-            .child(
-                icon(
-                    if state.session_swarm_limit_open {
-                        &CHEVRON_UP
-                    } else {
-                        &CHEVRON_DOWN
-                    },
-                    13.0,
-                )
-                .color(theme.color("#969696")),
             ),
     )
 }
@@ -2432,17 +2449,6 @@ fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
                 .fade_truncate()
                 .font(ui_font(12.0, 400.0))
                 .color(theme.color("#888888")),
-        )
-        .child(
-            icon(
-                if state.composer_menu_open {
-                    &CHEVRON_UP
-                } else {
-                    &CHEVRON_DOWN
-                },
-                13.0,
-            )
-            .color(theme.color("#969696")),
         );
     if !choices.is_empty() || has_configured_provider(state) {
         model_button = model_button
@@ -2503,7 +2509,10 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
         .as_ref()
         .and_then(|detail| detail.compute.as_ref())
         .map_or(subagents_selected(state), |compute| {
-            compute.swarm_configuration == "subagents"
+            matches!(
+                compute.swarm_configuration.as_str(),
+                "subagents" | "oai_948"
+            )
         });
     if state.session_busy && state.session_stop_id.is_some() && has_text && orchestrated {
         let steering = el()
@@ -2619,7 +2628,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .pt(4.0)
         .pb(12.0)
         .center_y()
-        .gap(7.0)
+        .gap(2.0)
         .corners([18.0, 18.0, 0.0, 0.0])
         .continuous_corners()
         .fill(theme.composer_ribbon_surface())
@@ -2632,8 +2641,7 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                 .flatten(),
         )
         .children(session_swarm_limit_control(state, theme))
-        .child(time_left_control(state, theme))
-        .child(el().grow(1.0));
+        .child(time_left_control(state, theme));
     if show_draft_controls && crate::extensions_view::goal_mode_enabled(state) {
         ribbon = ribbon.child(
             row()
@@ -2988,6 +2996,9 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         .w_full()
         .max_w(750.0)
         .self_center();
+    if let Some(coverage) = crate::session_coverage::view(state, theme) {
+        composer_stack = composer_stack.child(coverage);
+    }
     if let Some(question) = crate::session_questions::view(state, theme) {
         composer_stack = composer_stack.child(question);
     } else {
@@ -3108,7 +3119,7 @@ mod tests {
         assert!(!swarm_enabled(&state));
         state.features.last_mut().unwrap().workspace_ids = vec![state.workspaces[0].id.clone()];
         assert!(swarm_enabled(&state));
-        assert_eq!(swarm_menu_items(&state).len(), 2);
+        assert_eq!(swarm_menu_items(&state).len(), 3);
         assert_eq!(swarm_menu_items(&state)[0].label, "None");
         assert!(swarm_menu_items(&state)[0].selected);
         assert_eq!(swarm_menu_items(&state)[1].label, "Classic Subagents");
@@ -3122,7 +3133,8 @@ mod tests {
         runtime.frame(1.0);
         assert!(runtime.find("selection-menu-item-0").is_some());
         assert!(runtime.find("selection-menu-item-1").is_some());
-        assert!(runtime.find("selection-menu-item-2").is_none());
+        assert!(runtime.find("selection-menu-item-2").is_some());
+        assert!(runtime.find("selection-menu-item-3").is_none());
         let (x, y) = runtime.find("selection-menu-item-1").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -4017,5 +4029,26 @@ mod tests {
         assert!(!is_web_link("file:///example.txt"));
         assert!(!is_web_link("javascript:alert(1)"));
         assert!(!is_web_link("https://"));
+    }
+    #[test]
+    fn oai948_has_one_phase_and_reuses_swarm_compute_controls() {
+        let mut state = swarm_fixture(true, true);
+        select_swarm_configuration(&mut state, "oai_948");
+        assert_eq!(state.new_research_swarm, SwarmConfiguration::Oai948);
+        assert!(super::subagents_selected(&state));
+        assert_eq!(
+            ComputePurpose::visible(&state),
+            &[
+                ComputePurpose::Lead,
+                ComputePurpose::Discovery,
+                ComputePurpose::Validation
+            ]
+        );
+        let mut runtime = Runtime::new(state, view, (1040.0, 900.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("new-research-phase-control").is_some());
+        runtime.update(|state, _| select_swarm_configuration(state, "subagents"));
+        runtime.frame(0.0);
+        assert!(runtime.find("new-research-phase-control").is_none());
     }
 }

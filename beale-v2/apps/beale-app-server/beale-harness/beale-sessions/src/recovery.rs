@@ -414,6 +414,58 @@ impl Recovery {
         })
     }
 
+    fn recovering_notice(&self) -> Result<()> {
+        self.recovery_notice("Recovery: a host operation failed. Saved work is retained; retrying automatically. If this persists, check the app-server diagnostics.")
+    }
+
+    pub(crate) fn review_notice(db: &HostDatabase, session: &str) -> Result<()> {
+        let id: Option<String> =
+            db.with_connection(|db| {
+                Ok(db.query_row(
+                "SELECT id FROM session_recovery WHERE session_key=?1 AND done=0 AND stopped=0",
+                [session], |row| row.get(0),
+            ).optional()?)
+            })?;
+        if let Some(id) = id {
+            Self { db: db.clone(), id }.recovery_notice(
+                "Recovery: Auto-Review is temporarily unavailable. Retrying the review automatically. The tool has not run and saved work is retained.",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn recovery_notice(&self, text: &str) -> Result<()> {
+        let event = SessionStreamEvent {
+            kind: SessionStreamKind::Recovering as i32,
+            text: text.into(),
+            ..Default::default()
+        };
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_recovery WHERE id=?1 AND done=0 AND stopped=0)",
+                [&self.id], |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(());
+            }
+            let previous: Option<Vec<u8>> = tx.query_row(
+                "SELECT event FROM session_recovery_events WHERE job=?1 ORDER BY sequence DESC LIMIT 1",
+                [&self.id], |row| row.get(0),
+            ).optional()?;
+            let encoded = event.encode_to_vec();
+            // Report a failure streak once, including on reconnect. A new
+            // streak after intervening progress receives its own notice.
+            if previous.as_ref() != Some(&encoded) {
+                tx.execute(
+                    "INSERT INTO session_recovery_events(job,sequence,event) SELECT ?1,COALESCE(MAX(sequence),0)+1,?2 FROM session_recovery_events WHERE job=?1",
+                    params![self.id, encoded],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn events(&self, after: u64) -> Result<(Vec<SessionStreamEvent>, bool)> {
         self.db.with_connection(|db| {
             let mut stmt = db.prepare("SELECT event FROM session_recovery_events WHERE job=?1 AND sequence>?2 ORDER BY sequence LIMIT 64")?;
@@ -522,6 +574,9 @@ pub(super) async fn start(state: &SessionState, recovery: Recovery) -> Result<()
         if retry {
             // Keep the receipt pending: a transient storage/host failure must
             // not turn a recoverable checkpoint into a terminal session error.
+            if let Err(error) = recovery.recovering_notice() {
+                beale_host_log::error!("session recovery notice could not be persisted: {error:#}");
+            }
         } else if matches!(written, Ok(Ok(()))) {
             if let Err(error) = recovery.append_status(&event, true, status) {
                 beale_host_log::error!("session recovery finalization failed: {error:#}");
@@ -576,10 +631,19 @@ pub(super) async fn lookup(
         return Err(StatusCode::UNAUTHORIZED);
     }
     parse_id(&id)?;
+    // A completed newer turn supersedes an old startup failure. Still expose
+    // unfinished work and unresolved effects regardless of receipt ordering.
     let saved = state.db.with_connection(|db| {
-        Ok(db.query_row("SELECT id,request FROM session_recovery WHERE session_key=?1 AND (done=0 OR committed IS NULL) ORDER BY rowid DESC LIMIT 1", [&id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Vec<u8>>(1)?))).optional()?)
+        Ok(db.query_row(
+            "SELECT r.id FROM session_recovery r WHERE r.session_key=?1 AND (
+                r.done=0
+                OR EXISTS(SELECT 1 FROM session_recovery_tools t WHERE t.job=r.id AND t.result IS NULL)
+                OR (r.committed IS NULL AND r.rowid=(SELECT max(rowid) FROM session_recovery WHERE session_key=?1))
+            ) ORDER BY r.rowid DESC LIMIT 1",
+            [&id], |r| r.get::<_,String>(0),
+        ).optional()?)
     }).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let result = if let Some((id, _)) = saved {
+    let result = if let Some(id) = saved {
         acknowledgement::view(&state, &id)?
     } else {
         beale_contracts::v1::SessionRecovery::default()
@@ -688,3 +752,5 @@ pub(super) async fn sync_automations(state: &SessionState) -> Result<()> {
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::registered_fixture_for_mode;

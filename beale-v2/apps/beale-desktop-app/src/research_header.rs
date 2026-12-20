@@ -963,14 +963,16 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
     });
     let swarm_selected = if active_here {
         state.active_session.as_ref().is_some_and(|detail| {
-            detail
-                .compute
-                .as_ref()
-                .is_some_and(|compute| compute.swarm_configuration == "subagents")
+            detail.compute.as_ref().is_some_and(|compute| {
+                matches!(
+                    compute.swarm_configuration.as_str(),
+                    "subagents" | "oai_948"
+                )
+            })
         })
     } else {
         state.new_research_workspace_id.as_deref() == Some(workspace_id.as_str())
-            && state.new_research_swarm == crate::new_research::SwarmConfiguration::Subagents
+            && state.new_research_swarm != crate::new_research::SwarmConfiguration::None
     };
     let show_swarm = swarm_enabled && swarm_selected;
 
@@ -1103,16 +1105,29 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
                 {
                     state.start_new_research_in_workspace(workspace_id.clone());
                 } else {
+                    if !started && !state.session_busy && state.session_loading_id.is_none() {
+                        state.session_error.clear();
+                    }
                     state.navigate_to(ViewLocation::NewResearch);
                 }
             }),
         );
     }
     if show_swarm {
+        let swarm_label = if active_here {
+            state
+                .active_session
+                .as_ref()
+                .and_then(|d| d.compute.as_ref())
+                .filter(|c| c.swarm_configuration == "oai_948")
+                .map_or("Classic Subagents", |_| "OAI 948")
+        } else {
+            state.new_research_swarm.label()
+        };
         tabs = tabs.child(
             tab(
                 "header-swarm-tab",
-                "Swarm, Classic Subagents",
+                &format!("Swarm, {swarm_label}"),
                 Some(&icons::AGENT),
                 state.session_swarm_graph_open,
                 false,
@@ -1130,7 +1145,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
                     .color(theme.color("#e2e2e2")),
             )
             .child(
-                text("Classic Subagents")
+                text(swarm_label)
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#aaaaaa")),
             )
@@ -1842,12 +1857,28 @@ mod tests {
         assert!(runtime.state.new_research_prompt.text.is_empty());
         runtime.state.new_research_prompt = TextEdit::new("New example draft");
         click(&mut runtime, "header-view-tab");
+        runtime.state.session_error = "Invalid app-server session detail".into();
         assert_eq!(
             runtime.state.view_location(),
             ViewLocation::Workspace(id, WorkspaceTab::Surfaces)
         );
         click(&mut runtime, "header-session-tab");
         assert_eq!(runtime.state.new_research_prompt.text, "New example draft");
+        assert!(runtime.state.session_error.is_empty());
+    }
+
+    #[test]
+    fn starting_fresh_research_detaches_a_pending_first_turn() {
+        let mut state = visual_preview::fixture("surfaces");
+        state.session_busy = true;
+        state.session_pending_prompt = Some("Synthetic pending prompt".into());
+        let generation = state.session_generation;
+        state.start_new_research();
+        assert_ne!(state.session_generation, generation);
+        assert!(!state.session_busy);
+        assert!(state.session_pending_prompt.is_none());
+        state.finish_session_turn(generation, Err("Invalid app-server session detail".into()));
+        assert!(state.session_error.is_empty());
     }
 
     #[test]

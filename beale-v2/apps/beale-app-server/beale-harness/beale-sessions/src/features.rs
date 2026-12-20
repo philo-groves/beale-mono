@@ -177,7 +177,13 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         let db = HostDatabase::open(&root).unwrap();
-        migrate(&db).unwrap();
+        // Construct the actual version-1 schema, rather than relabeling a
+        // current schema whose later ALTER TABLE migrations already ran.
+        db.migrate_schema(
+            beale_swarm::FEATURE_ID,
+            &beale_swarm::store::MIGRATIONS[..1],
+        )
+        .unwrap();
         db.with_connection(|connection| {connection.execute_batch("ALTER TABLE swarm_lineage_receipts RENAME TO swarm_receipts; UPDATE schema_versions SET version=1 WHERE owner='beale-swarm'; INSERT INTO swarm_receipts VALUES('run-example','agent-example','operation-example','{}','child-example');")?;Ok(())}).unwrap();
         migrate(&db).unwrap();
         beale_swarm::Store::open(db.clone(), beale_swarm::flow::Registry::default()).unwrap();

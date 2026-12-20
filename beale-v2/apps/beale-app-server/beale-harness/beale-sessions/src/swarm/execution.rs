@@ -75,11 +75,16 @@ impl Service {
                 .collect::<Result<Vec<_>, _>>()?)
         })?;
         let mut placed: BTreeMap<String, BTreeMap<String, Vec<execution::Agent>>> = BTreeMap::new();
+        let mut agent_servers = BTreeMap::new();
         for (assignment_id, encoded, runtime_id, released) in placements {
             let Some(agent) = agents.get(&assignment_id) else {
                 continue;
             };
             let candidate: Candidate = serde_json::from_str(&encoded)?;
+            agent_servers.insert(assignment_id.clone(), candidate.host.clone());
+            if agent.status.terminal() {
+                continue;
+            }
             let members = placed
                 .entry(candidate.host)
                 .or_default()
@@ -135,6 +140,7 @@ impl Service {
         for (id, agent) in &agents {
             if let Some(completed) = host_assignments.get(id) {
                 has_host = true;
+                agent_servers.insert(id.clone(), beale_contracts::compute::LOCAL_HOST.into());
                 if !*completed && !agent.status.terminal() {
                     let (cluster_id, cluster_name) = clusters.get(id).cloned().unwrap_or_default();
                     host_agents.push(execution::Agent {
@@ -167,11 +173,33 @@ impl Service {
                 });
             }
         }
+        let completed = agents
+            .iter()
+            .filter(|(_, agent)| agent.status == AgentStatus::Completed && agent.role != "main")
+            .map(|(assignment_id, agent)| {
+                let (cluster_id, cluster_name) =
+                    clusters.get(assignment_id).cloned().unwrap_or_default();
+                execution::CompletedAgent {
+                    agent: execution::Agent {
+                        id: agent.id.clone(),
+                        role: agent.role.clone(),
+                        last_message: String::new(),
+                        cluster_id,
+                        cluster_name,
+                    },
+                    server_id: agent_servers
+                        .get(assignment_id)
+                        .cloned()
+                        .unwrap_or_else(|| beale_contracts::compute::LOCAL_HOST.into()),
+                }
+            })
+            .collect();
         Ok(execution::Response {
             version: execution::VERSION,
             workspace_id: request.workspace_id.clone(),
             session_id: request.session_id.clone(),
             servers,
+            completed,
         })
     }
 

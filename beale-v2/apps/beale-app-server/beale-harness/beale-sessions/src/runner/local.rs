@@ -374,8 +374,8 @@ impl AgentPorts for Ports {
             params![self.assignment.lease.assignment_id, call.publish_id], |r| r.get(0),
         ).optional()?))?;
         match saved.as_deref() {
-            None => Ok(None),
-            Some("committed" | "user_retry") => self.run_tool(state, call, None).await.map(Some),
+            None | Some("user_retry") => Ok(None),
+            Some("committed") => self.run_tool(state, call, None).await.map(Some),
             _ => anyhow::bail!("host tool outcome is uncertain; reconcile before continuing"),
         }
     }

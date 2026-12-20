@@ -331,7 +331,8 @@ pub(super) fn render(
 ) -> El {
     let surfaces = &state.workspace_surface_edits;
     let explorer = &state.workspace_surface_explorer;
-    let analysis = atlas::Analysis::new(surfaces);
+    let topology = state.workspace_surface_topology.get(surfaces);
+    let analysis = &topology.analysis;
     let matches = if explorer.focus_path.is_empty() {
         analysis.matching(
             surfaces,
@@ -345,7 +346,7 @@ pub(super) fn render(
             .collect()
     };
     let matching: HashSet<_> = matches.iter().copied().collect();
-    let hierarchy = atlas::hierarchy(surfaces);
+    let hierarchy = &topology.hierarchy;
     let mut branches = matching.clone();
     for &index in &matching {
         let mut ancestor = hierarchy.parent[index];

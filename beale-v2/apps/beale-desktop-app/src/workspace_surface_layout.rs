@@ -541,3 +541,40 @@ mod tests {
         assert!(!matches(&record, Focus::All, "missing"));
     }
 }
+
+/// Cache topology independently of descriptions, evidence, activity and selection.
+#[derive(Default)]
+pub(crate) struct TopologyCache(std::cell::RefCell<Option<(u64, std::rc::Rc<Topology>)>>);
+pub(crate) struct Topology {
+    pub analysis: Analysis,
+    pub hierarchy: Hierarchy,
+}
+impl TopologyCache {
+    pub fn get(&self, surfaces: &[WorkspaceSurface]) -> std::rc::Rc<Topology> {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        for s in surfaces {
+            s.id.hash(&mut hash);
+            s.definition
+                .as_ref()
+                .map(|d| (d.scope, d.scope_state))
+                .hash(&mut hash);
+            for e in &s.relationships {
+                e.target_id.hash(&mut hash);
+                e.type_id.hash(&mut hash);
+            }
+        }
+        let key = hash.finish();
+        let mut cache = self.0.borrow_mut();
+        if let Some((old, value)) = cache.as_ref().filter(|(old, _)| *old == key) {
+            let _ = old;
+            return value.clone();
+        }
+        let value = std::rc::Rc::new(Topology {
+            analysis: Analysis::new(surfaces),
+            hierarchy: hierarchy(surfaces),
+        });
+        *cache = Some((key, value.clone()));
+        value
+    }
+}

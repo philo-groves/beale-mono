@@ -461,7 +461,7 @@ impl WorkspaceDraft {
             || result.name.chars().count() > 200
             || result.name.chars().any(char::is_control)
             || result.guidance.len() > 20_000
-            || result.surfaces.len() > 256
+            || result.surfaces.len() > beale_contracts::MAX_WORKSPACE_SURFACES
             || result.rules.len() > 128
             || result.source_policy.len() > 256_000
             || !beale_contracts::workspace_logo::valid(&result.logo_rgba)

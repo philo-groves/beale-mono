@@ -1,12 +1,13 @@
-use super::{
-    StoredEvidence, WorkspaceError, evidence_dto, valid_text, validate_evidence_refs, write_new,
-};
+#[cfg(test)]
+use super::write_new;
+use super::{StoredEvidence, WorkspaceError, evidence_dto, valid_text, validate_evidence_refs};
 use beale_contracts::v1::{
     SurfaceThreatDisposition, SurfaceThreatScenario, UpdateWorkspaceSurfaceThreatModelRequest,
     WorkspaceSurfaceThreatModel,
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::Path};
+#[cfg(test)]
 use uuid::Uuid;
 
 const MAX_BYTES: usize = 4_000_000;
@@ -187,6 +188,29 @@ pub(super) fn validate(
     })
 }
 
+pub(super) fn from_export(
+    model: WorkspaceSurfaceThreatModel,
+) -> Result<StoredThreatModel, WorkspaceError> {
+    if !valid_id(&model.surface_id, 'S') || model.revision < 2 || model.next_scenario_number == 0 {
+        return Err(WorkspaceError::Invalid);
+    }
+    let mut seed = empty(&model.surface_id);
+    seed.next_scenario_number = model.next_scenario_number;
+    let validated = validate(
+        &model.surface_id,
+        model.revision,
+        UpdateWorkspaceSurfaceThreatModelRequest {
+            expected_revision: model.revision - 1,
+            scenarios: model.scenarios,
+        },
+        Some(&seed),
+    )?;
+    if validated.next_scenario_number != model.next_scenario_number {
+        return Err(WorkspaceError::Invalid);
+    }
+    Ok(validated)
+}
+
 pub(super) fn model_path(
     directory: &Path,
     surface_id: &str,
@@ -261,6 +285,7 @@ pub(super) fn read(
     Ok(Some(model))
 }
 
+#[cfg(test)]
 pub(super) fn write(directory: &Path, model: &StoredThreatModel) -> Result<(), WorkspaceError> {
     let path = model_path(directory, &model.surface_id)?;
     let metadata_dir = directory.join(".beale");

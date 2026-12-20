@@ -36,6 +36,8 @@ pub(crate) enum TurnError {
     ComputeBuild,
     ComputeBuildPythonPackage,
     InferenceAccess,
+    /// Required startup files could not be staged; no target work was dispatched.
+    StartupWorkspace,
 }
 
 impl TurnError {
@@ -49,6 +51,7 @@ impl TurnError {
                 Self::ComputeBuild,
                 Self::ComputeBuildPythonPackage,
                 Self::InferenceAccess,
+                Self::StartupWorkspace,
             ] {
                 if candidate.message() == message {
                     return candidate;
@@ -72,7 +75,8 @@ impl TurnError {
             | TurnError::ComputeImage
             | TurnError::ComputeBuild
             | TurnError::ComputeBuildPythonPackage
-            | TurnError::InferenceAccess => StatusCode::UNPROCESSABLE_ENTITY,
+            | TurnError::InferenceAccess
+            | TurnError::StartupWorkspace => StatusCode::UNPROCESSABLE_ENTITY,
         }
     }
 
@@ -110,6 +114,9 @@ impl TurnError {
             }
             TurnError::InferenceAccess => {
                 "Every selected inference server must be online and configured to access the selected model before starting a session."
+            }
+            TurnError::StartupWorkspace => {
+                "Session startup could not load workspace metadata or stage required files. Check that the workspace, guidance, and plugin files are readable and within size limits, then retry."
             }
         }
     }
@@ -429,10 +436,7 @@ fn require_top_level_compute_route(
     compute: &beale_contracts::compute::Selection,
 ) -> Result<(), TurnError> {
     if cfg!(not(feature = "swarm"))
-        && (compute.agent.is_some()
-            || compute.lead.is_some()
-            || compute.swarm_configuration
-                == Some(beale_contracts::compute::SwarmConfiguration::Subagents))
+        && (compute.agent.is_some() || compute.lead.is_some() || compute.is_swarm())
     {
         return Err(TurnError::ComputeUnavailable);
     }
@@ -702,10 +706,7 @@ pub(crate) async fn run_one_turn(
         .map_err(|_| TurnError::Internal)?;
 
     #[cfg(feature = "swarm")]
-    if compute.agent.is_some()
-        || compute.swarm_configuration
-            == Some(beale_contracts::compute::SwarmConfiguration::Subagents)
-    {
+    if compute.agent.is_some() || compute.is_swarm() {
         return guest_session::run(
             state,
             request,
@@ -1375,6 +1376,7 @@ mod tests {
             TurnError::ComputeImage,
             TurnError::ComputeBuild,
             TurnError::ComputeBuildPythonPackage,
+            TurnError::StartupWorkspace,
         ] {
             assert_eq!(error.status(), StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(

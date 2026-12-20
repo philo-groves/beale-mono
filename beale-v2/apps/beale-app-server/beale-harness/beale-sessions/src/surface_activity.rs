@@ -116,8 +116,8 @@ impl Activity {
             lifetime,
             surfaces: HashSet::new(),
         });
-        // Workspace surface storage is bounded to 256 entities.
-        if actor.surfaces.len() < 256 {
+        // Match the canonical workspace surface bound.
+        if actor.surfaces.len() < beale_contracts::MAX_WORKSPACE_SURFACES {
             actor.surfaces.insert(surface.into());
         }
     }
@@ -165,6 +165,8 @@ impl Activity {
 pub(super) struct Cursor {
     #[serde(default)]
     revision: u64,
+    #[serde(default)]
+    counts_only: bool,
 }
 
 pub(super) async fn snapshot(
@@ -182,17 +184,35 @@ pub(super) async fn snapshot(
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    let surfaces = state.workspaces.surfaces_for_host(&id)?;
-    let ids = surfaces.surfaces.iter().map(|s| s.id.as_str()).collect();
-    let activity = state
-        .surface_activity
-        .counts(&id, &ids, super::runner::now());
-    Ok(response(WorkspaceSurfaceActivity {
-        revision: surfaces.revision,
-        workspace_id: id,
-        surfaces: (cursor.revision != surfaces.revision).then_some(surfaces),
-        activity,
-    }))
+    if !state.workspaces.contains(&id)? {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let snapshot = tokio::task::spawn_blocking(move || {
+        let (revision, ids, surfaces) = state
+            .workspaces
+            .surface_activity_projection(
+                &id,
+                if cursor.counts_only {
+                    u64::MAX
+                } else {
+                    cursor.revision
+                },
+            )
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let ids = ids.iter().map(String::as_str).collect();
+        let activity = state
+            .surface_activity
+            .counts(&id, &ids, super::runner::now());
+        Ok::<_, StatusCode>(WorkspaceSurfaceActivity {
+            revision,
+            workspace_id: id,
+            surfaces,
+            activity,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    Ok(response(snapshot))
 }
 
 #[cfg(test)]

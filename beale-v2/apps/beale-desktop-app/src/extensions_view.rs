@@ -2751,7 +2751,7 @@ mod tests {
             .find(|feature| feature.id == beale_surfaces::FEATURE_ID)
             .unwrap();
         assert_eq!(feature_tool_count_label(findings), "6-13");
-        assert_eq!(feature_tool_count_label(surfaces), "4-7");
+        assert_eq!(feature_tool_count_label(surfaces), "6-9");
     }
 
     #[test]

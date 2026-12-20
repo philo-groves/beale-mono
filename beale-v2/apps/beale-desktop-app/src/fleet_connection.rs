@@ -1115,6 +1115,20 @@ pub(crate) async fn local_fleet_client() -> Result<(Client, String, String), Str
     local_fleet_client_with_timeout(Duration::from_secs(5)).await
 }
 
+fn require_local_connection(status: crate::ConnectionStatus) -> Result<(), String> {
+    use crate::ConnectionStatus;
+    match status {
+        ConnectionStatus::Connected { .. } => Ok(()),
+        ConnectionStatus::Offline => Err("Local app-server did not respond. It may be busy or offline; retry when it is available.".into()),
+        ConnectionStatus::Incompatible { version: Some((major, minor)) } => Err(format!(
+            "Local app-server protocol v{major}.{minor} is incompatible with Beale v{PROTOCOL_MAJOR}.{PROTOCOL_MINOR}. Update Desktop and app-server together."
+        )),
+        ConnectionStatus::Incompatible { version: None } => Err("Local app-server returned an invalid health response.".into()),
+        ConnectionStatus::InvalidAddress => Err("Invalid local app-server address.".into()),
+        ConnectionStatus::Connecting => Err("Local app-server connection is still being checked.".into()),
+    }
+}
+
 pub(crate) async fn local_fleet_client_with_timeout(
     timeout: Duration,
 ) -> Result<(Client, String, String), String> {
@@ -1125,12 +1139,7 @@ pub(crate) async fn local_fleet_client_with_timeout(
         .timeout(timeout)
         .build()
         .map_err(|_| "Could not initialize local app-server connection.".to_owned())?;
-    if !matches!(
-        crate::connection::probe(&client, addr).await,
-        crate::ConnectionStatus::Connected { .. }
-    ) {
-        return Err("Local app-server needs the current Beale protocol.".to_owned());
-    }
+    require_local_connection(crate::connection::probe(&client, addr).await)?;
     let token = crate::provider_auth::authenticated_token(&client, addr).await?;
     Ok((client, format!("http://{addr}"), token))
 }
@@ -2054,6 +2063,52 @@ pub(crate) async fn mutate(action: Mutation) -> Result<MutationResult, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slow_health_is_reported_as_unresponsive_not_wrong_protocol() {
+        let app = axum::Router::new().route(
+            beale_contracts::HEALTH_PATH,
+            axum::routing::get(|| async { std::future::pending::<&'static str>().await }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .unwrap();
+        let status = crate::connection::probe(&client, addr).await;
+        assert_eq!(status, crate::ConnectionStatus::Offline);
+        let message = require_local_connection(status).unwrap_err();
+        assert!(message.contains("did not respond"));
+        assert!(!message.contains("protocol"));
+        server.abort();
+    }
+
+    #[test]
+    fn local_health_errors_distinguish_invalid_responses_and_version_mismatch() {
+        use crate::ConnectionStatus;
+        assert!(
+            require_local_connection(ConnectionStatus::Connected {
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR
+            })
+            .is_ok()
+        );
+        let error = require_local_connection(ConnectionStatus::Incompatible {
+            version: Some((PROTOCOL_MAJOR, PROTOCOL_MINOR - 1)),
+        })
+        .unwrap_err();
+        assert!(error.contains(&format!("v{PROTOCOL_MAJOR}.{}", PROTOCOL_MINOR - 1)));
+        assert!(error.contains("Update Desktop and app-server together"));
+        assert_eq!(
+            require_local_connection(ConnectionStatus::Incompatible { version: None }).unwrap_err(),
+            "Local app-server returned an invalid health response."
+        );
+    }
 
     #[test]
     fn endpoint_requires_tailscale_https_origin() {

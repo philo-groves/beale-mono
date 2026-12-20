@@ -3,7 +3,7 @@ use super::*;
 use crate::runner::Profile;
 use beale_contracts::{
     agent_state::{LoopState, Phase},
-    compute::{Selection, SwarmConfiguration},
+    compute::Selection,
     runner::{
         Assignment, Checkpoint, Control, GuestOs, InferenceResult, Lease, Progress, ProgressUpdate,
         Purpose, Request as RunnerRequest, Response as RunnerResponse,
@@ -613,6 +613,105 @@ fn activity(
     Ok(result)
 }
 
+// Rebuild the complete durable activity on a blocking worker, with one surface
+// name snapshot shared by the main assignment and every child.
+fn committed_activity(
+    state: &SessionState,
+    workspace_id: &str,
+    session_id: &str,
+    assignment_id: &str,
+    request: &SubmitSessionTurnRequest,
+    turn_number: i64,
+    is_swarm: bool,
+) -> Result<(Activity, Vec<ChildTurnRow>), TurnError> {
+    // Names are display metadata only; authorization still uses fresh scope.
+    #[cfg(feature = "surfaces")]
+    let surface_names = state
+        .workspaces
+        .surface_names_for_host(workspace_id)
+        .unwrap_or_default();
+    let summarize = |name: &str, arguments: &Value| {
+        #[cfg(feature = "surfaces")]
+        if name.starts_with("surface_") {
+            return beale_surfaces::summary_with_lookup(name, arguments, &|id| {
+                surface_names.get(id).cloned()
+            });
+        }
+        tool_summary(state, workspace_id, session_id, name, arguments)
+    };
+    let mut activity = activity(&state.db, assignment_id, request, turn_number, &summarize)?;
+    let mut child_turns = Vec::new();
+    if is_swarm {
+        let service = state.swarm.get().ok_or(TurnError::ComputeUnavailable)?;
+        let run = service.get(assignment_id).map_err(internal)?;
+        for child in run.agents.iter().filter(|agent| agent.parent_id.is_some()) {
+            let mut child_activity = self::activity(
+                &state.db,
+                &child.assignment_id,
+                request,
+                turn_number,
+                &summarize,
+            )?;
+            let profile: Option<Profile> = state
+                .db
+                .with_connection(|db| {
+                    let encoded: Option<String> = db
+                        .query_row(
+                            "SELECT profile FROM runner_assignments WHERE id=?1",
+                            [&child.assignment_id],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    encoded
+                        .map(|value| serde_json::from_str(&value).map_err(Into::into))
+                        .transpose()
+                })
+                .map_err(internal)?;
+            for usage in &mut child_activity.usage {
+                usage.agent_id = child.id.clone();
+                usage.role = child.role.clone();
+                if let Some(profile) = &profile {
+                    usage.provider = profile.provider;
+                    usage.method = profile.method;
+                    usage.model = profile.model.clone();
+                }
+            }
+            activity.usage.extend(child_activity.usage);
+            let Some(outcome) = &child.outcome else {
+                continue;
+            };
+            let mut messages = vec![json!({"role":"user","text":child.task})];
+            for reasoning in &child_activity.reasoning {
+                messages.push(json!({"role":"reasoning","text":reasoning.text}));
+            }
+            for tool in &mut child_activity.tools {
+                tool.agent_role = child.role.clone();
+                tool.ordinal = activity.tools.len() as i64;
+                messages.push(json!({"role":"tool","tool_call_id":tool.id,"name":tool.name,"summary":tool.summary,"is_error":tool.is_error}));
+                activity.tools.push(tool.clone());
+            }
+            messages.push(json!({"role":"assistant","text":outcome.answer}));
+            child_turns.push(ChildTurnRow {
+                agent_id: child.id.clone(),
+                role: child.role.clone(),
+                task: child.task.clone(),
+                result: outcome.answer.clone(),
+                is_error: child.status == beale_contracts::swarm::AgentStatus::Failed,
+                status: match child.status {
+                    beale_contracts::swarm::AgentStatus::Completed => "completed",
+                    beale_contracts::swarm::AgentStatus::Cancelled => "cancelled",
+                    _ => "failed",
+                }
+                .to_owned(),
+                messages_json: Value::Array(messages).to_string(),
+                reasoning_json: "[]".into(),
+                completed_at_ms: time_limit::now_ms(),
+            });
+        }
+    }
+    Ok((activity, child_turns))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn prepare(
     state: &SessionState,
@@ -623,7 +722,17 @@ async fn prepare(
     turn_number: i64,
     goal: Option<&GoalRow>,
 ) -> Result<(Assignment, Profile), TurnError> {
-    let details = state.workspaces.details_for_host(&request.workspace_id)?;
+    let details = state
+        .workspaces
+        .details_for_host(&request.workspace_id)
+        .map_err(|status| {
+            if status == StatusCode::INTERNAL_SERVER_ERROR {
+                beale_host_log::error!("session startup workspace metadata could not be loaded");
+                TurnError::StartupWorkspace
+            } else {
+                status.into()
+            }
+        })?;
     let workspace_mode = state
         .db
         .registered_workspace_mode(&request.workspace_id)
@@ -680,7 +789,9 @@ async fn prepare(
         .session_journal();
     let root = state.workspaces.directory(&request.workspace_id)?;
     let mut paths = Vec::new();
-    for name in ["workspace.json", "AGENTS.md", "RULES.md"] {
+    // The canonical manifest includes potentially large edit history. It is
+    // host-owned state, not a runner input; surface tools read it on demand.
+    for name in ["AGENTS.md", "RULES.md"] {
         if root.join(name).try_exists().map_err(internal)? {
             paths.push(name.to_owned());
         }
@@ -694,9 +805,11 @@ async fn prepare(
             &plugins,
             old.as_ref().map(|snapshot| snapshot.revision.as_str()),
         )
-        .map_err(internal)?;
-    let context =
-        review_workspace_context(&details.guidance, &details.rules, &details.surfaces, true);
+        .map_err(|error| {
+            beale_host_log::error!("session startup staging failed: {error:#}");
+            TurnError::StartupWorkspace
+        })?;
+    let context = startup_workspace_context(&details.guidance, &details.rules, &details.surfaces);
     let mode_section = system_prompt::workspace_mode(&details).map_err(internal)?;
     let goal_section = goal
         .filter(|_| goal_active)
@@ -816,7 +929,7 @@ pub(super) async fn run(
 ) -> Result<SessionDetail, TurnError> {
     let service = state.swarm.get().ok_or(TurnError::ComputeUnavailable)?;
     let assignment_key = format!("{}.{}", recovery.id, turn_number);
-    let is_swarm = compute.swarm_configuration == Some(SwarmConfiguration::Subagents);
+    let is_swarm = compute.is_swarm();
     if is_swarm
         && !features::applies(&state.db, beale_swarm::FEATURE_ID, &session.workspace_id)
             .map_err(internal)?
@@ -875,6 +988,18 @@ pub(super) async fn run(
                 beale_storage::compute::insert_session_selection(tx, &session.id, &compute)
             })
             .map_err(internal)?;
+    }
+    if compute.is_oai948() {
+        if !features::applies(&state.db, "surfaces", &session.workspace_id).map_err(internal)? {
+            return Err(TurnError::Conflict);
+        }
+        crate::coverage::initialize(
+            &state.db,
+            &state.workspaces,
+            &session.workspace_id,
+            &session.id,
+        )
+        .map_err(internal)?;
     }
     if turns.is_empty() {
         recovery
@@ -1147,6 +1272,10 @@ pub(super) async fn run(
     {
         session.title = title;
     }
+    if compute.is_oai948() {
+        let coverage = crate::coverage::page(&state.db, &session.id, 0).map_err(internal)?;
+        answer.push_str(&format!("\n\nOAI 948 — Find Audit Targets: {} of {} surfaces have recorded outcomes ({} audit targets, {} not selected, {} limited). {} pending, {} assigned, {} failed. These are initial triage assessments, not validated vulnerabilities. Coverage and evidence are retained with this session.", coverage.total-coverage.remaining()-coverage.failed, coverage.total, coverage.audit_targets, coverage.not_selected, coverage.limited, coverage.pending, coverage.assigned, coverage.failed));
+    }
     turns.push(StoredTurn {
         completed_at_ms: session.last_message_at_ms,
         number: turn_number,
@@ -1161,78 +1290,24 @@ pub(super) async fn run(
     });
     let row = session_row(&session)?;
     let latest = turns.last().ok_or(TurnError::Internal)?;
-    let summarize = |name: &str, arguments: &Value| {
-        tool_summary(state, &session.workspace_id, &session.id, name, arguments)
-    };
-    let mut activity = activity(&state.db, assignment_id, &request, turn_number, &summarize)?;
-    let mut child_turns = Vec::new();
-    if is_swarm {
-        let run = service.get(assignment_id).map_err(internal)?;
-        for child in run.agents.iter().filter(|agent| agent.parent_id.is_some()) {
-            let mut child_activity = self::activity(
-                &state.db,
-                &child.assignment_id,
-                &request,
-                turn_number,
-                &summarize,
-            )?;
-            let profile: Option<Profile> = state
-                .db
-                .with_connection(|db| {
-                    let encoded: Option<String> = db
-                        .query_row(
-                            "SELECT profile FROM runner_assignments WHERE id=?1",
-                            [&child.assignment_id],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    encoded
-                        .map(|value| serde_json::from_str(&value).map_err(Into::into))
-                        .transpose()
-                })
-                .map_err(internal)?;
-            for usage in &mut child_activity.usage {
-                usage.agent_id = child.id.clone();
-                usage.role = child.role.clone();
-                if let Some(profile) = &profile {
-                    usage.provider = profile.provider;
-                    usage.method = profile.method;
-                    usage.model = profile.model.clone();
-                }
-            }
-            activity.usage.extend(child_activity.usage);
-            let Some(outcome) = &child.outcome else {
-                continue;
-            };
-            let mut messages = vec![json!({"role":"user","text":child.task})];
-            for reasoning in &child_activity.reasoning {
-                messages.push(json!({"role":"reasoning","text":reasoning.text}));
-            }
-            for tool in &mut child_activity.tools {
-                tool.agent_role = child.role.clone();
-                tool.ordinal = activity.tools.len() as i64;
-                messages.push(json!({"role":"tool","tool_call_id":tool.id,"name":tool.name,"summary":tool.summary,"is_error":tool.is_error}));
-                activity.tools.push(tool.clone());
-            }
-            messages.push(json!({"role":"assistant","text":outcome.answer}));
-            child_turns.push(ChildTurnRow {
-                agent_id: child.id.clone(),
-                role: child.role.clone(),
-                task: child.task.clone(),
-                result: outcome.answer.clone(),
-                is_error: child.status == beale_contracts::swarm::AgentStatus::Failed,
-                status: match child.status {
-                    beale_contracts::swarm::AgentStatus::Completed => "completed",
-                    beale_contracts::swarm::AgentStatus::Cancelled => "cancelled",
-                    _ => "failed",
-                }
-                .to_owned(),
-                messages_json: Value::Array(messages).to_string(),
-                reasoning_json: "[]".into(),
-                completed_at_ms: time_limit::now_ms(),
-            });
-        }
-    }
+    let activity_state = state.clone();
+    let activity_workspace = session.workspace_id.clone();
+    let activity_session = session.id.clone();
+    let activity_assignment = assignment_id.to_owned();
+    let activity_request = request.clone();
+    let (activity, child_turns) = tokio::task::spawn_blocking(move || {
+        committed_activity(
+            &activity_state,
+            &activity_workspace,
+            &activity_session,
+            &activity_assignment,
+            &activity_request,
+            turn_number,
+            is_swarm,
+        )
+    })
+    .await
+    .map_err(internal)??;
     if let Some(saved) = goal
         .as_mut()
         .filter(|saved| saved.status == GoalStatus::Active as i32)

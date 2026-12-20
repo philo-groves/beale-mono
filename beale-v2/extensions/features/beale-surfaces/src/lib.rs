@@ -9,8 +9,11 @@ use beale_contracts::v1::{
 use beale_workspaces::WorkspaceStore;
 use serde_json::{Value, json};
 
+mod incremental;
 mod profile;
 mod references;
+#[cfg(test)]
+mod scope_state_tests;
 mod threat_model;
 pub use profile::for_mode;
 
@@ -18,7 +21,7 @@ pub const FEATURE_ID: &str = "surfaces";
 pub const FEATURE_NAME: &str = "Surfaces";
 pub const FEATURE_DESCRIPTION: &str = "Map Security surfaces or domain research entities, questions, and evidence-linked relationships.";
 pub const HAS_PROMPT_EXTENSION: bool = false;
-pub const TOOL_COUNT: u32 = 7;
+pub const TOOL_COUNT: u32 = 9;
 
 /// Catalog and session descriptor for this feature.
 pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
@@ -36,6 +39,8 @@ pub const FEATURE: beale_feature_api::Feature = beale_feature_api::Feature {
         THREAT_MODEL_GET,
         THREAT_MODEL_EDIT,
         THREAT_MODEL_REMOVE,
+        HISTORY,
+        WORKSET,
     ],
     definitions: Some(definitions),
     review: beale_feature_api::ToolReview::Required,
@@ -48,6 +53,8 @@ pub const ADD: &str = "surface_add";
 pub const EDIT: &str = "surface_edit";
 pub const GET: &str = "surface_get";
 pub const QUERY: &str = "surface_query";
+pub const WORKSET: &str = "surface_workset";
+pub const HISTORY: &str = "surface_history";
 pub const THREAT_MODEL_GET: &str = "surface_threat_model_get";
 pub const THREAT_MODEL_EDIT: &str = "surface_threat_model_edit";
 pub const THREAT_MODEL_REMOVE: &str = "surface_threat_model_remove";
@@ -63,15 +70,45 @@ pub fn definitions() -> Vec<Value> {
     let scenario = json!({"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"attacker_position":{"type":"string"},"preconditions":{"type":"array","items":{"type":"string"}},"suspected_failure":{"type":"string"},"invariant_at_risk":{"type":"string"},"potential_impact":{"type":"string"},"validation_question":{"type":"string"},"evidence_refs":{"type":"array","items":evidence},"disposition":{"type":"string","enum":["open","dismissed"]},"disposition_reason":{"type":"string"},"related_finding_ids":{"type":"array","items":{"type":"string"}}},"required":["title","attacker_position","preconditions","suspected_failure","invariant_at_risk","potential_impact","validation_question"],"additionalProperties":false});
     let mut create_definition = definition.clone();
     create_definition["required"] = json!(["type_id", "locator", "scope"]);
-    vec![
+    let mut tools = vec![
         json!({"type":"function","name":QUERY,"description":"Query surfaces in this workspace by type, scope, or text. Returns at most 50 surfaces.","parameters":{"type":"object","properties":{"type_id":{"type":"string"},"scope":{"type":"string","enum":["in_scope","out_of_scope"]},"text":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":50}},"additionalProperties":false}}),
         json!({"type":"function","name":GET,"description":"Read one surface, its lineage, and workspace_surfaces_revision for subsequent edits.","parameters":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"],"additionalProperties":false}}),
         json!({"type":"function","name":ADD,"description":"Create a surface with optional relationships. Set parent_id to place it beneath one parent. New scope is a candidate until reviewed.","parameters":{"type":"object","properties":{"parent_id":{"type":"string"},"definition":create_definition,"relationships":{"type":"array","items":relationship}},"required":["definition"],"additionalProperties":false}}),
-        json!({"type":"function","name":EDIT,"description":"Revise a surface or its relationships using workspace_surfaces_revision from surface_get. Omitted fields remain unchanged; an empty parent_id moves it to the top level.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"parent_id":{"type":"string"},"definition":definition,"relationships":{"type":"array","items":relationship}},"required":["id","expected_revision"],"additionalProperties":false}}),
+        json!({"type":"function","name":EDIT,"description":"Revise a surface or its relationships using workspace_surfaces_revision from surface_get. Omitted fields remain unchanged; metadata and relationship edits preserve scope_state. Changes to type_id, locator, or scope receive a new scope review state. An empty parent_id moves it to the top level.","parameters":{"type":"object","properties":{"id":{"type":"string"},"expected_revision":{"type":"integer","minimum":1},"parent_id":{"type":"string"},"definition":definition,"relationships":{"type":"array","items":relationship}},"required":["id","expected_revision"],"additionalProperties":false}}),
         json!({"type":"function","name":THREAT_MODEL_GET,"description":"Read a paginated set of threat scenarios for a surface.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":50}},"required":["surface_id"],"additionalProperties":false}}),
         json!({"type":"function","name":THREAT_MODEL_EDIT,"description":"Add or replace a threat scenario. Omit scenario.id to create; retain its ID to replace. A scenario is an investigation hypothesis, not a verified finding.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"scenario":scenario},"required":["surface_id","scenario"],"additionalProperties":false}}),
         json!({"type":"function","name":THREAT_MODEL_REMOVE,"description":"Remove a threat scenario by its ID, preserving the surface itself.","parameters":{"type":"object","properties":{"surface_id":{"type":"string"},"scenario_id":{"type":"string"}},"required":["surface_id","scenario_id"],"additionalProperties":false}}),
-    ]
+    ];
+    tools[0]["description"] = json!(
+        "Query indexed surface summaries. Follow next_after_id with map_revision to enumerate all matches. A changed snapshot requires restarting pagination."
+    );
+    let properties = tools[0]["parameters"]["properties"]
+        .as_object_mut()
+        .unwrap();
+    for key in ["after_id", "parent_id", "scope_state"] {
+        properties.insert(key.into(), json!({"type":"string"}));
+    }
+    properties.insert("map_revision".into(), json!({"type":"integer","minimum":1}));
+    properties.insert("roots_only".into(), json!({"type":"boolean"}));
+    tools[1]["description"] = json!(
+        "Read the current surface and surface_revision. Use surface_history for paginated lineage."
+    );
+    tools[3]["parameters"]["properties"]["expected_surface_revision"] =
+        json!({"type":"integer","minimum":1});
+    tools[3]["parameters"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("expected_revision");
+    tools[3]["parameters"]["required"] = json!(["id", "expected_surface_revision"]);
+    tools[3]["description"] = json!(
+        "Edit a surface at its observed surface_revision. Unrelated surface edits do not conflict. Omitted fields and approval state are preserved unless target identity or scope changes."
+    );
+    for index in [2, 3] {
+        tools[index]["parameters"]["properties"]["operation_id"] = json!({"type":"string","description":"Optional stable retry identity; reuse only for the exact same request."});
+    }
+    tools.push(json!({"type":"function","name":HISTORY,"description":"Read surface revision history in bounded pages. Follow next_after_revision.","parameters":{"type":"object","properties":{"id":{"type":"string"},"after_revision":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["id"],"additionalProperties":false}}));
+    tools.push(json!({"type":"function","name":WORKSET,"description":"Create a durable coverage set of all current active surface IDs and revisions. Page stable membership despite concurrent edits; mark completed IDs only after recording the research outcome or limitation. Reusing the same workset_id resumes it; later additions require another set.","parameters":{"type":"object","properties":{"workset_id":{"type":"string"},"action":{"type":"string","enum":["create","page","mark"]},"after_number":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":100},"completed_ids":{"type":"array","items":{"type":"string"},"maxItems":100}},"required":["workset_id","action"],"additionalProperties":false}}));
+    tools
 }
 
 pub fn is_tool(name: &str) -> bool {
@@ -108,6 +145,23 @@ fn summary_value(value: &str) -> String {
 }
 
 pub fn summary(store: &WorkspaceStore, workspace_id: &str, name: &str, args: &Value) -> String {
+    summary_with_lookup(name, args, &|id| {
+        store
+            .get_surfaces(workspace_id, &[id.to_owned()])
+            .ok()
+            .and_then(|page| page.records.into_iter().next())
+            .and_then(|row| row.surface)
+            .and_then(|surface| surface.definition)
+            .map(|definition| definition.name)
+    })
+}
+
+/// Render labels from a caller-owned name snapshot when rebuilding history.
+pub fn summary_with_lookup(
+    name: &str,
+    args: &Value,
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> String {
     if name == QUERY {
         return args
             .get("text")
@@ -132,9 +186,8 @@ pub fn summary(store: &WorkspaceStore, workspace_id: &str, name: &str, args: &Va
     .and_then(Value::as_str);
     selected_name
         .or_else(|| {
-            id.and_then(|id| store.surface_for_host(workspace_id, id).ok().flatten())
-                .and_then(|(surface, _)| surface.definition)
-                .map(|definition| summary_value(&definition.name))
+            id.and_then(lookup)
+                .map(|name| summary_value(&name))
                 .filter(|value| !value.is_empty())
         })
         .map_or_else(
@@ -416,19 +469,32 @@ pub fn execute(
         "research_map_get" => GET,
         "research_map_add" => ADD,
         "research_map_edit" => EDIT,
+        "research_map_history" => HISTORY,
+        "research_map_workset" => WORKSET,
         other => other,
     };
     ensure!(is_tool(name), ToolError::invalid("unknown surface tool"));
+    if name == QUERY {
+        return incremental::query(store, workspace_id, args);
+    }
+    if name == WORKSET {
+        return incremental::workset(store, workspace_id, args);
+    }
+    if name == HISTORY {
+        return incremental::history(store, workspace_id, args);
+    }
     let mut input = args
         .as_object()
         .context(ToolError::invalid("arguments must be an object"))?
         .clone();
     let allowed: &[&str] = match name {
         GET => &["id"],
-        ADD => &["definition", "parent_id", "relationships"],
+        ADD => &["definition", "parent_id", "relationships", "operation_id"],
         EDIT => &[
             "id",
             "expected_revision",
+            "expected_surface_revision",
+            "operation_id",
             "definition",
             "parent_id",
             "relationships",
@@ -441,8 +507,15 @@ pub fn execute(
         input.keys().all(|key| allowed.contains(&key.as_str())),
         ToolError::invalid("unknown tool argument")
     );
+    if name == ADD || (name == EDIT && args.get("expected_surface_revision").is_some()) {
+        return incremental::edit(store, workspace_id, args, review_approved, name == ADD);
+    }
     let operation = match name {
         GET => {
+            let id = required(args, "id")?;
+            return incremental::get(store, workspace_id, id);
+        }
+        READ => {
             let id = required(args, "id")?;
             input = json!({"surface_id":id,"section":"record"})
                 .as_object()
@@ -682,12 +755,22 @@ fn execute_impl(
                     .iter_mut()
                     .find(|item| item.id == id)
                     .context(ToolError::missing("surface not found"))?;
-                let mut updated = definition(args.get("definition"), item.definition.take())?;
-                updated.scope_state = if review_approved {
-                    SurfaceScopeState::Approved
-                } else {
-                    SurfaceScopeState::Candidate
-                } as i32;
+                let previous = item.definition.take();
+                let mut updated = definition(args.get("definition"), previous.clone())?;
+                // Review authorizes this operation, not an implicit scope-state
+                // change when only descriptive metadata or relationships change.
+                let scope_changed = previous.as_ref().is_none_or(|old| {
+                    old.scope != updated.scope
+                        || old.type_id != updated.type_id
+                        || old.locator != updated.locator
+                });
+                if scope_changed {
+                    updated.scope_state = if review_approved {
+                        SurfaceScopeState::Approved
+                    } else {
+                        SurfaceScopeState::Candidate
+                    } as i32;
+                }
                 if let Some(hint) = beale_workspaces::surface_definition_hint(&updated) {
                     bail!(ToolError::invalid(hint));
                 }
@@ -736,7 +819,12 @@ fn execute_impl(
                 .iter()
                 .find(|item| item.id == id)
                 .context("saved surface missing")?;
-            let mut result = surface_json(surface, true);
+            let loaded = store
+                .surface_for_host(workspace_id, &surface.id)
+                .map_err(|_| anyhow::anyhow!("saved surface unavailable"))?
+                .context("saved surface missing")?
+                .0;
+            let mut result = surface_json(&loaded, true);
             if name == SAVE {
                 result["workspace_surfaces_revision"] = json!(saved.revision);
             }
@@ -1034,7 +1122,12 @@ mod tests {
             "Surface name: Example repository"
         );
         assert_eq!(added["id"], "S1");
-        assert_eq!(added["lineage"][0]["number"], 1);
+        assert_eq!(added["surface_revision"], 1);
+        let history: Value = serde_json::from_str(
+            &execute(&store, &workspace.id, HISTORY, &json!({"id":"S1"}), false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(history["lineage"][0]["number"], 1);
         assert_eq!(added["definition"]["scope_state"], "candidate");
         assert_eq!(
             added["definition"]["evidence_refs"][0]["reference"],
@@ -1062,7 +1155,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(edited["lineage"][1]["number"], 2);
-        assert_eq!(edited["definition"]["scope_state"], "approved");
+        assert_eq!(edited["definition"]["scope_state"], "candidate");
         assert_eq!(edited["lineage"][1]["actor"], "agent");
         let fetched: Value = serde_json::from_str(
             &execute_impl(

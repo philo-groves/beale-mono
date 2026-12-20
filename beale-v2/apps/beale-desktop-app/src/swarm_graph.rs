@@ -13,44 +13,18 @@ use std::time::{Duration, Instant};
 
 const SCROLL_KEY: &str = "session-swarm-graph-scroll";
 const SUMMARY_WIDTH: f32 = 208.0;
-const CONTENT_TOP: f32 = 126.0;
+const CONTENT_TOP: f32 = 95.0;
 const HEX_SIZE: f32 = 29.0;
+const CLUSTER_HEADER_HEIGHT: f32 = 48.0;
 const SERVER_COLORS: [&str; 10] = [
     "#7ba9ef", "#e5a86d", "#8bc98d", "#c997d4", "#d9949b", "#77c5c5", "#d7c277", "#9bace0",
     "#c8a58a", "#a4c17c",
 ];
-const EDGE_ICONS: [Icon; 6] = [
-    Icon {
-        name: "swarm-edge-0",
-        view: 24.0,
-        body: r#"<path d="M12 1 L21.5 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    },
-    Icon {
-        name: "swarm-edge-1",
-        view: 24.0,
-        body: r#"<path d="M21.5 6.5 L21.5 17.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    },
-    Icon {
-        name: "swarm-edge-2",
-        view: 24.0,
-        body: r#"<path d="M21.5 17.5 L12 23" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    },
-    Icon {
-        name: "swarm-edge-3",
-        view: 24.0,
-        body: r#"<path d="M12 23 L2.5 17.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    },
-    Icon {
-        name: "swarm-edge-4",
-        view: 24.0,
-        body: r#"<path d="M2.5 17.5 L2.5 6.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    },
-    Icon {
-        name: "swarm-edge-5",
-        view: 24.0,
-        body: r#"<path d="M2.5 6.5 L12 1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    },
-];
+const HEXAGON_OUTLINE: Icon = Icon {
+    name: "swarm-hexagon-outline",
+    view: 24.0,
+    body: r#"<path d="M12 1 L21.5 6.5 V17.5 L12 23 L2.5 17.5 V6.5 Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>"#,
+};
 const PRODUCE_POP: &[Beat] = &[Beat::new(0.0), Beat::new(0.18).scale(1.25), Beat::new(0.55)];
 const RECEIVE_POP: &[Beat] = &[Beat::new(0.0), Beat::new(0.18).scale(0.7), Beat::new(0.55)];
 const TRANSFER_FADE: &[Beat] = &[
@@ -413,6 +387,7 @@ struct ClusterGroup {
     name: String,
     servers: BTreeSet<String>,
     agents: Vec<PlacedAgent>,
+    completed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -573,6 +548,7 @@ fn cluster_groups(state: &State) -> Vec<ClusterGroup> {
                             }),
                             servers: BTreeSet::new(),
                             agents: Vec::new(),
+                            completed: false,
                         });
                     group.servers.insert(server.id.clone());
                     group.agents.push(PlacedAgent {
@@ -594,30 +570,30 @@ fn cluster_groups(state: &State) -> Vec<ClusterGroup> {
                 .find(|cluster| cluster.id == id)
             {
                 group.name = cluster.name.clone();
-                for member in &cluster.members {
-                    match &member.id {
-                        beale_contracts::compute::MemberId::Server { id }
-                        | beale_contracts::compute::MemberId::Vm { host: id, .. } => {
-                            group.servers.insert(id.clone());
-                        }
-                        beale_contracts::compute::MemberId::Container { id } => {
-                            if let Some(container) = state
-                                .fleet
-                                .inventory_view
-                                .inventory
-                                .containers
-                                .iter()
-                                .find(|container| container.id == *id)
-                            {
-                                group.servers.insert(container.host.clone());
-                            }
-                        }
-                    }
-                }
             }
         }
     }
-    groups.into_values().collect()
+    let mut result: Vec<_> = groups.into_values().collect();
+    if let Some(snapshot) = current_execution(state)
+        && !snapshot.completed.is_empty()
+    {
+        let mut completed = ClusterGroup {
+            id: None,
+            name: "Completed".into(),
+            servers: BTreeSet::new(),
+            agents: Vec::new(),
+            completed: true,
+        };
+        for item in &snapshot.completed {
+            completed.servers.insert(item.server_id.clone());
+            completed.agents.push(PlacedAgent {
+                agent: item.agent.clone(),
+                server_id: item.server_id.clone(),
+            });
+        }
+        result.push(completed);
+    }
+    result
 }
 
 fn server_ids(state: &State, groups: &[ClusterGroup]) -> Vec<String> {
@@ -670,7 +646,7 @@ fn agent_hex(
     y: f32,
     size: f32,
     color: Color,
-    edge_color: Color,
+    completed: bool,
     events: &[&ResourceActivity],
 ) -> El {
     let id = agent.agent.id.clone();
@@ -680,8 +656,10 @@ fn agent_hex(
         format!("{}: {}", agent.agent.role, agent.agent.last_message)
     };
     let hover_id = id.clone();
-    let mut core = icon(&HEXAGON_FILLED, size).color(color);
-    if let Some(event) = events.iter().rev().find(|event| event.agent_id == id) {
+    let mut core = icon(&HEXAGON_OUTLINE, size)
+        .key(format!("swarm-agent-border-{id}"))
+        .color(color);
+    if !completed && let Some(event) = events.iter().rev().find(|event| event.agent_id == id) {
         core = core
             .key(format!("swarm-agent-pop-{}", event.id))
             .sequence(Sequence::new(match event.direction {
@@ -718,13 +696,13 @@ fn agent_hex(
         })
         .hover_delays(Duration::ZERO, Duration::from_millis(250))
         .child(core);
-    for (index, segment) in EDGE_ICONS.iter().enumerate() {
+    if !completed {
         node = node.child(
-            icon(segment, size)
-                .key(format!("swarm-agent-edge-{id}-{index}"))
+            icon(&HEXAGON_OUTLINE, size)
+                .key(format!("swarm-agent-pulse-{id}"))
                 .absolute(0.0, 0.0)
-                .color(edge_color)
-                .looping(LoopSpec::opacity(1.2, index as f64 * 0.2, 0.05, 0.9)),
+                .color(color)
+                .looping(LoopSpec::opacity(2.4, 0.0, 0.0, 0.65)),
         );
     }
     node
@@ -762,8 +740,8 @@ impl HoneycombGeometry {
         }
     }
 
-    fn height(&self) -> f32 {
-        26.0 + self.span_y * self.scale
+    fn height(&self, header_height: f32) -> f32 {
+        header_height + self.span_y * self.scale
     }
 }
 
@@ -772,6 +750,7 @@ struct ClusterSlot {
     y: f32,
     width: f32,
     height: f32,
+    header_height: f32,
     geometry: HoneycombGeometry,
 }
 
@@ -780,7 +759,7 @@ impl ClusterSlot {
         let (raw_x, raw_y) = *self.geometry.points.get(index)?;
         let x = (self.width - self.geometry.span_x * self.geometry.scale) / 2.0
             + (raw_x - self.geometry.min_x) * self.geometry.scale;
-        let y = 26.0 + (raw_y - self.geometry.min_y) * self.geometry.scale;
+        let y = self.header_height + (raw_y - self.geometry.min_y) * self.geometry.scale;
         Some((x, y, HEX_SIZE * self.geometry.scale))
     }
 }
@@ -791,7 +770,60 @@ struct ClusterLayout {
     content_height: f32,
 }
 
-fn cluster_layout(groups: &[ClusterGroup], width: f32, viewport_height: f32) -> ClusterLayout {
+fn legend_items(
+    state: &State,
+    group: &ClusterGroup,
+    width: f32,
+) -> (Vec<(String, String, f32, f32, f32)>, f32) {
+    let mut rows: Vec<Vec<(String, String, f32)>> = vec![Vec::new()];
+    let mut row_width = 0.0;
+    for id in &group.servers {
+        let name = state.fleet.execution_server_name(id);
+        let item_width = (22.0 + name.chars().count() as f32 * 6.5).min(width);
+        let next_width = if row_width == 0.0 {
+            item_width
+        } else {
+            row_width + 12.0 + item_width
+        };
+        if row_width > 0.0 && next_width > width {
+            rows.push(Vec::new());
+            row_width = 0.0;
+        }
+        row_width += if row_width == 0.0 {
+            item_width
+        } else {
+            12.0 + item_width
+        };
+        rows.last_mut()
+            .unwrap()
+            .push((id.clone(), name, item_width));
+    }
+    let mut items = Vec::new();
+    for (row_index, row) in rows.iter().enumerate() {
+        let row_width =
+            row.iter().map(|item| item.2).sum::<f32>() + row.len().saturating_sub(1) as f32 * 12.0;
+        let mut x = (width - row_width) / 2.0;
+        for (id, name, item_width) in row {
+            items.push((
+                id.clone(),
+                name.clone(),
+                x,
+                22.0 + row_index as f32 * 19.0,
+                *item_width,
+            ));
+            x += *item_width + 12.0;
+        }
+    }
+    let height = CLUSTER_HEADER_HEIGHT + rows.len().saturating_sub(1) as f32 * 19.0;
+    (items, height)
+}
+
+fn cluster_layout(
+    state: &State,
+    groups: &[ClusterGroup],
+    width: f32,
+    viewport_height: f32,
+) -> ClusterLayout {
     if groups.is_empty() {
         return ClusterLayout {
             columns: 0,
@@ -817,13 +849,17 @@ fn cluster_layout(groups: &[ClusterGroup], width: f32, viewport_height: f32) -> 
         .iter()
         .map(|group| HoneycombGeometry::for_agents(group.agents.len(), tile_width))
         .collect::<Vec<_>>();
+    let header_heights = groups
+        .iter()
+        .map(|group| legend_items(state, group, tile_width).1)
+        .collect::<Vec<_>>();
     let row_heights = geometries
+        .iter()
+        .zip(&header_heights)
+        .map(|(geometry, header)| geometry.height(*header))
+        .collect::<Vec<_>>()
         .chunks(columns)
-        .map(|row| {
-            row.iter()
-                .map(HoneycombGeometry::height)
-                .fold(0.0, f32::max)
-        })
+        .map(|row| row.iter().copied().fold(0.0, f32::max))
         .collect::<Vec<_>>();
     let min_height = row_heights.iter().sum::<f32>()
         + ROW_GAP * row_heights.len().saturating_sub(1) as f32
@@ -838,12 +874,14 @@ fn cluster_layout(groups: &[ClusterGroup], width: f32, viewport_height: f32) -> 
         for column in 0..row_count {
             let index = row_index * columns + column;
             let geometry = HoneycombGeometry::for_agents(groups[index].agents.len(), tile_width);
-            let height = geometry.height();
+            let header_height = header_heights[index];
+            let height = geometry.height(header_height);
             slots.push(ClusterSlot {
                 x: row_x + column as f32 * (tile_width + COLUMN_GAP),
                 y: y + (row_height - height) / 2.0,
                 width: tile_width,
                 height,
+                header_height,
                 geometry,
             });
         }
@@ -857,6 +895,7 @@ fn cluster_layout(groups: &[ClusterGroup], width: f32, viewport_height: f32) -> 
 }
 
 fn cluster_display(
+    state: &State,
     group: &ClusterGroup,
     ids: &[String],
     theme: ThemeStyle<'_>,
@@ -864,11 +903,13 @@ fn cluster_display(
     events: &[&ResourceActivity],
 ) -> El {
     let width = slot.width;
+    let key = if group.completed {
+        "completed".into()
+    } else {
+        group.id.map_or_else(|| "local".into(), |id| id.to_string())
+    };
     let heading = el()
-        .key(format!(
-            "swarm-cluster-heading-{}",
-            group.id.map_or_else(|| "local".into(), |id| id.to_string())
-        ))
+        .key(format!("swarm-cluster-heading-{key}"))
         .absolute(0.0, 0.0)
         .size(width, 18.0)
         .center()
@@ -880,13 +921,29 @@ fn cluster_display(
                 .color(theme.color("#ebebeb")),
         );
     let mut display = el()
-        .key(format!(
-            "swarm-cluster-{}",
-            group.id.map_or_else(|| "local".into(), |id| id.to_string())
-        ))
+        .key(format!("swarm-cluster-{key}"))
         .absolute(slot.x, slot.y)
         .size(width, slot.height)
         .child(heading);
+    let (legend, _) = legend_items(state, group, width);
+    for (id, name, x, y, item_width) in legend {
+        display = display.child(
+            row()
+                .key(format!("swarm-server-legend-{key}-{id}"))
+                .absolute(x, y)
+                .size(item_width, 16.0)
+                .center_y()
+                .gap(6.0)
+                .child(icon(&HEXAGON_OUTLINE, 11.0).color(server_color(&id, ids, theme)))
+                .child(
+                    text(name)
+                        .w((item_width - 22.0).max(1.0))
+                        .fade_truncate()
+                        .font(ui_font(11.0, 450.0))
+                        .color(theme.color("#aaaaaa")),
+                ),
+        );
+    }
     for (index, agent) in group.agents.iter().enumerate() {
         let Some((x, y, size)) = slot.agent_rect(index) else {
             continue;
@@ -896,8 +953,12 @@ fn cluster_display(
             x,
             y,
             size,
-            server_color(&agent.server_id, ids, theme),
-            theme.color("#ffffff").alpha(0.85),
+            if group.completed {
+                theme.color("#777777").alpha(0.75)
+            } else {
+                server_color(&agent.server_id, ids, theme)
+            },
+            group.completed,
             events,
         ));
     }
@@ -979,6 +1040,9 @@ fn transfer_layer(
     for event in events {
         let Some((agent_center, server_id)) =
             groups.iter().zip(&layout.slots).find_map(|(group, slot)| {
+                if group.completed {
+                    return None;
+                }
                 group.agents.iter().enumerate().find_map(|(index, placed)| {
                     if placed.agent.id != event.agent_id {
                         return None;
@@ -1032,36 +1096,9 @@ fn status_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32)
     let right_width = SUMMARY_WIDTH.min((width * 0.30).max(130.0));
     let right_x = width - right_width - 24.0;
     let left_width = (right_x - 36.0).max(1.0);
-    let mut legend = el().key("swarm-server-legend").absolute(24.0, 91.0);
-    let (mut legend_x, mut legend_y) = (0.0, 0.0);
-    for id in &ids {
-        let name = state.fleet.execution_server_name(id);
-        let item_width = (22.0 + name.chars().count() as f32 * 6.5).min(left_width);
-        if legend_x > 0.0 && legend_x + item_width > left_width {
-            legend_x = 0.0;
-            legend_y += 22.0;
-        }
-        legend = legend.child(
-            row()
-                .key(format!("swarm-server-legend-{id}"))
-                .absolute(legend_x, legend_y)
-                .center_y()
-                .gap(6.0)
-                .child(icon(&HEXAGON_FILLED, 11.0).color(server_color(id, &ids, theme)))
-                .child(
-                    text(name)
-                        .w((item_width - 22.0).max(1.0))
-                        .fade_truncate()
-                        .font(ui_font(11.0, 450.0))
-                        .color(theme.color("#aaaaaa")),
-                ),
-        );
-        legend_x += item_width + 16.0;
-    }
-    legend = legend.size(left_width, legend_y + 20.0);
-    let content_top = CONTENT_TOP + legend_y;
+    let content_top = CONTENT_TOP;
     let content_height = (height - content_top - 18.0).max(1.0);
-    let layout = cluster_layout(&groups, left_width, content_height);
+    let layout = cluster_layout(state, &groups, left_width, content_height);
     debug_assert_eq!(layout.columns == 0, groups.is_empty());
     let events = state
         .active_session
@@ -1081,7 +1118,7 @@ fn status_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32)
                     "Agent placement pending"
                 }
             } else {
-                "No active subagents"
+                "No subagents"
             })
             .absolute(12.0, 18.0)
             .font(ui_font(13.0, 400.0))
@@ -1089,7 +1126,7 @@ fn status_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32)
         );
     }
     for (group, slot) in groups.iter().zip(&layout.slots) {
-        stage = stage.child(cluster_display(group, &ids, theme, slot, &events));
+        stage = stage.child(cluster_display(state, group, &ids, theme, slot, &events));
     }
     let scroll_watch = state.swarm_graph_scroll.clone();
     let scroll_bar = scroll_watch.clone();
@@ -1171,7 +1208,6 @@ fn status_content(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32)
         .key("session-swarm-graph")
         .size(width, height)
         .clip_rounded(0.0)
-        .child(legend)
         .child(
             el().absolute(24.0, content_top)
                 .size(left_width, content_height)
@@ -1405,7 +1441,7 @@ fn header(state: &State, theme: ThemeStyle<'_>, width: f32) -> El {
         .label("Swarm views")
         .child(
             crate::design::segmented_tab(
-                "Status",
+                "Graph",
                 None,
                 state.session_swarm_panel == Panel::Status,
                 true,
@@ -1592,7 +1628,7 @@ mod tests {
         let state = visual_preview::fixture("session-swarm-graph-motion");
         let mut runtime = Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));
         runtime.frame(0.0);
-        assert!(runtime.find("swarm-agent-edge-agent-example-1-0").is_some());
+        assert!(runtime.find("swarm-agent-pulse-agent-example-1").is_some());
         assert!(runtime.find("swarm-agent-pop-1").is_some());
         assert!(runtime.find("swarm-agent-pop-2").is_some());
         assert!(runtime.find("swarm-transfer-1").is_some());
@@ -1758,11 +1794,13 @@ mod tests {
     fn execution_groups_agents_by_selected_cluster() {
         let mut state = visual_preview::fixture("session-swarm-graph");
         let grouped = cluster_groups(&state);
-        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped.len(), 3);
         assert_eq!(grouped[0].agents.len(), 8);
         assert_eq!(grouped[0].name, "Example Cluster");
         assert!(grouped[0].servers.contains("local"));
         assert!(grouped[0].servers.contains("server-example"));
+        assert_eq!(grouped[2].name, "Completed");
+        assert_eq!(grouped[2].agents.len(), 2);
         state.session_execution = None;
         assert!(cluster_groups(&state).is_empty());
     }
@@ -1837,7 +1875,7 @@ mod tests {
         let groups = cluster_groups(&state);
         assert_eq!(groups.len(), 10);
         for (width, height) in [(1050.0, 800.0), (480.0, 450.0)] {
-            let layout = cluster_layout(&groups, width, height);
+            let layout = cluster_layout(&state, &groups, width, height);
             assert!(layout.columns >= 2);
             assert_eq!(layout.slots.len(), groups.len());
             assert!(layout.slots.iter().all(|slot| {
@@ -1854,7 +1892,7 @@ mod tests {
                 }
             }
         }
-        assert!(cluster_layout(&groups, 480.0, 450.0).content_height > 450.0);
+        assert!(cluster_layout(&state, &groups, 480.0, 450.0).content_height > 450.0);
     }
 
     #[test]
@@ -1874,7 +1912,37 @@ mod tests {
             positions.push(runtime.find(id).unwrap());
         }
         assert!(positions.windows(2).all(|pair| pair[0].1 < pair[1].1));
-        assert!(runtime.find("swarm-server-legend-local").is_some());
+        assert!(
+            runtime
+                .find("swarm-server-legend-00000000-0000-0000-0000-000000000001-local")
+                .is_some()
+        );
+        assert!(
+            runtime
+                .find("swarm-server-legend-completed-local")
+                .is_some()
+        );
+        assert!(
+            runtime
+                .find("swarm-server-legend-completed-server-example")
+                .is_some()
+        );
+        assert!(runtime.find("swarm-cluster-heading-completed").is_some());
+        assert!(
+            runtime
+                .find("swarm-server-legend-00000000-0000-0000-0000-000000000002-local")
+                .is_none()
+        );
+        assert!(
+            runtime
+                .find("session-execution-agent-agent-example-completed-local")
+                .is_some()
+        );
+        assert!(
+            runtime
+                .find("swarm-agent-pulse-agent-example-completed-local")
+                .is_none()
+        );
         assert!(
             runtime
                 .find("session-execution-agent-agent-example-1")
@@ -1891,9 +1959,37 @@ mod tests {
             .find("session-execution-agent-agent-example-1")
             .unwrap();
         assert!(first_heading.1 < agent.1);
+        let legend = runtime
+            .find("swarm-server-legend-00000000-0000-0000-0000-000000000001-local")
+            .unwrap();
+        assert!(first_heading.1 < legend.1 && legend.1 < agent.1);
+        let first_legend = runtime
+            .presented("swarm-server-legend-00000000-0000-0000-0000-000000000001-local")
+            .unwrap()
+            .0;
+        let second_legend = runtime
+            .presented("swarm-server-legend-00000000-0000-0000-0000-000000000001-server-example")
+            .unwrap()
+            .0;
+        let heading_rect = runtime
+            .presented("swarm-cluster-heading-00000000-0000-0000-0000-000000000001")
+            .unwrap()
+            .0;
+        let legend_center = (first_legend[0] + second_legend[0] + second_legend[2]) / 2.0;
+        let heading_center = heading_rect[0] + heading_rect[2] / 2.0;
+        assert!((legend_center - heading_center).abs() < 1.0);
         runtime.pointer_down(agent.0, agent.1);
         runtime.pointer_up(agent.0, agent.1);
         runtime.frame(1.0);
+        assert!(runtime.find("session-execution-popup").is_some());
+    }
+
+    #[test]
+    fn completed_agent_opens_a_popup() {
+        let mut state = visual_preview::fixture("session-swarm-graph");
+        state.session_execution_popup = Some("agent-example-completed-local".into());
+        let mut runtime = Runtime::new(state, crate::view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
         assert!(runtime.find("session-execution-popup").is_some());
     }
 

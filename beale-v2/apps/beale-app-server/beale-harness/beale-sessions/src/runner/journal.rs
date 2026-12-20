@@ -466,9 +466,9 @@ impl Journal {
             });
             db.execute("UPDATE runner_operations SET state='committed',response=?1 WHERE kind='infer' AND state IN ('running','indeterminate')", [encode(&interrupted)?])?;
             db.execute("UPDATE runner_operations SET state='indeterminate' WHERE state IN ('running','executing')", [])?;
-            // No action can execute while a question is waiting. Resume its
-            // durable answer lookup; other unknown effects remain fenced.
-            db.execute("UPDATE runner_operations SET state='user_retry' WHERE state='waiting_user'", [])?;
+            // Neither wait can dispatch an effect. Re-enter the original call
+            // with its fingerprint intact and require a fresh review.
+            db.execute("UPDATE runner_operations SET state='user_retry' WHERE state IN ('waiting_user','reviewing')", [])?;
             let mut query = db.prepare("SELECT assignment_id,id,request FROM runner_operations WHERE state='indeterminate' AND kind='call_tool'")?;
             let records = query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<Result<Vec<_>,_>>()?;
             for (assignment, id, request) in records {
@@ -572,7 +572,7 @@ impl Journal {
                 assignment.lease.epoch=assignment.lease.epoch.checked_add(1).ok_or_else(||fault(ErrorCode::Invalid))?;
                 assignment.lease_expires_at_ms=now.checked_add(LEASE_MS).ok_or_else(||fault(ErrorCode::Invalid))?;
                 tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1",params![assignment.lease.assignment_id,encode(&assignment)?])?;
-                tx.execute("UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND state IN ('running','executing')",[&assignment.lease.assignment_id])?;
+                tx.execute("UPDATE runner_operations SET state=CASE WHEN state='reviewing' THEN 'user_retry' ELSE 'indeterminate' END WHERE assignment_id=?1 AND state IN ('running','executing','reviewing')",[&assignment.lease.assignment_id])?;
             }
             tx.commit()?;Ok(())
         })?;
@@ -1004,6 +1004,34 @@ impl Journal {
         })
     }
 
+    /// Only the current owner can move a pending review back to execution.
+    /// A restart in the wait is replayable. Once this returns to running,
+    /// interruption must be treated as an unknown effect.
+    pub(crate) fn set_reviewing(
+        db: &HostDatabase,
+        assignment: &Assignment,
+        operation: &str,
+        reviewing: bool,
+    ) -> anyhow::Result<()> {
+        let context = OperationContext {
+            lease: assignment.lease.clone(),
+            config_revision: assignment.config_revision,
+            operation_id: operation.into(),
+        };
+        db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            check_assignment(&tx, &assignment.runner_id, &context, now())?;
+            let (from, to) = if reviewing { ("running", "reviewing") } else { ("reviewing", "running") };
+            let changed = tx.execute(
+                "UPDATE runner_operations SET state=?4 WHERE assignment_id=?1 AND id=?2 AND attempt=0 AND kind='call_tool' AND state=?3",
+                params![assignment.lease.assignment_id, operation, from, to],
+            )?;
+            ensure_code(changed == 1, ErrorCode::OperationConflict)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub(super) fn commit(
         &self,
         runner: &str,
@@ -1017,7 +1045,13 @@ impl Journal {
             check_assignment(&tx, runner, context, now)?;
             let (_, state, _) = operation_row(&tx, context, attempt)?
                 .ok_or_else(|| fault(ErrorCode::OperationConflict))?;
-            ensure_code(state == "running", ErrorCode::OperationConflict)?;
+            // Stop can cancel a review future before it returns to running.
+            let cancelled_review = state == "reviewing"
+                && matches!(response, Response::ToolResult(result) if result.is_error);
+            ensure_code(
+                state == "running" || cancelled_review,
+                ErrorCode::OperationConflict,
+            )?;
             let mut response = response.clone();
             record_evidence(&tx, context, attempt, &mut response)?;
             put_response(&tx, context, attempt, &response, "committed")?;
@@ -1028,9 +1062,15 @@ impl Journal {
 
     pub(super) fn uncertain(&self, context: &OperationContext, attempt: u32) {
         let _ = self.db.with_connection(|db| {
-            db.execute("UPDATE runner_operations SET state='user_retry' WHERE assignment_id=?1 AND id=?2 AND attempt=?3 AND state='waiting_user'", params![context.lease.assignment_id,context.operation_id,attempt])?;
-            db.execute("UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND id=?2 AND attempt=?3 AND state='running'",
-                params![context.lease.assignment_id,context.operation_id,attempt])?; Ok(())
+            // An old waiter can be dropped after its replacement has already
+            // claimed the same operation. Only retire the original epoch.
+            db.execute(
+                "UPDATE runner_operations SET state=CASE WHEN state='running' THEN 'indeterminate' ELSE 'user_retry' END
+                 WHERE assignment_id=?1 AND id=?2 AND attempt=?3 AND state IN ('waiting_user','reviewing','running')
+                 AND EXISTS(SELECT 1 FROM runner_assignments WHERE id=?1 AND json_extract(document,'$.lease.epoch')=?4)",
+                params![context.lease.assignment_id,context.operation_id,attempt,i64::try_from(context.lease.epoch)?],
+            )?;
+            Ok(())
         });
     }
 
@@ -1213,8 +1253,8 @@ impl Journal {
             let mut operations = Vec::new();
             for id in &resume.outstanding_operations {
                 let state: Option<String> = db.query_row("SELECT state FROM runner_operations WHERE assignment_id=?1 AND id=?2 ORDER BY attempt DESC LIMIT 1", params![context.lease.assignment_id,id], |r| r.get(0)).optional()?;
-                let status = match state.as_deref() { None => OperationStatus::NotStarted, Some("committed") => OperationStatus::Committed,
-                    Some("running" | "executing") => OperationStatus::Running, _ => OperationStatus::Indeterminate };
+                let status = match state.as_deref() { None | Some("user_retry") => OperationStatus::NotStarted, Some("committed") => OperationStatus::Committed,
+                    Some("running" | "executing" | "reviewing" | "waiting_user") => OperationStatus::Running, _ => OperationStatus::Indeterminate };
                 operations.push(OperationResolution { operation_id:id.clone(), status });
             }
             Ok(Response::Resumed { checkpoint:assignment.checkpoint, operations, completion, progress_sequence:u64::try_from(sequence)? })
@@ -1450,7 +1490,7 @@ impl Journal {
             assignment.lease.epoch = lease.epoch.checked_add(1).ok_or_else(|| fault(ErrorCode::Invalid))?;
             assignment.lease_expires_at_ms = now.checked_add(LEASE_MS).ok_or_else(|| fault(ErrorCode::Invalid))?;
             tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![lease.assignment_id,encode(&assignment)?])?;
-            tx.execute("UPDATE runner_operations SET state='indeterminate' WHERE assignment_id=?1 AND state IN ('running','executing')", [&lease.assignment_id])?;
+            tx.execute("UPDATE runner_operations SET state=CASE WHEN state='reviewing' THEN 'user_retry' ELSE 'indeterminate' END WHERE assignment_id=?1 AND state IN ('running','executing','reviewing')", [&lease.assignment_id])?;
             tx.commit()?;
             Ok(assignment)
         })

@@ -1,5 +1,5 @@
-//! A Surface edit and its retry result share one atomic file replacement.
-//! Acquire the workspace writer before opening a host receipt transaction.
+//! Surface compatibility operations persist their changes and receipts atomically in SQLite.
+//! Never hold a separate host write transaction while invoking this compatibility adapter.
 use super::*;
 use anyhow::{Context, ensure};
 use std::sync::Mutex;
@@ -23,9 +23,9 @@ impl SurfaceTarget {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SurfaceReceipt {
-    operation: String,
-    request_hash: String,
-    result: String,
+    pub(super) operation: String,
+    pub(super) request_hash: String,
+    pub(super) result: String,
 }
 
 pub(super) fn validate_receipts(receipts: &[SurfaceReceipt]) -> Result<(), WorkspaceError> {
@@ -96,25 +96,41 @@ impl WorkspaceStore {
 
 impl SurfaceWriter<'_> {
     fn load(&self, target: &SurfaceTarget) -> anyhow::Result<PendingSurface> {
+        self.store
+            .ensure_surfaces(&self.entry)
+            .map_err(WorkspaceError::tool_boundary)?;
+        let key = match target {
+            SurfaceTarget::Manifest => "manifest",
+            SurfaceTarget::ThreatModel(id) => id,
+        };
+        let receipts=self.store.db.with_connection(|db|{
+            let mut q=db.prepare("SELECT operation,request_hash,result FROM surface_operation_receipts WHERE workspace_id=?1 AND target=?2")?;
+            Ok(q.query_map(beale_storage::rusqlite::params![self.entry.id,key],|r|Ok(SurfaceReceipt{operation:r.get(0)?,request_hash:r.get(1)?,result:r.get(2)?}))?.collect::<Result<Vec<_>,_>>()?)
+        })?;
+        validate_receipts(&receipts).map_err(WorkspaceError::tool_boundary)?;
         match target {
-            SurfaceTarget::Manifest => Ok(PendingSurface::Manifest(
-                WorkspaceStore::manifest(&self.entry).map_err(|e| {
-                    anyhow::anyhow!("workspace manifest unavailable: {}", e.status())
-                })?,
-            )),
+            SurfaceTarget::Manifest => {
+                let mut manifest = self
+                    .store
+                    .manifest(&self.entry)
+                    .map_err(WorkspaceError::tool_boundary)?;
+                manifest.surface_receipts = receipts;
+                Ok(PendingSurface::Manifest(manifest))
+            }
             SurfaceTarget::ThreatModel(id) => {
-                let model = threat_model::read(Path::new(&self.entry.directory), id)
-                    .map_err(|e| anyhow::anyhow!("threat model unavailable: {}", e.status()))?;
-                // An absent model has no receipts; its first edit constructs it.
-                Ok(PendingSurface::Threat(
-                    model.unwrap_or_else(|| threat_model::empty(id)),
-                ))
+                let mut model = self
+                    .store
+                    .stored_threat(&self.entry.id, id)
+                    .map_err(WorkspaceError::tool_boundary)?
+                    .unwrap_or_else(|| threat_model::empty(id));
+                model.surface_receipts = receipts;
+                Ok(PendingSurface::Threat(model))
             }
         }
     }
 
     /// Only Surface feature logic may be passed here. Its writes are staged,
-    /// then the result and edit are flushed together before returning.
+    /// then the result and edit commit in one SQLite transaction.
     pub fn execute(
         &self,
         target: &SurfaceTarget,
@@ -132,17 +148,6 @@ impl SurfaceWriter<'_> {
                 receipt.request_hash == request_hash,
                 "Surface operation reused with changed content"
             );
-            // A prior rename may have succeeded before its durability flush
-            // reported failure. Reflush before accepting that cached result.
-            let directory = Path::new(&self.entry.directory);
-            let path = match target {
-                SurfaceTarget::Manifest => directory.join("workspace.json"),
-                SurfaceTarget::ThreatModel(id) => threat_model::model_path(directory, id)
-                    .map_err(|_| anyhow::anyhow!("invalid Surface receipt path"))?,
-            };
-            OpenOptions::new().write(true).open(&path)?.sync_all()?;
-            sync_directory(path.parent().context("Surface receipt parent missing")?)
-                .map_err(|_| anyhow::anyhow!("Surface receipt directory flush failed"))?;
             return Ok(receipt.result.clone());
         }
         let stage = Arc::new(SurfaceStage {
@@ -182,21 +187,32 @@ impl SurfaceWriter<'_> {
     /// Call after the leader receipt commits. Failure only leaves recovery
     /// metadata behind; it cannot invalidate the accepted canonical result.
     pub fn forget(&self, target: &SurfaceTarget, operation: &str) -> anyhow::Result<()> {
-        let mut current = self.load(target)?;
-        if !current.receipts().iter().any(|r| r.operation == operation) {
-            return Ok(());
-        }
-        current.receipts_mut().retain(|r| r.operation != operation);
-        self.write(&current)
-    }
-
-    fn write(&self, pending: &PendingSurface) -> anyhow::Result<()> {
-        let directory = Path::new(&self.entry.directory);
-        let result = match pending {
-            PendingSurface::Manifest(manifest) => write_manifest(directory, manifest),
-            PendingSurface::Threat(model) => threat_model::write(directory, model),
+        let key = match target {
+            SurfaceTarget::Manifest => "manifest",
+            SurfaceTarget::ThreatModel(id) => id,
         };
-        result.map_err(|e| anyhow::anyhow!("Surface operation persistence failed: {}", e.status()))
+        self.store.db.with_connection(|db|{db.execute("DELETE FROM surface_operation_receipts WHERE workspace_id=?1 AND target=?2 AND operation=?3",beale_storage::rusqlite::params![self.entry.id,key,operation])?;Ok(())})
+    }
+    fn write(&self, pending: &PendingSurface) -> anyhow::Result<()> {
+        match pending {
+            PendingSurface::Manifest(manifest) => self.store.save_surface_manifest(
+                &self.entry,
+                manifest,
+                manifest
+                    .surfaces_revision
+                    .checked_sub(1)
+                    .context("invalid surface revision")?,
+            ),
+            PendingSurface::Threat(model) => self.store.save_threat(
+                &self.entry.id,
+                model,
+                model
+                    .revision
+                    .checked_sub(1)
+                    .context("invalid model revision")?,
+            ),
+        }
+        .map_err(WorkspaceError::tool_boundary)
     }
 }
 
@@ -228,7 +244,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn staged_surface_failure_has_no_effect_and_file_receipts_survive_reopen() {
+    fn staged_surface_failure_has_no_effect_and_sqlite_receipts_survive_reopen() {
         let root = std::env::temp_dir().join(format!(
             "beale-surface-operation-example-{}",
             Uuid::new_v4()
@@ -243,6 +259,9 @@ mod tests {
                 rules: vec!["Synthetic authorized scope".into()],
                 ..Default::default()
             })
+            .unwrap();
+        store
+            .ensure_surfaces(&store.entry(&created.id).unwrap())
             .unwrap();
         let before = fs::read(workspace.join("workspace.json")).unwrap();
         let input = || {
@@ -292,26 +311,8 @@ mod tests {
             );
             assert_eq!(fs::read(workspace.join("workspace.json")).unwrap(), before);
         }
-        let rules = fs::read(workspace.join("RULES.md")).unwrap();
-        fs::remove_file(workspace.join("RULES.md")).unwrap();
-        fs::create_dir(workspace.join("RULES.md")).unwrap();
-        assert!(
-            store
-                .with_surface_writer(&created.id, |writer| writer.execute(
-                    &target,
-                    "operation-example",
-                    &fingerprint,
-                    prepare
-                ))
-                .is_err()
-        );
-        assert_eq!(
-            fs::read(workspace.join("workspace.json")).unwrap(),
-            before,
-            "failed companion-file persistence rolls the manifest back"
-        );
-        fs::remove_dir(workspace.join("RULES.md")).unwrap();
-        fs::write(workspace.join("RULES.md"), rules).unwrap();
+        // Canonical surface writes no longer depend on companion-file persistence.
+        assert_eq!(store.surfaces_for_host(&created.id).unwrap().revision, 1);
         let accepted = store
             .with_surface_writer(&created.id, |writer| {
                 writer.execute(&target, "operation-example", &fingerprint, prepare)
@@ -327,14 +328,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(accepted, replay);
-        let receipt_bytes = fs::read(workspace.join("workspace.json")).unwrap();
-        let mut corrupt: serde_json::Value = serde_json::from_slice(&receipt_bytes).unwrap();
-        corrupt["surfaceReceipts"][0]["result"] = json!("null");
-        fs::write(
-            workspace.join("workspace.json"),
-            serde_json::to_vec(&corrupt).unwrap(),
-        )
-        .unwrap();
+        let original_result=reopened.db.with_connection(|db|{let result:String=db.query_row("SELECT result FROM surface_operation_receipts WHERE workspace_id=?1 AND operation='operation-example'",[&created.id],|r|r.get(0))?;db.execute("UPDATE surface_operation_receipts SET result='null' WHERE workspace_id=?1",[&created.id])?;Ok(result)}).unwrap();
         assert!(
             reopened
                 .with_surface_writer(&created.id, |writer| {
@@ -344,7 +338,16 @@ mod tests {
                 })
                 .is_err()
         );
-        fs::write(workspace.join("workspace.json"), receipt_bytes).unwrap();
+        reopened
+            .db
+            .with_connection(|db| {
+                db.execute(
+                    "UPDATE surface_operation_receipts SET result=?2 WHERE workspace_id=?1",
+                    beale_storage::rusqlite::params![created.id, original_result],
+                )?;
+                Ok(())
+            })
+            .unwrap();
         assert!(
             reopened
                 .with_surface_writer(&created.id, |writer| writer.execute(

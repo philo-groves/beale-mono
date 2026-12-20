@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 
 mod backend;
+pub(crate) use backend::{model as profile_model, route as profile_route};
 #[cfg(feature = "swarm")]
 mod host_recovery;
 #[cfg(feature = "swarm")]
@@ -274,6 +275,13 @@ impl Proxy {
     ) -> anyhow::Result<Response> {
         request.validate().map_err(|_| fault(ErrorCode::Invalid))?;
         let context = context(request).ok_or_else(|| fault(ErrorCode::Invalid))?;
+        if let Request::CallTool(op) = request {
+            // Review and question waits must belong to this exact journal row.
+            ensure_code(
+                op.payload.publish_id == context.operation_id,
+                ErrorCode::OperationConflict,
+            )?;
+        }
         // Authorization, reads and heartbeats are fresh observations, never cached effects.
         match request {
             Request::AuthorizeExecution(op) => {

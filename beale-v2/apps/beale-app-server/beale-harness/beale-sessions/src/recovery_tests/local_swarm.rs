@@ -199,10 +199,98 @@ impl Backend for Scripted {
     }
 }
 
+fn scripted_swarm(state: &SessionState, delegate: bool) -> Proxy {
+    let proxy = Proxy::new(
+        state.db.clone(),
+        Arc::new(Scripted {
+            host: HostBackend(state.clone()),
+            steps: StdMutex::new(HashMap::new()),
+            delegate,
+            hold_command: false,
+            delay_child_tool: false,
+            hold_after_delegate: false,
+        }),
+    )
+    .unwrap();
+    let service = crate::swarm::Service::new(
+        state.db.clone(),
+        proxy.journal().clone(),
+        beale_swarm::flow::Registry::default(),
+        Arc::new(NoGuests),
+    )
+    .unwrap();
+    service.attach_host_executor(proxy.clone()).unwrap();
+    state
+        .swarm
+        .set(service)
+        .unwrap_or_else(|_| panic!("already attached"));
+    proxy
+}
+
+#[tokio::test]
+async fn cipher_goal_and_swarm_continue_after_unavailable_review() {
+    let (root, state, recovery) =
+        registered_fixture_for_mode(beale_contracts::workspace_mode::WorkspaceMode::Ciphers).await;
+    let (mut request, _) = recovery.current().unwrap();
+    // Inference is scripted. The reviewer has no configured provider in this fixture.
+    request.provider = beale_contracts::v1::ProviderId::Custom as i32;
+    request.model = "custom-example-unavailable::model-example".into();
+    request.goal_mode = true;
+    request.goal_max_turns = 2;
+    request.compute = Some(
+        beale_contracts::compute::Selection {
+            swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let proxy = scripted_swarm(&state, true);
+    let detail = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        engine::run_turn_named(state.clone(), request, None, None, Uuid::new_v4()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(detail.goal.unwrap().turns_used, 2);
+    assert_eq!(
+        detail.messages.last().unwrap().text,
+        "Synthetic task complete."
+    );
+    assert!(
+        detail
+            .messages
+            .iter()
+            .flat_map(|message| &message.tools)
+            .any(|tool| tool.name == "write" && tool.is_error)
+    );
+    assert!(!root.join("workspace/main-example.txt").exists());
+    assert!(!root.join("workspace/child-example.txt").exists());
+    drop(proxy);
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests() {
     for delegate in [false, true] {
         let (root, state, recovery) = registered_fixture().await;
+        // A valid host manifest can exceed the runner's blob limit. Startup
+        // must not transfer its retained history to either lead or children.
+        if !delegate {
+            use std::io::Write;
+            let mut manifest = std::fs::OpenOptions::new()
+                .append(true)
+                .open(root.join("workspace/workspace.json"))
+                .unwrap();
+            manifest
+                .write_all(&vec![
+                    b' ';
+                    beale_contracts::runner::MAX_BLOB_BYTES as usize + 1
+                ])
+                .unwrap();
+        }
         let (mut request, _) = recovery.current().unwrap();
         request.prompt = format!(
             "Review synthetic scope. {} Final example constraint.",
@@ -242,30 +330,7 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
                 ),
             })
             .unwrap();
-        let proxy = Proxy::new(
-            state.db.clone(),
-            Arc::new(Scripted {
-                host: HostBackend(state.clone()),
-                steps: StdMutex::new(HashMap::new()),
-                delegate,
-                hold_command: false,
-                delay_child_tool: false,
-                hold_after_delegate: false,
-            }),
-        )
-        .unwrap();
-        let service = crate::swarm::Service::new(
-            state.db.clone(),
-            proxy.journal().clone(),
-            beale_swarm::flow::Registry::default(),
-            Arc::new(NoGuests),
-        )
-        .unwrap();
-        service.attach_host_executor(proxy.clone()).unwrap();
-        state
-            .swarm
-            .set(service)
-            .unwrap_or_else(|_| panic!("already attached"));
+        let proxy = scripted_swarm(&state, delegate);
         let id = Uuid::new_v4();
         let detail = tokio::time::timeout(
             std::time::Duration::from_secs(20),
@@ -348,6 +413,13 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
                 .unwrap()
                 .unwrap();
             assert_eq!(observed.assignment.runner_id, crate::runner::HOST_RUNNER);
+            assert!(
+                observed
+                    .assignment
+                    .files
+                    .iter()
+                    .all(|f| f.path != "workspace.json")
+            );
             assert!(observed.completed);
             assert!(
                 observed
@@ -390,6 +462,12 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
         .unwrap();
         topology.validate(&snapshot_request).unwrap();
         assert_eq!(topology.servers[0].resources[0].key, "Host machine");
+        assert!(
+            topology
+                .completed
+                .iter()
+                .any(|item| { item.agent.id == run.agents[1].id && item.server_id == "local" })
+        );
         // Recover a crash after Done was checkpointed but before completion was acknowledged.
         let assignment_id = format!("{id}.1");
         let mut saved = proxy
@@ -439,6 +517,66 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[tokio::test]
+async fn startup_staging_failure_is_terminal_and_replayable_without_guest_dispatch() {
+    let (root, state, original) = registered_fixture().await;
+    let (mut request, _) = original.current().unwrap();
+    request.compute = Some(
+        beale_contracts::compute::Selection {
+            swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let proxy = Proxy::new(state.db.clone(), Arc::new(HostBackend(state.clone()))).unwrap();
+    let service = crate::swarm::Service::new(
+        state.db.clone(),
+        proxy.journal().clone(),
+        beale_swarm::flow::Registry::default(),
+        Arc::new(NoGuests),
+    )
+    .unwrap();
+    service.attach_host_executor(proxy.clone()).unwrap();
+    state
+        .swarm
+        .set(service)
+        .unwrap_or_else(|_| panic!("already attached"));
+    std::fs::File::create(root.join("workspace/AGENTS.md"))
+        .unwrap()
+        .set_len(beale_contracts::runner::MAX_BLOB_BYTES + 1)
+        .unwrap();
+    let recovery = Recovery::admit(&state.db, &Uuid::new_v4().to_string(), &request).unwrap();
+    super::start(&state, recovery.clone()).await.unwrap();
+    let events = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let (events, done) = recovery.events(0).unwrap();
+            if done {
+                break events;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let failed = events.last().unwrap();
+    assert_eq!(failed.kind, SessionStreamKind::Failed as i32);
+    assert_eq!(failed.text, TurnError::StartupWorkspace.message());
+    assert!(!failed.text.contains(&root.to_string_lossy().to_string()));
+    assert_eq!(
+        TurnError::StartupWorkspace.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == SessionStreamKind::ToolStarted as i32)
+    );
+    super::start(&state, recovery.clone()).await.unwrap();
+    assert_eq!(recovery.events(0).unwrap(), (events, true));
+    assert!(state.turn_stops.lock().await.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]
@@ -627,4 +765,154 @@ async fn stopped_swarm_turn_waits_for_child_to_finish_stopping() {
     drop(proxy);
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+struct CoverageScript(HostBackend);
+impl Backend for CoverageScript {
+    fn host_paths(
+        &self,
+        a: &Assignment,
+    ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
+        self.0.host_paths(a)
+    }
+    fn execution_scope(&self, a: &Assignment) -> anyhow::Result<String> {
+        self.0.execution_scope(a)
+    }
+    fn output(&self, r: &beale_contracts::runner::ExecutionReport) -> Response {
+        self.0.output(r)
+    }
+    fn tool<'a>(
+        &'a self,
+        a: &'a Assignment,
+        p: &'a Profile,
+        c: &'a PendingCall,
+    ) -> BoxFuture<'a, anyhow::Result<Action>> {
+        self.0.tool(a, p, c)
+    }
+    fn infer<'a>(
+        &'a self,
+        a: &'a Assignment,
+        _: &'a Profile,
+        _: &'a Infer,
+    ) -> BoxFuture<'a, anyhow::Result<Response>> {
+        Box::pin(async move {
+            assert_eq!(a.runner_id, crate::runner::HOST_RUNNER);
+            assert!(!a.tools.iter().any(|t| t.name == beale_swarm::DELEGATE));
+            assert!(a.instructions.contains("Find Audit Targets"));
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut calls = vec![];
+            let mut call = |name: &str, arguments: Value| {
+                calls.push(InferenceCall {
+                    id: format!("coverage-example-{}", a.checkpoint.state.completed.len()),
+                    name: name.into(),
+                    arguments: arguments.to_string(),
+                })
+            };
+            if a.role != "main" {
+                if !a
+                    .checkpoint
+                    .state
+                    .completed
+                    .values()
+                    .any(|c| c.name == crate::catalog::LOAD)
+                {
+                    call(
+                        crate::catalog::LOAD,
+                        json!({"kind":"feature","id":beale_swarm::FEATURE_ID}),
+                    );
+                } else {
+                    let page = crate::coverage::page(&self.0.0.db, &a.session_id, 0)?;
+                    if let Some(item) = page
+                        .items
+                        .iter()
+                        .find(|i| i.state == "assigned" && i.agent_id == a.agent_id)
+                    {
+                        call(
+                            beale_contracts::coverage::TOOL,
+                            json!({"action":"report","report":{"surface_id":item.surface_id,"reviewed_revision":item.observed_revision,"outcome":"audit_target","rationale":"Synthetic boundary merits review","evidence":["synthetic-fixture-observation"],"limitations":"Initial triage only","unprivileged_reachability":"Synthetic public input"}}),
+                        );
+                    } else if page.pending > 0 {
+                        call(beale_contracts::coverage::TOOL, json!({"action":"claim"}));
+                    }
+                }
+            }
+            self.0.finish_inference(
+                a,
+                InferenceResult::Completed {
+                    continue_after_answer: None,
+                    text: if calls.is_empty() {
+                        "Synthetic phase report".into()
+                    } else {
+                        String::new()
+                    },
+                    calls,
+                    continuation: vec![],
+                    reasoning_summaries: vec![],
+                    usage: None,
+                },
+            )
+        })
+    }
+}
+#[tokio::test]
+async fn oai948_local_only_covers_frozen_map_with_one_or_many_slots() {
+    for capacity in [1, 4] {
+        let (root, state, recovery) = registered_fixture().await;
+        let (mut request, _) = recovery.current().unwrap();
+        for n in 0..24 {
+            super::coverage_tests::add(
+                &state,
+                &request.workspace_id,
+                &format!("Example coverage component {n}"),
+            );
+        }
+        request.swarm_max_agents = capacity;
+        request.compute = Some(
+            beale_contracts::compute::Selection {
+                swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Oai948),
+                phase: Some(beale_contracts::coverage::Phase::FindAuditTargets),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let proxy = Proxy::new(
+            state.db.clone(),
+            Arc::new(CoverageScript(HostBackend(state.clone()))),
+        )
+        .unwrap();
+        let service = crate::swarm::Service::new(
+            state.db.clone(),
+            proxy.journal().clone(),
+            beale_swarm::flow::Registry::default(),
+            Arc::new(NoGuests),
+        )
+        .unwrap();
+        service.attach_host_executor(proxy.clone()).unwrap();
+        state
+            .swarm
+            .set(service)
+            .unwrap_or_else(|_| panic!("already attached"));
+        let detail = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            engine::run_turn_named(state.clone(), request, None, None, Uuid::new_v4()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let session = detail.summary.unwrap().id;
+        let page = crate::coverage::page(&state.db, &session, 0).unwrap();
+        assert_eq!(page.total, 24);
+        assert_eq!(page.audit_targets, 24);
+        assert_eq!(page.remaining(), 0);
+        assert_eq!(page.failed, 0);
+        assert!(state.db.session_compute(&session).unwrap().is_oai948());
+        let workers:i64=state.db.with_connection(|db|Ok(db.query_row("SELECT count(*) FROM runner_assignments WHERE json_extract(document,'$.session_id')=?1 AND json_extract(document,'$.role')='scout'",[&session],|r|r.get(0))?)).unwrap();
+        if capacity == 1 {
+            assert_eq!(workers, 0);
+        } else {
+            assert!(workers > 0);
+        }
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

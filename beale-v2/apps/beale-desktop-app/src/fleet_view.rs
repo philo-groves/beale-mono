@@ -811,7 +811,7 @@ fn qr_pixels(uri: &str) -> Result<Pixels, String> {
     Ok(pixels)
 }
 
-fn start_qr(state: &mut State) {
+pub(crate) fn start_qr(state: &mut State) {
     if state.fleet.qr_loading {
         return;
     }

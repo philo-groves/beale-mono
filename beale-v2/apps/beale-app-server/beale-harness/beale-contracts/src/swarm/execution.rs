@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "/v1/swarm/execution";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 pub const MAX_BYTES: usize = 512 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +36,13 @@ pub struct Agent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CompletedAgent {
+    pub agent: Agent,
+    pub server_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Resource {
     pub id: String,
     pub key: String,
@@ -58,6 +65,7 @@ pub struct Response {
     pub workspace_id: String,
     pub session_id: String,
     pub servers: Vec<Server>,
+    pub completed: Vec<CompletedAgent>,
 }
 impl Response {
     pub fn validate(&self, request: &Request) -> Result<(), &'static str> {
@@ -65,6 +73,18 @@ impl Response {
             || self.workspace_id != request.workspace_id
             || self.session_id != request.session_id
             || self.servers.len() > 64
+            || self.completed.len() > 4_096
+            || self.completed.iter().any(|item| {
+                !super::identifier(&item.server_id)
+                    || !super::identifier(&item.agent.id)
+                    || item.agent.role.len() > 256
+                    || item.agent.last_message.len() > 2048
+                    || item.agent.cluster_name.as_ref().is_some_and(|name| {
+                        item.agent.cluster_id.is_none()
+                            || name.trim().is_empty()
+                            || name.len() > 128
+                    })
+            })
             || self.servers.iter().any(|server| {
                 !super::identifier(&server.id)
                     || server.resources.len() > 256
@@ -124,12 +144,21 @@ mod tests {
                     }],
                 }],
             }],
+            completed: vec![],
         };
         response.validate(&request).unwrap();
         response.session_id = "session-other".into();
         assert!(response.validate(&request).is_err());
         response.session_id = request.session_id.clone();
         response.servers[0].resources[0].max_concurrent_agents = 0;
+        assert!(response.validate(&request).is_err());
+        response.servers[0].resources[0].max_concurrent_agents = 2;
+        response.completed.push(CompletedAgent {
+            agent: response.servers[0].resources[0].agents[0].clone(),
+            server_id: "local".into(),
+        });
+        response.validate(&request).unwrap();
+        response.completed[0].server_id = "invalid server".into();
         assert!(response.validate(&request).is_err());
     }
 }

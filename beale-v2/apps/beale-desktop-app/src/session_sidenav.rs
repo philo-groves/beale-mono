@@ -444,6 +444,7 @@ fn apply_execution_result(state: &mut State, result: Result<execution::Response,
                             &resource.id == id
                                 || resource.agents.iter().any(|agent| &agent.id == id)
                         })
+                    && !snapshot.completed.iter().any(|item| &item.agent.id == id)
             }) {
                 state.session_execution_popup = None;
             }
@@ -1485,7 +1486,46 @@ fn sidenav_popup_surface(panel: El, state: &State, theme: ThemeStyle<'_>) -> El 
 
 pub(crate) fn execution_popup(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     let id = state.session_execution_popup.as_ref()?;
-    let resource = crate::swarm_graph::current_execution(state)?
+    let snapshot = crate::swarm_graph::current_execution(state)?;
+    if let Some(item) = snapshot.completed.iter().find(|item| &item.agent.id == id) {
+        let panel = col()
+            .key("session-execution-popup")
+            .role("dialog")
+            .label("Completed agent")
+            .w(350.0)
+            .padding(14.0)
+            .gap(8.0)
+            .child(
+                text(&item.agent.role)
+                    .font(ui_font(14.0, 550.0))
+                    .color(theme.color("#eeeeee")),
+            )
+            .child(
+                text(format!(
+                    "Completed / {}",
+                    state.fleet.execution_server_name(&item.server_id)
+                ))
+                .font(ui_font(11.0, 400.0))
+                .color(theme.color("#aaaaaa")),
+            );
+        return Some(
+            sidenav_popup_surface(panel, state, theme)
+                .anchored_fit(
+                    format!("session-execution-agent-{id}"),
+                    Side::Left,
+                    Align::Start,
+                    24.0,
+                )
+                .on_hover_change(|state: &mut State, inside, _| {
+                    state.session_execution_popup_hovered = inside;
+                    if !inside && state.session_execution_hovered.is_none() {
+                        state.session_execution_popup = None;
+                    }
+                })
+                .hover_delays(Duration::ZERO, Duration::from_millis(250)),
+        );
+    }
+    let resource = snapshot
         .servers
         .iter()
         .flat_map(|server| &server.resources)

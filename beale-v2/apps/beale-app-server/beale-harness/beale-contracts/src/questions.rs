@@ -32,20 +32,29 @@ impl Draft {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Answer {
-    Option { index: usize },
-    Other { text: String },
+    Option {
+        index: usize,
+    },
+    Other {
+        text: String,
+    },
+    /// Host-generated advice, never an operator answer or authorization.
+    Delegated {
+        text: String,
+    },
 }
 impl Answer {
     pub fn valid(&self, draft: &Draft) -> bool {
         match self {
             Self::Option { index } => *index < draft.options.len(),
             Self::Other { text } => !text.trim().is_empty() && text.len() <= 4096,
+            Self::Delegated { .. } => false,
         }
     }
     pub fn text<'a>(&'a self, draft: &'a Draft) -> &'a str {
         match self {
             Self::Option { index } => draft.options.get(*index).map_or("", String::as_str),
-            Self::Other { text } => text,
+            Self::Other { text } | Self::Delegated { text } => text,
         }
     }
 }

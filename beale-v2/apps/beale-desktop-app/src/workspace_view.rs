@@ -654,7 +654,73 @@ fn surface_icon(kind: i32) -> &'static Icon {
 }
 
 fn network(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32, header: El) -> El {
-    surface_graph::render(state, theme, width, height, header)
+    let busy = state.workspace_save_busy.is_some() || state.workspace_surface_loading;
+    let empty = state
+        .workspace_details
+        .as_ref()
+        .is_some_and(|d| d.surfaces.is_empty());
+    let mut actions = row()
+        .gap(8.0)
+        .child(
+            form_button("Export Map", theme)
+                .key("surface-export")
+                .disabled(busy)
+                .on_press_tx(crate::surface_transfer::export),
+        )
+        .child(
+            form_button("Import Map Copy", theme)
+                .key("surface-import")
+                .disabled(busy || !empty)
+                .on_press_tx(crate::surface_transfer::import_copy),
+        );
+    if state
+        .workspace_surface_job
+        .as_ref()
+        .is_some_and(|job| job.status == "ready")
+    {
+        actions = actions
+            .child(
+                form_button("Resume Bulk Edit", theme)
+                    .disabled(busy)
+                    .on_press(crate::surface_transport::resume_job),
+            )
+            .child(
+                form_button("Cancel Bulk Edit", theme)
+                    .on_press(crate::surface_transport::cancel_job),
+            );
+    }
+    if !state.workspace_save_error.is_empty()
+        && let Some(id) = state.workspace_id
+    {
+        actions = actions.child(
+            form_button("Reload", theme)
+                .disabled(state.workspace_save_busy.is_some())
+                .on_press(move |state: &mut State| crate::start_workspace_details(state, id)),
+        );
+    }
+    let error = !state.workspace_save_error.is_empty();
+    let message = if error {
+        &state.workspace_save_error
+    } else {
+        &state.workspace_save_message
+    };
+    let status = col()
+        .gap(6.0)
+        .absolute(24.0, height - 88.0)
+        .w((width - 48.0).max(1.0))
+        .child(actions)
+        .child(
+            text(message.clone())
+                .key("surface-operation-status")
+                .font(ui_font(11.0, 400.0))
+                .color(theme.color(if error { "#e07676" } else { "#969696" })),
+        );
+    el().size(width, height)
+        .child(
+            surface_graph::render(state, theme, width, (height - 96.0).max(160.0), header)
+                .absolute(0.0, 0.0),
+        )
+        .child(status)
 }
 
 fn surface_detail(label: &str, value: &str, theme: ThemeStyle<'_>) -> El {
@@ -2242,6 +2308,46 @@ pub(crate) fn render(
                 },
             ));
         }
+        if state.workspace_tab == WorkspaceTab::Surfaces
+            && state
+                .workspace_surface_job
+                .as_ref()
+                .is_some_and(|job| job.status == "ready")
+        {
+            page = page.child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        form_button("Resume Bulk Edit", theme)
+                            .disabled(saving)
+                            .on_press(crate::surface_transport::resume_job),
+                    )
+                    .child(
+                        form_button("Cancel Bulk Edit", theme)
+                            .on_press(crate::surface_transport::cancel_job),
+                    ),
+            );
+        }
+        if state.workspace_tab == WorkspaceTab::Surfaces {
+            page = page.child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        form_button("Export Map", theme)
+                            .disabled(saving || state.workspace_surface_loading)
+                            .on_press_tx(crate::surface_transfer::export),
+                    )
+                    .child(
+                        form_button("Import Map Copy", theme)
+                            .disabled(
+                                saving
+                                    || state.workspace_surface_loading
+                                    || !details.surfaces.is_empty(),
+                            )
+                            .on_press_tx(crate::surface_transfer::import_copy),
+                    ),
+            );
+        }
         if !state.workspace_save_error.is_empty() {
             page = page.child(
                 text(state.workspace_save_error.clone())
@@ -2249,7 +2355,7 @@ pub(crate) fn render(
                     .font(ui_font(14.0, 400.0))
                     .color(theme.color("#e07676")),
             );
-            if state.workspace_save_error == crate::workspaces::WORKSPACE_CONFLICT_MESSAGE {
+            if state.workspace_save_busy.is_none() {
                 page = page.child(
                     row().w_full().child(el().grow(1.0)).child(
                         form_button("Reload Workspace", theme)

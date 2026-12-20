@@ -1541,6 +1541,84 @@ async fn progress_is_atomic_replayable_and_execution_scoped() {
 }
 
 #[tokio::test]
+async fn unavailable_review_blocks_host_and_guest_writes_but_only_ciphers_continues() {
+    use beale_contracts::{
+        v1::{AuthMethod, ProviderId},
+        workspace_mode::WorkspaceMode,
+    };
+
+    // Missing from the temporary store, so review fails without a provider call.
+    let profile = Profile {
+        provider: ProviderId::Custom as i32,
+        method: AuthMethod::ApiKey as i32,
+        custom_provider_id: "custom-example-unavailable".into(),
+        ..profile()
+    };
+    for mode in [
+        WorkspaceMode::Ciphers,
+        WorkspaceMode::Security,
+        WorkspaceMode::Puzzles,
+    ] {
+        let (root, state, recovery) = crate::recovery::registered_fixture_for_mode(mode).await;
+        let proxy = Proxy::new(state.db.clone(), Arc::new(HostBackend(state))).unwrap();
+        let (runner, bootstrap) = proxy
+            .journal
+            .enroll(
+                "resource-example",
+                "ws://runner.example.test/v1/runners/connect",
+                now(),
+            )
+            .unwrap();
+        let (principal, _) = proxy
+            .journal
+            .connect(&bootstrap.enrollment_token, now())
+            .unwrap();
+        proxy.journal.hello(&principal, &hello()).unwrap();
+        for location in [ToolLocation::AppServer, ToolLocation::Guest] {
+            let mut assigned = assignment(runner.clone());
+            assigned.workspace_id = recovery.current().unwrap().0.workspace_id;
+            assigned.tools = vec![ToolBinding {
+                name: "write".into(),
+                owner: ToolOwner::Base,
+                definition: json!({"name":"write","type":"function","parameters":{"type":"object"}}),
+                location,
+                review: Review::Required,
+            }];
+            let pending = PendingCall::new(InferenceCall {
+                id: "call-example".into(),
+                name: "write".into(),
+                arguments: json!({"path":"blocked-example.txt","content":"Synthetic output"})
+                    .to_string(),
+            });
+            proxy.journal.assign(&assigned, &profile).unwrap();
+            let request = Request::CallTool(Operation {
+                context: OperationContext {
+                    lease: assigned.lease,
+                    operation_id: pending.publish_id.clone(),
+                    config_revision: assigned.config_revision,
+                },
+                payload: pending,
+            });
+            let Response::ToolResult(receipt) = proxy.dispatch(&principal, &request).await.unwrap()
+            else {
+                panic!("an unreviewed call must never be dispatched to a guest");
+            };
+            assert!(receipt.is_error);
+            assert!(receipt.model_output.contains("The tool was not run."));
+            assert_eq!(receipt.review_unavailable, mode != WorkspaceMode::Ciphers);
+            assert_eq!(
+                receipt.model_output.contains("Continue independent work"),
+                mode == WorkspaceMode::Ciphers
+            );
+            assert!(!root.join("workspace/blocked-example.txt").exists());
+        }
+        drop(proxy);
+        drop(recovery);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn host_adapter_redacts_guest_output_and_rejects_unavailable_tools() {
     let root = std::env::temp_dir().join(format!("beale-runner-host-example-{}", Uuid::new_v4()));
     let state = crate::build_state(
@@ -2240,6 +2318,123 @@ async fn execution_authorization_is_fresh_and_bound_to_its_operation_and_policy(
         .unwrap();
     error(&f.call(request).await, ErrorCode::ConfigChanged);
     assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[test]
+fn pending_review_recovers_only_before_execution_and_only_for_the_same_request() {
+    let mut f = Fixture::new(FakeBackend::default());
+    let request = f.tool();
+    let context = f.context("tool-example");
+    let id = context.operation_id.as_str();
+    let resume = |f: &Fixture| {
+        let Response::Resumed { operations, .. } = f
+            .proxy
+            .journal
+            .resume(
+                &f.assignment.runner_id,
+                &context,
+                &Resume {
+                    checkpoint_revision: 0,
+                    outstanding_operations: vec![id.into()],
+                },
+                now(),
+            )
+            .unwrap()
+        else {
+            panic!("missing review status")
+        };
+        operations[0].status
+    };
+    let begin = |f: &Fixture| {
+        f.proxy
+            .journal
+            .begin(&f.principal, &context, &request, now())
+            .unwrap()
+    };
+    assert!(matches!(begin(&f), Begin::New(..)));
+    Journal::set_reviewing(&f.proxy.journal.db, &f.assignment, id, true).unwrap();
+    assert_eq!(resume(&f), OperationStatus::Running);
+    assert!(matches!(begin(&f), Begin::Replay(Response::Error { .. })));
+
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert_eq!(resume(&f), OperationStatus::NotStarted);
+    let mut changed = request.clone();
+    if let Request::CallTool(op) = &mut changed {
+        op.payload.call.arguments = "{}".into();
+    }
+    assert!(
+        f.proxy
+            .journal
+            .begin(&f.principal, &context, &changed, now())
+            .is_err()
+    );
+    assert!(matches!(begin(&f), Begin::New(..)));
+    Journal::set_reviewing(&f.proxy.journal.db, &f.assignment, id, true).unwrap();
+    Journal::set_reviewing(&f.proxy.journal.db, &f.assignment, id, false).unwrap();
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert_eq!(resume(&f), OperationStatus::Indeterminate);
+    assert!(matches!(begin(&f), Begin::Replay(Response::Error { .. })));
+    f.cleanup();
+}
+
+#[test]
+fn cancelling_review_can_commit_only_a_failed_tool_receipt() {
+    let f = Fixture::new(FakeBackend::default());
+    let journal = &f.proxy.journal;
+    let context = f.context("tool-example");
+    journal
+        .begin(&f.principal, &context, &f.tool(), now())
+        .unwrap();
+    Journal::set_reviewing(&journal.db, &f.assignment, &context.operation_id, true).unwrap();
+    let commit = |is_error| {
+        journal.commit(
+            &f.assignment.runner_id,
+            &context,
+            0,
+            &Response::ToolResult(ToolResult {
+                model_output: "Stopped by user".into(),
+                is_error,
+                review_unavailable: false,
+                committed_operations: vec![context.operation_id.clone()],
+            }),
+            now(),
+        )
+    };
+    assert!(commit(false).is_err());
+    let stopped = commit(true).unwrap();
+    assert!(matches!(
+        journal.begin(&f.principal, &context, &f.tool(), now()).unwrap(),
+        Begin::Replay(reply) if reply == stopped
+    ));
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 0);
+    f.cleanup();
+}
+
+#[test]
+fn stale_review_cannot_release_or_cancel_the_replacement_operation() {
+    let f = Fixture::new(FakeBackend::default());
+    let mut request = f.tool();
+    let old = f.context("tool-example");
+    let id = &old.operation_id;
+    let journal = &f.proxy.journal;
+    journal.begin(&f.principal, &old, &request, now()).unwrap();
+    Journal::set_reviewing(&journal.db, &f.assignment, id, true).unwrap();
+    let replacement = journal.fence(&old.lease, now()).unwrap();
+    let Request::CallTool(op) = &mut request else {
+        unreachable!()
+    };
+    op.context.lease = replacement.lease.clone();
+    assert!(matches!(
+        journal
+            .begin(&f.principal, context(&request).unwrap(), &request, now())
+            .unwrap(),
+        Begin::New(..)
+    ));
+    Journal::set_reviewing(&journal.db, &replacement, id, true).unwrap();
+    assert!(Journal::set_reviewing(&journal.db, &f.assignment, id, false).is_err());
+    journal.uncertain(&old, 0);
+    Journal::set_reviewing(&journal.db, &replacement, id, false).unwrap();
     f.cleanup();
 }
 

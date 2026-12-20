@@ -3,11 +3,10 @@ use beale_contracts::{
     WORKSPACE_IMPORT_STREAM_PATH, WORKSPACES_PATH,
     v1::{
         CreateWorkspaceRequest, ListWorkspacesResponse, SurfaceScope, SurfaceScopeState,
-        UpdateWorkspaceFoundationRequest, UpdateWorkspaceRulesRequest,
-        UpdateWorkspaceSurfacesRequest, WorkspaceCampaign, WorkspaceDetails, WorkspaceFoundation,
-        WorkspaceImportEvent, WorkspaceImportEventKind, WorkspaceImportRequest,
-        WorkspaceImportResult, WorkspaceRules, WorkspaceSummary, WorkspaceSurfaceInput,
-        WorkspaceSurfaces,
+        UpdateWorkspaceFoundationRequest, UpdateWorkspaceRulesRequest, WorkspaceCampaign,
+        WorkspaceDetails, WorkspaceFoundation, WorkspaceImportEvent, WorkspaceImportEventKind,
+        WorkspaceImportRequest, WorkspaceImportResult, WorkspaceRules, WorkspaceSummary,
+        WorkspaceSurfaceInput,
     },
 };
 use prost::Message;
@@ -20,7 +19,6 @@ const MAX_LIST_BYTES: usize = 2_097_152 + 4_096 * beale_contracts::workspace_log
 // A created summary can contain the full 64 × 64 logo, a 4 KiB directory,
 // and a 200-character name (up to 800 UTF-8 bytes).
 const MAX_CREATE_BYTES: usize = 8_192 + beale_contracts::workspace_logo::BYTE_LEN;
-const MAX_DETAILS_BYTES: usize = 8_000_000;
 pub(crate) const WORKSPACE_CONFLICT_MESSAGE: &str =
     "Workspace changed elsewhere. Reload it before saving.";
 
@@ -29,6 +27,10 @@ pub(crate) struct WorkspaceSections {
     pub(crate) details: WorkspaceDetails,
     pub(crate) foundation_revision: u64,
     pub(crate) surfaces_revision: u64,
+    pub(crate) surface_revisions: std::collections::HashMap<String, u64>,
+    pub(crate) surface_cursor: u64,
+    pub(crate) surface_total: u64,
+    pub(crate) surface_job: Option<beale_contracts::surfaces::Job>,
     pub(crate) rules_revision: u64,
     pub(crate) campaign: WorkspaceCampaign,
 }
@@ -417,7 +419,7 @@ pub(crate) async fn load_sections(
     id: uuid::Uuid,
 ) -> Result<WorkspaceSections, String> {
     let token = crate::provider_auth::authenticated_token(client, addr).await?;
-    let (foundation, surfaces, rules, campaign) = tokio::try_join!(
+    let (foundation, surfaces, rules, campaign, job) = tokio::try_join!(
         get_section::<WorkspaceFoundation>(
             client,
             addr,
@@ -426,9 +428,19 @@ pub(crate) async fn load_sections(
             "foundation",
             25_000 + beale_contracts::workspace_logo::BYTE_LEN
         ),
-        get_section::<WorkspaceSurfaces>(client, addr, id, &token, "surfaces", MAX_DETAILS_BYTES),
+        crate::surface_transport::initial(client, addr, id),
         get_section::<WorkspaceRules>(client, addr, id, &token, "rules", 262_144),
         get_section::<WorkspaceCampaign>(client, addr, id, &token, "campaign", 4_096),
+        crate::surface_transport::post::<_, beale_contracts::surfaces::Job>(
+            client,
+            addr,
+            id,
+            beale_contracts::surfaces::JOBS_PATH,
+            beale_contracts::surfaces::JobCommand {
+                action: "latest".into(),
+                ..Default::default()
+            }
+        ),
     )?;
     if foundation.revision == 0 || surfaces.revision == 0 || rules.revision == 0 {
         return Err("Invalid workspace section revisions".to_owned());
@@ -444,6 +456,10 @@ pub(crate) async fn load_sections(
         details,
         foundation_revision: foundation.revision,
         surfaces_revision: surfaces.revision,
+        surface_revisions: surfaces.revisions,
+        surface_cursor: surfaces.cursor,
+        surface_total: surfaces.total,
+        surface_job: (!job.job_id.is_empty()).then_some(job),
         rules_revision: rules.revision,
         campaign,
     })
@@ -506,20 +522,6 @@ pub(crate) async fn save_foundation(
     Ok(saved)
 }
 
-pub(crate) async fn save_surfaces(
-    client: &Client,
-    addr: SocketAddr,
-    id: uuid::Uuid,
-    request: UpdateWorkspaceSurfacesRequest,
-) -> Result<WorkspaceSurfaces, String> {
-    let saved: WorkspaceSurfaces =
-        put_section(client, addr, id, "surfaces", request, MAX_DETAILS_BYTES).await?;
-    if saved.revision == 0 || saved.surfaces.len() > 256 {
-        return Err("Invalid saved workspace response".to_owned());
-    }
-    Ok(saved)
-}
-
 pub(crate) async fn save_rules(
     client: &Client,
     addr: SocketAddr,
@@ -541,7 +543,7 @@ fn decode_details(id: uuid::Uuid, body: &[u8]) -> Result<WorkspaceDetails, Strin
         .as_ref()
         .is_some_and(|summary| valid_summary(summary) && summary.id == id.to_string())
         && details.guidance.len() <= 20_001
-        && details.surfaces.len() <= 256
+        && details.surfaces.len() <= beale_contracts::MAX_WORKSPACE_SURFACES
         && details.rules.len() <= 128
         && details.surfaces.iter().all(|surface| {
             surface.definition.as_ref().is_some_and(|definition| {
@@ -828,6 +830,17 @@ mod tests {
         assert!(valid_summary(details.summary.as_ref().unwrap()));
         let decoded = decode_details(id, &details.encode_to_vec());
         assert!(decoded.is_ok(), "{decoded:?}");
+        let sample = details.surfaces[0].clone();
+        details.surfaces = (0..beale_contracts::MAX_WORKSPACE_SURFACES)
+            .map(|index| beale_contracts::v1::WorkspaceSurface {
+                id: format!("S{}", index + 1),
+                ..sample.clone()
+            })
+            .collect();
+        assert!(decode_details(id, &details.encode_to_vec()).is_ok());
+        details.surfaces.push(sample.clone());
+        assert!(decode_details(id, &details.encode_to_vec()).is_err());
+        details.surfaces = vec![sample];
         details.surfaces[0].definition.as_mut().unwrap().scope = SurfaceScope::Unspecified as i32;
         assert!(decode_details(id, &details.encode_to_vec()).is_err());
         details.surfaces[0].definition.as_mut().unwrap().scope = SurfaceScope::InScope as i32;

@@ -66,7 +66,9 @@ pub(crate) fn open(state: &mut State, index: usize) {
     let Some(surface) = state.workspace_surface_edits.get(index) else {
         return;
     };
-    state.canvas_surface.open(surface.id.clone());
+    let surface_id = surface.id.clone();
+    state.canvas_surface.open(surface_id.clone());
+    crate::surface_transport::load_history(state, surface_id);
     state.workspace_surface_selected = Some(index);
     state.canvas_subagent = None;
     state.canvas_open = true;
@@ -83,6 +85,7 @@ fn select(state: &mut State, id: &str) {
         .position(|surface| surface.id == id)
     {
         state.canvas_surface.open(id.to_owned());
+        crate::surface_transport::load_history(state, id.to_owned());
         state.workspace_surface_selected = Some(index);
         state.workspace_surface_connecting = None;
     }

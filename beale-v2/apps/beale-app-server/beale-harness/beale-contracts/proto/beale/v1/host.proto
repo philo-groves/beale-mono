@@ -781,7 +781,8 @@ message ComputeSelection {
   string validation_cluster_id = 2;
   string agent_cluster_id = 3;
   string lead_cluster_id = 4;
-  string swarm_configuration = 5; // Empty for legacy sessions; none or subagents for new sessions.
+  string swarm_configuration = 5;
+  string phase = 6; // Empty for legacy sessions; none or subagents for new sessions.
 }
 
 message SubmitSessionTurnRequest {

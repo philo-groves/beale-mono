@@ -611,7 +611,8 @@ pub(super) fn render(
         return super::surface_web::render(state, theme, width, height, header);
     }
     let surfaces = &state.workspace_surface_edits;
-    let analysis = atlas::Analysis::new(surfaces);
+    let topology = state.workspace_surface_topology.get(surfaces);
+    let analysis = &topology.analysis;
     let explorer = &state.workspace_surface_explorer;
     let matching = analysis.matching(
         surfaces,
@@ -633,7 +634,7 @@ pub(super) fn render(
             inventory(
                 state,
                 theme,
-                &analysis,
+                analysis,
                 visible,
                 (width - 48.0).max(1.0),
                 (height - 196.0).max(100.0),

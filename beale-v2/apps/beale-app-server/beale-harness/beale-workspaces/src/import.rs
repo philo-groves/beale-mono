@@ -144,7 +144,7 @@ fn result_from_text(text: &str) -> Result<WorkspaceImportResult, String> {
         || draft.name.chars().count() > 200
         || draft.name.chars().any(char::is_control)
         || draft.guidance.len() > 20_000
-        || draft.surfaces.len() > 256
+        || draft.surfaces.len() > beale_contracts::MAX_WORKSPACE_SURFACES
         || draft.rules.len() > 128
     {
         return Err(

@@ -6,7 +6,7 @@
 
 use std::{collections::HashSet, path::Path};
 
-use beale_contracts::v1::SessionStreamEvent;
+use beale_contracts::{v1::SessionStreamEvent, workspace_mode::WorkspaceMode};
 use beale_providers::{AuthMode, Provider};
 use beale_safety::{ReviewDecision, ReviewRequest};
 use beale_storage::ToolCallRow;
@@ -32,10 +32,10 @@ pub(crate) fn requires_call_review(name: &str) -> bool {
         || super::features::reviews(name)
 }
 
-async fn await_tool_review(
-    future: impl std::future::Future<Output = ReviewDecision>,
+async fn await_tool_review<F: std::future::Future>(
+    future: F,
     stop: &mut Option<watch::Receiver<bool>>,
-) -> anyhow::Result<ReviewDecision> {
+) -> anyhow::Result<F::Output> {
     anyhow::ensure!(!super::stop_requested(stop), "Tool stopped by user.");
     until_stopped(future, stop)
         .await
@@ -82,15 +82,16 @@ pub(crate) struct ReviewTarget<'a> {
 }
 
 pub(crate) fn live_review_context(state: &SessionState, workspace: &str) -> anyhow::Result<String> {
-    let details = state
-        .workspaces
-        .details_for_host(workspace)
-        .map_err(|_| anyhow::anyhow!("workspace scope unavailable"))?;
-    // Recorded authorization remains relevant when the Surfaces feature is off.
-    let mut context =
-        super::review_workspace_context(&details.guidance, &details.rules, &details.surfaces, true);
-    context.push_str(&super::system_prompt::workspace_mode(&details)?);
-    Ok(context)
+    state.workspaces.cached_scope_context(workspace, |details| {
+        let mut context = super::review_workspace_context(
+            &details.guidance,
+            &details.rules,
+            &details.surfaces,
+            true,
+        );
+        context.push_str(&super::system_prompt::workspace_mode(&details)?);
+        Ok(context)
+    })
 }
 
 pub(crate) fn operator_review_context(
@@ -101,6 +102,10 @@ pub(crate) fn operator_review_context(
 ) -> anyhow::Result<String> {
     let mut context = live_review_context(state, workspace)?;
     append_operator_prompts(state, session_id, current_user_prompt, &mut context)?;
+    if state.db.session_compute(session_id)?.is_oai948() {
+        context.push_str("\nHost-enforced session phase: ");
+        context.push_str(crate::coverage::GUIDANCE);
+    }
     Ok(context)
 }
 
@@ -126,9 +131,10 @@ pub(crate) fn append_operator_prompts(
     Ok(())
 }
 
-fn scope_unavailable() -> ReviewDecision {
-    ReviewDecision { user_question: None, approved: false, reviewed: false,
-        reason: "Review unavailable: workspace scope changed or could not be loaded. Retry with current scope.".into() }
+fn scope_unavailable() -> ToolResult {
+    ToolResult::review_unavailable(
+        "Review unavailable: workspace scope changed or could not be loaded. Retry with current scope.".into(),
+    )
 }
 
 const SCOPE_CHANGED_REASON: &str =
@@ -149,32 +155,47 @@ pub(crate) async fn review_current_scope<F, Future>(
     session_id: &str,
     current_user_prompt: Option<&str>,
     mut review: F,
-) -> ReviewDecision
+) -> Result<ReviewDecision, ToolResult>
 where
-    F: FnMut(String) -> Future,
+    F: FnMut(WorkspaceMode, String) -> Future,
     Future: std::future::Future<Output = ReviewDecision>,
 {
+    let research_mode = state
+        .db
+        .registered_workspace_mode(workspace)
+        .map_err(|_| scope_unavailable())?;
+    let load_context = || {
+        operator_review_context(state, workspace, session_id, current_user_prompt)
+            .map_err(|_| scope_unavailable())
+    };
     for _ in 0..3 {
-        let Ok(context) =
-            operator_review_context(state, workspace, session_id, current_user_prompt)
-        else {
-            return scope_unavailable();
-        };
-        let decision = review(context.clone()).await;
-        match operator_review_context(state, workspace, session_id, current_user_prompt) {
-            Ok(current) if current == context => return decision,
-            Ok(_) => continue,
-            Err(_) => return scope_unavailable(),
+        let context = load_context()?;
+        let decision = review(research_mode, context.clone()).await;
+        if load_context()? != context {
+            continue;
         }
+        if !review_failed(&decision) {
+            return Ok(decision);
+        }
+        // The loop treats review_unavailable as a request to end the turn.
+        // With stable scope, Ciphers can continue past the blocked call.
+        return Err(if research_mode == WorkspaceMode::Ciphers {
+            ToolResult::error(format!(
+                "{} Continue independent work within scope. Avoid repeating the same request. If no work can proceed, report the blocker.",
+                decision.reason
+            ))
+        } else {
+            ToolResult::review_unavailable(decision.reason)
+        });
     }
-    scope_changed()
+    Ok(scope_changed())
 }
 
 /// The outcome of the review gate for one call.
 pub(crate) enum Gate {
     Run(Approval),
     Denied(String),
-    Unavailable(String),
+    Blocked(ToolResult),
     Stopped,
 }
 
@@ -192,16 +213,13 @@ impl Gate {
             Gate::Denied(reason) => Some(ToolResult::error(format!(
                 "Tool denied by review: {reason}"
             ))),
-            Gate::Unavailable(reason) => Some(ToolResult {
-                output: reason,
-                is_error: true,
-                review_unavailable: true,
-            }),
+            Gate::Blocked(result) => Some(result),
             Gate::Stopped => Some(ToolResult::error("Stopped by user".to_owned())),
         }
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct ToolResult {
     pub output: String,
     pub is_error: bool,
@@ -209,6 +227,13 @@ pub(crate) struct ToolResult {
 }
 
 impl ToolResult {
+    fn review_unavailable(output: String) -> Self {
+        Self {
+            review_unavailable: true,
+            ..Self::error(output)
+        }
+    }
+
     pub(crate) fn new(output: String, is_error: bool) -> Self {
         Self {
             output,
@@ -261,17 +286,14 @@ impl ToolRuntime<'_> {
         call_id: &str,
         name: &str,
         arguments: &Value,
-    ) -> ReviewDecision {
-        let Ok(research_mode) = self.state.db.registered_workspace_mode(self.workspace_id) else {
-            return scope_unavailable();
-        };
+    ) -> Result<ReviewDecision, ToolResult> {
         let recent = recent_review_calls(self.review_history, self.agent_role, self.redactor);
         review_current_scope(
             self.state,
             self.workspace_id,
             self.session_id,
             self.current_user_prompt,
-            |context| {
+            |research_mode, context| {
                 let recent = &recent;
                 async move {
                     crate::questions::review(
@@ -318,16 +340,16 @@ impl ToolRuntime<'_> {
             return Gate::Run(Approval::default());
         }
         let Ok(context) = live_review_context(self.state, self.workspace_id) else {
-            return Gate::Unavailable(scope_unavailable().reason);
+            return Gate::Blocked(scope_unavailable());
         };
         match await_tool_review(self.review_call(call_id, name, arguments), stop).await {
             Err(_) => Gate::Stopped,
-            Ok(decision) if decision.approved => Gate::Run(Approval {
+            Ok(Err(result)) => Gate::Blocked(result),
+            Ok(Ok(decision)) if decision.approved => Gate::Run(Approval {
                 reviewed: decision.reviewed,
                 context: Some(context),
             }),
-            Ok(decision) if review_failed(&decision) => Gate::Unavailable(decision.reason),
-            Ok(decision) => Gate::Denied(decision.reason),
+            Ok(Ok(decision)) => Gate::Denied(decision.reason),
         }
     }
 
@@ -387,13 +409,7 @@ impl ToolRuntime<'_> {
             match live_review_context(self.state, self.workspace_id) {
                 Ok(current) if current == context => {}
                 Ok(_) => return ToolResult::error(SCOPE_CHANGED_REASON.into()),
-                Err(_) => {
-                    return ToolResult {
-                        output: scope_unavailable().reason,
-                        is_error: true,
-                        review_unavailable: true,
-                    };
-                }
+                Err(_) => return scope_unavailable(),
             }
         }
         let mut result = self
@@ -476,11 +492,26 @@ impl ToolRuntime<'_> {
         }
         #[cfg(feature = "surfaces")]
         if beale_surfaces::is_tool(name) {
+            let mut surface_arguments = arguments.clone();
+            if matches!(
+                name,
+                beale_surfaces::ADD
+                    | beale_surfaces::EDIT
+                    | "research_map_add"
+                    | "research_map_edit"
+            ) && (name.ends_with("add") || arguments.get("expected_surface_revision").is_some())
+            {
+                let identity = format!("{}:{}:{call_id}", self.session_id, self.agent_id);
+                surface_arguments["operation_id"] = serde_json::json!(format!(
+                    "{:x}",
+                    <sha2::Sha256 as sha2::Digest>::digest(identity.as_bytes())
+                ));
+            }
             return match beale_surfaces::execute_with_references(
                 &self.state.workspaces,
                 self.workspace_id,
                 name,
-                &arguments,
+                &surface_arguments,
                 reviewed,
                 &super::references::ResearchReferences {
                     db: self.state.db.clone(),

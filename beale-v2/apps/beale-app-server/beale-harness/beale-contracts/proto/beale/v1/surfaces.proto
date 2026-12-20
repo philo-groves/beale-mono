@@ -1,0 +1,144 @@
+syntax = "proto3";
+package beale.surfaces;
+import "beale/v1/host.proto";
+
+message Record {
+  beale.v1.WorkspaceSurface surface = 1;
+  uint64 revision = 2;
+  bool retired = 3;
+}
+
+message Query {
+  uint32 limit = 1;
+  string after_id = 2;
+  uint64 map_revision = 3;
+  string text = 4;
+  string type_id = 5;
+  string scope = 6;
+  string scope_state = 7;
+  string parent_id = 8;
+  bool roots_only = 9;
+  bool include_relationships = 10;
+}
+
+message Page {
+  repeated Record records = 1;
+  string next_after_id = 2;
+  uint64 map_revision = 3;
+  uint64 total_active = 4;
+  uint64 change_cursor = 5;
+}
+
+message Get {
+  repeated string ids = 1;
+}
+
+message HistoryQuery {
+  string id = 1;
+  uint64 after_revision = 2;
+  uint32 limit = 3;
+}
+
+message HistoryPage {
+  repeated beale.v1.SurfaceRevision revisions = 1;
+  uint64 next_after_revision = 2;
+}
+
+message Mutation {
+  beale.v1.WorkspaceSurfaceInput surface = 1;
+  uint64 expected_surface_revision = 2;
+  optional string parent_id = 3;
+  bool retire = 4;
+}
+
+message Mutate {
+  string operation_id = 1;
+  repeated Mutation mutations = 2;
+}
+
+message ChangesQuery {
+  uint64 after_sequence = 1;
+  uint32 limit = 2;
+}
+
+message Changes {
+  repeated Record records = 1;
+  uint64 next_sequence = 2;
+  bool more = 3;
+  uint64 map_revision = 4;
+}
+
+message TransferHeader {
+  uint32 version = 1;
+  string workspace_id = 2;
+  int32 mode = 3;
+  uint64 map_revision = 4;
+  uint64 scope_revision = 5;
+  uint64 next_surface_number = 6;
+}
+
+message TransferRecord {
+  Record record = 1;
+  uint64 ordinal = 2;
+  uint64 created_at_ms = 3;
+  uint64 updated_at_ms = 4;
+  string created_by = 5;
+}
+
+message TransferRevision {
+  string surface_id = 1;
+  beale.v1.SurfaceRevision revision = 2;
+}
+
+message TransferReceipt {
+  string target = 1;
+  string operation_id = 2;
+  string request_hash = 3;
+  string result = 4;
+}
+
+message TransferFrame {
+  TransferHeader header = 1;
+  TransferRecord record = 2;
+  TransferRevision revision = 3;
+  beale.v1.WorkspaceSurfaceThreatModel threat_model = 4;
+  TransferReceipt receipt = 5;
+  bytes final_sha256 = 6;
+}
+
+message JobCommand {
+  string job_id = 1;
+  string action = 2;
+  repeated Mutation mutations = 3;
+}
+
+message Job {
+  string job_id = 1;
+  string status = 2;
+  uint64 completed = 3;
+  uint64 total = 4;
+  string error = 5;
+}
+
+message WorksetCommand {
+  string workset_id = 1;
+  string action = 2;
+  uint64 after_number = 3;
+  uint32 limit = 4;
+  repeated string completed_ids = 5;
+}
+
+message WorksetItem {
+  string surface_id = 1;
+  uint64 observed_revision = 2;
+  bool completed = 3;
+}
+
+message WorksetPage {
+  string workset_id = 1;
+  uint64 map_revision = 2;
+  repeated WorksetItem items = 3;
+  uint64 next_after_number = 4;
+  uint64 total = 5;
+  uint64 completed = 6;
+}

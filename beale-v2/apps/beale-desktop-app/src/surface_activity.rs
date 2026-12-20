@@ -45,6 +45,31 @@ pub(super) fn apply(
     if snapshot.workspace_id != id.to_string() {
         return Err("Activity workspace mismatch".into());
     }
+    if snapshot.surfaces.is_none() {
+        let ids = state
+            .workspace_details
+            .as_ref()
+            .map(|d| {
+                d.surfaces
+                    .iter()
+                    .map(|s| s.id.as_str())
+                    .collect::<std::collections::HashSet<_>>()
+            })
+            .unwrap_or_default();
+        let mut counts = HashMap::new();
+        for item in snapshot.activity {
+            if item.active_subagents > item.active_agents || item.active_agents == 0 {
+                return Err("Invalid activity counts".into());
+            }
+            if ids.contains(item.surface_id.as_str()) {
+                counts.insert(item.surface_id.clone(), item);
+            }
+        }
+        state.surface_activity.workspace = Some(id);
+        state.surface_activity.updated = Some(Instant::now());
+        state.surface_activity.counts = counts;
+        return Ok(());
+    }
     let surfaces = match snapshot.surfaces {
         Some(surfaces) if surfaces.revision == snapshot.revision => surfaces,
         None if snapshot.revision == state.workspace_surfaces_revision => {
@@ -60,7 +85,10 @@ pub(super) fn apply(
         }
         _ => return Err("Activity revision mismatch".into()),
     };
-    if surfaces.revision == 0 || surfaces.surfaces.len() > 256 || snapshot.activity.len() > 256 {
+    if surfaces.revision == 0
+        || surfaces.surfaces.len() > beale_contracts::MAX_WORKSPACE_SURFACES
+        || snapshot.activity.len() > beale_contracts::MAX_WORKSPACE_SURFACES
+    {
         return Err("Invalid activity snapshot".into());
     }
     let mut counts = HashMap::new();
@@ -103,6 +131,7 @@ pub(crate) fn start_load(state: &mut State, id: Uuid) {
     };
     let request_id = Uuid::new_v4();
     let revision = state.workspace_surfaces_revision;
+    let cursor = state.workspace_surface_cursor;
     state.surface_activity.request = Some((id, request_id));
     std::thread::spawn(move || {
         let result = (|| {
@@ -119,7 +148,10 @@ pub(crate) fn start_load(state: &mut State, id: Uuid) {
                     .replace("{id}", &id.to_string());
                 let mut response = client
                     .get(format!("http://{addr}{path}"))
-                    .query(&[("revision", revision)])
+                    .query(&[
+                        ("revision", revision.to_string()),
+                        ("counts_only", "true".into()),
+                    ])
                     .bearer_auth(token)
                     .timeout(Duration::from_secs(5))
                     .send()
@@ -140,13 +172,19 @@ pub(crate) fn start_load(state: &mut State, id: Uuid) {
                     .await
                     .map_err(|_| "Activity read failed".to_owned())?
                 {
-                    if bytes.len() + chunk.len() > 8_000_000 {
+                    if bytes.len() + chunk.len() > beale_contracts::MAX_WORKSPACE_DOCUMENT_BYTES {
                         return Err("Activity snapshot too large".to_owned());
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                WorkspaceSurfaceActivity::decode(bytes.as_slice())
-                    .map_err(|_| "Invalid activity response".to_owned())
+                let snapshot = WorkspaceSurfaceActivity::decode(bytes.as_slice())
+                    .map_err(|_| "Invalid activity response".to_owned())?;
+                let changes = if snapshot.revision != revision {
+                    Some(crate::surface_transport::updates(&client, addr, id, cursor).await?)
+                } else {
+                    None
+                };
+                Ok((snapshot, changes))
             })
         })();
         handle.update(move |state, _| {
@@ -157,7 +195,12 @@ pub(crate) fn start_load(state: &mut State, id: Uuid) {
             }
             state.surface_activity.request = None;
             if result
-                .and_then(|snapshot| apply(state, id, snapshot))
+                .and_then(|(snapshot, changes)| {
+                    if let Some(changes) = changes {
+                        crate::surface_transport::apply_updates(state, changes);
+                    }
+                    apply(state, id, snapshot)
+                })
                 .is_err()
             {
                 state.surface_activity.counts.clear();

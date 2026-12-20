@@ -52,9 +52,11 @@ pub(super) async fn recover(state: &crate::SessionState, assignment: &Assignment
         let stop = matches!(answer, Answer::Option { index: 1 });
         stopping = stop;
         let note = match answer {
-            Answer::Other { text } => crate::tool_runtime::host_redactor(state)
-                .redact(&text)
-                .into_owned(),
+            Answer::Other { text } | Answer::Delegated { text } => {
+                crate::tool_runtime::host_redactor(state)
+                    .redact(&text)
+                    .into_owned()
+            }
             _ => String::new(),
         };
         settle(&state.db, assignment, &operation, stop, &note)?;

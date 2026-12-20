@@ -32,7 +32,7 @@ An orchestrated Goal Mode lead continues within its existing swarm after an inte
 
 For an older running host that cannot yet be restarted, build the maintenance helper with `cargo build -p beale-sessions --features swarm --example recover_joining_lead` from `beale-v2`, then run `recover_joining_lead <host-state-directory> <run-id> --watch`. It resumes eligible joining leads through the existing scheduler without restarting the server or researchers. Omit `--watch` for one recovery check. The monitor exits when the turn stops, finishes, or a joining lead becomes ineligible; deploy the updated server for permanent in-loop continuation and persisted intermediate-turn accounting.
 
-Authenticated `POST /v1/swarm/execution` returns session scoped resource occupancy, each active agent's selected compute cluster, and recent agent commentary for a registered Swarm-enabled workspace. The origin queries each participating app server through peer compute protocol 5 and includes host workers plus prepared or starting guest instances retained for that session. Desktop refreshes this snapshot while its session sidenav is visible. Execution snapshot API version 2 requires updating Desktop and the app server together.
+Authenticated `POST /v1/swarm/execution` returns session scoped resource occupancy, each active agent's selected compute cluster and recent commentary, and completed agents with their last app server for a registered Swarm-enabled workspace. The origin queries each participating app server through peer compute protocol 5 and includes host workers plus prepared or starting guest instances retained for that session. Desktop refreshes this snapshot while its session sidenav is visible. Execution snapshot API version 3 requires updating Desktop and the app server together.
 
 Authenticated `POST /v1/swarm/objects` returns workspace totals and counts created by the requested session for Findings, Surfaces, and Artifacts. Finding revision provenance and Swarm artifact ownership identify their creating sessions. Surface counts use successful creation tool results and include only current surfaces. Object-count API version 2 requires updating Desktop and the app server together.
 
@@ -48,13 +48,15 @@ Use Rust 1.99.1, pinned in `beale-v2/rust-toolchain.toml`. From `beale-v2/`:
 cargo run -p beale-core -- serve
 ```
 
-The server listens on `127.0.0.1:43831` by default. `BEALE_V2_APP_SERVER_ADDR` can select another loopback address and nonzero port. A non-loopback bind is rejected. `GET /v1/health` reports the service and protocol version. Windows provides a notification-area icon with an **Exit** action. The v2 macOS host currently has no menu-bar icon; Ctrl+C stops the terminal process on every platform. The [v2 workspace README](../../README.md) covers running Desktop and the app server together.
+The server listens on `127.0.0.1:43831` by default. `BEALE_V2_APP_SERVER_ADDR` can select another loopback address and nonzero port. A non-loopback bind is rejected. `GET /v1/health` reports the service and protocol version. Windows provides a notification-area icon with an **Exit** action. On macOS, Beale Desktop provides the menu-bar icon and local app-server controls while the desktop is open; the standalone server remains a terminal process. Ctrl+C stops the terminal server on every platform. The [v2 workspace README](../../README.md) covers running Desktop and the app server together.
 
 The host creates a private control token for local clients. Remote clients use operator-managed Tailscale Serve HTTPS and Hive pairing. The host control API stays on loopback. Pairing issues revocable peer control tokens; provider credentials remain on their original host. Rebuild connected clients and app servers together when their shared protocol changes.
 
 An app server runs only containers defined in its own inventory, recorded there with the host `local`. An inventory entry naming another host is a reference used for cluster membership and placement; its image and limits are not authoritative. A reservation names a container by ID and the owning host substitutes its own definition, answering an ID it does not define with 404. Hive membership fixes each paired host's first introducer; hosts paired before introducers were recorded belong to the local operator. Paired tokens have two classes. An operator is the local control token or a client paired with the authenticator. A member is another Hive app server, holding a host token. Browser, VM and VM-settings routes and inventory reads and edits require an operator and answer a member with 403. A member reaches the descriptor, Hive membership, where it may renew itself or a host it introduced, and compute placement. Desktop keeps its own authenticator pairing for each remote app server and no longer replaces it with the member token; a server it knows only through the local roster, or saved before pairings were kept, is shown as a Hive member until it is added again with an authenticator code. Provider credentials, sessions and workspace data were never reachable with either class.
 
 ## Data and execution
+
+Surface metadata and relationship edits preserve the existing `scope_state`; reviewing a description edit does not approve a candidate or downgrade an approved surface. New surfaces and changes to `type_id`, `locator`, or `scope` retain the reviewed-versus-candidate behavior. Operator scope approvals use the revision-checked workspace API and record operator lineage. Current records, relationships, approval state, immutable revisions, retired surfaces, threat models, and retry receipts now live in app-server SQLite. Legacy manifest input retains its 64 MB bound.
 
 Tool reviews reload the workspace's recorded scope for each call. A scope change during review or while waiting for execution invalidates approval. These checks do not provide network or OS isolation.
 
@@ -78,11 +80,17 @@ and treated as untrusted evidence of preceding activity, not as instructions
 or a new authorization source. If the review request is near its size limit,
 older activity is omitted before scope or the proposed call is truncated.
 
-Auto-Review accepts up to 512 KiB for the complete serialized tool request and workspace context, including JSON escaping. Review retains all supplied scope and arguments. Larger inputs fail closed with guidance to split the operation while preserving authorization scope; provider context limits can still cause review to be unavailable. Reviewer calls using the same provider and authentication mode run in sequence; provider rate limits trigger bounded backoff before review fails closed. OpenAI overloads also receive a bounded retry. If OpenAI selects Standard for an explicit Daybreak request, Beale discards that response and retries once; a second mismatch leaves review unavailable and the tool unrun. An unavailable review pauses Goal Mode after saving the affected turn.
+Auto-Review accepts up to 512 KiB for the complete serialized tool request and workspace context, including JSON escaping. Review retains all supplied scope and arguments. Larger inputs fail closed with guidance to split the operation while preserving authorization scope; provider context limits can still cause review to be unavailable. Reviewer calls using the same provider and authentication mode run in sequence; provider rate limits trigger bounded backoff before review fails closed. OpenAI overloads also receive a bounded retry. If OpenAI selects Standard for an explicit Daybreak request, Beale discards that response and retries once; a second mismatch leaves review unavailable and the tool unrun.
+
+If a transient provider failure or timeout persists after the initial review attempts, Beale saves a recovery notice and retries the review after waits of 5 and 20 seconds. Other agents can use the reviewer queue during those waits. Rate limits and Daybreak mismatches keep their separate retry limits. A denial ends review for that request.
+
+During review, the tool remains pending. After an app-server restart, a host or guest agent can resubmit the same pending request for fresh review against the current scope. Beale retains completed results and treats interrupted execution with an unknown outcome as unresolved. Stop and time limits still apply.
+
+If review remains unavailable, the tool stays blocked. In Ciphers mode, if Beale can still verify the workspace scope, the agent receives the error and can continue independent work. This applies to individual sessions and Swarm agents on both host and guest compute. In other modes, an unavailable review ends the turn and pauses Goal Mode. Failure to load the workspace scope still ends the turn in every mode.
 
 Protocol 3.41 reports Swarm agents with a pending Stop request as stopping and exposes the durable stop state on recovery lookup. After all unfinished guest leases expire, an authenticated operator action may fence those assignments and record interrupted outcomes so the stopped turn can close. This does not establish that external guest processes exited. Update Desktop and app servers together.
 
-Swarm execution snapshots group active agents by compute resource and include their latest commentary. The host reads runner activity in one database pass so the topology remains responsive during concurrent runs.
+Swarm execution snapshots group active agents by compute resource, include their latest commentary, and retain completed agents separately. The host reads runner activity in one database pass so the topology remains responsive during concurrent runs.
 
 Host schema 6 stores successful guest tool evidence digests and provenance atomically with runner receipts. Findings can cite these references from the same workspace across agents and sessions. Security validation still requires an eligible tool and evidence gathered after the Candidate, with role restrictions where applicable. Guest-runner schema 5 records the host admission time; legacy receipts without that timestamp are retained but are not retroactively registered as evidence. Failed, empty, interrupted, and indeterminate results do not publish evidence references. This registry does not turn guest command output into an independent verifier verdict.
 
@@ -221,6 +229,12 @@ never follows directory links/reparse points or enumerates user workspace data.
 The maintenance loop runs separately from dispatch and memory polling, including
 when Swarm is disabled. Guest caches without a terminal acknowledgement remain
 recovery data; this cleanup is owned by the app server.
+
+Reopening a session ignores startup failures superseded by a newer completed turn; unfinished work and unknown tool effects remain recoverable.
+
+Completed or stopped assigned turns rebuild transcript activity on a blocking worker. Surface labels share one presentation-only name snapshot across the main agent and children; this avoids reloading manifest history per tool receipt and does not cache authorization scope.
+
+Session startup stages `AGENTS.md`, `RULES.md`, and plugin resources, not the host-owned `workspace.json` manifest or its edit history. Large surface maps receive a bounded navigation summary; agents retrieve exact records through the Surfaces feature before target actions. Tool-review scope remains complete; large maps share repeated locator prefixes in a lossless encoding, while the review input bound still applies. Unstageable startup files produce a durable, client-visible failure instead of endless retries. Transient host failures retain recoverable work and emit a deduplicated recovery notice that Desktop displays and replays after reconnect.
 
 New delegated assignments stage only requested startup metadata/plugins. Previously
 published content is fetched explicitly. Existing canonical startup snapshots
@@ -373,3 +387,79 @@ assessment records remain in revision history and prior completion is withdrawn.
 
 Surfaces permits distinct relationship types to the same target while retaining
 unique containment parents and cycle checks.
+
+
+### SQLite surface storage (protocol 3.56)
+
+The app server migrates a workspace on first surface access. It verifies normalized records, relationships and history before committing SQLite ownership, preserves the original manifest and threat models under `.beale/surface-migration/`, and creates a private, consistent `surface-migration-backup.sqlite` in the app-server data directory before the first nonempty legacy migration. `workspace.json` then becomes a schema-11 descriptor with no embedded surface records. Interruption after database publication resumes descriptor cleanup; stale files never replace canonical rows. Do not run an older app server against a migrated workspace. Removing a workspace registration retains its canonical records.
+
+Authenticated protobuf POST operations use the DTOs in `beale-contracts::surfaces` and `proto/beale/v1/surfaces.proto`:
+
+| Workspace-relative endpoint | Behavior |
+| --- | --- |
+| `surface-query` | Indexed filters, text search, roots or direct children; at most 100 records and 1 MB per page. Continue with `next_after_id` and `map_revision`; changed snapshots require restart. |
+| `surface-record` / `surface-history` | Current records by ID, including retirement state; history is separately paginated. |
+| `surface-mutations` | Atomic batches of up to 50 records/1 MB, individual revision preconditions, containment deltas, immutable lineage and exact retry receipts. |
+| `surface-changes` | Ordered incremental updates and retirement markers; invalid cursors require resynchronization. |
+| `surface-jobs` | Durable bulk edits of existing records. `create`, `advance`, `status`, `cancel`, and `latest` expose committed progress. Each advance commits at most 50 records. Cross-batch failures retain earlier commits; cancellation stops subsequent batches. |
+| `surface-worksets` | `create` freezes active IDs and observed revisions; `page` enumerates stable membership and `mark` records completed coverage. Later additions require a new set. |
+
+Legacy whole-map replacement retains its workspace-wide revision semantics for compatibility. Normal model tools and Desktop edits use per-record revisions. Metadata and containment changes preserve approval; authorization context is cached by scope revision plus workspace guidance/rules. History and display metadata are excluded from that projection. Model tools add `surface_history` and `surface_workset`; current reads expose `surface_revision`, and edits require `expected_surface_revision`.
+
+GET `surface-export` streams a version-1 bundle: big-endian u32 frame lengths, `TransferFrame` protobuf messages, and a final SHA-256 over all preceding framed bytes. Frames are bounded at 8 MB. It contains active and retired records, exact history, relationships/evidence references, threat models and mutation receipts. Artifact bytes, findings, sessions, coverage sets and bulk jobs remain separate. A complete host backup is required to preserve findings and their surface references together.
+
+POST `surface-import` accepts the stream with an 8 GB transport bound. Validation occurs in a private staging database; publication atomically verifies the destination remains empty. Same-workspace restores preserve IDs and receipts. `?fork=true` explicitly imports a copy into a different empty workspace, preserving local surface IDs and external evidence references while dropping original-workspace retry receipts. It does not copy or rewrite external artifact locations. A descriptor directory alone no longer transfers the map; use export/import or a consistent host backup. Exports apply backpressure and abort stalled receivers.
+
+The supported limit remains 8,192 active records. The synthetic storage gate also exercises 1k, 10k and 100k records plus 30 independent writers; those measurements do not raise the Desktop/import capacity. Run `cargo test -p beale-workspaces indexed_surface_load_gate -- --ignored --nocapture` for this opt-in gate. Live providers and targets are not used.
+
+
+## OAI 948: Find Audit Targets (protocol 3.57)
+
+New sessions may select `oai_948` with the single `find_audit_targets` phase in
+`ComputeSelection`. Omitting its phase defaults to Find Audit Targets at the client
+boundary; unknown phases and phases on other swarm modes are rejected. Compute and
+phase are immutable after session admission. Classic Subagents capacity, allocation,
+Local Only execution, deadlines, stop, and recovery remain shared runtime policies.
+The Swarm and Surfaces features must be enabled for this workspace.
+
+The host freezes active surface IDs and revisions in a durable workset on the first
+turn. `session-coverage` schema 1 owns session membership, assignments, reports,
+operation receipts, and retry events. New surfaces are excluded from that session's
+snapshot; start a new session to cover additions. Retired members remain visible and
+must be recorded with a limitation. Reports name the current revision actually
+inspected; concurrent edits require rereading before reporting. Earlier completed
+reports retain their reviewed revision and are not silently invalidated by later edits.
+
+The host admits scouts within existing concurrency limits and prevents model-driven
+extra delegation. Scouts claim at most eight items atomically through `swarm_coverage`
+and report `audit_target`, `not_selected`, or `limited`, with rationale, unprivileged
+reachability, evidence references, and limitations. These are initial research
+assessments, not validated findings or scope approvals. Reports do not edit the map.
+An initial exploration phase does not authorize deeper analysis or exploitation.
+
+Replaying a claim/report operation returns its durable receipt. Settled workers return
+unfinished claims to the queue; uncertain runners keep ownership until canonical
+reconciliation. Three worker failures without a report leave a visible failed item.
+Stopping preserves completed reports and does not consume the failure budget for
+interrupted work. Resume the same session to continue; failed items can be explicitly
+requeued without restarting the session or erasing prior attempts.
+
+Authenticated JSON `POST /v1/sessions/coverage` accepts `session_id`, `after` (default
+zero), and `retry_failed` (default false). It returns global counters and at most 50
+items with a `next_after` cursor. `retry_failed` resets failed-item budgets; it does
+not start or resume execution. Coverage reports and retries stay session-owned and
+are not included in a surface-map export.
+
+For OAI 948 only, unanswered task and review questions delegate after five wall-clock
+minutes to the configured large/Guardian model. The durable question timestamp and
+delegation lease survive restart. A single inference attempt has a 90-second bound;
+failure returns explicit guidance to record a limitation and continue independent
+work. User answers and cancellation win races against late model output. Guardian
+responses are stored as `delegated` and returned with `source: guardian`; clients
+cannot submit that answer variant. Advice cannot supply user consent, change scope,
+or waive review rules. Tool reviews reevaluate the advice under existing rules;
+continued requests for consent deny the affected operation instead of waiting again.
+Classic Subagents questions retain their existing user-answer behavior.
+
+The phase is inspired by the Scout stage in [A thousand fewer paths to root](https://openai.com/index/a-thousand-fewer-paths-to-root/).
+Only initial audit-target selection is implemented here.

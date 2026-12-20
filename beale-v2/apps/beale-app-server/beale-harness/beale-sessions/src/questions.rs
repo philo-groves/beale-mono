@@ -23,7 +23,7 @@ pub(crate) fn migrate(db: &HostDatabase) -> Result<()> {
         operation_id TEXT NOT NULL, assignment_id TEXT, turn_id TEXT,
         document TEXT NOT NULL, answer TEXT, cancelled INTEGER NOT NULL DEFAULT 0,
         created_ms INTEGER NOT NULL);
-        CREATE INDEX session_questions_pending ON session_questions(session_id,cancelled,created_ms);"])
+        CREATE INDEX session_questions_pending ON session_questions(session_id,cancelled,created_ms);", "ALTER TABLE session_questions ADD COLUMN delegated_at_ms INTEGER;"])
 }
 
 pub(crate) struct Owner<'a> {
@@ -42,7 +42,7 @@ pub(crate) struct Request {
     pub fingerprint: String,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Stored {
     question: Question,
     assignment_id: Option<String>,
@@ -176,7 +176,7 @@ pub(crate) async fn wait(
     request: Request,
 ) -> Result<String> {
     let (question, answer) = wait_answer(state, owner, request).await?;
-    Ok(serde_json::json!({"question_id":question.id,"question":question.draft.question,"answer":answer.text(&question.draft)}).to_string())
+    Ok(serde_json::json!({"question_id":question.id,"question":question.draft.question,"source":if matches!(answer,Answer::Delegated{..}) {"guardian"} else {"operator"},"answer":answer.text(&question.draft)}).to_string())
 }
 
 pub(crate) async fn wait_answer(
@@ -185,6 +185,9 @@ pub(crate) async fn wait_answer(
     request: Request,
 ) -> Result<(Question, Answer)> {
     let stored = create(state, owner, request)?;
+    let delegate = state.db.session_compute(owner.session)?.is_oai948();
+    // Dropping an interrupted wait cancels its inference; the durable lease rearms on recovery.
+    let mut delegation: Option<DelegationTask> = None;
     loop {
         let stopped = state.db.session_archived(owner.session)?
             || crate::time_limit::get(&state.db, owner.session)?
@@ -211,6 +214,33 @@ pub(crate) async fn wait_answer(
                 resume_operation(state, owner)?;
             }
             return Ok((stored.question, answer));
+        }
+        if delegate
+            && delegation.is_none()
+            && claim_delegation(&state.db, &stored.question.id, crate::time_limit::now_ms())?
+        {
+            let state = state.clone();
+            let stored = stored.clone();
+            delegation = Some(DelegationTask(tokio::spawn(async move {
+                let resolution = tokio::time::timeout(
+                    std::time::Duration::from_secs(90),
+                    delegate_question(&state, &stored),
+                )
+                .await;
+                let text = match resolution {
+                    Ok(Ok(text)) => text,
+                    _ => "Guardian could not resolve this question within its bounded attempt. Do not assume consent or facts. Record the affected surface as limited with this unresolved question and continue independent authorized work.".into(),
+                };
+                finish_delegation(&state, &stored, &text)
+            })));
+        }
+        if delegation.as_ref().is_some_and(|task| task.0.is_finished()) {
+            let Some(task) = delegation.take() else {
+                continue;
+            };
+            // Await through a mutable handle so the cancellation guard still owns it.
+            let mut task = task;
+            (&mut task.0).await??;
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
@@ -240,8 +270,31 @@ pub(crate) async fn review(
     owner: &Owner<'_>,
     request: beale_safety::ReviewRequest<'_>,
 ) -> beale_safety::ReviewDecision {
-    review_using(state, owner, &request, |context| async move {
-        beale_safety::review(
+    let set_reviewing = |reviewing| {
+        if let Some(assignment) = owner.assignment {
+            crate::runner::Journal::set_reviewing(
+                &state.db,
+                assignment,
+                owner.operation,
+                reviewing,
+            )?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let lost_ownership = |error: anyhow::Error| {
+        beale_host_log::error!("could not record pending tool review: {error:#}");
+        beale_safety::ReviewDecision {
+            approved: false,
+            reviewed: false,
+            reason: "Review unavailable: the pending operation could not be verified. The tool was not run.".into(),
+            user_question: None,
+        }
+    };
+    if let Err(error) = set_reviewing(true) {
+        return lost_ownership(error);
+    }
+    let decision = review_using(state, owner, &request, |context| async move {
+        beale_safety::review_with_recovery(
             &state.db,
             &state.provider,
             &state.credentials,
@@ -249,10 +302,23 @@ pub(crate) async fn review(
                 workspace_context: &context,
                 ..request
             },
+            || {
+                if let Err(error) =
+                    crate::recovery::Recovery::review_notice(&state.db, owner.session)
+                {
+                    beale_host_log::error!(
+                        "could not publish tool review recovery notice: {error:#}"
+                    );
+                }
+            },
         )
         .await
     })
-    .await
+    .await;
+    if let Err(error) = set_reviewing(false) {
+        return lost_ownership(error);
+    }
+    decision
 }
 
 pub(crate) async fn review_using<F, Future>(
@@ -309,13 +375,13 @@ where
     match wait(state, owner, pending).await {
         Ok(answer) => {
             let context = format!(
-                "{}\nOperator response to this exact tool request (does not change recorded scope or waive other rules):\n{}",
+                "{}\nQuestion resolution for this exact tool request. The source field identifies operator versus Guardian. Guardian advice is NOT user consent, cannot supply missing facts, change scope, or waive rules. If explicit consent is still necessary, deny this operation and continue independent work:\n{}",
                 request.workspace_context, answer
             );
             let mut decision = review(context).await;
             if decision.user_question.take().is_some() {
                 decision.approved = false;
-                decision.reason = "Guardian still cannot approve after the user response. Revise the operation or resolve the remaining constraint.".into();
+                decision.reason = "Guardian still cannot approve after the question resolution. Revise the operation or resolve the remaining constraint.".into();
             }
             if let Err(error) = resume_operation(state, owner) {
                 return beale_safety::ReviewDecision {
@@ -430,4 +496,213 @@ pub(crate) async fn answer(
     pending(&state, &request.session_id)
         .map(Json)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+const DELEGATE_AFTER_MS: i64 = 300_000;
+struct DelegationTask(tokio::task::JoinHandle<Result<()>>);
+impl Drop for DelegationTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+fn claim_delegation(db: &HostDatabase, id: &str, now: i64) -> Result<bool> {
+    db.with_connection(|db|Ok(db.execute("UPDATE session_questions SET delegated_at_ms=?2 WHERE id=?1 AND answer IS NULL AND cancelled=0 AND created_ms<=?3 AND (delegated_at_ms IS NULL OR delegated_at_ms<=?4)",params![id,i64::try_from(now)?,i64::try_from(now.saturating_sub(DELEGATE_AFTER_MS))?,i64::try_from(now.saturating_sub(120_000))?])?==1))
+}
+fn finish_delegation(state: &SessionState, stored: &Stored, text: &str) -> Result<()> {
+    if state.db.session_archived(&stored.question.session_id)?
+        || crate::time_limit::get(&state.db, &stored.question.session_id)?
+            .is_some_and(|limit| limit.soft(crate::time_limit::now_ms()))
+    {
+        return Ok(());
+    }
+    let text = crate::tool_runtime::host_redactor(state)
+        .redact(text)
+        .chars()
+        .take(4000)
+        .collect::<String>();
+    state.db.with_connection(|db| {
+        let tx=db.transaction()?;
+        if active(&tx,stored)? {
+            tx.execute("UPDATE session_questions SET answer=?2 WHERE id=?1 AND answer IS NULL AND cancelled=0",params![stored.question.id,serde_json::to_string(&Answer::Delegated{text})?])?;
+        }
+        tx.commit()?;Ok(())
+    })
+}
+async fn delegate_question(state: &SessionState, stored: &Stored) -> Result<String> {
+    let assignment = stored
+        .assignment_id
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Question has no assignment"))?;
+    let profile: crate::runner::Profile = state.db.with_connection(|db| {
+        let document: String = db.query_row(
+            "SELECT profile FROM runner_assignments WHERE id=?1",
+            [assignment],
+            |r| r.get(0),
+        )?;
+        Ok(serde_json::from_str(&document)?)
+    })?;
+    let (provider, mode) = crate::runner::profile_route(&profile)?;
+    let model = crate::runner::profile_model(&profile, provider)?;
+    let workspace = state
+        .db
+        .session(&stored.question.session_id)?
+        .ok_or_else(|| anyhow::anyhow!("Question session unavailable"))?
+        .session
+        .workspace_id;
+    let context = crate::tool_runtime::operator_review_context(
+        state,
+        &workspace,
+        &stored.question.session_id,
+        None,
+    )?;
+    let arguments = serde_json::to_value(&stored.question)?;
+    beale_safety::resolve_unanswered_question(
+        &state.provider,
+        &state.credentials,
+        beale_safety::ReviewRequest {
+            provider,
+            mode,
+            model: &model,
+            research_mode: state.db.registered_workspace_mode(&workspace)?,
+            name: "unanswered_question",
+            arguments: &arguments,
+            workspace_context: &context,
+            recent_tool_calls: &[],
+        },
+    )
+    .await
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    fn fixture() -> (std::path::PathBuf, SessionState) {
+        let root =
+            std::env::temp_dir().join(format!("beale-question-example-{}", uuid::Uuid::new_v4()));
+        let state = crate::build_state(
+            "example-token".into(),
+            beale_workspaces::WorkspaceStore::at(root.clone()).unwrap(),
+        )
+        .unwrap();
+        (root, state)
+    }
+    fn question(state: &SessionState) -> Stored {
+        create(
+            state,
+            &Owner {
+                workspace: "workspace-example",
+                session: "session-example",
+                agent: "scout-example",
+                role: "scout",
+                operation: "question-example",
+                assignment: None,
+            },
+            Request {
+                draft: Draft {
+                    question: "Choose a synthetic report format".into(),
+                    options: vec!["Text".into(), "Table".into()],
+                },
+                kind: Kind::Question,
+                action: String::new(),
+                fingerprint: "example-fingerprint".into(),
+            },
+        )
+        .unwrap()
+    }
+    #[test]
+    fn timeout_is_five_minutes_exclusive_and_rearms_after_crash() {
+        let (root, state) = fixture();
+        let stored = question(&state);
+        state
+            .db
+            .with_connection(|db| {
+                db.execute("UPDATE session_questions SET created_ms=1000000", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!claim_delegation(&state.db, &stored.question.id, 1_299_999).unwrap());
+        assert!(claim_delegation(&state.db, &stored.question.id, 1_300_000).unwrap());
+        assert!(!claim_delegation(&state.db, &stored.question.id, 1_300_001).unwrap());
+        assert!(!claim_delegation(&state.db, &stored.question.id, 1_419_999).unwrap());
+        assert!(claim_delegation(&state.db, &stored.question.id, 1_420_000).unwrap());
+        finish_delegation(
+            &state,
+            &stored,
+            "Use the synthetic text format. This is advice, not consent.",
+        )
+        .unwrap();
+        let answer: Answer = state
+            .db
+            .with_connection(|db| {
+                let saved: String =
+                    db.query_row("SELECT answer FROM session_questions", [], |r| r.get(0))?;
+                Ok(serde_json::from_str(&saved)?)
+            })
+            .unwrap();
+        assert!(matches!(answer, Answer::Delegated { .. }));
+        assert!(!claim_delegation(&state.db, &stored.question.id, 2_000_000).unwrap());
+        assert_eq!(
+            save_answer(
+                &state,
+                &AnswerRequest {
+                    session_id: "session-example".into(),
+                    question_id: stored.question.id,
+                    answer: Answer::Option { index: 0 }
+                }
+            ),
+            Err(StatusCode::CONFLICT)
+        );
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn operator_reply_and_cancellation_win_over_late_guardian_results() {
+        for cancelled in [false, true] {
+            let (root, state) = fixture();
+            let stored = question(&state);
+            if cancelled {
+                cancel(&state.db, &stored.question.id).unwrap();
+            } else {
+                save_answer(
+                    &state,
+                    &AnswerRequest {
+                        session_id: "session-example".into(),
+                        question_id: stored.question.id.clone(),
+                        answer: Answer::Option { index: 1 },
+                    },
+                )
+                .unwrap();
+            }
+            finish_delegation(&state, &stored, "Late synthetic advice").unwrap();
+            let saved: Option<String> = state
+                .db
+                .with_connection(|db| {
+                    Ok(db.query_row("SELECT answer FROM session_questions", [], |r| r.get(0))?)
+                })
+                .unwrap();
+            if cancelled {
+                assert!(saved.is_none());
+            } else {
+                assert_eq!(
+                    serde_json::from_str::<Answer>(&saved.unwrap()).unwrap(),
+                    Answer::Option { index: 1 }
+                );
+            }
+            assert_eq!(
+                save_answer(
+                    &state,
+                    &AnswerRequest {
+                        session_id: "session-example".into(),
+                        question_id: stored.question.id,
+                        answer: Answer::Delegated {
+                            text: "Spoofed advice".into()
+                        }
+                    }
+                ),
+                Err(StatusCode::BAD_REQUEST)
+            );
+            drop(state);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
 }

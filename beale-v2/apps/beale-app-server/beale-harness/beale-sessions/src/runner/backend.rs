@@ -34,7 +34,7 @@ impl beale_feature_api::ReferenceResolver for SnapshotReferences<'_> {
 pub(crate) struct HostBackend(pub(crate) SessionState);
 
 impl HostBackend {
-    fn finish_inference(
+    pub(crate) fn finish_inference(
         &self,
         assignment: &Assignment,
         mut result: InferenceResult,
@@ -83,7 +83,7 @@ fn current_session_prompt(
         })
         .transpose()
 }
-fn route(profile: &Profile) -> anyhow::Result<(Provider, AuthMode)> {
+pub(crate) fn route(profile: &Profile) -> anyhow::Result<(Provider, AuthMode)> {
     let provider = match ProviderId::try_from(profile.provider) {
         Ok(ProviderId::Openai) => Provider::OpenAi,
         Ok(ProviderId::Anthropic) => Provider::Anthropic,
@@ -122,7 +122,7 @@ fn redact_execution_output(
         output.replace(runner_credential, "[REDACTED]")
     }
 }
-fn model(profile: &Profile, provider: Provider) -> anyhow::Result<String> {
+pub(crate) fn model(profile: &Profile, provider: Provider) -> anyhow::Result<String> {
     if provider == Provider::Custom && !profile.custom_provider_id.is_empty() {
         beale_providers::qualified_model(&profile.custom_provider_id, &profile.model)
     } else {
@@ -639,11 +639,18 @@ impl Backend for HostBackend {
                         .db
                         .registered_workspace_mode(&assignment.workspace_id)?;
                     ensure_code(
-                        feature
-                            .for_mode(workspace_mode)
-                            .definitions
-                            .iter()
-                            .any(|tool| tool["name"] == call.name),
+                        (call.name == beale_contracts::coverage::TOOL
+                            && id == beale_contracts::swarm::FEATURE_ID
+                            && self
+                                .0
+                                .db
+                                .session_compute(&assignment.session_id)?
+                                .is_oai948())
+                            || feature
+                                .for_mode(workspace_mode)
+                                .definitions
+                                .iter()
+                                .any(|tool| tool["name"] == call.name),
                         ErrorCode::ConfigChanged,
                     )?;
                 }
@@ -674,7 +681,9 @@ impl Backend for HostBackend {
                     return Ok(Action::Reply(response));
                 }
                 #[cfg(feature = "swarm")]
-                if beale_swarm::FEATURE.owns_tool(&call.name) {
+                if beale_swarm::FEATURE.owns_tool(&call.name)
+                    || call.name == beale_contracts::coverage::TOOL
+                {
                     let service = self
                         .0
                         .swarm
@@ -732,16 +741,12 @@ impl Backend for HostBackend {
                     &assignment.session_id,
                 )?;
                 if binding.location == ToolLocation::Guest {
-                    let research_mode = self
-                        .0
-                        .db
-                        .registered_workspace_mode(&assignment.workspace_id)?;
-                    let decision = crate::tool_runtime::review_current_scope(
+                    let review = crate::tool_runtime::review_current_scope(
                         &self.0,
                         &assignment.workspace_id,
                         &assignment.session_id,
                         current_user_prompt.as_deref(),
-                        |review_context| {
+                        |research_mode, review_context| {
                             let model = &model;
                             let arguments = &arguments;
                             async move {
@@ -771,11 +776,18 @@ impl Backend for HostBackend {
                         },
                     )
                     .await;
-                    if !decision.approved {
+                    let blocked = match review {
+                        Ok(decision) if decision.approved => None,
+                        Ok(decision) => {
+                            Some(crate::tool_runtime::ToolResult::error(decision.reason))
+                        }
+                        Err(blocked) => Some(blocked),
+                    };
+                    if let Some(blocked) = blocked {
                         return Ok(Action::Reply(result(
-                            redactor.redact(&decision.reason).into_owned(),
+                            redactor.redact(&blocked.output).into_owned(),
                             true,
-                            crate::review_failed(&decision),
+                            blocked.review_unavailable,
                         )));
                     }
                     if arguments.get("machine").is_some() {

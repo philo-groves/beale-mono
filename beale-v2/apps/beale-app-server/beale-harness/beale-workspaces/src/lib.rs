@@ -38,7 +38,14 @@ mod http;
 mod import;
 mod mode;
 mod research_kits;
+mod surface_api;
+mod surface_db;
+#[cfg(test)]
+mod surface_db_tests;
+mod surface_jobs;
 mod surface_operations;
+mod surface_projection;
+mod surface_transfer;
 mod threat_model;
 use http::{authorized, checked_body, response};
 pub use mode::mode_guidance;
@@ -55,7 +62,7 @@ const DIRECTORIES: [&str; 8] = [
     "cache",
 ];
 const DEFAULT_GUIDANCE: &str = "# Beale research workspace\n\nRead RULES.md before research. Follow the workspace research boundaries, operating constraints, and the host-supplied guidance for the selected mode.\n";
-const MAX_MANIFEST_BYTES: usize = 8_000_000;
+const MAX_MANIFEST_BYTES: usize = beale_contracts::MAX_WORKSPACE_DOCUMENT_BYTES;
 
 #[derive(Clone)]
 pub struct WorkspaceStore {
@@ -63,6 +70,9 @@ pub struct WorkspaceStore {
     db: HostDatabase,
     write_lock: Arc<std::sync::Mutex<()>>,
     surface_stage: Option<Arc<surface_operations::SurfaceStage>>,
+    surface_ready: Arc<std::sync::Mutex<HashSet<String>>>,
+    surface_migration_lock: Arc<std::sync::Mutex<()>>,
+    scope_cache: Arc<std::sync::Mutex<surface_projection::ScopeCache>>,
 }
 
 struct Registry {
@@ -331,11 +341,16 @@ impl WorkspaceStore {
 
     pub fn at(root: PathBuf) -> anyhow::Result<Self> {
         let db = HostDatabase::open(&root)?;
+        surface_db::migrate(&db)?;
+        surface_jobs::migrate(&db)?;
         Ok(Self {
             root,
             db,
             write_lock: Arc::new(std::sync::Mutex::new(())),
             surface_stage: None,
+            surface_ready: Default::default(),
+            surface_migration_lock: Default::default(),
+            scope_cache: Default::default(),
         })
     }
 
@@ -345,7 +360,7 @@ impl WorkspaceStore {
             .workspaces
             .into_iter()
             .map(|entry| {
-                let logo = Self::manifest(&entry)
+                let logo = Self::descriptor(&entry)
                     .map_or_else(|_| Vec::new(), |manifest| manifest.logo_rgba);
                 summary(&entry, logo)
             })
@@ -354,7 +369,7 @@ impl WorkspaceStore {
 
     pub fn mode_for_host(&self, id: &str) -> Result<WorkspaceMode, StatusCode> {
         let entry = self.entry(id).map_err(|e| e.status())?;
-        Self::manifest(&entry)
+        Self::descriptor(&entry)
             .map_err(|e| e.status())?
             .mode
             .ok_or(StatusCode::INTERNAL_SERVER_ERROR)
@@ -378,6 +393,15 @@ impl WorkspaceStore {
 
     pub fn surfaces_for_host(&self, id: &str) -> Result<WorkspaceSurfaces, StatusCode> {
         self.surfaces(id).map_err(|error| error.status())
+    }
+
+    /// Presentation-only names from one manifest read, including retired records.
+    /// This snapshot carries no scope or authorization information.
+    pub fn surface_names_for_host(
+        &self,
+        id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, StatusCode> {
+        self.surface_names(id).map_err(|error| error.status())
     }
 
     pub fn threat_model_for_host(
@@ -423,23 +447,12 @@ impl WorkspaceStore {
         id: &str,
         surface_id: &str,
     ) -> Result<Option<(WorkspaceSurface, bool, u64)>, StatusCode> {
-        let entry = self.entry(id).map_err(|error| error.status())?;
-        let manifest = Self::manifest(&entry).map_err(|error| error.status())?;
-        manifest
-            .surfaces
-            .iter()
-            .find(|item| item.id == surface_id)
-            .map(|item| surface_dto(item.clone()).map(|surface| (surface, false)))
-            .or_else(|| {
-                manifest
-                    .retired_surfaces
-                    .iter()
-                    .find(|item| item.id == surface_id)
-                    .map(|item| surface_dto(item.clone()).map(|surface| (surface, true)))
-            })
-            .transpose()
-            .map(|saved| {
-                saved.map(|(surface, deleted)| (surface, deleted, manifest.surfaces_revision))
+        self.stored_surface(id, surface_id, true)
+            .and_then(|row| {
+                row.map(|(surface, deleted, revision)| {
+                    surface_dto(surface).map(|s| (s, deleted, revision))
+                })
+                .transpose()
             })
             .map_err(|error| error.status())
     }
@@ -489,7 +502,7 @@ impl WorkspaceStore {
             .find(|entry| entry.id == id)
             .ok_or(WorkspaceError::NotFound)?;
         let directory = Path::new(&entry.directory);
-        let manifest = Self::manifest(&entry)?;
+        let manifest = self.manifest(&entry)?;
         let guidance = Self::guidance(&entry)?;
         sync_rules_file(directory, &manifest.rules)?;
         let surfaces = manifest
@@ -521,7 +534,7 @@ impl WorkspaceStore {
             .ok_or(WorkspaceError::NotFound)
     }
 
-    fn manifest(entry: &RegistryEntry) -> Result<StoredManifest, WorkspaceError> {
+    fn descriptor(entry: &RegistryEntry) -> Result<StoredManifest, WorkspaceError> {
         let manifest = Self::read_manifest(Path::new(&entry.directory))?;
         if manifest.workspace_id != entry.id
             || manifest.name != entry.name
@@ -530,6 +543,9 @@ impl WorkspaceStore {
             return Err(WorkspaceError::Internal("workspace identity mismatch"));
         }
         Ok(manifest)
+    }
+    fn manifest(&self, entry: &RegistryEntry) -> Result<StoredManifest, WorkspaceError> {
+        self.surface_manifest(entry, Self::descriptor(entry)?)
     }
 
     fn read_manifest(directory: &Path) -> Result<StoredManifest, WorkspaceError> {
@@ -548,11 +564,11 @@ impl WorkspaceStore {
         let manifest: StoredManifest = serde_json::from_slice(&bytes)
             .map_err(|_| WorkspaceError::Internal("decode workspace manifest"))?;
         let manifest = normalize_manifest(manifest)?;
-        if manifest.schema_version != 10
+        if !matches!(manifest.schema_version, 10 | 11)
             || Uuid::parse_str(&manifest.workspace_id).is_err()
             || !valid_text(&manifest.name, 200, false)
             || !beale_contracts::workspace_logo::valid(&manifest.logo_rgba)
-            || manifest.surfaces.len() > 256
+            || manifest.surfaces.len() > beale_contracts::MAX_WORKSPACE_SURFACES
             || manifest.rules.len() > 128
             || manifest.foundation_revision == 0
             || manifest.surfaces_revision == 0
@@ -587,7 +603,7 @@ impl WorkspaceStore {
 
     fn foundation(&self, id: &str) -> Result<WorkspaceFoundation, WorkspaceError> {
         let entry = self.entry(id)?;
-        let manifest = Self::manifest(&entry)?;
+        let manifest = Self::descriptor(&entry)?;
         let guidance = Self::guidance(&entry)?;
         Ok(WorkspaceFoundation {
             summary: Some(summary(&entry, manifest.logo_rgba)),
@@ -598,15 +614,20 @@ impl WorkspaceStore {
 
     fn surfaces(&self, id: &str) -> Result<WorkspaceSurfaces, WorkspaceError> {
         let entry = self.entry(id)?;
-        let manifest = Self::manifest(&entry)?;
-        Ok(WorkspaceSurfaces {
-            surfaces: manifest
-                .surfaces
-                .into_iter()
-                .map(surface_dto)
-                .collect::<Result<Vec<_>, _>>()?,
-            revision: manifest.surfaces_revision,
-        })
+        self.ensure_surfaces(&entry)?;
+        self.db
+            .with_connection(|db| {
+                let tx = db.transaction()?;
+                let revision = surface_db::meta(&tx, id)?.0;
+                let surfaces = surface_db::read_all(&tx, id, false, true)?
+                    .into_iter()
+                    .map(surface_dto)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(WorkspaceError::tool_boundary)?;
+                tx.commit()?;
+                Ok(WorkspaceSurfaces { surfaces, revision })
+            })
+            .map_err(surface_db::failure)
     }
 
     fn threat_model(
@@ -618,29 +639,20 @@ impl WorkspaceStore {
         if entry.mode != Some(WorkspaceMode::Security) {
             return Err(WorkspaceError::Invalid);
         }
-        let manifest = Self::manifest(&entry)?;
-        if !manifest
-            .surfaces
-            .iter()
-            .chain(&manifest.retired_surfaces)
-            .any(|item| item.id == surface_id)
-        {
+        if self.stored_surface(id, surface_id, false)?.is_none() {
             return Err(WorkspaceError::Tool(
                 beale_contracts::tool_error::ToolError::missing("surface not found"),
             ));
         }
-        let directory = Path::new(&entry.directory);
-        Ok(threat_model::read(directory, surface_id)?
-            .as_ref()
-            .map_or_else(
-                || WorkspaceSurfaceThreatModel {
-                    surface_id: surface_id.to_owned(),
-                    revision: 1,
-                    next_scenario_number: 1,
-                    ..Default::default()
-                },
-                threat_model::dto,
-            ))
+        Ok(self.stored_threat(id, surface_id)?.as_ref().map_or_else(
+            || WorkspaceSurfaceThreatModel {
+                surface_id: surface_id.to_owned(),
+                revision: 1,
+                next_scenario_number: 1,
+                ..Default::default()
+            },
+            threat_model::dto,
+        ))
     }
 
     fn update_threat_model(
@@ -662,14 +674,15 @@ impl WorkspaceStore {
         if entry.mode != Some(WorkspaceMode::Security) {
             return Err(WorkspaceError::Invalid);
         }
-        let manifest = Self::manifest(&entry)?;
-        if !manifest.surfaces.iter().any(|item| item.id == surface_id) {
+        if !self
+            .stored_surface(id, surface_id, false)?
+            .is_some_and(|(_, retired, _)| !retired)
+        {
             return Err(WorkspaceError::Tool(
                 beale_contracts::tool_error::ToolError::missing("surface not found"),
             ));
         }
-        let directory = Path::new(&entry.directory);
-        let previous = threat_model::read(directory, surface_id)?;
+        let previous = self.stored_threat(id, surface_id)?;
         let revision = previous.as_ref().map_or(1, |item| item.revision);
         if request.expected_revision != revision {
             return Err(WorkspaceError::Tool(
@@ -684,14 +697,14 @@ impl WorkspaceStore {
         if let Some(stage) = &self.surface_stage {
             stage.save(surface_operations::PendingSurface::Threat(model.clone()))?;
         } else {
-            threat_model::write(directory, &model)?;
+            self.save_threat(id, &model, revision)?;
         }
         Ok(threat_model::dto(&model))
     }
 
     fn rules(&self, id: &str) -> Result<WorkspaceRules, WorkspaceError> {
         let entry = self.entry(id)?;
-        let manifest = Self::manifest(&entry)?;
+        let manifest = Self::descriptor(&entry)?;
         Ok(WorkspaceRules {
             rules: manifest.rules,
             revision: manifest.rules_revision,
@@ -731,7 +744,7 @@ impl WorkspaceStore {
             .iter_mut()
             .find(|entry| entry.id == id)
             .ok_or(WorkspaceError::NotFound)?;
-        let mut manifest = Self::manifest(entry)?;
+        let mut manifest = Self::descriptor(entry)?;
         if request.expected_revision != manifest.foundation_revision {
             return Err(WorkspaceError::Conflict);
         }
@@ -794,7 +807,7 @@ impl WorkspaceStore {
             None
         };
         let entry = self.entry(id)?;
-        let mut manifest = Self::manifest(&entry)?;
+        let mut manifest = self.manifest(&entry)?;
         if request.expected_revision != manifest.surfaces_revision {
             return Err(WorkspaceError::Tool(
                 beale_contracts::tool_error::ToolError::conflict("surface revision conflict"),
@@ -816,8 +829,12 @@ impl WorkspaceStore {
         }
         validate_map_mode(manifest.mode.ok_or(WorkspaceError::Invalid)?, &surfaces)?;
         stamp_lineage(&mut surfaces, &manifest.surfaces, actor)?;
+        let active_ids = surfaces
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<HashSet<_>>();
         for old in &manifest.surfaces {
-            if !surfaces.iter().any(|item| item.id == old.id) {
+            if !active_ids.contains(old.id.as_str()) {
                 manifest.retired_surfaces.push(retire_surface(old, actor)?);
             }
         }
@@ -832,7 +849,10 @@ impl WorkspaceStore {
                 manifest.clone(),
             ))?;
         } else {
-            write_manifest(Path::new(&entry.directory), &manifest)?;
+            self.save_surface_manifest(&entry, &manifest, request.expected_revision)?;
+        }
+        if self.surface_stage.is_none() {
+            return self.surfaces(id);
         }
         Ok(WorkspaceSurfaces {
             surfaces: manifest
@@ -854,7 +874,7 @@ impl WorkspaceStore {
             .lock()
             .map_err(|_| WorkspaceError::Internal("workspace write lock"))?;
         let entry = self.entry(id)?;
-        let mut manifest = Self::manifest(&entry)?;
+        let mut manifest = self.manifest(&entry)?;
         if request.expected_revision != manifest.rules_revision {
             return Err(WorkspaceError::Conflict);
         }
@@ -1192,8 +1212,12 @@ fn stamp_lineage(
         .map_err(|_| WorkspaceError::Internal("clock unavailable"))?
         .as_millis()
         .min(u64::MAX as u128) as u64;
+    let prior_by_id = previous
+        .iter()
+        .map(|s| (s.id.as_str(), s))
+        .collect::<std::collections::HashMap<_, _>>();
     for surface in surfaces {
-        let prior = previous.iter().find(|item| item.id == surface.id);
+        let prior = prior_by_id.get(surface.id.as_str()).copied();
         let current = surface_snapshot(surface)?;
         let changes = if let Some(prior) = prior {
             let before = surface_snapshot(prior)?;
@@ -1686,7 +1710,7 @@ fn normalize_manifest(mut manifest: StoredManifest) -> Result<StoredManifest, Wo
     if !beale_contracts::workspace_logo::valid(&manifest.logo_rgba) {
         return Err(WorkspaceError::Internal("invalid workspace logo"));
     }
-    if manifest.schema_version != 10 {
+    if !matches!(manifest.schema_version, 10 | 11) {
         return Err(WorkspaceError::Internal(
             "invalid workspace manifest version",
         ));
@@ -1831,7 +1855,7 @@ fn validate_surface_update_with_counter(
     existing: &[StoredSurface],
     mut next_surface_number: u64,
 ) -> Result<(Vec<StoredSurface>, u64), WorkspaceError> {
-    if inputs.len() > 256 {
+    if inputs.len() > beale_contracts::MAX_WORKSPACE_SURFACES {
         return Err(WorkspaceError::Invalid);
     }
     let mut ids = HashSet::new();
@@ -2074,13 +2098,35 @@ fn sync_rules_file(directory: &Path, rules: &[String]) -> Result<(), WorkspaceEr
     Ok(())
 }
 
-fn write_manifest(directory: &Path, manifest: &StoredManifest) -> Result<(), WorkspaceError> {
+fn manifest_bytes(manifest: &StoredManifest, max_bytes: usize) -> Result<Vec<u8>, WorkspaceError> {
     let mut bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|_| WorkspaceError::Internal("encode workspace manifest"))?;
+    // Formatting must not consume the remaining budget for canonical history.
+    // Retain every field and receipt; the same document limit still applies.
+    if bytes.len() >= max_bytes {
+        bytes = serde_json::to_vec(manifest)
+            .map_err(|_| WorkspaceError::Internal("encode workspace manifest"))?;
+    }
     bytes.push(b'\n');
-    if bytes.len() > MAX_MANIFEST_BYTES {
+    if bytes.len() > max_bytes {
         return Err(WorkspaceError::Invalid);
     }
+    Ok(bytes)
+}
+
+fn write_manifest(directory: &Path, manifest: &StoredManifest) -> Result<(), WorkspaceError> {
+    let mut descriptor;
+    let manifest = if manifest.schema_version == 11 {
+        descriptor = manifest.clone();
+        descriptor.surfaces.clear();
+        descriptor.retired_surfaces.clear();
+        descriptor.surface_receipts.clear();
+        &descriptor
+    } else {
+        manifest
+    };
+
+    let bytes = manifest_bytes(manifest, MAX_MANIFEST_BYTES)?;
     let path = directory.join("workspace.json");
     let previous =
         fs::read(&path).map_err(|_| WorkspaceError::Internal("read workspace manifest"))?;
@@ -2150,7 +2196,7 @@ fn validate(request: CreateWorkspaceRequest) -> Result<ValidatedWorkspace, Works
         || guidance
             .chars()
             .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
-        || request.surfaces.len() > 256
+        || request.surfaces.len() > beale_contracts::MAX_WORKSPACE_SURFACES
         || request.rules.len() > 128
         || !beale_contracts::workspace_logo::valid(&request.logo_rgba)
     {
@@ -2248,6 +2294,9 @@ struct WorkspaceState {
 
 pub fn router(token: String, store: WorkspaceStore) -> Router {
     Router::new()
+        .merge(surface_api::routes())
+        .merge(surface_transfer::routes())
+        .merge(surface_jobs::routes())
         .route(WORKSPACES_PATH, get(list).post(create))
         .route(
             beale_contracts::WORKSPACE_REGISTER_PATH,
@@ -2277,7 +2326,9 @@ pub fn router(token: String, store: WorkspaceStore) -> Router {
             get(surface_threat_model).put(update_surface_threat_model),
         )
         .route(WORKSPACE_RULES_PATH, get(rules).put(update_rules))
-        .layer(DefaultBodyLimit::max(1_048_576))
+        .layer(DefaultBodyLimit::max(
+            beale_contracts::MAX_WORKSPACE_REQUEST_BYTES,
+        ))
         .with_state(WorkspaceState {
             token,
             store,
@@ -2557,6 +2608,155 @@ mod tests {
     }
 
     #[test]
+    fn compact_manifest_fallback_preserves_history_and_document_bound() {
+        let base = std::env::temp_dir().join(format!("beale-format-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let _summary = store
+            .create(example_request(&base.join("workspace")))
+            .unwrap();
+        let manifest = WorkspaceStore::read_manifest(&base.join("workspace")).unwrap();
+        assert!(!manifest.surfaces[0].lineage.is_empty());
+        let compact_len = serde_json::to_vec(&manifest).unwrap().len() + 1;
+        let pretty = manifest_bytes(&manifest, MAX_MANIFEST_BYTES).unwrap();
+        let compact = manifest_bytes(&manifest, compact_len).unwrap();
+        assert!(pretty.len() > compact.len());
+        assert_eq!(compact.len(), compact_len);
+        assert!(manifest_bytes(&manifest, compact_len - 1).is_err());
+        let restored: StoredManifest = serde_json::from_slice(&compact).unwrap();
+        assert_eq!(
+            serde_json::to_value(&restored).unwrap(),
+            serde_json::to_value(&manifest).unwrap()
+        );
+        assert_eq!(
+            manifest_bytes(&restored, MAX_MANIFEST_BYTES).unwrap(),
+            pretty
+        );
+        drop(store);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_surface_maps_round_trip_and_enforce_shared_bound() {
+        let base = std::env::temp_dir().join(format!("beale-large-map-example-{}", Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let store = WorkspaceStore::at(base.join("host")).unwrap();
+        let directory = base.join("workspace");
+        let summary = store.create(example_request(&directory)).unwrap();
+        let inputs: Vec<_> = (0..beale_contracts::MAX_WORKSPACE_SURFACES)
+            .map(|index| {
+                let mut input = example_input(
+                    &format!("asset-{index}.example.test"),
+                    SurfaceScope::InScope,
+                );
+                input.definition.as_mut().unwrap().description =
+                    "Synthetic inventory description. ".repeat(8);
+                input
+            })
+            .collect();
+        let revision = store.surfaces(&summary.id).unwrap().revision;
+        let payload = UpdateWorkspaceSurfacesRequest {
+            expected_revision: revision,
+            surfaces: inputs.clone(),
+        }
+        .encode_to_vec();
+        assert!(payload.len() > 1_048_576);
+        let token = "ab".repeat(32);
+        let app = router(token.clone(), store.clone());
+        let request = |body| {
+            Request::builder()
+                .method("PUT")
+                .uri(format!("{WORKSPACES_PATH}/{}/surfaces", summary.id))
+                .header(axum::http::header::CONTENT_TYPE, PROTOBUF_CONTENT_TYPE)
+                .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let response = app.clone().oneshot(request(payload)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut saved = WorkspaceSurfaces::decode(
+            to_bytes(
+                response.into_body(),
+                beale_contracts::MAX_WORKSPACE_DOCUMENT_BYTES,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            fs::metadata(directory.join("workspace.json"))
+                .unwrap()
+                .len()
+                < 100_000
+        );
+        let oversized = vec![0; beale_contracts::MAX_WORKSPACE_REQUEST_BYTES + 1];
+        assert_eq!(
+            app.oneshot(request(oversized)).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            saved.surfaces.len(),
+            beale_contracts::MAX_WORKSPACE_SURFACES
+        );
+        let mut excess = inputs;
+        excess.push(example_input(
+            "overflow.example.test",
+            SurfaceScope::InScope,
+        ));
+        assert!(
+            store
+                .update_surfaces(
+                    &summary.id,
+                    UpdateWorkspaceSurfacesRequest {
+                        expected_revision: saved.revision,
+                        surfaces: excess,
+                    }
+                )
+                .is_err()
+        );
+        // Repeated metadata enrichment retains full definition history.
+        // Keep each request within its independent byte bound while the durable
+        // history grows independently of the small workspace descriptor.
+        for repetitions in [16, 24] {
+            let updates = saved
+                .surfaces
+                .iter()
+                .map(|surface| {
+                    let mut definition = surface.definition.clone().unwrap();
+                    definition.description =
+                        "Synthetic inventory description. ".repeat(repetitions);
+                    WorkspaceSurfaceInput {
+                        id: surface.id.clone(),
+                        definition: Some(definition),
+                        relationships: surface.relationships.clone(),
+                    }
+                })
+                .collect();
+            let request = UpdateWorkspaceSurfacesRequest {
+                expected_revision: saved.revision,
+                surfaces: updates,
+            };
+            assert!(request.encoded_len() <= beale_contracts::MAX_WORKSPACE_REQUEST_BYTES);
+            saved = store.update_surfaces(&summary.id, request).unwrap();
+        }
+        assert!(
+            fs::metadata(directory.join("workspace.json"))
+                .unwrap()
+                .len()
+                < 100_000
+        );
+        drop(store);
+        let reopened = WorkspaceStore::at(base.join("host")).unwrap();
+        assert_eq!(reopened.surfaces(&summary.id).unwrap(), saved);
+        assert_eq!(
+            reopened.details(&summary.id).unwrap().surfaces.len(),
+            beale_contracts::MAX_WORKSPACE_SURFACES
+        );
+        drop(reopened);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn repository_paths_are_unique_within_a_top_level_surface() {
         fn input(
             id: &str,
@@ -2827,7 +3027,7 @@ mod tests {
             let path = directory.join("workspace.json");
             let manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            assert_eq!(manifest["schemaVersion"], 10);
+            assert_eq!(manifest["schemaVersion"], 11);
             assert_eq!(manifest["mode"], serde_json::to_value(mode).unwrap());
             assert_eq!(
                 store.details(&created.id).unwrap().summary.unwrap().mode,
@@ -2908,7 +3108,10 @@ mod tests {
             store.register(&directory.to_string_lossy()).unwrap().mode,
             0
         );
-        assert_eq!(fs::read(&path).unwrap(), legacy);
+        let migrated: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(migrated["schemaVersion"], 11);
+        assert_eq!(store.surfaces(&created.id).unwrap().surfaces.len(), 2);
         manifest["mode"] = "unknown".into();
         fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         assert!(store.details(&created.id).is_err());
@@ -3398,9 +3601,10 @@ mod tests {
         assert_eq!(updated.surfaces[0].lineage.len(), 2);
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(directory.join("workspace.json")).unwrap()).unwrap();
-        assert_eq!(manifest["schemaVersion"], 10);
+        assert_eq!(manifest["schemaVersion"], 11);
+        assert!(manifest["surfaces"].as_array().unwrap().is_empty());
         assert_eq!(
-            manifest["surfaces"][0]["definition"]["description"],
+            updated.surfaces[0].definition.as_ref().unwrap().description,
             "Updated example description"
         );
         drop(store);

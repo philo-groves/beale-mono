@@ -1,3 +1,4 @@
+mod coverage;
 mod dockerfile_draft;
 mod metrics;
 #[cfg(feature = "swarm")]
@@ -292,6 +293,44 @@ fn surface_review_line(surface: &WorkspaceSurface) -> String {
     )
 }
 
+/// Startup navigation only. Tool review still receives complete recorded scope.
+#[cfg(feature = "swarm")]
+fn startup_workspace_context(
+    guidance: &str,
+    rules: &[String],
+    surfaces: &[WorkspaceSurface],
+) -> String {
+    const SCOPE_BYTES: usize = 16_384;
+    let lines: Vec<_> = surfaces.iter().map(surface_review_line).collect();
+    if lines.iter().map(|line| line.len() + 2).sum::<usize>() <= SCOPE_BYTES {
+        return review_workspace_context(guidance, rules, surfaces, true);
+    }
+    let children: HashSet<_> = surfaces
+        .iter()
+        .flat_map(|surface| &surface.relationships)
+        .filter(|link| link.type_id == "contains")
+        .map(|link| link.target_id.as_str())
+        .collect();
+    let mut navigation = String::new();
+    let mut shown = 0;
+    for (surface, line) in surfaces.iter().zip(&lines) {
+        if !children.contains(surface.id.as_str())
+            && navigation.len() + line.len() + 2 <= SCOPE_BYTES
+        {
+            navigation.push_str(line);
+            navigation.push_str("; ");
+            shown += 1;
+        }
+    }
+    format!(
+        "Guidance: {guidance}\nRules: {}\nSurface navigation: {} records; {shown} top-level records shown: {navigation}\nThis is an incomplete navigation summary, not authorization. Load the Surfaces feature and query/get the relevant canonical records before acting on a target. If those records are unavailable, do not assume authorization. Out-of-scope and candidate surfaces do not authorize testing. Relationships and parent scope do not grant child scope. Full definitions, evidence and history remain on the app server; they are not copied into startup instructions.",
+        rules.join("; "),
+        surfaces.len(),
+    )
+}
+
+mod scope_context;
+
 fn review_workspace_context(
     guidance: &str,
     rules: &[String],
@@ -299,13 +338,15 @@ fn review_workspace_context(
     surfaces_enabled: bool,
 ) -> String {
     let scope = if surfaces_enabled {
+        let lines = surfaces.iter().map(surface_review_line).collect::<Vec<_>>();
+        let records = if lines.iter().map(|line| line.len() + 2).sum::<usize>() > 128 * 1024 {
+            scope_context::compact(surfaces)
+        } else {
+            lines.join("; ")
+        };
         format!(
             "\nRecorded surface scope: {}\nOut-of-scope and candidate surfaces do not authorize testing. Relationships do not grant scope.",
-            surfaces
-                .iter()
-                .map(surface_review_line)
-                .collect::<Vec<_>>()
-                .join("; ")
+            records
         )
     } else {
         String::new()
@@ -658,6 +699,7 @@ impl SessionRuntime {
 
 fn session_router(state: SessionState) -> Router {
     let router = Router::new()
+        .route(beale_contracts::coverage::PATH, post(coverage::inspect))
         .route(beale_contracts::questions::LIST_PATH, post(questions::list))
         .route(
             beale_contracts::questions::ANSWER_PATH,
@@ -765,6 +807,7 @@ fn build_state_with_runtime(
     features::migrate(&db)?;
     recovery::migrate(&db)?;
     questions::migrate(&db)?;
+    coverage::migrate(&db)?;
     time_limit::migrate(&db)?;
     swarm_limit::migrate(&db)?;
     system_prompt::ensure_file(workspaces.root())?;
@@ -1963,6 +2006,40 @@ mod tests {
         assert!(input.to_string().len() < 24_000);
     }
 
+    #[cfg(feature = "swarm")]
+    #[test]
+    fn large_startup_map_is_navigation_only_and_does_not_truncate_review_scope() {
+        let surfaces: Vec<_> = (1..=beale_contracts::MAX_WORKSPACE_SURFACES)
+            .map(|number| WorkspaceSurface {
+                id: format!("S{number}"),
+                definition: Some(beale_contracts::v1::SurfaceDefinition {
+                    type_id: "binary".into(),
+                    scope: if number % 2 == 0 { 2 } else { 1 },
+                    scope_state: 1,
+                    locator: Some(beale_contracts::v1::SurfaceLocator {
+                        kind: "artifact".into(),
+                        value: format!("/example/components/component-{number}"),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+        let rules = vec!["Synthetic scope only".into()];
+        let startup = startup_workspace_context("Example guidance", &rules, &surfaces);
+        assert!(startup.len() < 18_000);
+        assert!(startup.contains("incomplete navigation summary, not authorization"));
+        assert!(startup.contains("parent scope do not grant child scope"));
+        assert!(startup.contains("Synthetic scope only"));
+        let review = review_workspace_context("Example guidance", &rules, &surfaces, true);
+        assert!(review.contains(&format!("\"S{}\"", surfaces.len())));
+        assert!(review.contains("losslessly prefix-encoded"));
+        assert_eq!(
+            startup_workspace_context("", &[], &surfaces[..2]),
+            review_workspace_context("", &[], &surfaces[..2], true)
+        );
+    }
+
     #[test]
     fn disabled_review_rules_do_not_stop_approved_tools() {
         assert!(!review_failed(&beale_safety::ReviewDecision {
@@ -2288,7 +2365,7 @@ mod tests {
             + beale_webfetch::TOOL_COUNT as usize
             + beale_fleet::TOOL_COUNT as usize
             + beale_goals::TOOL_COUNT as usize;
-        assert_eq!(all, base + 24);
+        assert_eq!(all, base + 26);
     }
 
     #[test]
