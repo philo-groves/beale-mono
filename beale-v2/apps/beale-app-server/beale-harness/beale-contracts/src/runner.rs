@@ -33,7 +33,7 @@ pub struct Version {
 }
 pub const VERSION: Version = Version {
     major: 1,
-    minor: 11,
+    minor: 13,
 };
 
 /// Injected once by the owning app server, never by per-agent setup. The
@@ -318,12 +318,19 @@ pub struct SaveCheckpoint {
 #[serde(deny_unknown_fields)]
 pub struct Infer {
     pub input: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<inference::ContextUsage>,
     /// Increment only after an explicit retryable response; reconnect reuses it.
     pub attempt: u32,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InferenceResult {
+    /// Provider-backed context replacement, checkpointed before another inference.
+    Compacted {
+        input: Vec<Value>,
+        usage: Option<inference::InferenceUsage>,
+    },
     /// Explicit provider safeguard; the shared loop must reassess context.
     Safeguard,
     Completed {
@@ -576,6 +583,7 @@ pub struct ProgressUpdate {
     deny_unknown_fields
 )]
 pub enum Request {
+    ReviewInspection(Operation<crate::review::InspectionReply>),
     SwarmArtifact(Operation<crate::swarm::artifacts::Rpc>),
     ReconcileExecutions(Operation<ExecutionQuery>),
     Hello(Hello),
@@ -605,6 +613,7 @@ pub enum Request {
     deny_unknown_fields
 )]
 pub enum Response {
+    ReviewInspection(Operation<crate::review::Inspection>),
     ArtifactTransfer(crate::swarm::artifacts::Transfer),
     ArtifactTransferReply(crate::swarm::artifacts::Reply),
     Welcome {
@@ -847,6 +856,13 @@ impl Assignment {
 
 impl Checkpoint {
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(usage) = self.state.context_usage {
+            usage.validate()?;
+        }
+        require(
+            self.state.context_compactions <= 8,
+            "too many context compactions",
+        )?;
         require(
             self.schema_version == agent_state::SCHEMA_VERSION,
             "unsupported checkpoint schema",
@@ -884,6 +900,10 @@ fn validate_call(call: &agent_state::PendingCall) -> Result<(), &'static str> {
 impl Request {
     pub fn validate(&self) -> Result<(), &'static str> {
         let context = match self {
+            Self::ReviewInspection(op) => {
+                require(op.payload.valid(), "invalid review inspection reply")?;
+                &op.context
+            }
             Self::Hello(hello) => {
                 return require(
                     valid_id(&hello.instance_id)
@@ -900,7 +920,12 @@ impl Request {
                 )?;
                 &op.context
             }
-            Self::Infer(op) => &op.context,
+            Self::Infer(op) => {
+                if let Some(usage) = op.payload.context_usage {
+                    usage.validate()?;
+                }
+                &op.context
+            }
             Self::ReconcileExecutions(op) => {
                 require(
                     op.payload.execution_ids.len() <= 4096

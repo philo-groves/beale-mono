@@ -9,9 +9,12 @@ use serde_json::Value;
 use uuid::Uuid;
 mod activity;
 mod board;
+mod holds;
 mod legacy_task_schema;
 mod metrics;
+mod session_identity;
 pub use metrics::{Metrics, Sample, StatusCounts, session_metrics};
+pub use session_identity::SessionIdentity;
 
 pub const MIGRATION: &str = "
 CREATE TABLE swarm_runs(id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, session_id TEXT NOT NULL, document TEXT NOT NULL, initial TEXT NOT NULL, host_config TEXT NOT NULL, finished INTEGER NOT NULL DEFAULT 0);
@@ -55,6 +58,7 @@ pub const MIGRATIONS: &[&str] = &[
     board::MIGRATION,
     activity::MIGRATION,
     board::CHANNEL_MIGRATION,
+    board::PRIORITY_MIGRATION,
 ];
 
 pub fn migrate(db: &HostDatabase) -> Result<()> {
@@ -89,6 +93,49 @@ pub struct Store {
     flows: Registry,
 }
 impl Store {
+    /// Re-arm only this coordinator, atomically with the host's checkpoint
+    /// repair. Descendants, their cancellation flags and review holds stay exact.
+    pub fn recover_coordinator(
+        &self,
+        id: &str,
+        recover: impl FnOnce(&Connection, &Run, &Agent) -> Result<bool>,
+    ) -> Result<bool> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut run = read(&tx, id)?;
+            let root = run.agent(&run.root_agent_id).context("missing root")?;
+            if run.flow != FlowId::orchestrated()
+                || root.cancel_requested
+                || root.status != AgentStatus::Running
+            {
+                return Ok(false);
+            }
+            let coordinator = run
+                .agents
+                .iter()
+                .find(|agent| {
+                    agent.role == "orchestrator" && agent.parent_id.as_deref() == Some(&root.id)
+                })
+                .context("missing coordinator")?;
+            if coordinator.cancel_requested
+                || coordinator.status == AgentStatus::Cancelled
+                || !recover(&tx, &run, coordinator)?
+            {
+                return Ok(false);
+            }
+            let coordinator = run
+                .agents
+                .iter_mut()
+                .find(|agent| agent.role == "orchestrator")
+                .context("missing coordinator")?;
+            coordinator.status = AgentStatus::Running;
+            coordinator.outcome = None;
+            save(&tx, &mut run)?;
+            tx.commit()?;
+            Ok(true)
+        })
+    }
+
     /// Reopen only a joining root, atomically with the execution owner's
     /// checkpoint recovery. Descendant lineage and outcomes are untouched.
     pub fn recover_joining_root(
@@ -130,6 +177,7 @@ impl Store {
 
     pub fn open(db: HostDatabase, flows: Registry) -> Result<Self> {
         migrate(&db)?;
+        holds::migrate(&db)?;
         Ok(Self { db, flows })
     }
     /// Host-only config is never included in Run or model tool observations.
@@ -319,6 +367,7 @@ impl Store {
                 return Ok(child);
             }
             ensure!(run.agents.len()<MAX_AGENTS,"Swarm lineage exceeds record limit");
+            ensure!(holds::effective_on(&tx,&run,sponsor_id)?.is_empty() && holds::effective_on(&tx,&run,parent_id)?.is_empty(),beale_contracts::tool_error::ToolError::rejected("Delegation is paused by a recorded branch hold. Inspect swarm_hold ownership; new tasks do not clear it."));
             if run.flow == FlowId::orchestrated() {
                 let sponsor=run.agent(sponsor_id).context("delegation sponsor is outside Swarm")?;
                 ensure!(sponsor.role=="orchestrator" && sponsor.parent_id.as_deref()==Some(&run.root_agent_id),"only the session orchestrator can approve workers");
@@ -495,6 +544,9 @@ impl Store {
             for directive in directives {
                 match directive {
                     Directive::Dispatch(ref id) => {
+                        if !holds::effective_on(&tx, &run, id)?.is_empty() {
+                            continue;
+                        }
                         let agent = run
                             .agents
                             .iter_mut()

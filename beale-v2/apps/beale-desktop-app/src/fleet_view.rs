@@ -1266,7 +1266,7 @@ fn server_card(server: &FleetServer, state: &State, text_width: f32, theme: Them
     if state.fleet.busy {
         edit = edit.focusable(false).opacity(0.5);
     } else {
-        edit = edit.on_press(move |state| open_server_edit(state, &details_id));
+        edit = edit.on_press(move |state: &mut State| open_server_edit(state, &details_id));
     }
     col()
         .key(format!("fleet-server-card-{}", server.id))
@@ -1410,7 +1410,7 @@ fn virtual_machine_card(
     if state.fleet.vm_busy {
         edit = edit.focusable(false).opacity(0.5);
     } else {
-        edit = edit.on_press(move |state| open_edit_vm(state, &host_id, &vm_id));
+        edit = edit.on_press(move |state: &mut State| open_edit_vm(state, &host_id, &vm_id));
     }
     let tart = item.machine.provider == "Tart";
     let mark = el()
@@ -1734,6 +1734,7 @@ fn hyperv_guest_fields(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 &state.fleet.guest_username,
                 "fleet-compute-guest-username",
                 "Guest username",
+                "Guest username",
                 theme,
                 |state| &mut state.fleet.guest_username,
             ),
@@ -1744,6 +1745,7 @@ fn hyperv_guest_fields(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             "Stored on the owning app server for guest commands.",
             text_input(&state.fleet.guest_password, ui_font(14.0, 400.0))
                 .key("fleet-compute-guest-password")
+                .label("Guest password")
                 .secure()
                 .single_line()
                 .w(180.0)
@@ -2239,6 +2241,7 @@ fn input_field(
 ) -> El {
     let mut input = text_input(edit, ui_font(14.5, 400.0))
         .key(key)
+        .label(label)
         .single_line()
         .w_full()
         .h(36.0)
@@ -2279,6 +2282,7 @@ pub(crate) fn connect_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             field(
                 &state.fleet.endpoint_edit,
                 "fleet-endpoint-input",
+                "Tailscale HTTPS URL",
                 "https://server.example.ts.net",
                 theme,
                 |state| &mut state.fleet.endpoint_edit,
@@ -2292,6 +2296,7 @@ pub(crate) fn connect_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             field(
                 &state.fleet.code_edit,
                 "fleet-token-input",
+                "Authenticator code",
                 "Six-digit code",
                 theme,
                 |state| &mut state.fleet.code_edit,
@@ -2305,6 +2310,7 @@ pub(crate) fn connect_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             field(
                 &state.fleet.display_name_edit,
                 "fleet-name-input",
+                "Display name",
                 "Display name",
                 theme,
                 |state| &mut state.fleet.display_name_edit,
@@ -2621,6 +2627,7 @@ pub(crate) fn details_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                     field(
                         &state.fleet.details_name_edit,
                         "fleet-details-name-input",
+                        "Display name",
                         "Display name",
                         theme,
                         |state| &mut state.fleet.details_name_edit,

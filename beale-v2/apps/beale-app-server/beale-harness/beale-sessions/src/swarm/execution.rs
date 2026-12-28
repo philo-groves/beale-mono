@@ -30,7 +30,7 @@ impl Service {
     ) -> Result<execution::Response> {
         let runs: Vec<String> = self.db.with_connection(|db| {
             let mut query = db.prepare(
-                "SELECT document FROM swarm_runs WHERE workspace_id=?1 AND session_id=?2",
+                "SELECT document FROM swarm_runs WHERE workspace_id=?1 AND session_id=?2 ORDER BY rowid",
             )?;
             Ok(query
                 .query_map(params![request.workspace_id, request.session_id], |row| {
@@ -39,12 +39,43 @@ impl Service {
                 .collect::<Result<Vec<_>, _>>()?)
         })?;
         let selection = self.db.session_compute(&request.session_id)?;
+        let runs = runs
+            .iter()
+            .map(|encoded| serde_json::from_str(encoded))
+            .collect::<std::result::Result<Vec<Run>, _>>()?;
+        let identity = beale_swarm::store::SessionIdentity::from_runs(&runs);
         let inventory = self.db.compute_inventory()?.inventory;
         let mut agents = BTreeMap::new();
         let mut clusters = BTreeMap::new();
-        for encoded in runs {
-            let run: Run = serde_json::from_str(&encoded)?;
+        let mut lineage = BTreeMap::new();
+        for run in runs {
             for agent in run.agents {
+                lineage.insert(
+                    identity.canonical(&agent.id).to_owned(),
+                    execution::LineageAgent {
+                        id: identity.canonical(&agent.id).to_owned(),
+                        parent_agent_id: agent
+                            .parent_id
+                            .as_deref()
+                            .map(|parent| identity.canonical(parent).to_owned()),
+                        role: agent.role.clone(),
+                        status: match agent.status {
+                            AgentStatus::Queued => "queued",
+                            AgentStatus::Dispatching => "dispatching",
+                            AgentStatus::Running => "running",
+                            AgentStatus::Joining => "joining",
+                            AgentStatus::Uncertain => "uncertain",
+                            AgentStatus::Completed => "completed",
+                            AgentStatus::Failed => "failed",
+                            AgentStatus::Cancelled => "cancelled",
+                        }
+                        .into(),
+                    },
+                );
+                if identity.is_main(&agent.id) && identity.latest_main() != Some(agent.id.as_str())
+                {
+                    continue;
+                }
                 let cluster_id = selected_cluster(&agent, &run.flow, &selection);
                 let cluster_name = cluster_id.and_then(|id| {
                     inventory
@@ -99,7 +130,7 @@ impl Service {
                 let (cluster_id, cluster_name) =
                     clusters.get(&assignment_id).cloned().unwrap_or_default();
                 members.push(execution::Agent {
-                    id: agent.id.clone(),
+                    id: identity.canonical(&agent.id).to_owned(),
                     role: agent.role.clone(),
                     last_message: progress.get(&assignment_id).cloned().unwrap_or_default(),
                     cluster_id,
@@ -144,7 +175,7 @@ impl Service {
                 if !*completed && !agent.status.terminal() {
                     let (cluster_id, cluster_name) = clusters.get(id).cloned().unwrap_or_default();
                     host_agents.push(execution::Agent {
-                        id: agent.id.clone(),
+                        id: identity.canonical(&agent.id).to_owned(),
                         role: agent.role.clone(),
                         last_message: progress.get(id).cloned().unwrap_or_default(),
                         cluster_id,
@@ -194,7 +225,13 @@ impl Service {
                 }
             })
             .collect();
+        let (conversations, conversations_truncated) = self
+            .store
+            .session_conversations(&request.workspace_id, &request.session_id)?;
         Ok(execution::Response {
+            lineage: lineage.into_values().collect(),
+            conversations,
+            conversations_truncated,
             version: execution::VERSION,
             workspace_id: request.workspace_id.clone(),
             session_id: request.session_id.clone(),
@@ -257,6 +294,49 @@ fn truncate_commentary(text: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn session_identity_preserves_named_children_instead_of_merging_roles() {
+        let root = Agent {
+            id: "main-first-example".into(),
+            assignment_id: "assignment-first-example".into(),
+            parent_id: None,
+            role: "main".into(),
+            task: "Example task".into(),
+            purpose: Purpose::Discovery,
+            allow_subdelegation: true,
+            status: AgentStatus::Completed,
+            cancel_requested: false,
+            outcome: None,
+        };
+        let mut first = Run {
+            schema_version: beale_contracts::swarm::SCHEMA_VERSION,
+            id: "run-first-example".into(),
+            workspace_id: "workspace-example".into(),
+            session_id: "session-example".into(),
+            flow: FlowId::lineage(),
+            revision: 0,
+            root_agent_id: root.id.clone(),
+            agents: vec![root.clone()],
+        };
+        let mut child = root.clone();
+        child.id = "child-named-main-example".into();
+        child.parent_id = Some(root.id.clone());
+        first.agents.push(child);
+        let mut next = first.clone();
+        next.id = "run-next-example".into();
+        next.root_agent_id = "main-next-example".into();
+        next.agents[0].id = next.root_agent_id.clone();
+        let identity = beale_swarm::store::SessionIdentity::from_runs(&[first, next]);
+        assert_eq!(
+            identity.canonical("main-next-example"),
+            "main-first-example"
+        );
+        assert_eq!(
+            identity.canonical("child-named-main-example"),
+            "child-named-main-example"
+        );
+        assert_eq!(identity.latest_main(), Some("main-next-example"));
+    }
     #[test]
     fn snapshot_cluster_matches_scheduler_roles_and_purposes() {
         let lead = uuid::Uuid::from_u128(1);

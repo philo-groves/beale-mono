@@ -78,6 +78,7 @@ impl Service {
             return Ok(());
         }
         let limit = crate::swarm_limit::get(&self.db, &run.session_id)?;
+        let limit = if limit == 0 { u32::MAX } else { limit };
         let active = run
             .agents
             .iter()

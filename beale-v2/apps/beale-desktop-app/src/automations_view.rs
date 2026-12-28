@@ -879,7 +879,7 @@ pub(crate) fn sidenav(state: &State, width: f32, theme: ThemeStyle<'_>) -> El {
                             )
                             .color(theme.color("#969696")),
                         )
-                        .on_press(|state| {
+                        .on_press(|state: &mut State| {
                             toggle_selection_menu(state, SelectionMenu::AutomationList)
                         }),
                 )
@@ -1513,6 +1513,7 @@ pub(crate) fn setup_dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 
             auto_grow(
                 text_input(&state.automations.setup_prompt, ui_font(14.0, 400.0))
                     .key("automations-setup-prompt")
+                    .label("Instructions")
                     .w_full()
                     .color(color("#e2e2e2"))
                     .placeholder(
@@ -1556,6 +1557,7 @@ pub(crate) fn setup_dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 
             field(
                 &state.automations.setup_schedule,
                 "automations-setup-schedule",
+                "Schedule",
                 "0 9 * * *",
                 theme,
                 |s| &mut s.automations.setup_schedule,
@@ -1569,6 +1571,7 @@ pub(crate) fn setup_dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 
             field(
                 &state.automations.setup_time_limit,
                 "automations-setup-time-limit",
+                "Time limit",
                 "No limit",
                 theme,
                 |s| &mut s.automations.setup_time_limit,

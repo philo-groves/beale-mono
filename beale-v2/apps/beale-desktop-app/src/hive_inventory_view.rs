@@ -1,3 +1,4 @@
+use rune::Tx;
 use rune::{
     Cx, El, FileDialogOptions, Icon, ScrollSpec, TextEdit, col, el, icon, row, text, text_input,
 };
@@ -678,6 +679,8 @@ pub(crate) fn render_draft_progress(
             "Preparing Dockerfile",
             header,
         )
+        .modal(false, cancel_dockerfile_draft)
+        .focus_return("hive-container-dockerfile-generate")
         .child(col().w_full().px(20.0).child(panel_body(
             theme,
             content,
@@ -1246,6 +1249,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 field(
                     &draft.name,
                     "hive-inventory-name",
+                    "Name",
                     "Cluster name",
                     theme,
                     |s| &mut editor(s).name,
@@ -1309,6 +1313,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                     field(
                         &draft.name,
                         "hive-inventory-name",
+                        "Name",
                         "Container name",
                         theme,
                         |s| &mut editor(s).name,
@@ -1363,7 +1368,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                         *allow_auto_scaling,
                         theme,
                     )
-                    .on_press(|state| {
+                    .on_press(|state: &mut State| {
                         if let Draft::Container {
                             allow_auto_scaling, ..
                         } = &mut editor(state).value
@@ -1383,6 +1388,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                         field(
                             image,
                             "hive-container-image-name",
+                            "Image name",
                             "Image name",
                             theme,
                             |state| {
@@ -1407,6 +1413,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                         .scroll(ScrollSpec { stick_bottom: false })
                         .child(text_input(dockerfile_instructions, ui_font(14.0, 400.0))
                             .key("hive-container-dockerfile-instructions")
+                            .label("Dockerfile instructions")
                             .w_full().padding(10.0)
                             .on_edit(|state: &mut State| {
                                 let Draft::Container { dockerfile_instructions, .. } = &mut editor(state).value else { unreachable!() };
@@ -1441,6 +1448,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                         .scroll(ScrollSpec { stick_bottom: false })
                         .child(text_input(dockerfile, ui_font(13.0, 400.0))
                             .key("hive-container-dockerfile")
+                            .label("Dockerfile")
                             .w_full().padding(10.0)
                             .on_edit(|state: &mut State| {
                                 let Draft::Container { dockerfile, .. } = &mut editor(state).value else { unreachable!() };
@@ -1453,7 +1461,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                     "Load a Dockerfile from this computer into the editable draft. Its contents are saved with the container definition.",
                     form_button("Load Dockerfile", theme)
                         .key("hive-container-dockerfile-load")
-                        .on_press_tx(|state: &mut State, tx| {
+                        .on_press(|state: &mut State, tx: &mut Tx| {
                             let id = state.fleet.inventory_view.editor.as_ref().map(|item| item.id);
                             tx.open_file(FileDialogOptions { title: "Choose Dockerfile".into(), ..Default::default() }, move |state: &mut State, result, _| {
                                 let Some(current) = state.fleet.inventory_view.editor.as_mut().filter(|item| Some(item.id) == id) else { return; };
@@ -1948,10 +1956,25 @@ mod tests {
         assert!(runtime.find("dockerfile-draft-chat").is_some());
         assert!(runtime.find("dockerfile-draft-chat-request").is_some());
         assert!(runtime.find("dockerfile-draft-entry-1").is_some());
+        runtime.pointer_down(20.0, 20.0);
+        runtime.pointer_up(20.0, 20.0);
+        runtime.frame(0.5);
+        assert!(editor(&mut runtime.state).drafting);
         let (x, y) = runtime.find("dockerfile-draft-chat-close").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(1.0);
+        assert!(runtime.find("dockerfile-draft-chat").is_none());
+        assert!(runtime.find("hive-inventory-dialog").is_some());
+        assert!(!editor(&mut runtime.state).drafting);
+        runtime.update(|state, _| editor(state).drafting = true);
+        runtime.frame(2.0);
+        assert!(runtime.find("dockerfile-draft-chat").is_some());
+        runtime.key(rune::KeyEvent {
+            key: rune::Key::Escape,
+            mods: Default::default(),
+        });
+        runtime.frame(3.0);
         assert!(runtime.find("dockerfile-draft-chat").is_none());
         assert!(runtime.find("hive-inventory-dialog").is_some());
         assert!(!editor(&mut runtime.state).drafting);

@@ -89,6 +89,39 @@ pub async fn run_machine_command(
     workspace: &std::path::Path,
     timeout_seconds: u64,
 ) -> Result<CommandOutput> {
+    run_windows_command(
+        db,
+        workspace_id,
+        machine_id,
+        command,
+        workspace,
+        timeout_seconds,
+        false,
+    )
+    .await
+}
+
+#[cfg(windows)]
+pub(crate) async fn run_machine_inspection_command(
+    db: &HostDatabase,
+    workspace_id: &str,
+    machine_id: &str,
+    command: &str,
+    workspace: &std::path::Path,
+) -> Result<CommandOutput> {
+    run_windows_command(db, workspace_id, machine_id, command, workspace, 15, true).await
+}
+
+#[cfg(windows)]
+async fn run_windows_command(
+    db: &HostDatabase,
+    workspace_id: &str,
+    machine_id: &str,
+    command: &str,
+    workspace: &std::path::Path,
+    timeout_seconds: u64,
+    inspection: bool,
+) -> Result<CommandOutput> {
     use beale_tools::process::contained_command;
     use std::path::PathBuf;
 
@@ -120,6 +153,16 @@ pub async fn run_machine_command(
         .load_vm_guest_credential(machine_id)
         .map_err(|_| anyhow::anyhow!("VM guest credentials unavailable"))?;
     if let Some(guest) = guest {
+        if inspection {
+            return crate::hyperv_execution::run_inspection(
+                machine_id,
+                &guest,
+                command,
+                workspace,
+                timeout_seconds,
+            )
+            .await;
+        }
         return crate::hyperv_execution::run_command(
             machine_id,
             &guest,
@@ -164,7 +207,11 @@ pub async fn run_machine_command(
         &alias,
         &format!("powershell.exe -NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}"),
     ]);
-    let result = beale_tools::run_contained_process(process, workspace, timeout_seconds).await?;
+    let result = if inspection {
+        beale_tools::run_inspection_process(process, workspace, timeout_seconds).await?
+    } else {
+        beale_tools::run_contained_process(process, workspace, timeout_seconds).await?
+    };
     // SSH transport errors can include private host configuration paths or endpoints.
     if result.exit_code == Some(255) {
         bail!("Hive machine SSH connection unavailable");
@@ -173,7 +220,7 @@ pub async fn run_machine_command(
 }
 
 #[cfg(target_os = "macos")]
-async fn tart_shell(name: &str, workspace: &std::path::Path) -> Result<&'static str> {
+async fn tart_shell(name: &str, workspace: &std::path::Path, login: bool) -> Result<&'static str> {
     for candidate in [
         "/bin/zsh",
         "/usr/bin/zsh",
@@ -183,8 +230,19 @@ async fn tart_shell(name: &str, workspace: &std::path::Path) -> Result<&'static 
         "/usr/bin/sh",
     ] {
         let mut process = beale_tools::process::contained_command("tart");
-        process.args(["exec", name, candidate, "-c", "printf beale-shell-ready"]);
-        if let Ok(output) = beale_tools::run_contained_process(process, workspace, 5).await
+        process.args([
+            "exec",
+            name,
+            candidate,
+            if login { "-c" } else { "-fc" },
+            "printf beale-shell-ready",
+        ]);
+        let output = if login {
+            beale_tools::run_contained_process(process, workspace, 5).await
+        } else {
+            beale_tools::run_inspection_process(process, workspace, 5).await
+        };
+        if let Ok(output) = output
             && output.success
             && output.stdout == "beale-shell-ready"
         {
@@ -202,6 +260,39 @@ pub async fn run_machine_command(
     command: &str,
     workspace: &std::path::Path,
     timeout_seconds: u64,
+) -> Result<CommandOutput> {
+    run_tart_command(
+        db,
+        workspace_id,
+        machine_id,
+        command,
+        workspace,
+        timeout_seconds,
+        true,
+    )
+    .await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn run_machine_inspection_command(
+    db: &HostDatabase,
+    workspace_id: &str,
+    machine_id: &str,
+    command: &str,
+    workspace: &std::path::Path,
+) -> Result<CommandOutput> {
+    run_tart_command(db, workspace_id, machine_id, command, workspace, 15, false).await
+}
+
+#[cfg(target_os = "macos")]
+async fn run_tart_command(
+    db: &HostDatabase,
+    workspace_id: &str,
+    machine_id: &str,
+    command: &str,
+    workspace: &std::path::Path,
+    timeout_seconds: u64,
+    login: bool,
 ) -> Result<CommandOutput> {
     ensure!(
         !command.trim().is_empty() && command.len() <= beale_tools::MAX_COMMAND_BYTES,
@@ -232,14 +323,23 @@ pub async fn run_machine_command(
         virtual_machines::valid_tart_name(name),
         "invalid Tart machine"
     );
-    let shell = tart_shell(name, workspace).await?;
+    let shell = tart_shell(name, workspace, login).await?;
     let mut process = beale_tools::process::contained_command("tart");
-    process.args(["exec", name, shell, "-lc", command]);
-    beale_tools::run_contained_process(process, workspace, timeout_seconds)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("Tart guest command failed or timed out; the command was not retried")
-        })
+    process.args([
+        "exec",
+        name,
+        shell,
+        if login { "-lc" } else { "-fc" },
+        command,
+    ]);
+    let result = if login {
+        beale_tools::run_contained_process(process, workspace, timeout_seconds).await
+    } else {
+        beale_tools::run_inspection_process(process, workspace, timeout_seconds).await
+    };
+    result.map_err(|_| {
+        anyhow::anyhow!("Tart guest command failed or timed out; the command was not retried")
+    })
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]

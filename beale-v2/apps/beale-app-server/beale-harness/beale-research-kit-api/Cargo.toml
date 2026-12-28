@@ -1,0 +1,13 @@
+[package]
+name = "beale-research-kit-api"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+beale-contracts = { path = "../beale-contracts" }
+futures-util.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+reqwest.workspace = true
+serde_json.workspace = true

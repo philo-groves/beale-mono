@@ -4,11 +4,86 @@ Swarm owns agent orchestration. Hive supplies infrastructure. The optional
 `swarm` Cargo feature is included in the default app server and publishes the
 Swarm feature descriptor; workspace enablement still applies.
 
+`swarm_status` includes `observed_at_ms` and an `activity` object on each visible
+agent. It reports the host-observed phase, registered active tool name,
+`last_progress_at_ms`, `last_inference_at_ms` (attempt admission),
+`last_inference_completed_at_ms`, `review_wait`, `provider_wait`, and `stale`.
+Review waits distinguish pending review, Auto-Review, Guardian, and operator
+decisions. Provider waits distinguish an inference request from retry backoff.
+Lifecycle phases also identify queued/dispatching workers, child joins,
+recovery, and terminal outcomes. Timestamps use Unix milliseconds; unknown
+historical values are `null`. Status reads, heartbeats, and receipt replays do
+not refresh progress. Progress covers admitted operations, phase transitions,
+committed results/checkpoints, and accepted commentary or execution output.
+It is an activity observation, not proof of successful research or a stall.
+
+Local and VM/container workers use the same canonical host journal. Expired or
+replaced leases clear live tool/wait metadata and mark activity stale while
+retaining historical timestamps. Existing lineage visibility still applies. Roster pages are limited to 7,600
+serialized UTF-8 bytes and 25 rows (default eight), below model preview truncation.
+`counts` covers the whole selected subtree before status filtering; `matched_agents`
+counts matching rows. Follow `next_after_agent_id` with the same scope/filter.
+Pages are live and append ordered; refresh from the start to observe earlier changes.
+Task/answer previews carry `details_truncated`; exact-agent `field=task|answer`
+and own `field=steering` support redacted UTF-8 byte pagination (default 2048,
+maximum 4096), adapted downward when JSON escaping would exceed the page budget. Activity contains no tool arguments, commands,
+review prompts, or provider errors. Guest-runner storage migration 8 adds
+host-side timestamps and reviewer-stage metadata; the guest wire protocol and
+Swarm run schema are unchanged. Rebuild/restart app-server to enable the fields.
+
+`swarm_sleep` supports plain waits for every assigned Swarm agent, including
+delegated coordinators waiting for children or peer messages. Delegated bindings
+omit polling and pending-command parameters; host checks also reject their use,
+so a guest worker's wait cannot acquire app-server command access. The main
+agent and orchestrator may use command plans. The full request accepts a
+reason, a 1–3600 second duration, optional polling with a 1–300 second interval,
+and up to four pending commands. A polling script exits zero to wake early;
+normal nonzero exits keep waiting. Each script is reviewed through Auto-Review
+and Guardian immediately before execution, with current source inspection.
+Commands use the coordinating app server or an explicitly selected Hive VM;
+they do not implicitly read a worker's guest filesystem. Pending commands run
+in order after the wait, and failures, denied/unavailable review, or Stop skip
+remaining commands. The wait does not hold the workspace mutation lock.
+Progress has an absolute deadline and is replayed to reconnecting clients.
+An interrupted sequence remains unresolved and is never automatically repeated.
+Protocol 3.60 adds countdown phase events for Desktop and app servers.
+
+`swarm_tool_read` lists five committed tool receipts at a time for the caller or
+a descendant, with an operation-ID cursor for older calls. Reading an exact
+operation returns its original redacted arguments or output, 2048 bytes by
+default and at most 4096 bytes per page. Byte offsets refer to fully redacted
+text; follow `next_offset`. Pending operations, unrelated agents, other sessions,
+and mismatched workspace/lease identities are rejected. The read does not execute
+or re-review work, clear holds, or register fresh validation evidence. Parent
+handoffs should carry original operation IDs, decision text, and explicit holds.
+
+Messages accept `priority: "standard" | "urgent"`, defaulting to Standard.
+Priority is retained in receipts, board reads, and peer Shouts and is displayed
+in conversation canvases. Urgent messages posted during `swarm_sleep` wake intended
+recipients, return the message in the sleep result, and skip pending commands.
+Urgent wake can interrupt polling; its command may have started and must not be
+repeated without checking effects. Directed Session messages wake only their
+recipient. Broadcasts follow Workspace, Session, or Shout resource boundaries,
+and the sender does not wake itself. Local delivery is checked every 200 ms;
+peer-resource Shouts are checked at most once per second. Old messages and
+idempotent post retries do not repeatedly wake subsequent sleeps. This wakes
+the dedicated sleep tool; operating-system sleeps in arbitrary scripts retain
+normal command behavior. Swarm schema 22 and compute schema 9 backfill existing
+messages as Standard. Protocol 3.61, board API 4, and peer compute protocol 7
+require matching Desktop and participating app servers.
+
 New research Swarms use the orchestrated flow. The harness creates a stable
 orchestrator identity for the session and runs it alongside the user-facing
 lead. The orchestrator alone admits workers, including children requested by its workers;
 its assignment receives the prepared session conversation, including prior
 turns. Delegation labels are bounded metadata and do not limit that conversation.
+Swarm instructions and role-scoped tools are active from each assignment's first
+inference; unrelated features and plugins still load on demand. The lead handles
+communication, steering, and synthesis. The orchestrator starts bounded worker
+assignments for substantive research without an additional user request to spawn
+agents. Serial work uses one worker; independent work can use several. Explicit
+user instructions, one-slot sessions, or observed admission failures can require
+direct execution, with the reason reported to the lead.
 The lead can send direction to the orchestrator and receives its bounded report
 for synthesis. User direction sent during an active turn is saved for the lead.
 Agents exchange short messages through three channels. Workspace messages are
@@ -75,8 +150,10 @@ reads them through authenticated `/v1/swarm/activity`, scoped to the selected
 session across its runs. The activity feed is for operator inspection and does
 not change agent-facing board visibility.
 
-The session-wide concurrent agent ceiling includes the lead. The default is 20,
-and New Research or the session composer can adjust it from 1 to 1024. At most
+The session-wide concurrent agent ceiling includes the lead. New sessions have
+no session ceiling by default; zero in the protocol means unlimited. New Research
+or the session composer can set a ceiling from 1 to 1024 or leave it blank to remove it.
+Migration 2 of `session-swarm-limit` preserves existing explicit ceilings. At most
 two new agents per session are admitted per scheduler pass. A lower ceiling lets
 active and uncertain assignments retain ownership while queued agents wait.
 
@@ -326,3 +403,43 @@ token or a Desktop paired with it by authenticator code. Another Hive app
 server's token is refused, so a member can neither supply a definition through
 a reservation nor write one into the owner's inventory. Desktop needs its own
 pairing with a remote app server to save containers there.
+
+The Desktop Swarm view combines agent hexagons and directed message links in one
+layout. Larger hexagons identify agents with more recorded descendants. Agent
+and conversation selections open canvas sessions; broadcasts remain separate
+by channel. Operator board API 5 filters participant pairs before pagination
+and returns posting times. Execution API 4 supplies lineage and conversation
+counts while retaining compute metadata. Update Desktop and app servers together
+for protocol 3.63.
+
+`activity.active_operation_id` identifies the observed operation. `wait_timings`
+contains cumulative `elapsed_ms` by named phase plus `current_phase`,
+`phase_started_at_ms`, `observed_through_ms` and `interrupted`. Review capacity,
+Auto-Review, Guardian, inspection, review backoff, provider inference/backoff,
+workspace queue, tool execution, operator waits and coordination waits are distinct.
+Historical absence is null, not a measured zero. Heartbeats extend observations,
+not progress timestamps. Lease replacement and startup recovery settle open timing
+only through the last recorded observation; closed intervals never count downtime.
+`swarm_tool_read` includes per-operation timings. Host-owned `runner-timings` schema
+1 stores observations independently from canonical operation receipts.
+
+`swarm_hold` creates explicitly owned subtree coordination pauses, lists/reads
+records, acknowledges receipt, transfers ownership, releases and pages audit
+history. Mutations are operation-idempotent; release/transfer require the current
+revision and an explanation. Only the owner releases; the main agent can explicitly
+adopt an inactive owner's hold to itself without clearing it. Active running
+ancestors may receive ownership. Active holds appear in status and inference
+context, block new substantive tool effects/delegation, and defer queued admission.
+Local and guest execution recheck after review; effects already started cannot be
+undone. Coordination, questions, receipt inspection and plain sleeps remain usable.
+Related hold changes wake sleeps and skip pending commands. Acknowledgement is not
+clearance. Release neither authorizes denied work nor resolves unknown effects or
+revives cancelled agents. Source references must name an existing committed tool
+receipt; they do not create new evidence. `swarm-holds` schema 1 stores hold records,
+acknowledgements, audit events and mutation receipts separately from run lifecycle.
+Lists/history are bounded and lineage-scoped. Rebuild app-server and guest packages;
+new tool contracts are supplied to new assignments. No guest wire change is needed.
+
+Provider inference timing measures host request wall time, including any retries
+inside the transport. `provider_backoff` measures the durable agent-loop retry
+delay. These are observed waits, not provider compute or billing measurements.

@@ -135,7 +135,8 @@ fn replayable_intent(request: &Request) -> bool {
     if let Request::CallTool(operation) = request {
         // Swarm mutations have their own atomic receipts/state transitions.
         // Recovery can finish the outer proxy receipt after a host crash.
-        return beale_swarm::FEATURE.owns_tool(&operation.payload.call.name);
+        return operation.payload.call.name != beale_contracts::swarm::sleep::TOOL
+            && beale_swarm::FEATURE.owns_tool(&operation.payload.call.name);
     }
     false
 }
@@ -194,10 +195,23 @@ pub(super) fn put_response(
     attempt: u32,
     response: &Response,
     state: &str,
+    recorded_at: u64,
 ) -> anyhow::Result<()> {
-    let count = db.execute("UPDATE runner_operations SET state=?4,response=?5 WHERE assignment_id=?1 AND id=?2 AND attempt=?3",
-        params![context.lease.assignment_id,context.operation_id,attempt,state,encode(response)?])?;
-    ensure_code(count == 1, ErrorCode::OperationConflict)
+    let count = db.execute("UPDATE runner_operations SET state=?4,response=?5,updated_at_ms=?6,finished_at_ms=CASE WHEN ?4='committed' THEN ?6 ELSE 0 END,review_stage=NULL WHERE assignment_id=?1 AND id=?2 AND attempt=?3",
+        params![context.lease.assignment_id,context.operation_id,attempt,state,encode(response)?,i64::try_from(recorded_at)?])?;
+    ensure_code(count == 1, ErrorCode::OperationConflict)?;
+    let timed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runner_operation_timings WHERE assignment_id=?1 AND operation_id=?2)",params![context.lease.assignment_id,context.operation_id],|r|r.get(0))?;
+    if timed && state != "executing" {
+        super::timings::transition(
+            db,
+            &context.lease.assignment_id,
+            &context.operation_id,
+            context.lease.epoch,
+            None,
+            recorded_at,
+        )?;
+    }
+    Ok(())
 }
 
 fn check_checkpoint_receipts(
@@ -254,6 +268,17 @@ fn check_checkpoint_receipts(
             ErrorCode::OperationConflict,
         )?;
     }
+    if next.context_compactions > old.context_compactions {
+        ensure_code(
+            next.context_compactions == old.context_compactions + 1
+                && next.context_usage.is_none()
+                && receipts.iter().any(|(_, _, response)| {
+                    matches!(response, Response::Inference(InferenceResult::Compacted { input, .. })
+                        if input == &next.input)
+                }),
+            ErrorCode::OperationConflict,
+        )?;
+    }
     for (id, completed) in &next.completed {
         if old.completed.contains_key(id) {
             continue;
@@ -262,7 +287,8 @@ fn check_checkpoint_receipts(
             matches!((request,response),(Some(Request::CallTool(op)),Response::ToolResult(result))
                 if op.payload.call.id == *id && op.payload.call.name == completed.name
                     && beale_agent_loop::canonical_arguments(&op.payload.call.arguments).1 == completed.arguments
-                    && result.model_output == completed.output
+                    && (result.model_output == completed.output
+                        || beale_tools::is_model_preview(&result.model_output, &completed.output))
                     && save.incorporated_operations.contains(operation))
         }), ErrorCode::OperationConflict)?;
     }
@@ -427,7 +453,7 @@ impl Journal {
         })
     }
 
-    pub(super) fn controls(&self, runner: &str) -> anyhow::Result<Vec<(Lease, Control)>> {
+    pub(crate) fn controls(&self, runner: &str) -> anyhow::Result<Vec<(Lease, Control)>> {
         self.db.with_connection(|db| {
             let mut query = db.prepare("SELECT c.assignment_id,c.epoch,c.command,a.document FROM runner_controls c JOIN runner_assignments a ON a.id=c.assignment_id WHERE a.runner_id=?1 AND a.completed=0")?;
             let rows = query.query_map([runner], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?.collect::<Result<Vec<_>,_>>()?;
@@ -453,14 +479,22 @@ impl Journal {
                 "ALTER TABLE runner_executions ADD COLUMN approved_scope TEXT;",
                 // Request bodies that no later operation can read.
                 "UPDATE runner_operations SET request='' WHERE state='committed' AND (kind='checkpoint' OR (kind='infer' AND assignment_id IN (SELECT id FROM runner_assignments WHERE completed=1)));",
+                "ALTER TABLE runner_operations ADD COLUMN updated_at_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE runner_operations ADD COLUMN finished_at_ms INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE runner_operations ADD COLUMN epoch INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE runner_operations ADD COLUMN review_stage TEXT;
+                 ALTER TABLE runner_progress ADD COLUMN recorded_at_ms INTEGER NOT NULL DEFAULT 0;
+                 CREATE INDEX runner_operations_activity ON runner_operations(assignment_id,kind,started_at_ms);",
             ],
         )?;
         super::resources::migrate(&db)?;
+        super::timings::migrate(&db)?;
         // Called once by SessionRuntime, never on WebSocket reconnect.
         db.with_connection(|db| {
             // Inference cannot execute tools. A host restart can safely ask
             // the shared loop for a fresh provider attempt; tool intents stay
             // indeterminate until their durable outcome is reconciled.
+            super::timings::interrupt_on(db,None)?;
             let interrupted = Response::Inference(InferenceResult::Failed {
                 retryable: true, message: "App server restarted during inference; retrying from the saved conversation.".into(),
             });
@@ -912,6 +946,7 @@ impl Journal {
 
     /// Recover an inference receipt after its host worker has exited. Model
     /// inference has no tool effect; the saved loop can make a fresh attempt.
+    #[cfg(any(feature = "swarm", test))]
     pub(crate) fn recover_host_inference(&self, id: &str, now: u64) -> anyhow::Result<u64> {
         self.db.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -932,6 +967,7 @@ impl Journal {
         })
     }
 
+    #[cfg(any(feature = "swarm", test))]
     pub(crate) fn uncertain_operation_counts(&self, id: &str) -> anyhow::Result<(u64, u64)> {
         self.db.with_connection(|db| {
             let (inference, effects): (i64, i64) = db.query_row(
@@ -978,7 +1014,10 @@ impl Journal {
                 ensure_code(old == fingerprint, ErrorCode::OperationConflict)?;
                 if state == "user_retry" || (state == "indeterminate" && replayable_intent(request)) {
                     ensure_code(!completed, ErrorCode::RevisionConflict)?;
-                    tx.execute("UPDATE runner_operations SET state='running' WHERE assignment_id=?1 AND id=?2 AND attempt=?3", params![context.lease.assignment_id,context.operation_id,attempt])?;
+                    tx.execute("UPDATE runner_operations SET state='running',review_stage=NULL,updated_at_ms=?4,epoch=?5 WHERE assignment_id=?1 AND id=?2 AND attempt=?3", params![context.lease.assignment_id,context.operation_id,attempt,i64::try_from(now)?,i64::try_from(context.lease.epoch)?])?;
+                    if kind=="infer" || kind=="call_tool" {
+                        super::timings::transition(&tx,&context.lease.assignment_id,&context.operation_id,context.lease.epoch,Some(if kind=="infer" {beale_contracts::timing::Phase::ProviderInference} else {beale_contracts::timing::Phase::ToolExecution}),now)?;
+                    }
                     tx.commit()?;
                     return Ok(Begin::New(Box::new(assignment),profile));
                 }
@@ -998,9 +1037,29 @@ impl Journal {
                 old["payload"]["payload"]["attempt"] = serde_json::json!(attempt);
                 ensure_code(old == payload, ErrorCode::OperationConflict)?;
             } else { ensure_code(attempt == 0, ErrorCode::OperationConflict)?; }
-            tx.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request,started_at_ms) VALUES(?1,?2,?3,?4,?5,'running',NULL,?6,?7)",
-                params![context.lease.assignment_id,context.operation_id,attempt,kind,fingerprint,encode(request)?,i64::try_from(now)?])?;
+            tx.execute("INSERT INTO runner_operations(assignment_id,id,attempt,kind,fingerprint,state,response,request,started_at_ms,updated_at_ms,epoch) VALUES(?1,?2,?3,?4,?5,'running',NULL,?6,?7,?7,?8)",
+                params![context.lease.assignment_id,context.operation_id,attempt,kind,fingerprint,encode(request)?,i64::try_from(now)?,i64::try_from(context.lease.epoch)?])?;
+            if kind=="infer" || kind=="call_tool" {
+                super::timings::close_on(&tx,&context.lease.assignment_id,Some(beale_contracts::timing::Phase::ProviderBackoff),now)?;
+                super::timings::transition(&tx,&context.lease.assignment_id,&context.operation_id,context.lease.epoch,Some(if kind=="infer" {beale_contracts::timing::Phase::ProviderInference} else {beale_contracts::timing::Phase::ToolExecution}),now)?;
+            }
             tx.commit()?; Ok(Begin::New(Box::new(assignment),profile))
+        })
+    }
+
+    /// Only the current owner can move a pending review back to execution.
+    pub(super) fn inspection_context(
+        &self,
+        runner: &str,
+        context: &OperationContext,
+        time: u64,
+    ) -> anyhow::Result<()> {
+        self.db.with_connection(|db| {
+            let (assignment, _) = check_assignment(db, runner, context, time)?;
+            let stopped: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runner_controls WHERE assignment_id=?1 AND epoch=?2 AND command<>?3)", params![assignment.lease.assignment_id, i64::try_from(assignment.lease.epoch)?, encode(&Control::Continue)?], |row| row.get(0))?;
+            ensure_code(!stopped, ErrorCode::RevisionConflict)?;
+            let allowed: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM runner_operations WHERE assignment_id=?1 AND id=?2 AND attempt=0 AND kind='call_tool' AND state IN ('running','reviewing'))", params![context.lease.assignment_id, context.operation_id], |row| row.get(0))?;
+            ensure_code(allowed, ErrorCode::OperationConflict)
         })
     }
 
@@ -1023,10 +1082,11 @@ impl Journal {
             check_assignment(&tx, &assignment.runner_id, &context, now())?;
             let (from, to) = if reviewing { ("running", "reviewing") } else { ("reviewing", "running") };
             let changed = tx.execute(
-                "UPDATE runner_operations SET state=?4 WHERE assignment_id=?1 AND id=?2 AND attempt=0 AND kind='call_tool' AND state=?3",
-                params![assignment.lease.assignment_id, operation, from, to],
+                "UPDATE runner_operations SET state=?4,review_stage=NULL,updated_at_ms=?5 WHERE assignment_id=?1 AND id=?2 AND attempt=0 AND kind='call_tool' AND state=?3",
+                params![assignment.lease.assignment_id, operation, from, to, i64::try_from(now())?],
             )?;
             ensure_code(changed == 1, ErrorCode::OperationConflict)?;
+            super::timings::transition(&tx,&assignment.lease.assignment_id,operation,assignment.lease.epoch,Some(if reviewing {beale_contracts::timing::Phase::ReviewQueue} else {beale_contracts::timing::Phase::ToolExecution}),now())?;
             tx.commit()?;
             Ok(())
         })
@@ -1054,7 +1114,7 @@ impl Journal {
             )?;
             let mut response = response.clone();
             record_evidence(&tx, context, attempt, &mut response)?;
-            put_response(&tx, context, attempt, &response, "committed")?;
+            put_response(&tx, context, attempt, &response, "committed", now)?;
             tx.commit()?;
             Ok(response)
         })
@@ -1064,12 +1124,16 @@ impl Journal {
         let _ = self.db.with_connection(|db| {
             // An old waiter can be dropped after its replacement has already
             // claimed the same operation. Only retire the original epoch.
-            db.execute(
+            let changed=db.execute(
                 "UPDATE runner_operations SET state=CASE WHEN state='running' THEN 'indeterminate' ELSE 'user_retry' END
                  WHERE assignment_id=?1 AND id=?2 AND attempt=?3 AND state IN ('waiting_user','reviewing','running')
                  AND EXISTS(SELECT 1 FROM runner_assignments WHERE id=?1 AND json_extract(document,'$.lease.epoch')=?4)",
                 params![context.lease.assignment_id,context.operation_id,attempt,i64::try_from(context.lease.epoch)?],
             )?;
+            if changed>0 {
+                super::timings::close_on(db,&context.lease.assignment_id,None,now())?;
+                db.execute("UPDATE runner_operation_timings SET document=json_set(document,'$.interrupted',json('true')) WHERE assignment_id=?1 AND operation_id=?2",params![context.lease.assignment_id,context.operation_id])?;
+            }
             Ok(())
         });
     }
@@ -1126,7 +1190,7 @@ impl Journal {
                 context: context.clone(),
                 payload: execution,
             });
-            put_response(&tx, context, 0, &response, "executing")?;
+            put_response(&tx, context, 0, &response, "executing", now)?;
             tx.commit()?;
             Ok(response)
         })
@@ -1200,7 +1264,7 @@ impl Journal {
                     let response: Response = serde_json::from_str(
                         &cached.ok_or_else(|| fault(ErrorCode::Unavailable))?,
                     )?;
-                    put_response(&tx, context, 0, &response, "committed")?;
+                    put_response(&tx, context, 0, &response, "committed", now)?;
                     tx.commit()?;
                     return Ok(response);
                 }
@@ -1225,12 +1289,13 @@ impl Journal {
                 } else {
                     "committed"
                 },
+                now,
             )?;
             tx.execute(
                 "UPDATE runner_executions SET outcome=?2 WHERE id=?1",
                 params![report.execution_id, outcome],
             )?;
-            put_response(&tx, context, 0, &response, "committed")?;
+            put_response(&tx, context, 0, &response, "committed", now)?;
             tx.commit()?;
             Ok(response)
         })
@@ -1280,10 +1345,17 @@ impl Journal {
                 ensure_code(state.as_deref() == Some("committed"), ErrorCode::OperationConflict)?;
             }
             check_checkpoint_receipts(&tx, &assignment, save)?;
+            if save.checkpoint.state.provider_failures > assignment.checkpoint.state.provider_failures
+                && let beale_contracts::agent_state::Phase::Infer { operation_id } = &save.checkpoint.state.phase {
+                super::timings::transition(&tx,&context.lease.assignment_id,operation_id,context.lease.epoch,Some(beale_contracts::timing::Phase::ProviderBackoff),now)?;
+            }
+            if matches!(save.checkpoint.state.phase,beale_contracts::agent_state::Phase::Done {..}) {
+                super::timings::close_on(&tx,&context.lease.assignment_id,None,now)?;
+            }
             assignment.checkpoint = save.checkpoint.clone();
             tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![context.lease.assignment_id,encode(&assignment)?])?;
             let response = Response::CheckpointCommitted { revision: assignment.checkpoint.revision };
-            put_response(&tx,context,0,&response,"committed")?;
+            put_response(&tx,context,0,&response,"committed",now)?;
             drop_superseded_requests(&tx,&context.lease.assignment_id,&save.incorporated_operations)?;
             tx.commit()?; Ok(response)
         })
@@ -1292,6 +1364,7 @@ impl Journal {
     /// Commit a host checkpoint whose receipt was interrupted by a restart.
     /// The checkpoint and its receipt share a transaction, so an indeterminate
     /// receipt cannot have partially changed the saved checkpoint.
+    #[cfg(any(feature = "swarm", test))]
     pub(crate) fn reconcile_host_checkpoint(&self, id: &str, now: u64) -> anyhow::Result<bool> {
         self.db.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -1342,7 +1415,7 @@ impl Journal {
             check_checkpoint_receipts(&tx, &assignment, save)?;
             assignment.checkpoint = save.checkpoint.clone();
             tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![id, encode(&assignment)?])?;
-            put_response(&tx, context, 0, &Response::CheckpointCommitted { revision: assignment.checkpoint.revision }, "committed")?;
+            put_response(&tx, context, 0, &Response::CheckpointCommitted { revision: assignment.checkpoint.revision }, "committed", now)?;
             drop_superseded_requests(&tx, id, &save.incorporated_operations)?;
             tx.commit()?;
             Ok(true)
@@ -1382,6 +1455,7 @@ impl Journal {
                 "UPDATE runner_assignments SET document=?2 WHERE id=?1",
                 params![context.lease.assignment_id, encode(&assignment)?],
             )?;
+            tx.execute("UPDATE runner_operation_timings SET document=json_set(document,'$.observed_through_ms',max(coalesce(json_extract(document,'$.observed_through_ms'),0),?3)) WHERE assignment_id=?1 AND epoch=?2 AND json_extract(document,'$.current_phase') IS NOT NULL",params![context.lease.assignment_id,i64::try_from(context.lease.epoch)?,i64::try_from(now)?])?;
             tx.commit()?;
             Ok(Response::LeaseRenewed {
                 lease: assignment.lease,
@@ -1393,6 +1467,7 @@ impl Journal {
     /// Whether an assignment is dispatched and unfinished, and if so whether
     /// its outcome is uncertain. `None` when it was never dispatched or is
     /// already complete.
+    #[cfg(any(feature = "swarm", test))]
     pub(crate) fn unfinished_on(
         db: &Connection,
         id: &str,
@@ -1436,6 +1511,7 @@ impl Journal {
             .checked_add(1)
             .ok_or_else(|| fault(ErrorCode::Invalid))?;
         assignment.lease_expires_at_ms = now;
+        super::timings::interrupt_on(db, Some(id))?;
         assignment.checkpoint.revision = assignment
             .checkpoint
             .revision
@@ -1458,6 +1534,7 @@ impl Journal {
 
     /// Fence an expired guest assignment after its owner requested cancellation.
     /// The caller decides whether that cancellation may be settled automatically.
+    #[cfg(any(feature = "swarm", test))]
     pub(crate) fn abandon_expired_guest(
         &self,
         lease: &Lease,
@@ -1487,6 +1564,7 @@ impl Journal {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (mut assignment, _, completed) = saved_assignment(&tx, &lease.assignment_id)?;
             ensure_code(!completed && assignment.lease == *lease, ErrorCode::StaleLease)?;
+            super::timings::interrupt_on(&tx, Some(&lease.assignment_id))?;
             assignment.lease.epoch = lease.epoch.checked_add(1).ok_or_else(|| fault(ErrorCode::Invalid))?;
             assignment.lease_expires_at_ms = now.checked_add(LEASE_MS).ok_or_else(|| fault(ErrorCode::Invalid))?;
             tx.execute("UPDATE runner_assignments SET document=?2 WHERE id=?1", params![lease.assignment_id,encode(&assignment)?])?;
@@ -1512,8 +1590,8 @@ impl Journal {
                 let owned: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runner_executions WHERE id=?1 AND assignment_id=?2)", params![execution_id,context.lease.assignment_id], |r| r.get(0))?;
                 ensure_code(owned, ErrorCode::OperationConflict)?;
             }
-            tx.execute("INSERT INTO runner_progress(assignment_id,operation_id,document,sequence) VALUES(?1,?2,?3,?4)", params![context.lease.assignment_id,context.operation_id,encode(progress)?,i64::try_from(progress.sequence)?])?;
-            put_response(&tx,context,0,&Response::Accepted,"committed")?;
+            tx.execute("INSERT INTO runner_progress(assignment_id,operation_id,document,sequence,recorded_at_ms) VALUES(?1,?2,?3,?4,?5)", params![context.lease.assignment_id,context.operation_id,encode(progress)?,i64::try_from(progress.sequence)?,i64::try_from(now)?])?;
+            put_response(&tx,context,0,&Response::Accepted,"committed",now)?;
             tx.commit()?;
             Ok(Response::Accepted)
         })
@@ -1537,7 +1615,7 @@ impl Journal {
                     ),
                 ErrorCode::RevisionConflict,
             )?;
-            put_response(&tx, context, 0, &Response::Accepted, "committed")?;
+            put_response(&tx, context, 0, &Response::Accepted, "committed", now)?;
             tx.execute(
                 "UPDATE runner_assignments SET completed=1 WHERE id=?1",
                 [&context.lease.assignment_id],
@@ -1576,7 +1654,7 @@ mod migration_tests {
         })
         .unwrap();
         let journal = Journal::open(db.clone()).unwrap();
-        assert_eq!(db.schema_version("guest-runner").unwrap(), 7);
+        assert_eq!(db.schema_version("guest-runner").unwrap(), 8);
         db.with_connection(|db| {
             let started: i64 = db.query_row(
                 "SELECT started_at_ms FROM runner_operations WHERE id='tool-example'",

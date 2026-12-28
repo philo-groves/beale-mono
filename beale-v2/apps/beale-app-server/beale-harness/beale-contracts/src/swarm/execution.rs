@@ -2,8 +2,26 @@
 use serde::{Deserialize, Serialize};
 
 pub const PATH: &str = "/v1/swarm/execution";
-pub const VERSION: u32 = 3;
-pub const MAX_BYTES: usize = 512 * 1024;
+pub const VERSION: u32 = 4;
+pub const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineageAgent {
+    pub id: String,
+    pub parent_agent_id: Option<String>,
+    pub role: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Conversation {
+    pub agent_a: String,
+    pub agent_b: String,
+    pub message_count: u64,
+    pub last_sequence: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +76,7 @@ pub struct Server {
     pub resources: Vec<Resource>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
     pub version: u32,
@@ -66,6 +84,9 @@ pub struct Response {
     pub session_id: String,
     pub servers: Vec<Server>,
     pub completed: Vec<CompletedAgent>,
+    pub lineage: Vec<LineageAgent>,
+    pub conversations: Vec<Conversation>,
+    pub conversations_truncated: bool,
 }
 impl Response {
     pub fn validate(&self, request: &Request) -> Result<(), &'static str> {
@@ -73,6 +94,35 @@ impl Response {
             || self.workspace_id != request.workspace_id
             || self.session_id != request.session_id
             || self.servers.len() > 64
+            || self.lineage.len() > 4_096
+            || self.conversations.len() > 8_192
+            || self.lineage.iter().any(|agent| {
+                !super::identifier(&agent.id)
+                    || agent
+                        .parent_agent_id
+                        .as_deref()
+                        .is_some_and(|parent| !super::identifier(parent) || parent == agent.id)
+                    || agent.role.is_empty()
+                    || agent.role.len() > 256
+                    || !matches!(
+                        agent.status.as_str(),
+                        "queued"
+                            | "dispatching"
+                            | "running"
+                            | "joining"
+                            | "uncertain"
+                            | "completed"
+                            | "failed"
+                            | "cancelled"
+                    )
+            })
+            || self.conversations.iter().any(|conversation| {
+                !super::identifier(&conversation.agent_a)
+                    || !super::identifier(&conversation.agent_b)
+                    || conversation.agent_a >= conversation.agent_b
+                    || conversation.message_count == 0
+                    || conversation.last_sequence == 0
+            })
             || self.completed.len() > 4_096
             || self.completed.iter().any(|item| {
                 !super::identifier(&item.server_id)
@@ -145,6 +195,7 @@ mod tests {
                 }],
             }],
             completed: vec![],
+            ..Default::default()
         };
         response.validate(&request).unwrap();
         response.session_id = "session-other".into();

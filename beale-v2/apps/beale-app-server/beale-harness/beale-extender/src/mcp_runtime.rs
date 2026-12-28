@@ -63,42 +63,6 @@ pub(crate) fn browse_executable() -> Option<PathBuf> {
         .find_map(|directory| browse_candidate(&directory))
 }
 
-#[cfg(test)]
-mod browse_detection_tests {
-    use super::*;
-
-    #[test]
-    fn detects_an_installed_browse_binary() {
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let directory = std::env::temp_dir().join(format!(
-            "beale-browse-example-{}-{suffix}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&directory).unwrap();
-        assert!(browse_candidate(&directory).is_none());
-        let binary = directory.join(if cfg!(windows) {
-            "browse.exe"
-        } else {
-            "browse"
-        });
-        std::fs::write(&binary, b"example executable").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        assert_eq!(
-            browse_candidate(&directory),
-            Some(binary.canonicalize().unwrap())
-        );
-        std::fs::remove_file(binary).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-    }
-}
-
 pub(super) struct RunningServer {
     transport: Transport,
     pub(super) tool_count: u32,
@@ -753,4 +717,40 @@ pub(super) fn configurations(root: &Path) -> Result<HashMap<String, Value>> {
         .iter()
         .map(|(name, config)| (name.clone(), config.clone()))
         .collect())
+}
+
+#[cfg(test)]
+mod browse_detection_tests {
+    use super::*;
+
+    #[test]
+    fn detects_an_installed_browse_binary() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "beale-browse-example-{}-{suffix}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        assert!(browse_candidate(&directory).is_none());
+        let binary = directory.join(if cfg!(windows) {
+            "browse.exe"
+        } else {
+            "browse"
+        });
+        std::fs::write(&binary, b"example executable").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert_eq!(
+            browse_candidate(&directory),
+            Some(binary.canonicalize().unwrap())
+        );
+        std::fs::remove_file(binary).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 }

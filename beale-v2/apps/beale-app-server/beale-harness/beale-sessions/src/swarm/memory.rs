@@ -180,6 +180,7 @@ pub fn migrate(db: &HostDatabase) -> Result<()> {
             super::host::LIFECYCLE_MIGRATION,
             ESTIMATES_MIGRATION,
             super::host::SHOUT_MIGRATION,
+            super::host::SHOUT_PRIORITY_MIGRATION,
         ],
     )
 }

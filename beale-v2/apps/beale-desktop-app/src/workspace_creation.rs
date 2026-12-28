@@ -974,10 +974,10 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
             forms.push(settings_form(FormSpec { key: "workspace-local-directory-form", heading: "Local Directory" },
                 [row_with_control("Workspace Directory", "Select the existing folder containing workspace.json. Files will remain in this directory.",
                     row().gap(8.0).center_y()
-                        .child(field(&state.workspace_draft.local_directory, "workspace-local-directory", "Workspace directory", theme, |state| &mut state.workspace_draft.local_directory).w(300.0).disabled(state.workspace_create_busy))
+                        .child(field(&state.workspace_draft.local_directory, "workspace-local-directory", "Workspace directory", "Workspace directory", theme, |state| &mut state.workspace_draft.local_directory).w(300.0).disabled(state.workspace_create_busy))
                         .child(icon_action_button("workspace-local-directory-picker", "Choose existing workspace directory", &FOLDER_OPEN, theme)
                             .disabled(state.workspace_create_busy)
-                            .on_press_tx(|_: &mut State, tx| {
+                            .on_press(|_: &mut State, tx: &mut Tx| {
                                 tx.open_folder(FileDialogOptions { title: "Choose Existing Workspace".to_owned(), ..Default::default() }, |state: &mut State, result, _| {
                                     if state.primary_view != crate::PrimaryView::WorkspaceCreation || state.workspace_create_busy || state.workspace_draft.import_source != ImportSource::LocalDirectory { return; }
                                     match result {
@@ -1011,6 +1011,7 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                     )
                     .child(text_input(&state.workspace_draft.import_identifier, ui_font(14.0, 400.0))
                         .key("workspace-research-kit-identifier")
+                        .label("Program identifier")
                         .single_line().w_full().h(36.0).padding(9.0).radius(8.0)
                         .fill(theme.color("#282828")).color(theme.color("#e2e2e2"))
                         .placeholder("example-program", theme.color("#888888"))
@@ -1028,6 +1029,7 @@ fn import(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                     .child(text("Describe the authorized research scope, relevant sources, and rules. The default large model will prepare a draft for review.").font(ui_font(14.0, 400.0)).color(theme.color("#969696")).wrap())
                     .child(text_input(&state.workspace_draft.import_instructions, ui_font(14.0, 400.0))
                         .key("workspace-import-instructions")
+                        .label("Custom import instructions")
                         .w_full().h(180.0).padding(10.0).radius(8.0)
                         .fill(theme.color("#282828")).color(theme.color("#e2e2e2"))
                         .placeholder("Describe what to import", theme.color("#888888"))
@@ -1056,7 +1058,7 @@ fn tab_button(spec: &TabSpec, state: &State, theme: ThemeStyle<'_>, compact: boo
     .key(spec.key);
     if unlocked {
         let tab = spec.tab;
-        button.on_press_tx(move |s: &mut State, tx| {
+        button.on_press(move |s: &mut State, tx: &mut Tx| {
             s.workspace_draft.error = None;
             s.navigate_to(ViewLocation::WorkspaceCreation(tab));
             tx.scroll_to_y("workspace-scroll", 0.0);
@@ -1101,6 +1103,7 @@ pub(crate) fn row_with_control(
 pub(crate) fn field(
     edit: &TextEdit,
     key: &'static str,
+    label: &'static str,
     placeholder: &'static str,
     theme: ThemeStyle<'_>,
     update: impl for<'a> Fn(&'a mut State) -> &'a mut TextEdit + 'static,
@@ -1108,6 +1111,7 @@ pub(crate) fn field(
     let font = ui_font(14.0, 400.0);
     text_input(edit, font)
         .key(key)
+        .label(label)
         .clip_rounded(8.0)
         .single_line()
         .w(180.0)
@@ -1196,7 +1200,7 @@ fn foundation(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                             theme,
                         )
                         .key("workspace-creation-logo-upload")
-                        .on_press_tx(crate::workspace_logo::choose_for_creation),
+                        .on_press(crate::workspace_logo::choose_for_creation),
                     )
                     .child(
                         form_button("Remove", theme)
@@ -1232,7 +1236,7 @@ fn foundation(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                             &FOLDER_OPEN,
                             theme,
                         )
-                        .on_press_tx(|s: &mut State, tx| {
+                        .on_press(|s: &mut State, tx: &mut Tx| {
                             let path =
                                 std::path::Path::new(s.workspace_draft.directory.text.trim());
                             let directory = path.is_dir().then(|| path.to_path_buf());
@@ -1299,6 +1303,7 @@ fn foundation(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
                         .child(
                             text_input(&state.workspace_draft.guidance, ui_font(14.0, 400.0))
                                 .key("workspace-guidance-input")
+                                .label("Workspace guidance")
                                 .w_full()
                                 .padding(10.0)
                                 .color(theme.color("#e2e2e2"))
@@ -1341,6 +1346,7 @@ pub(crate) fn basic_dialog(state: &State, edit: BasicEdit, theme: ThemeStyle<'_>
             field(
                 &state.workspace_draft.basic_dialog_value,
                 "workspace-basic-dialog-input",
+                label,
                 placeholder,
                 theme,
                 |s| &mut s.workspace_draft.basic_dialog_value,
@@ -1403,6 +1409,7 @@ pub(crate) fn surface_dialog(state: &State, scope: SurfaceScope, theme: ThemeSty
                 field(
                     &state.workspace_draft.surface_value,
                     "workspace-surface-input",
+                    "Surface",
                     "Enter surface",
                     theme,
                     |s| &mut s.workspace_draft.surface_value,
@@ -1415,6 +1422,7 @@ pub(crate) fn surface_dialog(state: &State, scope: SurfaceScope, theme: ThemeSty
                 field(
                     &state.workspace_draft.surface_type_id,
                     "workspace-surface-type-id",
+                    "Specific type",
                     "repository",
                     theme,
                     |s| &mut s.workspace_draft.surface_type_id,
@@ -1427,6 +1435,7 @@ pub(crate) fn surface_dialog(state: &State, scope: SurfaceScope, theme: ThemeSty
                 field(
                     &state.workspace_draft.surface_name,
                     "workspace-surface-name",
+                    "Name",
                     "Display name",
                     theme,
                     |s| &mut s.workspace_draft.surface_name,
@@ -1439,6 +1448,7 @@ pub(crate) fn surface_dialog(state: &State, scope: SurfaceScope, theme: ThemeSty
                 field(
                     &state.workspace_draft.surface_locator_kind,
                     "workspace-surface-locator-kind",
+                    "Locator kind",
                     "freeform",
                     theme,
                     |s| &mut s.workspace_draft.surface_locator_kind,
@@ -1451,6 +1461,7 @@ pub(crate) fn surface_dialog(state: &State, scope: SurfaceScope, theme: ThemeSty
                 field(
                     &state.workspace_draft.surface_locator_value,
                     "workspace-surface-locator",
+                    "Locator",
                     "Locator value",
                     theme,
                     |s| &mut s.workspace_draft.surface_locator_value,
@@ -1463,6 +1474,7 @@ pub(crate) fn surface_dialog(state: &State, scope: SurfaceScope, theme: ThemeSty
                 field(
                     &state.workspace_draft.surface_description,
                     "workspace-surface-description",
+                    "Description",
                     "Description",
                     theme,
                     |s| &mut s.workspace_draft.surface_description,
@@ -1699,6 +1711,7 @@ fn rules(state: &State, theme: ThemeStyle<'_>) -> Vec<El> {
             field(
                 &state.workspace_draft.rule_value,
                 "workspace-rule-input",
+                "New rule",
                 "Add a rule",
                 theme,
                 |s| &mut s.workspace_draft.rule_value,
@@ -1803,7 +1816,7 @@ fn creation_actions(state: &State, theme: ThemeStyle<'_>) -> El {
         actions = actions.child(if state.workspace_draft.import_pending_id.is_some() {
             next
         } else {
-            next.on_press_tx(advance)
+            next.on_press(advance)
         });
     } else {
         let ready = matches!(state.connection, crate::ConnectionStatus::Connected { .. })

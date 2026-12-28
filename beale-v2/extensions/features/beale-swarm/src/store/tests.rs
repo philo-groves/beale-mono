@@ -11,7 +11,7 @@ fn migration_restores_cancelled_child_status_from_saved_run() {
     let path = std::env::temp_dir().join(format!("beale-swarm-example-{}", Uuid::new_v4()));
     let _cleanup = Cleanup(path.clone());
     let db = HostDatabase::open(&path).unwrap();
-    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..MIGRATIONS.len() - 5])
+    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..16])
         .unwrap();
     db.with_connection(|connection| {
         connection.execute_batch(
@@ -40,7 +40,275 @@ struct Fixture {
     store: Store,
     _cleanup: Cleanup,
 }
+
+#[test]
+fn operator_conversations_filter_both_directions_before_pagination_and_separate_broadcasts() {
+    let fixture = Fixture::new();
+    fixture.running("root-example");
+    let child = fixture.child("root-example", "child-conversation-example");
+    let other = fixture.child("root-example", "other-conversation-example");
+    let post = |sender: &str, recipient: Option<&str>, operation: &str, channel| {
+        fixture
+            .store
+            .board_post_channel(
+                "run-example",
+                sender,
+                operation,
+                channel,
+                None,
+                &BoardPost {
+                    priority: Default::default(),
+                    message: "Synthetic coordination".into(),
+                    recipient_agent_id: recipient.map(str::to_owned),
+                    reply_to_sequence: None,
+                },
+            )
+            .unwrap()
+    };
+    let first = post(
+        "root-example",
+        Some(&child.id),
+        "pair-first-example",
+        MessageChannel::Session,
+    );
+    let second = post(
+        &child.id,
+        Some("root-example"),
+        "pair-second-example",
+        MessageChannel::Session,
+    );
+    for index in 0..60 {
+        post(
+            "root-example",
+            Some(&other.id),
+            &format!("other-message-example-{index}"),
+            MessageChannel::Session,
+        );
+    }
+    let broadcast = post(
+        "root-example",
+        None,
+        "broadcast-example",
+        MessageChannel::Session,
+    );
+    post(
+        "root-example",
+        None,
+        "workspace-lesson-example",
+        MessageChannel::Workspace,
+    );
+    let mut request = board::Request {
+        participants: Some(["root-example".into(), child.id.clone()]),
+        broadcast_only: false,
+        version: board::VERSION,
+        workspace_id: "workspace-example".into(),
+        session_id: "session-example".into(),
+        channel: MessageChannel::Session,
+        before_sequence: None,
+        after_sequence: None,
+        limit: 1,
+    };
+    let page = fixture.store.board_session_page(&request).unwrap();
+    page.validate(&request).unwrap();
+    assert_eq!(page.entries[0].note.sequence, second.sequence);
+    assert!(page.has_more);
+    assert!(page.entries[0].posted_at_ms > 0);
+    request.before_sequence = Some(second.sequence);
+    let older = fixture.store.board_session_page(&request).unwrap();
+    assert_eq!(older.entries[0].note.sequence, first.sequence);
+    request.before_sequence = None;
+    request.after_sequence = Some(first.sequence);
+    assert_eq!(
+        fixture.store.board_session_page(&request).unwrap().entries[0]
+            .note
+            .sequence,
+        second.sequence
+    );
+    request.participants = None;
+    request.after_sequence = None;
+    request.broadcast_only = true;
+    let broadcasts = fixture.store.board_session_page(&request).unwrap();
+    assert_eq!(broadcasts.entries.len(), 1);
+    assert_eq!(broadcasts.entries[0].note.sequence, broadcast.sequence);
+    let (conversations, truncated) = fixture
+        .store
+        .session_conversations("workspace-example", "session-example")
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(conversations.len(), 2);
+    assert!(
+        conversations
+            .iter()
+            .any(|conversation| conversation.message_count == 2
+                && conversation.last_sequence == second.sequence)
+    );
+    assert!(
+        fixture
+            .store
+            .session_conversations("workspace-other-example", "session-example")
+            .unwrap()
+            .0
+            .is_empty()
+    );
+}
 struct Cleanup(std::path::PathBuf);
+#[test]
+fn session_main_identity_combines_turn_conversations_before_paging_without_rewriting_runs() {
+    let fixture = Fixture::new();
+    let template = fixture.store.get("run-example").unwrap();
+    let coordinator = "coordinator-example";
+    let roots = ["root-example", "main-middle-example", "main-latest-example"];
+    let mut sequences = Vec::new();
+    for (index, root_id) in roots.iter().enumerate() {
+        let mut run = template.clone();
+        run.id = if index == 0 {
+            "run-example".into()
+        } else {
+            format!("run-turn-example-{index}")
+        };
+        run.root_agent_id = (*root_id).into();
+        run.agents[0].id = (*root_id).into();
+        run.agents[0].assignment_id = format!("assignment-turn-example-{index}");
+        run.agents[0].role = "main".into();
+        run.agents[0].status = AgentStatus::Running;
+        let mut peer = run.agents[0].clone();
+        peer.id = coordinator.into();
+        peer.assignment_id = format!("assignment-coordinator-example-{index}");
+        peer.role = "orchestrator".into();
+        peer.parent_id = Some((*root_id).into());
+        run.agents.push(peer);
+        fixture.store.db.with_connection(|db| {
+            let encoded = serde_json::to_string(&run)?;
+            db.execute("INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config) VALUES(?1,?2,?3,?4,?4,'{}') ON CONFLICT(id) DO UPDATE SET document=excluded.document,initial=excluded.initial", params![run.id, run.workspace_id, run.session_id, encoded])?;
+            Ok(())
+        }).unwrap();
+        for (sender, recipient) in [(*root_id, coordinator), (coordinator, *root_id)] {
+            let note = fixture
+                .store
+                .board_post(
+                    &run.id,
+                    sender,
+                    "message-example",
+                    &BoardPost {
+                        priority: Default::default(),
+                        message: "Synthetic turn coordination".into(),
+                        recipient_agent_id: Some(recipient.into()),
+                        reply_to_sequence: None,
+                    },
+                )
+                .unwrap();
+            assert_eq!(note.from_agent_id, sender);
+            sequences.push(note.sequence);
+        }
+        assert_eq!(fixture.store.get(&run.id).unwrap().root_agent_id, *root_id);
+    }
+    let (conversations, truncated) = fixture
+        .store
+        .session_conversations("workspace-example", "session-example")
+        .unwrap();
+    assert!(!truncated);
+    assert_eq!(conversations.len(), 1);
+    assert_eq!(conversations[0].message_count, 6);
+    assert_eq!(conversations[0].last_sequence, sequences[5]);
+    assert_eq!(
+        [
+            conversations[0].agent_a.as_str(),
+            conversations[0].agent_b.as_str()
+        ],
+        [coordinator, roots[0]]
+    );
+    let mut request = board::Request {
+        participants: Some([roots[0].into(), coordinator.into()]),
+        broadcast_only: false,
+        version: board::VERSION,
+        workspace_id: "workspace-example".into(),
+        session_id: "session-example".into(),
+        channel: MessageChannel::Session,
+        before_sequence: None,
+        after_sequence: None,
+        limit: 2,
+    };
+    let mut collected = Vec::new();
+    loop {
+        let page = fixture.store.board_session_page(&request).unwrap();
+        page.validate(&request).unwrap();
+        collected.extend(page.entries.iter().map(|entry| entry.note.sequence));
+        if !page.has_more {
+            break;
+        }
+        request.before_sequence = Some(page.entries[0].note.sequence);
+    }
+    collected.sort();
+    assert_eq!(collected, sequences);
+    request.before_sequence = None;
+    request.after_sequence = Some(sequences[3]);
+    let latest = fixture.store.board_session_page(&request).unwrap();
+    latest.validate(&request).unwrap();
+    assert_eq!(
+        latest
+            .entries
+            .iter()
+            .map(|entry| entry.note.sequence)
+            .collect::<Vec<_>>(),
+        sequences[4..]
+    );
+    // A client holding the old root ID still receives an exact, valid pair page.
+    request.participants = Some([roots[2].into(), coordinator.into()]);
+    let historical = fixture.store.board_session_page(&request).unwrap();
+    historical.validate(&request).unwrap();
+    assert_eq!(historical.entries[0].note.from_agent_id, roots[2]);
+    request.workspace_id = "workspace-other-example".into();
+    assert!(
+        fixture
+            .store
+            .board_session_page(&request)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    let raw = fixture
+        .store
+        .board_read(
+            "run-turn-example-2",
+            coordinator,
+            &BoardRead {
+                after_sequence: sequences[3],
+                limit: 20,
+            },
+        )
+        .unwrap();
+    assert!(
+        raw.messages
+            .iter()
+            .any(|message| message.sequence == sequences[4] && message.from_agent_id == roots[2])
+    );
+    let workspace_note = fixture
+        .store
+        .board_post_channel(
+            "run-turn-example-2",
+            roots[2],
+            "workspace-note-example",
+            MessageChannel::Workspace,
+            None,
+            &BoardPost {
+                priority: Default::default(),
+                message: "Synthetic reusable note".into(),
+                recipient_agent_id: None,
+                reply_to_sequence: None,
+            },
+        )
+        .unwrap();
+    request.workspace_id = "workspace-example".into();
+    request.participants = None;
+    request.channel = MessageChannel::Workspace;
+    request.after_sequence = None;
+    request.broadcast_only = true;
+    let workspace = fixture.store.board_session_page(&request).unwrap();
+    workspace.validate(&request).unwrap();
+    assert_eq!(workspace.entries.len(), 1);
+    assert_eq!(workspace.entries[0].note.from_agent_id, roots[2]);
+    assert_eq!(workspace.entries[0].note.sequence, workspace_note.sequence);
+}
 impl Drop for Cleanup {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -143,6 +411,7 @@ fn operator_activity_records_coordination_once_and_scopes_pages() {
             "root-example",
             "message-example",
             &BoardPost {
+                priority: Default::default(),
                 message: "Coordinate the example review".into(),
                 recipient_agent_id: Some(child.id.clone()),
                 reply_to_sequence: None,
@@ -195,6 +464,7 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
     let alice = fixture.child("root-example", "delegate-alice-example");
     let bob = fixture.child("root-example", "delegate-bob-example");
     let public = BoardPost {
+        priority: Default::default(),
         message: "Review the shared example boundary".into(),
         recipient_agent_id: None,
         reply_to_sequence: None,
@@ -212,16 +482,19 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
     assert_eq!(first.from_role, "lead");
     for invalid in [
         BoardPost {
+            priority: Default::default(),
             message: String::new(),
             recipient_agent_id: None,
             reply_to_sequence: None,
         },
         BoardPost {
+            priority: Default::default(),
             message: "x".repeat(MAX_BOARD_MESSAGE_BYTES + 1),
             recipient_agent_id: None,
             reply_to_sequence: None,
         },
         BoardPost {
+            priority: Default::default(),
             message: "Example".into(),
             recipient_agent_id: Some("outside-example".into()),
             reply_to_sequence: None,
@@ -252,6 +525,7 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
         first
     );
     let direct = BoardPost {
+        priority: Default::default(),
         message: "Please inspect the example parser".into(),
         recipient_agent_id: Some(alice.id.clone()),
         reply_to_sequence: Some(first.sequence),
@@ -274,6 +548,7 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
                 "root-example",
                 "board-public-reply-example",
                 &BoardPost {
+                    priority: Default::default(),
                     message: "A public summary cannot link a private message".into(),
                     recipient_agent_id: None,
                     reply_to_sequence: Some(second.sequence),
@@ -302,6 +577,7 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
                 &bob.id,
                 "board-hidden-reply-example",
                 &BoardPost {
+                    priority: Default::default(),
                     message: "I cannot see that message".into(),
                     recipient_agent_id: None,
                     reply_to_sequence: Some(second.sequence),
@@ -318,6 +594,7 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
             &alice.id,
             "board-reply-example",
             &BoardPost {
+                priority: Default::default(),
                 message: "I am checking the example parser".into(),
                 recipient_agent_id: Some("root-example".into()),
                 reply_to_sequence: Some(second.sequence),
@@ -411,6 +688,160 @@ fn board_messages_are_run_scoped_private_paged_and_idempotent() {
 }
 
 #[test]
+fn urgent_delivery_respects_recipients_channels_and_sleep_cursors() {
+    let fixture = Fixture::new();
+    fixture.running("root-example");
+    let alice = fixture.child("root-example", "alice-example");
+    let bob = fixture.child("root-example", "bob-example");
+    let after = fixture.store.board_cursor().unwrap();
+    let mut post = BoardPost {
+        priority: MessagePriority::Standard,
+        message: "Synthetic priority notice".into(),
+        recipient_agent_id: Some(alice.id.clone()),
+        reply_to_sequence: None,
+    };
+    fixture
+        .store
+        .board_post("run-example", "root-example", "standard-example", &post)
+        .unwrap();
+    assert!(
+        fixture
+            .store
+            .urgent_after("run-example", &alice.id, None, after)
+            .unwrap()
+            .is_empty()
+    );
+    post.priority = MessagePriority::Urgent;
+    let urgent = fixture
+        .store
+        .board_post("run-example", "root-example", "urgent-example", &post)
+        .unwrap();
+    assert_eq!(urgent.priority, MessagePriority::Urgent);
+    assert_eq!(
+        fixture
+            .store
+            .board_post("run-example", "root-example", "urgent-example", &post)
+            .unwrap(),
+        urgent
+    );
+    post.priority = MessagePriority::Standard;
+    assert!(
+        fixture
+            .store
+            .board_post("run-example", "root-example", "urgent-example", &post)
+            .is_err()
+    );
+    let delivery = fixture
+        .store
+        .urgent_after("run-example", &alice.id, None, after)
+        .unwrap();
+    assert_eq!(delivery.len(), 1);
+    assert_eq!(delivery[0].note, urgent);
+    assert!(
+        fixture
+            .store
+            .urgent_after("run-example", &bob.id, None, after)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .store
+            .urgent_after("run-example", "root-example", None, after)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .store
+            .urgent_after("run-example", &alice.id, None, urgent.sequence)
+            .unwrap()
+            .is_empty()
+    );
+    post.priority = MessagePriority::Urgent;
+    post.recipient_agent_id = None;
+    fixture
+        .store
+        .board_post("run-example", "root-example", "broadcast-example", &post)
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .urgent_after("run-example", &bob.id, None, after)
+            .unwrap()
+            .len(),
+        1
+    );
+    fixture
+        .store
+        .board_post_channel(
+            "run-example",
+            "root-example",
+            "shout-example",
+            MessageChannel::Shout,
+            Some("resource-example"),
+            &post,
+        )
+        .unwrap();
+    let cursor = urgent.sequence + 1;
+    assert!(
+        fixture
+            .store
+            .urgent_after(
+                "run-example",
+                &alice.id,
+                Some("other-resource-example"),
+                cursor
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        fixture
+            .store
+            .urgent_after("run-example", &alice.id, Some("resource-example"), cursor)
+            .unwrap()[0]
+            .channel,
+        MessageChannel::Shout
+    );
+    let page = fixture
+        .store
+        .board_read(
+            "run-example",
+            &alice.id,
+            &BoardRead {
+                after_sequence: 0,
+                limit: 10,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.messages[0].priority, MessagePriority::Standard);
+    assert_eq!(page.messages[1].priority, MessagePriority::Urgent);
+}
+
+#[test]
+fn priority_migration_preserves_existing_messages_as_standard() {
+    let root = std::env::temp_dir().join(format!("beale-priority-example-{}", Uuid::new_v4()));
+    let _cleanup = Cleanup(root.clone());
+    let db = HostDatabase::open(&root).unwrap();
+    db.migrate_schema(crate::FEATURE_ID, &MIGRATIONS[..21])
+        .unwrap();
+    db.with_connection(|db| {db.execute("INSERT INTO swarm_board_messages(run_id,from_agent_id,from_role,operation_id,message) VALUES('run-example','agent-example','worker','operation-example','Synthetic older message')",[])?;Ok(())}).unwrap();
+    migrate(&db).unwrap();
+    migrate(&db).unwrap();
+    let row: (String, String) = db
+        .with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT priority,message FROM swarm_board_messages",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(row, ("standard".into(), "Synthetic older message".into()));
+}
+
+#[test]
 fn message_channels_follow_workspace_session_and_resource_boundaries() {
     let fixture = Fixture::new();
     let original = fixture.store.get("run-example").unwrap();
@@ -443,6 +874,7 @@ fn message_channels_follow_workspace_session_and_resource_boundaries() {
     }
     fixture.running("root-example");
     let post = BoardPost {
+        priority: MessagePriority::Urgent,
         message: "Synthetic coordination note".into(),
         recipient_agent_id: None,
         reply_to_sequence: None,
@@ -468,6 +900,58 @@ fn message_channels_follow_workspace_session_and_resource_boundaries() {
         after_sequence: 0,
         limit: 10,
     };
+    assert_eq!(
+        fixture
+            .store
+            .urgent_after(
+                "run-same-session-example",
+                "root-run-same-session-example",
+                Some("vm-example"),
+                0
+            )
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        fixture
+            .store
+            .urgent_after(
+                "run-next-session-example",
+                "root-run-next-session-example",
+                Some("vm-example"),
+                0
+            )
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        fixture
+            .store
+            .urgent_after(
+                "run-other-workspace-example",
+                "root-run-other-workspace-example",
+                Some("vm-example"),
+                0
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fixture
+            .store
+            .urgent_after(
+                "run-other-workspace-example",
+                "root-run-other-workspace-example",
+                Some("vm-other-example"),
+                0
+            )
+            .unwrap()
+            .len(),
+        0
+    );
     let page = |run: &str, channel, resource| {
         fixture
             .store
@@ -549,11 +1033,172 @@ fn message_channels_follow_workspace_session_and_resource_boundaries() {
                 MessageChannel::Workspace,
                 None,
                 &BoardPost {
+                    priority: Default::default(),
                     recipient_agent_id: Some("root-example".into()),
                     ..post
                 }
             )
             .is_err()
+    );
+}
+
+#[test]
+fn session_replies_cross_runs_but_preserve_pair_channel_and_workspace_boundaries() {
+    use beale_contracts::tool_error::{ToolError, ToolErrorCode};
+    let f = Fixture::new();
+    f.running("root-example");
+    let child = f.child("root-example", "thread-child-example");
+    let initial = f
+        .store
+        .board_post(
+            "run-example",
+            "root-example",
+            "thread-original-example",
+            &BoardPost {
+                priority: Default::default(),
+                message: "Synthetic public question".into(),
+                recipient_agent_id: None,
+                reply_to_sequence: None,
+            },
+        )
+        .unwrap();
+    let private = f
+        .store
+        .board_post(
+            "run-example",
+            "root-example",
+            "thread-private-example",
+            &BoardPost {
+                recipient_agent_id: Some(child.id),
+                ..BoardPost {
+                    priority: Default::default(),
+                    message: "Synthetic private question".into(),
+                    recipient_agent_id: None,
+                    reply_to_sequence: None,
+                }
+            },
+        )
+        .unwrap();
+    let template = f.store.get("run-example").unwrap();
+    let next_run = |id: &str, workspace: &str, session: &str| {
+        let mut next = template.clone();
+        next.id = id.into();
+        next.workspace_id = workspace.into();
+        next.session_id = session.into();
+        next.revision = 0;
+        next.agents.truncate(1);
+        next.root_agent_id = format!("{id}-root");
+        next.agents[0].id = next.root_agent_id.clone();
+        next.agents[0].assignment_id = format!("{id}-assignment");
+        next.agents[0].status = AgentStatus::Queued;
+        let author = next.root_agent_id.clone();
+        f.store
+            .start(
+                next,
+                &serde_json::json!({"private_profile":"example-profile"}),
+            )
+            .unwrap();
+        author
+    };
+    let author = next_run(
+        "thread-next-example",
+        "workspace-example",
+        "session-example",
+    );
+    let reply = BoardPost {
+        priority: Default::default(),
+        message: "Synthetic reply".into(),
+        recipient_agent_id: None,
+        reply_to_sequence: Some(initial.sequence),
+    };
+    let posted = f
+        .store
+        .board_post(
+            "thread-next-example",
+            &author,
+            "thread-reply-example",
+            &reply,
+        )
+        .unwrap();
+    assert_eq!(posted.reply_to_sequence, Some(initial.sequence));
+    let error = f
+        .store
+        .board_post(
+            "thread-next-example",
+            &author,
+            "thread-forward-example",
+            &BoardPost {
+                reply_to_sequence: Some(private.sequence),
+                ..reply.clone()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<ToolError>().unwrap().code,
+        ToolErrorCode::Rejected
+    );
+    for (run, workspace, session) in [
+        (
+            "thread-other-session",
+            "workspace-example",
+            "session-other-example",
+        ),
+        (
+            "thread-other-workspace",
+            "workspace-other-example",
+            "session-example",
+        ),
+    ] {
+        let author = next_run(run, workspace, session);
+        assert!(
+            f.store
+                .board_post(run, &author, "thread-cross-scope-example", &reply)
+                .unwrap_err()
+                .is::<ToolError>()
+        );
+    }
+    let public = f
+        .store
+        .board_post_channel(
+            "thread-next-example",
+            &author,
+            "thread-workspace-example",
+            MessageChannel::Workspace,
+            None,
+            &BoardPost {
+                reply_to_sequence: None,
+                ..reply.clone()
+            },
+        )
+        .unwrap();
+    assert!(
+        f.store
+            .board_post(
+                "thread-next-example",
+                &author,
+                "thread-channel-example",
+                &BoardPost {
+                    reply_to_sequence: Some(public.sequence),
+                    ..reply.clone()
+                }
+            )
+            .unwrap_err()
+            .is::<ToolError>()
+    );
+    assert!(
+        f.store
+            .board_post(
+                "thread-next-example",
+                &author,
+                "thread-missing-recipient-example",
+                &BoardPost {
+                    recipient_agent_id: Some("outside-example".into()),
+                    reply_to_sequence: None,
+                    ..reply
+                }
+            )
+            .unwrap_err()
+            .is::<ToolError>()
     );
 }
 
@@ -568,6 +1213,7 @@ fn operator_board_pages_join_session_runs_without_crossing_sessions() {
                 "root-example",
                 &format!("post-example-{index}"),
                 &BoardPost {
+                    priority: Default::default(),
                     message: format!("Synthetic note {index}"),
                     recipient_agent_id: None,
                     reply_to_sequence: None,
@@ -595,6 +1241,7 @@ fn operator_board_pages_join_session_runs_without_crossing_sessions() {
             "root-next-example",
             "post-next-example",
             &BoardPost {
+                priority: Default::default(),
                 message: "Synthetic continuation".into(),
                 recipient_agent_id: None,
                 reply_to_sequence: None,
@@ -602,6 +1249,8 @@ fn operator_board_pages_join_session_runs_without_crossing_sessions() {
         )
         .unwrap();
     let mut request = board::Request {
+        participants: None,
+        broadcast_only: false,
         channel: MessageChannel::Session,
         version: board::VERSION,
         workspace_id: "workspace-example".into(),
@@ -668,6 +1317,7 @@ fn operator_board_includes_direct_recipient_role() {
             "root-example",
             "direct-example",
             &BoardPost {
+                priority: Default::default(),
                 message: "Synthetic task request".into(),
                 recipient_agent_id: Some(recipient.id),
                 reply_to_sequence: None,
@@ -675,6 +1325,8 @@ fn operator_board_includes_direct_recipient_role() {
         )
         .unwrap();
     let request = board::Request {
+        participants: None,
+        broadcast_only: false,
         version: board::VERSION,
         workspace_id: "workspace-example".into(),
         session_id: "session-example".into(),
@@ -1142,7 +1794,8 @@ fn schema_one_upgrade_preserves_lineage_and_delegation_replay() {
         .db
         .with_connection(|connection| {
             connection.execute_batch(
-                "DROP INDEX swarm_board_channel_run; DROP INDEX swarm_board_shout_resource;
+                "DROP INDEX swarm_board_urgent; ALTER TABLE swarm_board_messages DROP COLUMN priority;
+            DROP INDEX swarm_board_channel_run; DROP INDEX swarm_board_shout_resource;
             ALTER TABLE swarm_board_messages DROP COLUMN channel;
             ALTER TABLE swarm_board_messages DROP COLUMN resource_key;
             ALTER TABLE swarm_board_messages DROP COLUMN posted_at_ms;
@@ -1182,7 +1835,8 @@ fn legacy_purpose_migration_preserves_inherited_validation_and_receipt_replay() 
     f.running("root-example");
     let child = f.child("root-example", "delegate-example");
     f.store.db.with_connection(|db| {
-        db.execute_batch("DROP INDEX swarm_board_channel_run; DROP INDEX swarm_board_shout_resource;
+        db.execute_batch("DROP INDEX swarm_board_urgent; ALTER TABLE swarm_board_messages DROP COLUMN priority;
+          DROP INDEX swarm_board_channel_run; DROP INDEX swarm_board_shout_resource;
           ALTER TABLE swarm_board_messages DROP COLUMN channel;
           ALTER TABLE swarm_board_messages DROP COLUMN resource_key;
           ALTER TABLE swarm_board_messages DROP COLUMN posted_at_ms;
@@ -1242,3 +1896,5 @@ fn incompatible_claimed_schema_one_is_left_unchanged() {
     })
     .unwrap();
 }
+
+mod holds;

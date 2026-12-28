@@ -6,13 +6,17 @@ use std::time::{Duration, Instant};
 pub(super) fn migrate(db: &HostDatabase) -> Result<()> {
     db.migrate_schema(
         "session-work-clock",
-        &["CREATE TABLE session_work_clocks (
+        &[
+            "CREATE TABLE session_work_clocks (
         job TEXT PRIMARY KEY REFERENCES session_recovery(id), turn_number INTEGER NOT NULL,
-        elapsed_ms INTEGER NOT NULL);"],
+        elapsed_ms INTEGER NOT NULL);",
+            "ALTER TABLE session_work_clocks ADD COLUMN prompt_at_ms INTEGER NOT NULL DEFAULT 0;",
+        ],
     )
 }
 
 pub(crate) struct WorkClock {
+    pub(crate) prompt_at_ms: u64,
     recovery: Arc<Recovery>,
     turn: i64,
     base: u64,
@@ -63,13 +67,17 @@ impl Recovery {
     }
 
     pub(crate) fn start_work_clock(&self, turn: i64) -> Result<WorkClock> {
-        let base = self.db.with_connection(|db| {
+        let (base, prompt_at_ms) = self.db.with_connection(|db| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let saved: Option<(i64, i64)> = tx.query_row(
-                "SELECT turn_number,elapsed_ms FROM session_work_clocks WHERE job=?1", [&self.id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+            let saved: Option<(i64, i64, i64)> = tx.query_row(
+                "SELECT turn_number,elapsed_ms,prompt_at_ms FROM session_work_clocks WHERE job=?1", [&self.id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             ).optional()?;
-            let base = if let Some((number, elapsed)) = saved {
+            let prompt_at_ms = match saved {
+                Some((number, _, at_ms)) if number == turn => u64::try_from(at_ms)?,
+                _ => crate::runner::now(),
+            };
+            let base = if let Some((number, elapsed, _)) = saved {
                 ensure!(number <= turn, "work clock cannot rewind a turn");
                 if number == turn { u64::try_from(elapsed)? } else { 0 }
             } else {
@@ -94,11 +102,11 @@ impl Recovery {
                 FROM session_recovery_tools WHERE job=?1 AND result IS NOT NULL
                 AND json_extract(result,'$.row.turn_number')=?2", params![self.id, turn], |row| row.get(0))?;
             let base = base.max(u64::try_from(tool_elapsed.unwrap_or(0))?);
-            tx.execute("INSERT INTO session_work_clocks(job,turn_number,elapsed_ms) VALUES(?1,?2,?3)
-                ON CONFLICT(job) DO UPDATE SET turn_number=excluded.turn_number,elapsed_ms=excluded.elapsed_ms",
-                params![self.id, turn, i64::try_from(base)?])?;
+            tx.execute("INSERT INTO session_work_clocks(job,turn_number,elapsed_ms,prompt_at_ms) VALUES(?1,?2,?3,?4)
+                ON CONFLICT(job) DO UPDATE SET turn_number=excluded.turn_number,elapsed_ms=excluded.elapsed_ms,prompt_at_ms=excluded.prompt_at_ms",
+                params![self.id, turn, i64::try_from(base)?, i64::try_from(prompt_at_ms)?])?;
             tx.commit()?;
-            Ok(base)
+            Ok((base, prompt_at_ms))
         })?;
         let started = Instant::now();
         let recovery = Arc::new(self.clone());
@@ -118,6 +126,7 @@ impl Recovery {
             }
         });
         Ok(WorkClock {
+            prompt_at_ms,
             recovery,
             turn,
             base,
@@ -140,6 +149,8 @@ mod tests {
         let recovery =
             Recovery::admit(&db, "turn-example", &SubmitSessionTurnRequest::default()).unwrap();
         let clock = recovery.start_work_clock(1).unwrap();
+        assert!(clock.prompt_at_ms > 0);
+        let prompt_at_ms = clock.prompt_at_ms;
         record(&recovery, 1, 90_000).unwrap();
         drop(clock);
         assert_eq!(recovery.work_time().unwrap(), (1, 90_000));
@@ -149,6 +160,7 @@ mod tests {
         };
         let clock = reopened.start_work_clock(1).unwrap();
         assert_eq!(clock.base, 90_000);
+        assert_eq!(clock.prompt_at_ms, prompt_at_ms);
         drop(clock);
         let next = reopened.start_work_clock(2).unwrap();
         assert_eq!(next.base, 0);

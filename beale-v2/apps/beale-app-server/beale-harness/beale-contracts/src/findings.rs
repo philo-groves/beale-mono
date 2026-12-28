@@ -7,6 +7,19 @@ pub const GET_PATH: &str = "/v1/findings/get";
 pub const CREATE_PATH: &str = "/v1/findings/create";
 pub const SESSION_PATH: &str = "/v1/findings/session";
 
+/// Canonical record reads, including the non-security research profile. This
+/// describes effects only; enabled tools, scope and review still control access.
+pub fn is_record_read(tool: &str) -> bool {
+    matches!(
+        tool,
+        "findings_query"
+            | "findings_read"
+            | "research_findings_query"
+            | "research_findings_read"
+            | "research_findings_history"
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -732,6 +745,37 @@ mod rating_tests {
             (200, Rating::Critical),
         ] {
             assert_eq!(Rating::from_score(score), expected, "{score}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod record_read_tests {
+    #[test]
+    fn record_reads_are_exact_names_not_mutations_or_execution() {
+        for tool in [
+            "findings_query",
+            "findings_read",
+            "research_findings_query",
+            "research_findings_read",
+            "research_findings_history",
+        ] {
+            assert!(super::is_record_read(tool));
+        }
+        for tool in [
+            "findings_create",
+            "findings_update",
+            "findings_complete_state",
+            "findings_reject",
+            "findings_reopen",
+            "findings_verify",
+            "research_findings_create",
+            "research_findings_update",
+            "research_findings_assess",
+            "findings_query_extra",
+            "read",
+        ] {
+            assert!(!super::is_record_read(tool));
         }
     }
 }

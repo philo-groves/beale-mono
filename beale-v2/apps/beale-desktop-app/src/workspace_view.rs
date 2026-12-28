@@ -1,3 +1,4 @@
+use rune::Tx;
 #[path = "surface_graph.rs"]
 mod surface_graph;
 #[path = "surface_web.rs"]
@@ -13,6 +14,54 @@ pub(crate) fn select_surface_filter(state: &mut State, value: &str) {
 
 pub(crate) fn surface_filter_menu(state: &State, theme: ThemeStyle<'_>) -> El {
     surface_graph::filter_menu(state, theme)
+}
+
+pub(crate) fn floating_filter(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
+    if state.primary_view != crate::PrimaryView::Workspace {
+        return None;
+    }
+    let (key, label, menu, active) = if graph_open(state) {
+        (
+            "workspace-surface-filter-control",
+            format!("Filter {}", state.workspace_mode().map_items_label()),
+            SelectionMenu::SurfaceFilter,
+            state.workspace_surface_focus != crate::workspace_surface_layout::Focus::All
+                || state.workspace_surface_explorer.show_out_of_scope,
+        )
+    } else if state.workspace_tab == WorkspaceTab::Findings
+        && state.workspace_mode() == beale_contracts::workspace_mode::WorkspaceMode::Security
+    {
+        (
+            "workspace-findings-filter-control",
+            "Filter findings".into(),
+            SelectionMenu::FindingsFilter,
+            state.workspace_findings.filters_active(),
+        )
+    } else {
+        return None;
+    };
+    Some(
+        el().key("workspace-floating-filter")
+            .pin(None, None, Some(24.0), Some(24.0))
+            .size(30.0, 30.0)
+            .child(
+                el().key(key)
+                    .role("button")
+                    .label(label.clone())
+                    .help(label)
+                    .size(30.0, 30.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(theme.color("#0d0d0d"))
+                    .border(1.0, theme.color("#2a2a2a").alpha(0.65))
+                    .child(icon(&crate::icons::FILTER, 16.0).color(if active {
+                        theme.accent()
+                    } else {
+                        theme.color("#bdbdbd")
+                    }))
+                    .on_press(move |state: &mut State| toggle_selection_menu(state, menu)),
+            ),
+    )
 }
 
 use crate::design::FadeText;
@@ -128,14 +177,12 @@ fn guidance_toggle(state: &State, labeled: bool, theme: ThemeStyle<'_>) -> El {
                 theme,
             )
         };
-        tabs = tabs.child(
-            button
-                .key(view.key())
-                .on_press_tx(move |state: &mut State, tx| {
-                    state.workspace_guidance_view = view;
-                    tx.scroll_to_y("workspace-scroll", 0.0);
-                }),
-        );
+        tabs = tabs.child(button.key(view.key()).on_press(
+            move |state: &mut State, tx: &mut Tx| {
+                state.workspace_guidance_view = view;
+                tx.scroll_to_y("workspace-scroll", 0.0);
+            },
+        ));
     }
     tabs
 }
@@ -205,7 +252,7 @@ fn tab_button(
     };
     button
         .key(tab.key())
-        .on_press_tx(move |state: &mut State, tx| {
+        .on_press(move |state: &mut State, tx: &mut Tx| {
             state.navigate_to(ViewLocation::Workspace(id, tab));
             tx.scroll_to_y("workspace-scroll", 0.0);
         })
@@ -252,14 +299,6 @@ fn surface_type_id(kind: i32) -> &'static str {
     }
 }
 
-fn scope_state_label(value: i32) -> &'static str {
-    match SurfaceScopeState::try_from(value) {
-        Ok(SurfaceScopeState::Candidate) => "Candidate",
-        Ok(SurfaceScopeState::Approved) => "Approved",
-        _ => "Unknown",
-    }
-}
-
 pub(crate) fn surface_value(surface: &WorkspaceSurface) -> &str {
     surface
         .definition
@@ -270,13 +309,6 @@ pub(crate) fn surface_value(surface: &WorkspaceSurface) -> &str {
 
 fn surface_scope(surface: &WorkspaceSurface) -> i32 {
     surface.definition.as_ref().map_or(0, |item| item.scope)
-}
-
-fn surface_scope_state(surface: &WorkspaceSurface) -> i32 {
-    surface
-        .definition
-        .as_ref()
-        .map_or(0, |item| item.scope_state)
 }
 
 fn surface_kind(surface: &WorkspaceSurface) -> i32 {
@@ -300,15 +332,6 @@ fn surface_revision(surface: &WorkspaceSurface) -> u64 {
 
 fn surface_updated_at(surface: &WorkspaceSurface) -> u64 {
     surface.lineage.last().map_or(0, |event| event.at_ms)
-}
-
-fn approve_surface_scope(state: &mut State, index: usize) {
-    if state.workspace_save_busy.is_none()
-        && let Some(surface) = state.workspace_surface_edits.get_mut(index)
-        && let Some(definition) = &mut surface.definition
-    {
-        definition.scope_state = SurfaceScopeState::Approved as i32;
-    }
 }
 
 fn open_surface_editor(state: &mut State, index: Option<usize>, scope: DraftScope) {
@@ -435,7 +458,7 @@ fn foundation(state: &State, details: &WorkspaceDetails, theme: ThemeStyle<'_>) 
                             )
                             .key("workspace-logo-upload")
                             .disabled(busy)
-                            .on_press_tx(crate::workspace_logo::choose),
+                            .on_press(crate::workspace_logo::choose),
                         )
                         .child(
                             form_button("Remove", theme)
@@ -501,6 +524,7 @@ fn agents_guidance(state: &State, theme: ThemeStyle<'_>) -> El {
             .child(
                 text_input(&state.workspace_guidance_edit, ui_font(14.0, 400.0))
                     .key("saved-workspace-guidance-input")
+                    .label("Workspace guidance")
                     .w_full()
                     .padding(10.0)
                     .color(theme.color("#e2e2e2"))
@@ -566,6 +590,7 @@ pub(crate) fn name_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             field(
                 &state.workspace_name_dialog_value,
                 "saved-workspace-name-dialog-input",
+                "Workspace name",
                 "Name",
                 theme,
                 |state| &mut state.workspace_name_dialog_value,
@@ -655,24 +680,7 @@ fn surface_icon(kind: i32) -> &'static Icon {
 
 fn network(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32, header: El) -> El {
     let busy = state.workspace_save_busy.is_some() || state.workspace_surface_loading;
-    let empty = state
-        .workspace_details
-        .as_ref()
-        .is_some_and(|d| d.surfaces.is_empty());
-    let mut actions = row()
-        .gap(8.0)
-        .child(
-            form_button("Export Map", theme)
-                .key("surface-export")
-                .disabled(busy)
-                .on_press_tx(crate::surface_transfer::export),
-        )
-        .child(
-            form_button("Import Map Copy", theme)
-                .key("surface-import")
-                .disabled(busy || !empty)
-                .on_press_tx(crate::surface_transfer::import_copy),
-        );
+    let mut actions = row().gap(8.0);
     if state
         .workspace_surface_job
         .as_ref()
@@ -717,7 +725,7 @@ fn network(state: &State, theme: ThemeStyle<'_>, width: f32, height: f32, header
         );
     el().size(width, height)
         .child(
-            surface_graph::render(state, theme, width, (height - 96.0).max(160.0), header)
+            surface_graph::render(state, theme, width, height.max(160.0), header)
                 .absolute(0.0, 0.0),
         )
         .child(status)
@@ -782,11 +790,6 @@ pub(crate) fn surface_canvas_details(state: &State, theme: ThemeStyle<'_>) -> El
         Ok(SurfaceScope::OutOfScope) => theme.color("#e07676"),
         _ => theme.color("#dca15f"),
     };
-    let review_color = if surface_scope_state(surface) == SurfaceScopeState::Approved as i32 {
-        theme.color("#77bf93")
-    } else {
-        theme.color("#dca15f")
-    };
     let mut details = col()
         .key("surface-canvas-details")
         .w_full()
@@ -819,16 +822,6 @@ pub(crate) fn surface_canvas_details(state: &State, theme: ThemeStyle<'_>) -> El
                             text(surface_graph::scope(surface))
                                 .font(ui_font(12.0, 500.0))
                                 .color(scope_color),
-                        )
-                        .child(
-                            text("·")
-                                .font(ui_font(12.0, 400.0))
-                                .color(theme.color("#929292")),
-                        )
-                        .child(
-                            text(scope_state_label(surface_scope_state(surface)))
-                                .font(ui_font(12.0, 500.0))
-                                .color(review_color),
                         ),
                 )
                 .child(
@@ -850,14 +843,6 @@ pub(crate) fn surface_canvas_details(state: &State, theme: ThemeStyle<'_>) -> El
         .center_y()
         .gap(8.0);
     let mut has_actions = false;
-    if surface_scope_state(surface) != SurfaceScopeState::Approved as i32 {
-        actions = actions.child(
-            form_button("Approve Scope", theme)
-                .key("workspace-surface-approve-scope")
-                .on_press(move |state: &mut State| approve_surface_scope(state, index)),
-        );
-        has_actions = true;
-    }
     if state.workspace_surface_edits.len() > 1 {
         let connecting = state.workspace_surface_connecting == Some(index);
         actions = actions.child(
@@ -1186,6 +1171,7 @@ pub(crate) fn relationship_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 
                     field(
                         &state.workspace_surface_relationship_label,
                         "workspace-surface-relationship-input",
+                        "Relationship",
                         "e.g. calls",
                         theme,
                         |state| &mut state.workspace_surface_relationship_label,
@@ -1198,6 +1184,7 @@ pub(crate) fn relationship_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 
                     field(
                         &state.workspace_surface_relationship_type_id,
                         "workspace-surface-relationship-type",
+                        "Relationship type",
                         "contains",
                         theme,
                         |state| &mut state.workspace_surface_relationship_type_id,
@@ -1431,6 +1418,7 @@ pub(crate) fn rule_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             field(
                 &state.workspace_rule_input,
                 "saved-workspace-rule-input",
+                "New rule",
                 "Enter a rule",
                 theme,
                 |state| &mut state.workspace_rule_input,
@@ -1691,6 +1679,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
                 field(
                     &state.workspace_surface_value,
                     "saved-workspace-surface-input",
+                    "Surface identifier",
                     "Enter identifier",
                     theme,
                     |state| &mut state.workspace_surface_value,
@@ -1703,6 +1692,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
                 field(
                     &state.workspace_surface_type_id,
                     "saved-workspace-surface-type-id",
+                    "Specific type",
                     state.workspace_mode().map_types()[0],
                     theme,
                     |state| &mut state.workspace_surface_type_id,
@@ -1715,6 +1705,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
                 field(
                     &state.workspace_surface_name,
                     "saved-workspace-surface-name",
+                    "Name",
                     "Display name",
                     theme,
                     |state| &mut state.workspace_surface_name,
@@ -1727,6 +1718,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
                 field(
                     &state.workspace_surface_locator_kind,
                     "saved-workspace-surface-locator-kind",
+                    "Locator kind",
                     "freeform",
                     theme,
                     |state| &mut state.workspace_surface_locator_kind,
@@ -1739,6 +1731,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
                 field(
                     &state.workspace_surface_locator_value,
                     "saved-workspace-surface-locator",
+                    "Locator",
                     "Locator value",
                     theme,
                     |state| &mut state.workspace_surface_locator_value,
@@ -1751,6 +1744,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
                 field(
                     &state.workspace_surface_description,
                     "saved-workspace-surface-description",
+                    "Description",
                     "Description",
                     theme,
                     |state| &mut state.workspace_surface_description,
@@ -1775,6 +1769,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         body = body.child(field(
             &state.workspace_research_question,
             "map-question",
+            "Research question",
             "Research question (optional)",
             theme,
             |s| &mut s.workspace_research_question,
@@ -1782,6 +1777,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         body = body.child(field(
             &state.workspace_research_assumptions,
             "map-assumptions",
+            "Assumptions",
             "Assumptions, one per line",
             theme,
             |s| &mut s.workspace_research_assumptions,
@@ -1789,6 +1785,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         body = body.child(field(
             &state.workspace_research_alternatives,
             "map-alternatives",
+            "Alternatives",
             "Alternatives, one per line",
             theme,
             |s| &mut s.workspace_research_alternatives,
@@ -1796,6 +1793,7 @@ pub(crate) fn surface_dialog(state: &State, scope: DraftScope, theme: ThemeStyle
         body = body.child(field(
             &state.workspace_research_plan,
             "map-validation-plan",
+            "Validation plan",
             "How would this question be resolved?",
             theme,
             |s| &mut s.workspace_research_plan,
@@ -1961,7 +1959,34 @@ pub(crate) fn header_add_button(
     action: fn(&mut State),
     enabled: bool,
 ) -> El {
-    let button = row()
+    header_action_button(
+        key,
+        (label, &PLUS),
+        help,
+        width,
+        theme,
+        HeaderAction::Simple(action),
+        enabled,
+    )
+}
+
+#[derive(Clone, Copy)]
+enum HeaderAction {
+    Simple(fn(&mut State)),
+    WithTx(fn(&mut State, &mut Tx)),
+}
+
+fn header_action_button(
+    key: &'static str,
+    content: (&'static str, &'static Icon),
+    help: &'static str,
+    width: f32,
+    theme: ThemeStyle<'_>,
+    action: HeaderAction,
+    enabled: bool,
+) -> El {
+    let (label, glyph) = content;
+    let mut button = row()
         .key(key)
         .role("button")
         .label(help)
@@ -1974,18 +1999,24 @@ pub(crate) fn header_add_button(
         .fill(theme.color("#0d0d0d"))
         .border(1.0, theme.color("#2a2a2a").alpha(0.65))
         .hover(theme.color("#303030"))
-        .child(icon(&PLUS, crate::design::TAB_ICON_SIZE).color(theme.color("#bdbdbd")))
-        .child(
+        .child(icon(glyph, crate::design::TAB_ICON_SIZE).color(theme.color("#bdbdbd")));
+    if !label.is_empty() {
+        button = button.child(
             text(label)
                 .font(ui_font(13.0, 550.0))
                 .color(theme.color("#bdbdbd")),
         );
+    }
     let button = if enabled {
-        button.on_press(action)
+        button.on_press(move |state: &mut State, tx: &mut Tx| match action {
+            HeaderAction::Simple(action) => action(state),
+            HeaderAction::WithTx(action) => action(state, tx),
+        })
     } else {
-        button
+        button.disabled(true).opacity(0.45)
     };
-    el().size(width, 40.0).self_start().center().child(button)
+    let control = el().size(width, 40.0).self_start().center().child(button);
+    if enabled { control } else { control.help(help) }
 }
 
 pub(crate) fn render(
@@ -2043,6 +2074,9 @@ pub(crate) fn render(
             24.0
         };
     let add_action_width = match state.workspace_tab {
+        WorkspaceTab::Surfaces if surface_graph_open && page_width < 600.0 => {
+            crate::design::CONTROL_HEIGHT
+        }
         WorkspaceTab::Surfaces if surface_graph_open => {
             crate::design::segmented_tab_width(state.workspace_mode().map_add_label(), true)
         }
@@ -2052,35 +2086,39 @@ pub(crate) fn render(
         }
         _ => 0.0,
     };
-    let rejected_count = if state.workspace_tab == WorkspaceTab::Findings
-        && state.workspace_mode() == beale_contracts::workspace_mode::WorkspaceMode::Security
-        && state.workspace_findings.loaded
-    {
-        state
-            .workspace_findings
-            .records
-            .iter()
-            .filter(|record| record.status == beale_contracts::findings::Status::Rejected)
-            .count()
-    } else {
-        0
-    };
-    let rejected_label = format!("{rejected_count} Rejected");
-    let rejected_button_width = if rejected_count > 0 {
-        rune::text::measure(&rejected_label, &[], ui_font(12.0, 500.0), None).0 + 20.0
-    } else {
-        0.0
-    };
-    let rejected_action_width = if rejected_count > 0 {
-        rejected_button_width + 12.0
-    } else {
-        0.0
-    };
+    let transfer_busy = state.workspace_save_busy.is_some()
+        || state.workspace_surface_loading
+        || state.workspace_details_loading;
+    let import_available = !transfer_busy
+        && state
+            .workspace_details
+            .as_ref()
+            .is_some_and(|details| details.surfaces.is_empty());
+    let export_visible = state
+        .workspace_details
+        .as_ref()
+        .is_some_and(|details| !details.surfaces.is_empty());
+    let transfer_labels = page_width >= 1000.0;
+    let transfer_widths = [
+        ("Export Map", export_visible),
+        ("Import Map", import_available),
+    ]
+    .map(|(label, visible)| {
+        if !surface_graph_open || !visible {
+            0.0
+        } else if transfer_labels {
+            crate::design::segmented_tab_width(label, true)
+        } else {
+            crate::design::CONTROL_HEIGHT
+        }
+    });
+    let transfer_gaps = 12.0 * transfer_widths.iter().filter(|width| **width > 0.0).count() as f32;
     let labeled = page_width
         - labeled_width
         - secondary_toggle_width
         - add_action_width
-        - rejected_action_width
+        - transfer_widths.iter().sum::<f32>()
+        - transfer_gaps
         - header_gaps
         >= TITLE_MIN_WIDTH_BESIDE_LABELS;
     let tabs_width = if labeled {
@@ -2145,13 +2183,45 @@ pub(crate) fn render(
         };
         header = header.child(header_add_button(
             "saved-workspace-add-in-scope-surface",
-            state.workspace_mode().map_add_label(),
+            if page_width < 600.0 {
+                ""
+            } else {
+                state.workspace_mode().map_add_label()
+            },
             help,
             add_action_width,
             theme,
             |state| open_surface_editor(state, None, DraftScope::InScope),
             state.workspace_save_busy.is_none(),
         ));
+        if export_visible {
+            header = header.child(header_action_button(
+                "surface-export",
+                (
+                    if transfer_labels { "Export Map" } else { "" },
+                    &crate::icons::ARROW_UP,
+                ),
+                "Export Map",
+                transfer_widths[0],
+                theme,
+                HeaderAction::WithTx(crate::surface_transfer::export),
+                !transfer_busy,
+            ));
+        }
+        if import_available {
+            header = header.child(header_action_button(
+                "surface-import",
+                (
+                    if transfer_labels { "Import Map" } else { "" },
+                    &crate::icons::ARROW_DOWN,
+                ),
+                "Import Map: Choose a .beale export to copy into this empty workspace.",
+                transfer_widths[1],
+                theme,
+                HeaderAction::WithTx(crate::surface_transfer::import_copy),
+                true,
+            ));
+        }
     } else if state.workspace_tab == WorkspaceTab::Findings {
         header = header.child(crate::findings_view::mode_toggle(state, labeled, theme));
         header = header.child(header_add_button(
@@ -2163,32 +2233,6 @@ pub(crate) fn render(
             crate::findings_view::open_create,
             true,
         ));
-        if rejected_count > 0 {
-            header = header.child(
-                el().size(rejected_button_width, 40.0)
-                    .self_start()
-                    .center()
-                    .child(
-                        row()
-                            .key("workspace-rejected-findings")
-                            .role("button")
-                            .label(format!("Show {rejected_count} rejected findings"))
-                            .help("Show rejected findings")
-                            .size(rejected_button_width, 36.0)
-                            .px(10.0)
-                            .center_y()
-                            .radius(8.0)
-                            .continuous_corners()
-                            .hover(theme.color("#222222"))
-                            .child(
-                                text(rejected_label)
-                                    .font(ui_font(12.0, 500.0))
-                                    .color(theme.color("#999999")),
-                            )
-                            .on_press(crate::findings_view::open_rejected),
-                    ),
-            );
-        }
     } else if state.workspace_tab == WorkspaceTab::Rules {
         header = header.child(guidance_toggle(state, labeled, theme));
         if state.workspace_guidance_view == GuidanceView::Rules {
@@ -2328,26 +2372,6 @@ pub(crate) fn render(
                     ),
             );
         }
-        if state.workspace_tab == WorkspaceTab::Surfaces {
-            page = page.child(
-                row()
-                    .gap(8.0)
-                    .child(
-                        form_button("Export Map", theme)
-                            .disabled(saving || state.workspace_surface_loading)
-                            .on_press_tx(crate::surface_transfer::export),
-                    )
-                    .child(
-                        form_button("Import Map Copy", theme)
-                            .disabled(
-                                saving
-                                    || state.workspace_surface_loading
-                                    || !details.surfaces.is_empty(),
-                            )
-                            .on_press_tx(crate::surface_transfer::import_copy),
-                    ),
-            );
-        }
         if !state.workspace_save_error.is_empty() {
             page = page.child(
                 text(state.workspace_save_error.clone())
@@ -2452,26 +2476,31 @@ mod scope_state_tests {
     }
 
     #[test]
-    fn operator_approval_updates_candidate_surface() {
-        let mut state = State {
-            workspace_surface_edits: vec![WorkspaceSurface {
-                definition: Some(SurfaceDefinition {
-                    research_question: None,
-                    scope_state: SurfaceScopeState::Candidate as i32,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
-            ..State::default()
-        };
-        approve_surface_scope(&mut state, 0);
-        assert_eq!(
+    fn legacy_review_states_do_not_require_surface_approval() {
+        for review in [
+            SurfaceScopeState::Unknown,
+            SurfaceScopeState::Candidate,
+            SurfaceScopeState::Approved,
+        ] {
+            let mut state = crate::visual_preview::fixture("surfaces");
+            state.workspace_surface_selected = Some(0);
             state.workspace_surface_edits[0]
                 .definition
-                .as_ref()
+                .as_mut()
                 .unwrap()
-                .scope_state,
-            SurfaceScopeState::Approved as i32
-        );
+                .scope_state = review as i32;
+            let mut runtime = Runtime::new(
+                state,
+                |state, _| surface_canvas_details(state, state.appearance.style()),
+                (800.0, 700.0),
+                Env::new(true, 1.0),
+            );
+            runtime.frame(0.0);
+            assert!(runtime.find("workspace-surface-approve-scope").is_none());
+            assert!(!runtime.elements().iter().any(|element| matches!(
+                element.text.as_deref(),
+                Some("Candidate" | "Approved" | "Approve Scope")
+            )));
+        }
     }
 }

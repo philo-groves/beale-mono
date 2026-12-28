@@ -77,6 +77,18 @@ fn create(state: &SessionState, owner: &Owner<'_>, mut request: Request) -> Resu
         "Question or action is invalid or too large; split the request."
     );
     let id = key(owner, &request);
+    let timing_saved = if owner.assignment.is_none() {
+        crate::runner::Journal::timing_owner(
+            &state.db,
+            owner.workspace,
+            owner.session,
+            owner.agent,
+            owner.operation,
+        )?
+    } else {
+        None
+    };
+    let timing_assignment = owner.assignment.or(timing_saved.as_ref());
     state.db.with_connection(|db| {
         let tx = db.transaction()?;
         let previous: Option<String> = tx.query_row("SELECT document FROM session_questions WHERE id=?1 AND workspace_id=?2 AND session_id=?3", params![id,owner.workspace,owner.session], |r| r.get(0)).optional()?;
@@ -96,7 +108,10 @@ fn create(state: &SessionState, owner: &Owner<'_>, mut request: Request) -> Resu
             stored
         };
         if let Some(assignment) = owner.assignment {
-            tx.execute("UPDATE runner_operations SET state='waiting_user' WHERE assignment_id=?1 AND id=?2 AND state='running'", params![assignment.lease.assignment_id,owner.operation])?;
+            tx.execute("UPDATE runner_operations SET state='waiting_user',updated_at_ms=?3 WHERE assignment_id=?1 AND id=?2 AND state='running'", params![assignment.lease.assignment_id,owner.operation,crate::time_limit::now_ms()])?;
+        }
+        if let Some(assignment)=timing_assignment {
+            crate::runner::timings::transition(&tx,&assignment.lease.assignment_id,owner.operation,assignment.lease.epoch,Some(beale_contracts::timing::Phase::OperatorWait),crate::runner::now())?;
         }
         tx.commit()?;
         Ok(stored)
@@ -155,6 +170,14 @@ fn cancel(db: &HostDatabase, id: &str) -> Result<()> {
     })
 }
 
+#[cfg(feature = "swarm")]
+pub(crate) fn cancel_sleep_reviews(db: &HostDatabase, owner: &Owner<'_>) -> Result<()> {
+    db.with_connection(|db| {
+        db.execute("UPDATE session_questions SET cancelled=1 WHERE workspace_id=?1 AND session_id=?2 AND operation_id=?3 AND answer IS NULL AND assignment_id IS NULL AND json_extract(document,'$.question.agent_role')=?4",params![owner.workspace,owner.session,owner.operation,owner.role])?;
+        Ok(())
+    })
+}
+
 fn resume_operation(state: &SessionState, owner: &Owner<'_>) -> Result<()> {
     if let Some(assignment) = owner.assignment {
         state.db.with_connection(|db| {
@@ -162,7 +185,8 @@ fn resume_operation(state: &SessionState, owner: &Owner<'_>) -> Result<()> {
             let document: String = tx.query_row("SELECT document FROM runner_assignments WHERE id=?1 AND completed=0", [&assignment.lease.assignment_id], |r| r.get(0))?;
             let current: Assignment = serde_json::from_str(&document)?;
             ensure!(current.lease == assignment.lease, "Question assignment lease changed.");
-            tx.execute("UPDATE runner_operations SET state='running' WHERE assignment_id=?1 AND id=?2 AND state='waiting_user'", params![assignment.lease.assignment_id,owner.operation])?;
+            tx.execute("UPDATE runner_operations SET state='running',updated_at_ms=?3 WHERE assignment_id=?1 AND id=?2 AND state='waiting_user'", params![assignment.lease.assignment_id,owner.operation,crate::time_limit::now_ms()])?;
+            crate::runner::timings::transition(&tx,&assignment.lease.assignment_id,owner.operation,assignment.lease.epoch,Some(beale_contracts::timing::Phase::ToolExecution),crate::runner::now())?;
             tx.commit()?;
             Ok(())
         })?;
@@ -184,8 +208,36 @@ pub(crate) async fn wait_answer(
     owner: &Owner<'_>,
     request: Request,
 ) -> Result<(Question, Answer)> {
+    wait_answer_with_advice(
+        state,
+        owner,
+        request,
+        |state, stored| async move { delegate_question(&state, &stored).await },
+        std::time::Duration::from_secs(90),
+    )
+    .await
+}
+
+async fn wait_answer_with_advice<F, Fut>(
+    state: &SessionState,
+    owner: &Owner<'_>,
+    request: Request,
+    advise: F,
+    advice_timeout: std::time::Duration,
+) -> Result<(Question, Answer)>
+where
+    F: Fn(SessionState, Stored) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<String>> + Send + 'static,
+{
     let stored = create(state, owner, request)?;
-    let delegate = state.db.session_compute(owner.session)?.is_oai948();
+    // Task questions must not park ordinary research indefinitely. Explicit
+    // review questions retain their operator-answer requirement; the scoped
+    // discovery profile keeps its existing advisory re-review path.
+    // A concrete action on Kind::Question is an interrupted-effect acknowledgement.
+    let delegate = match stored.question.kind {
+        Kind::Question => stored.question.action.is_empty(),
+        Kind::Review => state.db.session_compute(owner.session)?.is_oai948(),
+    };
     // Dropping an interrupted wait cancels its inference; the durable lease rearms on recovery.
     let mut delegation: Option<DelegationTask> = None;
     loop {
@@ -221,15 +273,14 @@ pub(crate) async fn wait_answer(
         {
             let state = state.clone();
             let stored = stored.clone();
+            let advise = advise.clone();
             delegation = Some(DelegationTask(tokio::spawn(async move {
-                let resolution = tokio::time::timeout(
-                    std::time::Duration::from_secs(90),
-                    delegate_question(&state, &stored),
-                )
-                .await;
+                let resolution =
+                    tokio::time::timeout(advice_timeout, advise(state.clone(), stored.clone()))
+                        .await;
                 let text = match resolution {
                     Ok(Ok(text)) => text,
-                    _ => "Guardian could not resolve this question within its bounded attempt. Do not assume consent or facts. Record the affected surface as limited with this unresolved question and continue independent authorized work.".into(),
+                    _ => "Guardian could not resolve this question within its bounded attempt. No operator answer, fact or consent was obtained. Leave the question-dependent action unresolved, record the affected branch's limitation, and continue independent authorized work. Do not repeat the question or bypass a held or denied action.".into(),
                 };
                 finish_delegation(&state, &stored, &text)
             })));
@@ -284,6 +335,7 @@ pub(crate) async fn review(
     let lost_ownership = |error: anyhow::Error| {
         beale_host_log::error!("could not record pending tool review: {error:#}");
         beale_safety::ReviewDecision {
+            failure: None,
             approved: false,
             reviewed: false,
             reason: "Review unavailable: the pending operation could not be verified. The tool was not run.".into(),
@@ -293,8 +345,32 @@ pub(crate) async fn review(
     if let Err(error) = set_reviewing(true) {
         return lost_ownership(error);
     }
+    let timing_saved = if owner.assignment.is_none() {
+        crate::runner::Journal::timing_owner(
+            &state.db,
+            owner.workspace,
+            owner.session,
+            owner.agent,
+            owner.operation,
+        )
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    let timing_assignment = owner.assignment.or(timing_saved.as_ref());
+    let request = beale_safety::ReviewRequest {
+        agent: Some(beale_safety::ReviewAgent {
+            id: owner.agent,
+            role: owner.role,
+            parent_agent_id: owner
+                .assignment
+                .and_then(|assignment| assignment.parent_agent_id.as_deref()),
+        }),
+        ..request
+    };
     let decision = review_using(state, owner, &request, |context| async move {
-        beale_safety::review_with_recovery(
+        beale_safety::review_with_timing(
             &state.db,
             &state.provider,
             &state.credentials,
@@ -309,6 +385,33 @@ pub(crate) async fn review(
                     beale_host_log::error!(
                         "could not publish tool review recovery notice: {error:#}"
                     );
+                }
+            },
+            |stage| {
+                #[cfg(feature = "swarm")]
+                if let Some(assignment) = owner.assignment
+                    && let Err(error) = crate::runner::Journal::review_stage(
+                        &state.db,
+                        assignment,
+                        owner.operation,
+                        stage,
+                    )
+                {
+                    beale_host_log::error!("could not record reviewer stage: {error:#}");
+                }
+                #[cfg(not(feature = "swarm"))]
+                let _ = stage;
+            },
+            |phase| {
+                if let Some(assignment) = timing_assignment
+                    && let Err(error) = crate::runner::Journal::timing_phase(
+                        &state.db,
+                        assignment,
+                        owner.operation,
+                        phase,
+                    )
+                {
+                    beale_host_log::error!("could not record review phase timing: {error:#}");
                 }
             },
         )
@@ -365,6 +468,7 @@ where
         }
         Err(error) => {
             return beale_safety::ReviewDecision {
+                failure: None,
                 approved: false,
                 reviewed: true,
                 reason: error.to_string(),
@@ -385,6 +489,7 @@ where
             }
             if let Err(error) = resume_operation(state, owner) {
                 return beale_safety::ReviewDecision {
+                    failure: None,
                     approved: false,
                     reviewed: true,
                     reason: error.to_string(),
@@ -394,6 +499,7 @@ where
             decision
         }
         Err(error) => beale_safety::ReviewDecision {
+            failure: None,
             approved: false,
             reviewed: true,
             reason: error.to_string(),
@@ -506,7 +612,7 @@ impl Drop for DelegationTask {
     }
 }
 fn claim_delegation(db: &HostDatabase, id: &str, now: i64) -> Result<bool> {
-    db.with_connection(|db|Ok(db.execute("UPDATE session_questions SET delegated_at_ms=?2 WHERE id=?1 AND answer IS NULL AND cancelled=0 AND created_ms<=?3 AND (delegated_at_ms IS NULL OR delegated_at_ms<=?4)",params![id,i64::try_from(now)?,i64::try_from(now.saturating_sub(DELEGATE_AFTER_MS))?,i64::try_from(now.saturating_sub(120_000))?])?==1))
+    db.with_connection(|db|Ok(db.execute("UPDATE session_questions SET delegated_at_ms=?2 WHERE id=?1 AND answer IS NULL AND cancelled=0 AND created_ms<=?3 AND (delegated_at_ms IS NULL OR delegated_at_ms<=?4)",params![id,now,now.saturating_sub(DELEGATE_AFTER_MS),now.saturating_sub(120_000)])?==1))
 }
 fn finish_delegation(state: &SessionState, stored: &Stored, text: &str) -> Result<()> {
     if state.db.session_archived(&stored.question.session_id)?
@@ -529,37 +635,28 @@ fn finish_delegation(state: &SessionState, stored: &Stored, text: &str) -> Resul
     })
 }
 async fn delegate_question(state: &SessionState, stored: &Stored) -> Result<String> {
-    let assignment = stored
-        .assignment_id
-        .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("Question has no assignment"))?;
-    let profile: crate::runner::Profile = state.db.with_connection(|db| {
-        let document: String = db.query_row(
-            "SELECT profile FROM runner_assignments WHERE id=?1",
-            [assignment],
-            |r| r.get(0),
-        )?;
-        Ok(serde_json::from_str(&document)?)
-    })?;
+    let (profile, workspace, assignment) = delegation_profile(state, stored)?;
     let (provider, mode) = crate::runner::profile_route(&profile)?;
     let model = crate::runner::profile_model(&profile, provider)?;
-    let workspace = state
-        .db
-        .session(&stored.question.session_id)?
-        .ok_or_else(|| anyhow::anyhow!("Question session unavailable"))?
-        .session
-        .workspace_id;
+    let current_prompt = crate::runner::current_session_prompt(state, &stored.question.session_id)?;
     let context = crate::tool_runtime::operator_review_context(
         state,
         &workspace,
         &stored.question.session_id,
-        None,
+        current_prompt.as_deref(),
     )?;
     let arguments = serde_json::to_value(&stored.question)?;
     beale_safety::resolve_unanswered_question(
         &state.provider,
         &state.credentials,
         beale_safety::ReviewRequest {
+            agent: assignment
+                .as_ref()
+                .map(|assignment| beale_safety::ReviewAgent {
+                    id: &assignment.agent_id,
+                    role: &assignment.role,
+                    parent_agent_id: assignment.parent_agent_id.as_deref(),
+                }),
             provider,
             mode,
             model: &model,
@@ -568,9 +665,46 @@ async fn delegate_question(state: &SessionState, stored: &Stored) -> Result<Stri
             arguments: &arguments,
             workspace_context: &context,
             recent_tool_calls: &[],
+            inspector: None,
         },
     )
     .await
+}
+
+fn delegation_profile(
+    state: &SessionState,
+    stored: &Stored,
+) -> Result<(crate::runner::Profile, String, Option<Assignment>)> {
+    state.db.with_connection(|db| {
+        let workspace: String = db.query_row(
+            "SELECT workspace_id FROM session_questions WHERE id=?1 AND session_id=?2",
+            params![stored.question.id, stored.question.session_id], |row| row.get(0),
+        )?;
+        if let Some(id) = &stored.assignment_id {
+            let (profile, document): (String, String) = db.query_row(
+                "SELECT profile,document FROM runner_assignments WHERE id=?1 AND completed=0",
+                [id], |row| Ok((row.get(0)?,row.get(1)?)),
+            )?;
+            let assignment: Assignment = serde_json::from_str(&document)?;
+            ensure!(assignment.workspace_id == workspace && assignment.session_id == stored.question.session_id, "Question assignment ownership changed");
+            return Ok((serde_json::from_str(&profile)?, workspace, Some(assignment)));
+        }
+        // Native main agents have an active turn, not a guest assignment. This
+        // also works before the first session turn has been committed.
+        let turn = stored.turn_id.as_deref().ok_or_else(|| anyhow::anyhow!("Question has no active turn"))?;
+        let current: Vec<u8> = db.query_row(
+            "SELECT current FROM session_recovery WHERE id=?1 AND session_key=?2 AND done=0 AND stopped=0",
+            params![turn, stored.question.session_id], |row| row.get(0),
+        )?;
+        let request: beale_contracts::v1::SubmitSessionTurnRequest = prost::Message::decode(current.as_slice())?;
+        ensure!(request.workspace_id == workspace, "Question turn workspace changed");
+        Ok((crate::runner::Profile {
+            id:"question-advice".into(), provider:request.provider, method:request.method,
+            model:request.model, reasoning_effort:request.reasoning_effort,
+            // Native custom model names already contain their provider qualifier.
+            custom_provider_id:String::new(),
+        }, workspace, None))
+    })
 }
 
 #[cfg(test)]
@@ -608,6 +742,227 @@ mod timeout_tests {
             },
         )
         .unwrap()
+    }
+
+    fn replay(stored: &Stored) -> Request {
+        Request {
+            draft: stored.question.draft.clone(),
+            kind: stored.question.kind,
+            action: stored.question.action.clone(),
+            fingerprint: "example-fingerprint".into(),
+        }
+    }
+    fn owner() -> Owner<'static> {
+        Owner {
+            workspace: "workspace-example",
+            session: "session-example",
+            agent: "scout-example",
+            role: "scout",
+            operation: "question-example",
+            assignment: None,
+        }
+    }
+    fn age_question(state: &SessionState) {
+        state
+            .db
+            .with_connection(|db| {
+                db.execute(
+                    "UPDATE session_questions SET created_ms=?1",
+                    [crate::time_limit::now_ms() - DELEGATE_AFTER_MS - 1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn classic_task_question_resumes_with_advice_without_inventing_an_operator_answer() {
+        let (root, state) = fixture();
+        let stored = question(&state);
+        age_question(&state);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copy = calls.clone();
+        let result = wait_answer_with_advice(&state, &owner(), replay(&stored), move |_, _| {
+            copy.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok("Inspect permitted compute and prepare the example artifact. No operator facts or consent were obtained.".into()))
+        }, std::time::Duration::from_secs(1)).await.unwrap();
+        assert_eq!(result.0.id, stored.question.id);
+        assert!(matches!(result.1, Answer::Delegated { .. }));
+        assert!(!result.1.valid(&result.0.draft));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            pending(&state, "session-example")
+                .unwrap()
+                .questions
+                .is_empty()
+        );
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn advice_timeout_returns_no_consent_and_does_not_park_the_agent() {
+        let (root, state) = fixture();
+        let stored = question(&state);
+        age_question(&state);
+        let (_, answer) = wait_answer_with_advice(
+            &state,
+            &owner(),
+            replay(&stored),
+            |_, _| std::future::pending::<Result<String>>(),
+            std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        let Answer::Delegated { text } = answer else {
+            panic!("Advice was not distinguished from an operator answer")
+        };
+        assert!(text.contains("No operator answer, fact or consent was obtained"));
+        assert!(text.contains("question-dependent action unresolved"));
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn review_and_interrupted_effect_questions_still_require_operator_input() {
+        for kind in [Kind::Review, Kind::Question] {
+            let (root, state) = fixture();
+            let seed = question(&state);
+            let mut request = replay(&seed);
+            request.kind = kind;
+            request.action = "Inspect the interrupted synthetic operation before acknowledging its unknown outcome.".into();
+            request.fingerprint = format!("operator-required-{kind:?}");
+            let stored = create(&state, &owner(), replay_review(&request)).unwrap();
+            age_question(&state);
+            let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let copy = calls.clone();
+            let asking = owner();
+            let wait = wait_answer_with_advice(
+                &state,
+                &asking,
+                request,
+                move |_, _| {
+                    copy.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    std::future::ready(Ok("Not an operator answer".into()))
+                },
+                std::time::Duration::from_millis(10),
+            );
+            let reply = async {
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+                save_answer(
+                    &state,
+                    &AnswerRequest {
+                        session_id: stored.question.session_id.clone(),
+                        question_id: stored.question.id.clone(),
+                        answer: Answer::Option { index: 1 },
+                    },
+                )
+                .unwrap();
+            };
+            let (result, ()) = tokio::join!(wait, reply);
+            assert_eq!(result.unwrap().1, Answer::Option { index: 1 });
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            drop(state);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+    fn replay_review(request: &Request) -> Request {
+        Request {
+            draft: request.draft.clone(),
+            kind: request.kind,
+            action: request.action.clone(),
+            fingerprint: request.fingerprint.clone(),
+        }
+    }
+
+    #[test]
+    fn native_main_question_uses_its_active_turn_before_any_session_commit() {
+        use beale_contracts::v1::{AuthMethod, ProviderId, SubmitSessionTurnRequest};
+        let (root, state) = fixture();
+        let request = SubmitSessionTurnRequest {
+            session_id: "session-example".into(),
+            workspace_id: "workspace-example".into(),
+            provider: ProviderId::Openai as i32,
+            method: AuthMethod::ApiKey as i32,
+            model: "example-model".into(),
+            prompt: "Operator permits preparing synthetic artifacts on the selected compute."
+                .into(),
+            ..Default::default()
+        };
+        crate::recovery::Recovery::admit(&state.db, "turn-example", &request).unwrap();
+        let stored = question(&state);
+        assert!(state.db.session("session-example").unwrap().is_none());
+        let (profile, workspace, assignment) = delegation_profile(&state, &stored).unwrap();
+        assert_eq!(workspace, "workspace-example");
+        assert!(assignment.is_none());
+        assert_eq!(
+            crate::runner::profile_route(&profile).unwrap(),
+            (
+                beale_providers::Provider::OpenAi,
+                beale_providers::AuthMode::ApiKey
+            )
+        );
+        assert_eq!(profile.model, "example-model");
+        assert_eq!(
+            crate::runner::current_session_prompt(&state, "session-example").unwrap(),
+            Some(request.prompt)
+        );
+        state
+            .db
+            .with_connection(|db| {
+                db.execute(
+                    "UPDATE session_questions SET workspace_id='workspace-other-example'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(delegation_profile(&state, &stored).is_err());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[cfg(feature = "swarm")]
+    #[test]
+    fn interrupted_sleep_review_cleanup_is_scoped_to_its_operation() {
+        let (root, state) = fixture();
+        let stored = question(&state);
+        let mut owner = Owner {
+            workspace: "workspace-other-example",
+            session: "session-example",
+            agent: "scout-example",
+            role: "scout",
+            operation: "question-example",
+            assignment: None,
+        };
+        let cancelled = || {
+            state
+                .db
+                .with_connection(|db| {
+                    Ok(db.query_row(
+                        "SELECT cancelled FROM session_questions WHERE id=?1",
+                        [&stored.question.id],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        cancel_sleep_reviews(&state.db, &owner).unwrap();
+        assert!(!cancelled());
+        owner.workspace = "workspace-example";
+        owner.operation = "other-operation-example";
+        cancel_sleep_reviews(&state.db, &owner).unwrap();
+        assert!(!cancelled());
+        owner.operation = "question-example";
+        cancel_sleep_reviews(&state.db, &owner).unwrap();
+        assert!(cancelled());
+        drop(state);
+        assert!(
+            root.canonicalize()
+                .unwrap()
+                .starts_with(std::env::temp_dir().canonicalize().unwrap())
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn timeout_is_five_minutes_exclusive_and_rearms_after_crash() {

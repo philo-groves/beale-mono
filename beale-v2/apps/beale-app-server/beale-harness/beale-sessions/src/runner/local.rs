@@ -12,23 +12,34 @@ use std::sync::Mutex;
 
 pub(crate) struct StopMonitor {
     pub receiver: tokio::sync::watch::Receiver<bool>,
-    task: tokio::task::JoinHandle<()>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 impl Drop for StopMonitor {
     fn drop(&mut self) {
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+}
+impl StopMonitor {
+    pub(crate) async fn close(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 pub(crate) fn monitor_stop(db: HostDatabase, assignment: &Assignment) -> Option<StopMonitor> {
-    if assignment.runner_id != HOST_RUNNER {
-        return None;
-    }
+    (assignment.runner_id == HOST_RUNNER).then(|| monitor_operation_stop(db, assignment))
+}
+pub(crate) fn monitor_operation_stop(db: HostDatabase, assignment: &Assignment) -> StopMonitor {
     let lease = assignment.lease.clone();
+    let runner = assignment.runner_id.clone();
     let (sender, receiver) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(async move {
         let journal = Journal { db };
         loop {
-            let stopped = journal.controls(HOST_RUNNER).map_or(true, |controls| {
+            let stopped = journal.controls(&runner).map_or(true, |controls| {
                 controls
                     .iter()
                     .any(|(current, command)| current == &lease && *command == Control::Stop)
@@ -40,7 +51,10 @@ pub(crate) fn monitor_stop(db: HostDatabase, assignment: &Assignment) -> Option<
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     });
-    Some(StopMonitor { receiver, task })
+    StopMonitor {
+        receiver,
+        task: Some(task),
+    }
 }
 
 pub(crate) fn prepare(assignment: &mut Assignment) -> Result<()> {
@@ -210,6 +224,7 @@ impl Executor {
     async fn run(proxy: Proxy, assignment: Assignment) -> Result<()> {
         let mut state = assignment.checkpoint.state.clone();
         let mut ports = Ports {
+            files: beale_tools::AgentFiles::for_session(&assignment.session_id)?,
             proxy: proxy.clone(),
             revision: assignment.checkpoint.revision,
             assignment,
@@ -261,6 +276,7 @@ impl Executor {
 }
 
 struct Ports {
+    files: beale_tools::AgentFiles,
     proxy: Proxy,
     assignment: Assignment,
     revision: u64,
@@ -302,6 +318,7 @@ impl AgentPorts for Ports {
     async fn infer(
         &mut self,
         input: &[Value],
+        context_usage: Option<beale_contracts::inference::ContextUsage>,
         operation_id: &str,
         _retry: bool,
     ) -> Result<InferOutcome> {
@@ -309,12 +326,16 @@ impl AgentPorts for Ports {
             .request(Request::Infer(Operation {
                 context: self.context(operation_id.into()),
                 payload: Infer {
+                    context_usage,
                     input: input.to_vec(),
                     attempt: 0,
                 },
             }))
             .await?;
         match response {
+            Response::Inference(InferenceResult::Compacted { input, usage }) => {
+                Ok(InferOutcome::Compacted { input, usage })
+            }
             Response::Inference(InferenceResult::Completed {
                 continue_after_answer,
                 text,
@@ -400,7 +421,11 @@ impl AgentPorts for Ports {
             anyhow::bail!("host tool receipt unavailable");
         };
         Ok(ToolOutcome {
-            model_output: result.model_output,
+            model_output: if call.call.name == crate::catalog::LOAD {
+                result.model_output
+            } else {
+                beale_tools::model_preview(&result.model_output, &self.files)
+            },
             review_unavailable: result.review_unavailable,
             operations: result.committed_operations,
         })

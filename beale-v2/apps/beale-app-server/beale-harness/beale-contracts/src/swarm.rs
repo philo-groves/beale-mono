@@ -3,7 +3,13 @@ pub mod activity;
 pub mod artifacts;
 pub mod board;
 pub mod execution;
+pub mod holds;
 pub mod objects;
+pub mod research_progress;
+pub mod sleep;
+pub mod status;
+pub mod tool_receipts;
+pub mod worker_activity;
 use crate::{agent_state::Ending, runner::Purpose};
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +31,53 @@ pub enum MessageChannel {
     #[default]
     Session,
     Shout,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessagePriority {
+    #[default]
+    Standard,
+    Urgent,
+}
+impl MessagePriority {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Urgent => "urgent",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "standard" => Some(Self::Standard),
+            "urgent" => Some(Self::Urgent),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod priority_tests {
+    use super::*;
+    #[test]
+    fn message_priority_defaults_standard_and_only_accepts_standard_or_urgent() {
+        let old: ChannelPost =
+            serde_json::from_value(serde_json::json!({"message":"Synthetic message"})).unwrap();
+        assert_eq!(old.priority, MessagePriority::Standard);
+        let urgent: ChannelPost = serde_json::from_value(
+            serde_json::json!({"message":"Synthetic message","priority":"urgent"}),
+        )
+        .unwrap();
+        assert_eq!(urgent.post().priority, MessagePriority::Urgent);
+        assert!(
+            serde_json::from_value::<ChannelPost>(
+                serde_json::json!({"message":"Synthetic message","priority":"critical"})
+            )
+            .is_err()
+        );
+        let old_message:BoardMessage=serde_json::from_value(serde_json::json!({"sequence":1,"from_agent_id":"agent-example","from_role":"worker","recipient_agent_id":null,"reply_to_sequence":null,"message":"Synthetic older message"})).unwrap();
+        assert_eq!(old_message.priority, MessagePriority::Standard);
+    }
 }
 impl MessageChannel {
     pub fn key(self) -> &'static str {
@@ -62,6 +115,8 @@ pub struct SteeringNote {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardPost {
+    #[serde(default)]
+    pub priority: MessagePriority,
     pub message: String,
     #[serde(default)]
     pub recipient_agent_id: Option<String>,
@@ -73,6 +128,8 @@ pub struct BoardPost {
 #[serde(deny_unknown_fields)]
 pub struct ChannelPost {
     #[serde(default)]
+    pub priority: MessagePriority,
+    #[serde(default)]
     pub channel: MessageChannel,
     pub message: String,
     #[serde(default)]
@@ -83,6 +140,7 @@ pub struct ChannelPost {
 impl ChannelPost {
     pub fn post(self) -> BoardPost {
         BoardPost {
+            priority: self.priority,
             message: self.message,
             recipient_agent_id: self.recipient_agent_id,
             reply_to_sequence: self.reply_to_sequence,
@@ -117,6 +175,8 @@ impl ChannelRead {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BoardMessage {
+    #[serde(default)]
+    pub priority: MessagePriority,
     pub sequence: u64,
     pub from_agent_id: String,
     pub from_role: String,

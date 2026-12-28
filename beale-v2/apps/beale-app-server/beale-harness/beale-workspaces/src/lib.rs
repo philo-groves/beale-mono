@@ -33,7 +33,6 @@ use std::{
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-mod bugcrowd;
 mod http;
 mod import;
 mod mode;
@@ -367,6 +366,11 @@ impl WorkspaceStore {
             .collect())
     }
 
+    /// Host projection; model-facing adapters must omit local directories.
+    pub fn list_for_host(&self) -> Result<Vec<WorkspaceSummary>, StatusCode> {
+        self.list().map_err(|error| error.status())
+    }
+
     pub fn mode_for_host(&self, id: &str) -> Result<WorkspaceMode, StatusCode> {
         let entry = self.entry(id).map_err(|e| e.status())?;
         Self::descriptor(&entry)
@@ -389,6 +393,36 @@ impl WorkspaceStore {
             error.report();
             error.status()
         })
+    }
+
+    pub fn foundation_for_host(&self, id: &str) -> Result<WorkspaceFoundation, StatusCode> {
+        self.foundation(id).map_err(|error| error.status())
+    }
+
+    pub fn rules_for_host(&self, id: &str) -> Result<WorkspaceRules, StatusCode> {
+        self.rules(id).map_err(|error| error.status())
+    }
+
+    pub fn update_foundation_for_host(
+        &self,
+        id: &str,
+        request: UpdateWorkspaceFoundationRequest,
+    ) -> Result<WorkspaceFoundation, StatusCode> {
+        self.update_foundation(id, request)
+            .map_err(|error| error.status())
+    }
+
+    pub fn update_rules_for_host(
+        &self,
+        id: &str,
+        request: UpdateWorkspaceRulesRequest,
+    ) -> Result<WorkspaceRules, StatusCode> {
+        self.update_rules(id, request)
+            .map_err(|error| error.status())
+    }
+
+    pub fn remove_for_host(&self, id: &str, name: &str) -> Result<(), StatusCode> {
+        self.remove(id, name).map_err(|error| error.status())
     }
 
     pub fn surfaces_for_host(&self, id: &str) -> Result<WorkspaceSurfaces, StatusCode> {
@@ -961,27 +995,13 @@ impl WorkspaceStore {
         }
         fs::create_dir(input.directory.join(".beale"))
             .map_err(|_| WorkspaceError::Internal("create workspace metadata directory"))?;
-        if research_kits::valid_id(&manifest.research_kit_id) {
-            let (name, source, filename) =
-                if manifest.research_kit_id == research_kits::HACKERONE_ID {
-                    (
-                        "HackerOne",
-                        format!(
-                            "https://hackerone.com/{}",
-                            manifest.research_kit_source_identifier
-                        ),
-                        "hackerone-policy.md",
-                    )
-                } else {
-                    (
-                        "Bugcrowd",
-                        format!(
-                            "https://bugcrowd.com/engagements/{}",
-                            manifest.research_kit_source_identifier
-                        ),
-                        "bugcrowd-policy.md",
-                    )
-                };
+        if let Some(kit) = research_kits::definition(&manifest.research_kit_id) {
+            let name = kit.name;
+            let source = format!(
+                "{}{}",
+                kit.source_base_url, manifest.research_kit_source_identifier
+            );
+            let filename = kit.policy_filename;
             let snapshot = format!(
                 "# {name} program policy snapshot\n\nSource: {source}\n\n{}\n",
                 input.source_policy

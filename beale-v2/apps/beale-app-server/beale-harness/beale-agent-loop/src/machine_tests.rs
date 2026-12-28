@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 struct Script {
     outcomes: VecDeque<InferOutcome>,
     attempts: Vec<(usize, bool)>,
+    context_observations: Vec<Option<beale_contracts::inference::ContextUsage>>,
     executed: Vec<String>,
     observed: usize,
     /// Usage of completed steps whose output the loop discarded.
@@ -18,6 +19,7 @@ struct Script {
     stop_after_infer: bool,
     yield_after: Option<usize>,
     review_unavailable_on: Option<&'static str>,
+    tool_output: Option<String>,
     fail_tool: Option<&'static str>,
     stop_checks: usize,
 }
@@ -26,10 +28,12 @@ impl AgentPorts for Script {
     fn infer(
         &mut self,
         input: &[Value],
+        context_usage: Option<beale_contracts::inference::ContextUsage>,
         _operation_id: &str,
         retry: bool,
     ) -> impl Future<Output = anyhow::Result<InferOutcome>> + Send {
         self.attempts.push((input.len(), retry));
+        self.context_observations.push(context_usage);
         let outcome = self
             .outcomes
             .pop_front()
@@ -63,11 +67,13 @@ impl AgentPorts for Script {
             Err(anyhow::anyhow!("synthetic uncertain outcome"))
         } else {
             Ok(ToolOutcome {
-                model_output: format!(
-                    "{} output {}",
-                    call.call.name,
-                    arguments.map_or("invalid".into(), Value::to_string)
-                ),
+                model_output: self.tool_output.clone().unwrap_or_else(|| {
+                    format!(
+                        "{} output {}",
+                        call.call.name,
+                        arguments.map_or("invalid".into(), Value::to_string)
+                    )
+                }),
                 review_unavailable: self.review_unavailable_on == Some(call.call.name.as_str()),
                 operations: vec![format!("operation-{}", call.call.id)],
             })
@@ -114,6 +120,177 @@ fn completed(text: &str, calls: Vec<InferenceCall>, continuation: Vec<Value>) ->
 
 fn user() -> Vec<Value> {
     vec![json!({"role":"user","content":"Inspect the synthetic fixture"})]
+}
+
+#[tokio::test]
+async fn review_failure_cause_survives_checkpoint_and_blocks_following_calls() {
+    for cause in [
+        "Review unavailable: Provider rejected the request (HTTP 403). The tool was not run.",
+        "Review unavailable: Invalid decision category=empty output_bytes=0. The tool was not run.",
+    ] {
+        let mut script = Script {
+            review_unavailable_on: Some("example_read"),
+            tool_output: Some(cause.into()),
+            ..Default::default()
+        };
+        script.outcomes.push_back(completed(
+            "",
+            vec![
+                call("first-example", "example_read", "{}"),
+                call("second-example", "example_write", "{}"),
+            ],
+            vec![],
+        ));
+        let mut state = LoopState::new(MessageFormat::Responses, user());
+        let finished = run(&mut state, &LoopConfig::session(false), &mut script)
+            .await
+            .unwrap();
+        assert_eq!(finished.ending, Ending::ReviewUnavailable);
+        assert!(
+            finished
+                .answer
+                .starts_with(answers::REVIEW_UNAVAILABLE_PREFIX)
+        );
+        assert!(
+            finished
+                .answer
+                .contains(cause.strip_prefix("Review unavailable: ").unwrap())
+        );
+        assert_eq!(script.executed, ["first-example"]);
+        assert_eq!(script.attempts.len(), 1);
+        let reopened: LoopState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(
+            matches!(reopened.phase, Phase::Done { ending:Ending::ReviewUnavailable,ref answer,.. } if answer==&finished.answer)
+        );
+    }
+    let answer = answers::review_unavailable(&format!("HTTP 403\n{}", "é".repeat(2000)));
+    assert!(!answer.contains('\n'));
+    assert!(answer.chars().count() < 1100);
+    assert!(answers::is_review_unavailable(&answer));
+    assert!(answers::is_review_unavailable(
+        answers::REVIEW_UNAVAILABLE_ANSWER
+    ));
+    assert_eq!(
+        answers::review_unavailable("\n\t"),
+        answers::REVIEW_UNAVAILABLE_ANSWER
+    );
+}
+
+fn compacted() -> InferOutcome {
+    InferOutcome::Compacted {
+        input: vec![
+            json!({"type":"compaction","encrypted_content":"opaque-example"}),
+            user()[0].clone(),
+        ],
+        usage: Some(InferenceUsage {
+            input_tokens: 450_000,
+            output_tokens: 100,
+            cache_read_tokens: None,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn compaction_checkpoints_before_inference_and_preserves_tool_receipts_on_resume() {
+    let mut script = Script::default();
+    let mut first = ModelStep {
+        calls: vec![call("example-call", "example_tool", "{}")],
+        continuation: vec![
+            json!({"type":"function_call","call_id":"example-call","name":"example_tool","arguments":"{}"}),
+        ],
+        usage: Some(InferenceUsage {
+            input_tokens: 449_000,
+            output_tokens: 100,
+            cache_read_tokens: None,
+        }),
+        ..Default::default()
+    };
+    script
+        .outcomes
+        .push_back(InferOutcome::Completed(first.clone()));
+    script.outcomes.push_back(compacted());
+    let mut state = LoopState::new(MessageFormat::Responses, user());
+    let config = LoopConfig::session(false);
+    step(&mut state, &config, &mut script).await.unwrap();
+    step(&mut state, &config, &mut script).await.unwrap();
+    let before = state.clone();
+    step(&mut state, &config, &mut script).await.unwrap();
+    assert_eq!(state.completed, before.completed);
+    assert_eq!(state.executed_calls, 1);
+    assert_eq!(state.replayed_calls, 0);
+    assert_eq!(state.context_compactions, 1);
+    assert_eq!(state.context_usage, None);
+    assert_ne!(state.phase, before.phase);
+    assert_eq!(state.input[0]["type"], "compaction");
+    assert_eq!(script.checkpoints.last(), Some(&state));
+    assert_eq!(script.context_observations[1].unwrap().tokens, 449_100);
+    assert_eq!(script.observed, 2);
+    let mut restored: LoopState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let mut resumed = Script::default();
+    // The summary may cause the model to repeat a call identity. Its durable
+    // receipt still prevents a second tool execution.
+    first.usage = None;
+    resumed.outcomes.extend([
+        InferOutcome::Completed(first),
+        completed("Example answer", vec![], vec![]),
+    ]);
+    let finished = run(&mut restored, &config, &mut resumed).await.unwrap();
+    assert_eq!(finished.ending, Ending::Answer);
+    assert!(resumed.executed.is_empty());
+    assert_eq!(restored.replayed_calls, 1);
+    assert_eq!(resumed.context_observations[0], None);
+    assert_eq!(restored.context_compactions, 0);
+}
+
+#[tokio::test]
+async fn repeated_or_invalid_compaction_is_bounded_without_overwriting_history() {
+    let config = LoopConfig::session(false);
+    let mut state = LoopState::new(MessageFormat::Responses, user());
+    let mut script = Script::default();
+    script.outcomes.push_back(InferOutcome::Compacted {
+        input: vec![],
+        usage: None,
+    });
+    let before = state.clone();
+    assert!(matches!(
+        step(&mut state, &config, &mut script).await,
+        Err(LoopError::Provider { .. })
+    ));
+    assert_eq!(state, before);
+    for _ in 0..8 {
+        script.outcomes.push_back(compacted());
+        step(&mut state, &config, &mut script).await.unwrap();
+    }
+    let before = state.clone();
+    script.outcomes.push_back(compacted());
+    assert!(matches!(
+        step(&mut state, &config, &mut script).await,
+        Err(LoopError::Provider { .. })
+    ));
+    assert_eq!(state, before);
+    state.executed_calls = 1;
+    script.outcomes.push_back(compacted());
+    let finished = run(&mut state, &config, &mut script).await.unwrap();
+    assert_eq!(finished.ending, Ending::Interrupted);
+    assert_eq!(state.input, before.input);
+}
+
+#[tokio::test]
+async fn stop_after_compaction_does_not_start_another_provider_call() {
+    let mut state = LoopState::new(MessageFormat::Responses, user());
+    let mut script = Script {
+        stop_after_infer: true,
+        ..Default::default()
+    };
+    script.outcomes.push_back(compacted());
+    let finished = run(&mut state, &LoopConfig::session(false), &mut script)
+        .await
+        .unwrap();
+    assert_eq!(finished.ending, Ending::Stopped);
+    assert_eq!(script.attempts.len(), 1);
+    assert_eq!(state.input[0]["type"], "compaction");
 }
 
 #[tokio::test]
@@ -372,8 +549,16 @@ async fn compaction_keeps_the_current_round_exact() {
             .contains(ELIDED_NOTE)
     );
     assert_eq!(state.input[5]["call_id"], "call-b");
-    assert!(state.input[5]["output"].as_str().unwrap().len() > 60_000);
-    assert!(state.input[6]["output"].as_str().unwrap().len() > 60_000);
+    // Once the whole round is settled, its large results are previewed before
+    // inference. Call identities and pending action arguments remain exact.
+    assert!(
+        state.input[5]["output"].as_str().unwrap().len()
+            <= beale_contracts::inference::MAX_MODEL_TOOL_OUTPUT_BYTES
+    );
+    assert!(
+        state.input[6]["output"].as_str().unwrap().len()
+            <= beale_contracts::inference::MAX_MODEL_TOOL_OUTPUT_BYTES
+    );
 }
 
 #[tokio::test]

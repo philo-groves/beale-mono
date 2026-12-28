@@ -54,7 +54,7 @@ pub(super) fn add(state: &SessionState, workspace: &str, name: &str) -> wire::Re
                                 value: name.into(),
                             }),
                             scope: SurfaceScope::InScope as i32,
-                            scope_state: SurfaceScopeState::Approved as i32,
+                            scope_state: beale_contracts::v1::SurfaceScopeState::Approved as i32,
                             ..Default::default()
                         }),
                         ..Default::default()
@@ -155,6 +155,7 @@ async fn coverage_freezes_membership_prevents_duplicate_claims_and_preserves_app
     assert_eq!(current.records[0], original);
     coverage::release(&state.db, session, &a.lease.assignment_id, false).unwrap();
     assert_eq!(coverage::page(&state.db, session, 0).unwrap().pending, 11);
+    drop(recovery);
     drop(state);
     let store = WorkspaceStore::at(root.join("host")).unwrap();
     let reopened = build_state("example-token".into(), store).unwrap();
@@ -216,6 +217,7 @@ async fn coverage_rejects_stale_reports_and_exhausted_workers_remain_visible() {
     assert_eq!(page.failed, 1);
     assert_eq!(page.remaining(), 0);
     assert_eq!(page.items[0].attempts, 3);
+    drop(recovery);
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -279,6 +281,8 @@ async fn coverage_http_is_authenticated_and_retry_does_not_start_a_session() {
         .unwrap();
     assert_eq!(workers, 0);
     drop(app);
+    drop(_journal);
+    drop(recovery);
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }

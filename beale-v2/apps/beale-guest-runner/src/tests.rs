@@ -29,15 +29,17 @@ use tokio_tungstenite::{
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> Self {
-        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("beale-guest-example-{}", uuid::Uuid::new_v4()));
+        let path =
+            std::env::temp_dir().join(format!("beale-guest-example-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&path).unwrap();
         Self(path)
     }
 }
 impl Drop for Temp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("Could not remove guest-runner test fixture: {error}");
+        }
     }
 }
 fn assignment(runner: String) -> Assignment {
@@ -135,20 +137,33 @@ async fn guest_verification_runs_twice_and_returns_process_facts() {
 }
 
 struct Fake {
+    inspection: AtomicBool,
+    inspection_ready: tokio::sync::Notify,
+    inspection_broker: Arc<beale_sessions::runner::InspectionBroker>,
     infer: AtomicUsize,
+    compact: AtomicBool,
+    large_output: AtomicBool,
     tools: AtomicUsize,
     script: String,
 }
 impl Fake {
     fn new(short: bool) -> Self {
         Self {
+            inspection: AtomicBool::new(false),
+            inspection_ready: tokio::sync::Notify::new(),
+            inspection_broker: Arc::new(beale_sessions::runner::InspectionBroker::default()),
             infer: AtomicUsize::new(0),
+            compact: AtomicBool::new(false),
+            large_output: AtomicBool::new(false),
             tools: AtomicUsize::new(0),
             script: command(short),
         }
     }
 }
 impl Backend for Fake {
+    fn review_inspections(&self) -> Option<Arc<beale_sessions::runner::InspectionBroker>> {
+        Some(self.inspection_broker.clone())
+    }
     fn execution_scope(&self, _: &Assignment) -> anyhow::Result<String> {
         Ok("synthetic-policy".into())
     }
@@ -157,10 +172,33 @@ impl Backend for Fake {
         &'a self,
         _: &'a Assignment,
         _: &'a Profile,
-        _: &'a Infer,
+        request: &'a Infer,
     ) -> BoxFuture<'a, Result<Response>> {
         Box::pin(async move {
-            let first = self.infer.fetch_add(1, Ordering::SeqCst) == 0;
+            let index = self.infer.fetch_add(1, Ordering::SeqCst);
+            let first = index == 0;
+            if !first && self.large_output.load(Ordering::SeqCst) {
+                for item in request
+                    .input
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output")
+                {
+                    assert!(
+                        item["output"].as_str().unwrap().len()
+                            <= beale_contracts::inference::MAX_MODEL_TOOL_OUTPUT_BYTES
+                    );
+                }
+            }
+            if self.compact.load(Ordering::SeqCst) && index == 1 {
+                return Ok(Response::Inference(InferenceResult::Compacted {
+                    input: vec![json!({"type":"compaction","encrypted_content":"opaque-example"})],
+                    usage: None,
+                }));
+            }
+            if self.compact.load(Ordering::SeqCst) && index == 2 {
+                assert_eq!(request.input[0]["type"], "compaction");
+                assert_eq!(request.context_usage, None);
+            }
             Ok(Response::Inference(InferenceResult::Completed {
                 continue_after_answer: None,
                 text: if first {
@@ -185,12 +223,32 @@ impl Backend for Fake {
     }
     fn tool<'a>(
         &'a self,
-        _: &'a Assignment,
+        assignment: &'a Assignment,
         _: &'a Profile,
         call: &'a beale_contracts::agent_state::PendingCall,
     ) -> BoxFuture<'a, Result<Action>> {
         Box::pin(async move {
             self.tools.fetch_add(1, Ordering::SeqCst);
+            if self.inspection.load(Ordering::SeqCst) {
+                self.inspection_ready.notified().await;
+                let source = self
+                    .inspection_broker
+                    .inspect(assignment, &call.publish_id, "inspection-example.ps1")
+                    .await?;
+                assert_eq!(source, "Write-Output 'guest source only'");
+                assert!(
+                    self.inspection_broker
+                        .inspect(assignment, &call.publish_id, "../private/recovery.sqlite")
+                        .await
+                        .is_err()
+                );
+                return Ok(Action::Reply(Response::ToolResult(ToolResult {
+                    model_output: "Denied after inspecting the actual guest source.".into(),
+                    is_error: true,
+                    review_unavailable: false,
+                    committed_operations: vec![],
+                })));
+            }
             Ok(Action::Execute(GuestTask::Tool {
                 call: call.call.clone(),
             }))
@@ -204,7 +262,11 @@ impl Backend for Fake {
             };
         }
         Response::ToolResult(ToolResult {
-            model_output: "Host-redacted example output".into(),
+            model_output: if self.large_output.load(Ordering::SeqCst) {
+                "Host-redacted example output. ".repeat(120_000)
+            } else {
+                "Host-redacted example output".into()
+            },
             is_error: matches!(&report.outcome,ExecutionOutcome::Process {result} if result.termination!=Termination::Exited),
             review_unavailable: false,
             committed_operations: vec![],
@@ -366,9 +428,23 @@ impl Hosted {
         Assignment,
         tokio::task::JoinHandle<Result<()>>,
     ) {
+        self.start_environment(journal, bootstrap, Environment::Container)
+            .await
+    }
+    async fn start_environment(
+        &self,
+        journal: &journal::Journal,
+        bootstrap: Bootstrap,
+        environment: Environment,
+    ) -> (
+        transport::Client,
+        tokio::task::JoinHandle<Result<()>>,
+        Assignment,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
         let (client, mut events, connection) = transport::start(
             bootstrap,
-            hello(journal.instance().into(), Environment::Container).unwrap(),
+            hello(journal.instance().into(), environment).unwrap(),
             journal.clone(),
         );
         let mut state = client.state.clone();
@@ -505,6 +581,109 @@ async fn lost_execution_instruction_and_result_acknowledgement_do_not_repeat_pro
         drop(client);
         drop(journal);
     }
+}
+
+#[tokio::test]
+async fn review_inspection_reads_vm_and_container_source_without_executing_the_pending_command() {
+    for environment in [Environment::VirtualMachine, Environment::Container] {
+        let host = Hosted::new(Loss::None, true).await;
+        host.backend.inspection.store(true, Ordering::SeqCst);
+        std::fs::write(
+            host.root.0.join("host/inspection-example.ps1"),
+            "host source must not be inspected",
+        )
+        .unwrap();
+        let journal = journal::Journal::open(&host.root.0.join("guest/private")).unwrap();
+        let (client, connection, a, job) = host
+            .start_environment(&journal, host.bootstrap.clone(), environment)
+            .await;
+        let workspace = files::workspace(&journal, &a).unwrap();
+        std::fs::write(
+            workspace.join("inspection-example.ps1"),
+            "Write-Output 'guest source only'",
+        )
+        .unwrap();
+        host.backend.inspection_ready.notify_one();
+        tokio::time::timeout(Duration::from_secs(25), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(host.backend.tools.load(Ordering::SeqCst), 1);
+        assert!(!workspace.join("count.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(workspace.join("inspection-example.ps1")).unwrap(),
+            "Write-Output 'guest source only'"
+        );
+        connection.abort();
+        let _ = connection.await;
+        drop(client);
+        drop(journal);
+    }
+}
+
+#[tokio::test]
+async fn backend_compaction_checkpoints_in_guest_without_repeating_execution() {
+    let host = Hosted::new(Loss::None, true).await;
+    host.backend.compact.store(true, Ordering::SeqCst);
+    host.backend.large_output.store(true, Ordering::SeqCst);
+    let journal = journal::Journal::open(&host.root.0.join("guest/private")).unwrap();
+    let (client, connection, a, job) = host.start(&journal, host.bootstrap.clone()).await;
+    tokio::time::timeout(Duration::from_secs(25), job)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let observed = host
+        .proxy
+        .journal()
+        .observation(&a.lease.assignment_id, now())
+        .unwrap()
+        .unwrap();
+    assert!(observed.completed);
+    assert_eq!(observed.assignment.checkpoint.state.executed_calls, 1);
+    assert_eq!(observed.assignment.checkpoint.state.completed.len(), 1);
+    let preview = &observed
+        .assignment
+        .checkpoint
+        .state
+        .completed
+        .values()
+        .next()
+        .unwrap()
+        .output;
+    let full = "Host-redacted example output. ".repeat(120_000);
+    let encoded_path = preview
+        .split("Full output: ")
+        .nth(1)
+        .unwrap()
+        .split(". Read it with read")
+        .next()
+        .unwrap();
+    let retained: PathBuf = serde_json::from_str(encoded_path).unwrap();
+    let retained_output = std::fs::read_to_string(&retained).unwrap();
+    // Canonical evidence provenance may precede the redacted output.
+    assert!(retained_output.ends_with(&full));
+    assert!(beale_tools::is_model_preview(&retained_output, preview));
+    std::fs::remove_file(retained).unwrap();
+    assert_eq!(
+        observed.assignment.checkpoint.state.input[0]["type"],
+        "compaction"
+    );
+    assert_eq!(host.backend.infer.load(Ordering::SeqCst), 3);
+    assert_eq!(host.backend.tools.load(Ordering::SeqCst), 1);
+    let workspace = files::workspace(&journal, &a).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("count.txt"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    connection.abort();
+    let _ = connection.await;
+    drop(client);
+    drop(journal);
 }
 
 #[tokio::test]

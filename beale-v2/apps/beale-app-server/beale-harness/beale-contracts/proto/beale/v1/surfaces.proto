@@ -15,7 +15,8 @@ message Query {
   string text = 4;
   string type_id = 5;
   string scope = 6;
-  string scope_state = 7;
+  // Retired filter, accepted and ignored for compatibility.
+  string scope_state = 7 [deprecated = true];
   string parent_id = 8;
   bool roots_only = 9;
   bool include_relationships = 10;

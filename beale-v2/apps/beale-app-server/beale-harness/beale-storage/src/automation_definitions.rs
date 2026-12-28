@@ -27,6 +27,37 @@ pub struct Definition {
     pub last_error: String,
 }
 
+/// Observation persisted by one listener poll, including an observation failure.
+pub struct ListenerObservation<'a> {
+    pub value: &'a str,
+    pub matched: bool,
+    pub error: &'a str,
+}
+
+struct ScheduledDefinition {
+    job_id: String,
+    workspace_id: String,
+    title: String,
+    schedule: String,
+    provider: i32,
+    method: i32,
+    model: String,
+    prompt: String,
+    time_limit_minutes: i64,
+}
+
+struct ListenerState {
+    was_matched: bool,
+    previous_value: String,
+    workspace_id: String,
+    provider: i32,
+    method: i32,
+    model: String,
+    prompt: String,
+    title: String,
+    time_limit_minutes: i64,
+}
+
 impl HostDatabase {
     pub fn create_automation_definition(&self, definition: &Definition) -> Result<()> {
         ensure!(
@@ -175,14 +206,14 @@ impl HostDatabase {
     pub fn claim_due_definition(&self, now: i64) -> Result<Option<AutomationClaim>> {
         self.with_connection(|db| {
             let tx = db.transaction()?;
-            let due: Option<(String,String,String,String,i32,i32,String,String,i64)> = tx.query_row(
+            let due: Option<ScheduledDefinition> = tx.query_row(
                 "SELECT id,workspace_id,title,schedule,provider,method,model,prompt,time_limit_minutes
                  FROM automation_definitions d WHERE kind='schedule' AND canceled=0 AND next_run_at_ms<=?1
                  AND NOT EXISTS (SELECT 1 FROM automation_definition_runs r WHERE r.job_id=d.id AND r.status=1)
                  ORDER BY next_run_at_ms LIMIT 1", [now],
-                |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))
+                |r| Ok(ScheduledDefinition { job_id:r.get(0)?,workspace_id:r.get(1)?,title:r.get(2)?,schedule:r.get(3)?,provider:r.get(4)?,method:r.get(5)?,model:r.get(6)?,prompt:r.get(7)?,time_limit_minutes:r.get(8)? })
             ).optional()?;
-            let Some((job_id,workspace_id,title,schedule,provider,method,model,prompt,time_limit_minutes)) = due else { return Ok(None) };
+            let Some(ScheduledDefinition { job_id,workspace_id,title,schedule,provider,method,model,prompt,time_limit_minutes }) = due else { return Ok(None) };
             let one_time = schedule.starts_with("at:");
             let next = if one_time { i64::MAX } else { automation_schedule::next(&schedule,now)? };
             let run_id = uuid::Uuid::new_v4().to_string();
@@ -239,19 +270,22 @@ impl HostDatabase {
         id: &str,
         old_due: i64,
         next: i64,
-        value: &str,
-        matched: bool,
-        error: &str,
+        observation: ListenerObservation<'_>,
         now: i64,
     ) -> Result<Option<AutomationClaim>> {
+        let ListenerObservation {
+            value,
+            matched,
+            error,
+        } = observation;
         self.with_connection(|db| {
             let tx = db.transaction()?;
-            let previous: Option<(bool,String,String,i32,i32,String,String,String,i64)> = tx.query_row(
+            let previous: Option<ListenerState> = tx.query_row(
                 "SELECT listener_matched,listener_value,workspace_id,provider,method,model,prompt,title,time_limit_minutes
                  FROM automation_definitions WHERE id=?1 AND kind='event' AND canceled=0 AND next_run_at_ms=?2",
-                params![id,old_due], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))
+                params![id,old_due], |r| Ok(ListenerState { was_matched:r.get(0)?,previous_value:r.get(1)?,workspace_id:r.get(2)?,provider:r.get(3)?,method:r.get(4)?,model:r.get(5)?,prompt:r.get(6)?,title:r.get(7)?,time_limit_minutes:r.get(8)? })
             ).optional()?;
-            let Some((was_matched,previous_value,workspace_id,provider,method,model,prompt,title,time_limit_minutes))=previous else {return Ok(None)};
+            let Some(ListenerState { was_matched,previous_value,workspace_id,provider,method,model,prompt,title,time_limit_minutes })=previous else {return Ok(None)};
             let active: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM automation_definition_runs WHERE job_id=?1 AND status=1)",
                 [id], |r| r.get(0))?;
@@ -446,18 +480,30 @@ mod tests {
         let job = definition("event", now);
         db.create_automation_definition(&job).unwrap();
         assert!(
-            db.record_listener_poll(&job.id, now, now + 60_000, "pending", false, "", now)
-                .unwrap()
-                .is_none()
+            db.record_listener_poll(
+                &job.id,
+                now,
+                now + 60_000,
+                ListenerObservation {
+                    value: "pending",
+                    matched: false,
+                    error: ""
+                },
+                now,
+            )
+            .unwrap()
+            .is_none()
         );
         let first = db
             .record_listener_poll(
                 &job.id,
                 now + 60_000,
                 now + 120_000,
-                "ready",
-                true,
-                "",
+                ListenerObservation {
+                    value: "ready",
+                    matched: true,
+                    error: "",
+                },
                 now + 60_000,
             )
             .unwrap()
@@ -467,10 +513,12 @@ mod tests {
                 &job.id,
                 now + 120_000,
                 now + 180_000,
-                "ready",
-                true,
-                "",
-                now + 120_000
+                ListenerObservation {
+                    value: "ready",
+                    matched: true,
+                    error: ""
+                },
+                now + 120_000,
             )
             .unwrap()
             .is_none()
@@ -480,10 +528,12 @@ mod tests {
                 &job.id,
                 now + 180_000,
                 now + 240_000,
-                "",
-                false,
-                "HTTP unavailable",
-                now + 180_000
+                ListenerObservation {
+                    value: "",
+                    matched: false,
+                    error: "HTTP unavailable"
+                },
+                now + 180_000,
             )
             .unwrap()
             .is_none()
@@ -493,10 +543,12 @@ mod tests {
                 &job.id,
                 now + 240_000,
                 now + 300_000,
-                "ready",
-                true,
-                "",
-                now + 240_000
+                ListenerObservation {
+                    value: "ready",
+                    matched: true,
+                    error: ""
+                },
+                now + 240_000,
             )
             .unwrap()
             .is_none()
@@ -506,10 +558,12 @@ mod tests {
                 &job.id,
                 now + 300_000,
                 now + 360_000,
-                "pending",
-                false,
-                "",
-                now + 300_000
+                ListenerObservation {
+                    value: "pending",
+                    matched: false,
+                    error: ""
+                },
+                now + 300_000,
             )
             .unwrap()
             .is_none()
@@ -519,10 +573,12 @@ mod tests {
                 &job.id,
                 now + 360_000,
                 now + 420_000,
-                "ready",
-                true,
-                "",
-                now + 360_000
+                ListenerObservation {
+                    value: "ready",
+                    matched: true,
+                    error: ""
+                },
+                now + 360_000,
             )
             .unwrap()
             .is_none()
@@ -536,10 +592,12 @@ mod tests {
                 &job.id,
                 now + 420_000,
                 now + 480_000,
-                "ready",
-                true,
-                "",
-                now + 420_000
+                ListenerObservation {
+                    value: "ready",
+                    matched: true,
+                    error: ""
+                },
+                now + 420_000,
             )
             .unwrap()
             .is_some()

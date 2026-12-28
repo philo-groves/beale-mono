@@ -36,6 +36,7 @@ pub struct Query {
     #[prost(string, tag = "6")]
     pub scope: String,
     #[prost(string, tag = "7")]
+    /// Retired review-state filter, accepted for compatibility and ignored.
     pub scope_state: String,
     #[prost(string, tag = "8")]
     pub parent_id: String,

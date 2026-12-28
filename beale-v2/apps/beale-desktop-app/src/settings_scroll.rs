@@ -158,7 +158,7 @@ impl SettingsScroll {
                     .center()
                     .role("button")
                     .label("Scroll up")
-                    .on_press_tx(move |_: &mut State, tx| {
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
                         let position = up_scroll.position.get();
                         tx.scroll_to_y(up_scroll.scroll_key, position.offset[1] - ARROW_STEP);
                         tx.live_only();
@@ -218,7 +218,7 @@ impl SettingsScroll {
                     .center()
                     .role("button")
                     .label("Scroll down")
-                    .on_press_tx(move |_: &mut State, tx| {
+                    .on_press(move |_: &mut State, tx: &mut Tx| {
                         let position = down_scroll.position.get();
                         tx.scroll_to_y(down_scroll.scroll_key, position.offset[1] + ARROW_STEP);
                         tx.live_only();

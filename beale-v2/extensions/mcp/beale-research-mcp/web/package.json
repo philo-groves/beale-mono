@@ -1,0 +1,21 @@
+{
+  "name": "@beale/research-mcp-web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/test.mjs",
+    "test:browser": "node scripts/browser-test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5"
+  },
+  "devDependencies": {
+    "@types/node": "24.12.4",
+    "esbuild": "0.28.2",
+    "playwright-core": "1.57.0",
+    "typescript": "5.9.3"
+  }
+}

@@ -76,6 +76,10 @@ pub struct ModelStep {
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum InferOutcome {
+    Compacted {
+        input: Vec<Value>,
+        usage: Option<InferenceUsage>,
+    },
     Completed(ModelStep),
     /// Explicit provider safeguard, separate from transport failures or review.
     Safeguard,
@@ -117,6 +121,7 @@ pub trait AgentPorts: Send {
     fn infer(
         &mut self,
         input: &[Value],
+        context_usage: Option<beale_contracts::inference::ContextUsage>,
         operation_id: &str,
         retry: bool,
     ) -> impl Future<Output = anyhow::Result<InferOutcome>> + Send;
@@ -260,6 +265,10 @@ async fn infer_step<P: AgentPorts>(
     ports: &mut P,
     operation_id: &str,
 ) -> Result<bool, LoopError> {
+    if beale_contracts::inference::bound_tool_outputs(&mut state.input) {
+        state.context_usage = None;
+        ports.checkpoint(state, Checkpoint::Transition).await?;
+    }
     if config
         .max_tool_activity
         .is_some_and(|max| state.executed_calls.saturating_add(state.replayed_calls) >= max)
@@ -275,7 +284,50 @@ async fn infer_step<P: AgentPorts>(
     }
     let recovering = config.recovery_after_activity && state.executed_calls > 0;
     let retry = state.provider_failures > 0;
-    match ports.infer(&state.input, operation_id, retry).await? {
+    match ports
+        .infer(&state.input, state.context_usage, operation_id, retry)
+        .await?
+    {
+        InferOutcome::Compacted { input, usage } => {
+            let valid = state.format == beale_contracts::inference::MessageFormat::Responses
+                && input.first().is_some_and(|item| {
+                    item["type"] == "compaction"
+                        && item["encrypted_content"]
+                            .as_str()
+                            .is_some_and(|value| !value.is_empty())
+                });
+            if !valid || state.context_compactions >= 8 {
+                let message = "Provider context compaction did not produce a usable conversation.";
+                if state.executed_calls == 0 {
+                    return Err(LoopError::Provider {
+                        message: message.into(),
+                    });
+                }
+                if !config.interrupt_after_activity {
+                    return Err(LoopError::ProviderExhausted {
+                        message: message.into(),
+                    });
+                }
+                state.finish(Ending::Interrupted, answers::interrupted(message));
+            } else {
+                ports
+                    .observe_step(
+                        state,
+                        &ModelStep {
+                            usage,
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                state.input = input;
+                state.context_usage = None;
+                state.context_compactions += 1;
+                state.provider_failures = 0;
+                state.phase = Phase::Infer {
+                    operation_id: Uuid::new_v4().to_string(),
+                };
+            }
+        }
         InferOutcome::Stopped => {
             state.finish(Ending::Stopped, answers::STOPPED_ANSWER.into());
         }
@@ -343,6 +395,16 @@ async fn infer_step<P: AgentPorts>(
                 } else {
                     state.input.extend(step.continuation);
                 }
+                state.context_compactions = 0;
+                state.context_usage =
+                    step.usage
+                        .as_ref()
+                        .map(|usage| beale_contracts::inference::ContextUsage {
+                            tokens: usage.input_tokens.saturating_add(usage.output_tokens),
+                            estimated_tokens: beale_contracts::inference::estimate_context_tokens(
+                                &state.input,
+                            ),
+                        });
                 if step.calls.is_empty() {
                     if config.reject_empty_answer && step.text.trim().is_empty() {
                         if state.executed_calls == 0 {
@@ -525,7 +587,7 @@ async fn tool_step<P: AgentPorts>(
         end_round(
             state,
             Ending::ReviewUnavailable,
-            answers::REVIEW_UNAVAILABLE_ANSWER.into(),
+            answers::review_unavailable(&outcome.model_output),
         );
     } else {
         advance(state);

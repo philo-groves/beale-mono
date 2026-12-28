@@ -32,6 +32,7 @@ impl SubagentCanvas {
 
 pub(crate) fn open(state: &mut State, summary: SessionSubagentSummary) {
     state.canvas_surface.deactivate();
+    state.canvas_swarm = None;
     let Some(session_id) = state
         .active_session
         .as_ref()
@@ -45,6 +46,7 @@ pub(crate) fn open(state: &mut State, summary: SessionSubagentSummary) {
         .as_ref()
         .is_some_and(|view| view.session_id == session_id && view.summary.id == summary.id);
     if !reused {
+        state.canvas_subagent_scroll = crate::SettingsScroll::for_key("subagent-transcript-scroll");
         state.canvas_subagent = Some(SubagentCanvas {
             session_id,
             summary,
@@ -57,7 +59,6 @@ pub(crate) fn open(state: &mut State, summary: SessionSubagentSummary) {
     }
     state.canvas_open = true;
     state.session_work_expanded.insert(usize::MAX);
-    state.session_sidenav_visible = false;
     state.session_usage_menu = None;
     state.session_usage_row_hovered = None;
     state.session_usage_popup_hovered = false;
@@ -214,9 +215,6 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
                             .on_press(|state: &mut State| {
                                 state.canvas_subagent = None;
                                 state.canvas_open = state.canvas_surface.active().is_some();
-                                if !state.canvas_open {
-                                    state.session_sidenav_visible = true;
-                                }
                                 state.clear_tool_detail();
                             })
                             .child(icon(&CLOSE, 12.0).color(theme.color("#a6a6a6"))),
@@ -228,6 +226,23 @@ pub(crate) fn tab_bar(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
 pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
     let Some(view) = state.canvas_subagent.as_ref() else {
         return col().w_full().h(height);
+    };
+    let response = |key: String, content: String, at_ms: u64, streaming: bool| {
+        crate::new_research::response_with_footer(
+            crate::new_research::transcript_message(
+                key.clone(),
+                content.clone(),
+                false,
+                streaming,
+                theme,
+            ),
+            format!("{key}-footer-{}", view.summary.id),
+            content,
+            at_ms,
+            state,
+            theme,
+        )
+        .key(format!("{key}-response"))
     };
     let mut transcript = col()
         .key("subagent-transcript")
@@ -264,18 +279,27 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
     if let Some(detail) = &view.detail
         && state.session_work_expanded.contains(&usize::MAX)
     {
+        let last_message = detail.items.iter().rposition(|item| item.kind == "message");
+        let final_message = last_message.filter(|&index| {
+            detail.next_offset >= detail.total_items
+                && (detail.result.is_empty()
+                    || detail.items[index].text.trim() == detail.result.trim())
+        });
         let mut grouped_through = 0;
         for (index, item) in detail.items.iter().enumerate() {
             if index < grouped_through {
                 continue;
             }
             transcript = match item.kind.as_str() {
-                "message" => transcript.child(crate::new_research::transcript_message(
+                "message" => transcript.child(response(
                     format!("subagent-message-{index}"),
                     item.text.clone(),
+                    if final_message == Some(index) {
+                        view.summary.completed_at_ms
+                    } else {
+                        0
+                    },
                     false,
-                    false,
-                    theme,
                 )),
                 "reasoning" => transcript.child(crate::new_research::transcript_reasoning(
                     item.text.clone(),
@@ -321,12 +345,11 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
                 .find(|item| item.kind == "message")
                 .is_some_and(|item| item.text.trim() == detail.result.trim())
         {
-            transcript = transcript.child(crate::new_research::transcript_message(
+            transcript = transcript.child(response(
                 "subagent-result".to_owned(),
                 detail.result.clone(),
+                view.summary.completed_at_ms,
                 false,
-                false,
-                theme,
             ));
         }
         if detail.next_offset < detail.total_items {
@@ -355,20 +378,24 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
             .filter(|(_, event)| event.subagent_id == view.summary.id)
             .collect();
         let mut grouped_through = 0;
+        let last_message = events
+            .iter()
+            .rposition(|(_, event)| event.kind == SessionStreamKind::MessageDelta as i32);
         for (position, &(index, event)) in events.iter().enumerate() {
             if position < grouped_through {
                 continue;
             }
             transcript = match SessionStreamKind::try_from(event.kind) {
-                Ok(SessionStreamKind::MessageDelta) => {
-                    transcript.child(crate::new_research::transcript_message(
-                        format!("subagent-live-message-{index}"),
-                        event.text.clone(),
-                        false,
-                        true,
-                        theme,
-                    ))
-                }
+                Ok(SessionStreamKind::MessageDelta) => transcript.child(response(
+                    format!("subagent-live-message-{index}"),
+                    event.text.clone(),
+                    if last_message == Some(position) {
+                        view.summary.completed_at_ms
+                    } else {
+                        0
+                    },
+                    true,
+                )),
                 Ok(SessionStreamKind::ReasoningDelta) => {
                     transcript.child(crate::new_research::transcript_reasoning(
                         event.text.clone(),
@@ -429,12 +456,13 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
                 .color(theme.color("#e07676")),
         );
     }
+    let scroll_watch = state.canvas_subagent_scroll.clone();
     col()
         .key("subagent-canvas-view")
         .w_full()
         .h(height)
-        .px(20.0)
-        .pb(6.0)
+        .min_w(0.0)
+        .min_h(0.0)
         .child(
             col()
                 .key("subagent-transcript-scroll")
@@ -442,13 +470,287 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, height: f32) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .scroll(ScrollSpec { stick_bottom: true })
-                .child(transcript),
+                .scroll_edge_fade(16.0)
+                .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
+                .on_wheel(|state: &mut State, event, tx| {
+                    state.canvas_subagent_scroll.wheel(event, tx)
+                })
+                .child(col().w_full().px(20.0).pb(6.0).child(transcript)),
         )
+        .child(state.canvas_subagent_scroll.bar(theme))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Env, Runtime};
+
+    fn settle(runtime: &mut Runtime<State>) {
+        for _ in 0..8 {
+            runtime.frame(0.05);
+        }
+    }
+
+    fn click(runtime: &mut Runtime<State>, key: &str) {
+        let (x, y) = runtime.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        settle(runtime);
+    }
+
+    fn helper(id: &str) -> SessionSubagentSummary {
+        SessionSubagentSummary {
+            id: id.into(),
+            parent_role: "main".into(),
+            role: "Example helper".into(),
+            task: "Inspect a synthetic fixture".into(),
+            status: "active".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn canvas_close_preserves_sidebar_choice_across_agents_and_canvas_views() {
+        for width in [640.0, 1440.0] {
+            for was_open in [false, true] {
+                let mut state = crate::visual_preview::fixture("session");
+                state.session_sidenav_visible = was_open;
+                state.session_sidenav_triggered = true;
+                let mut runtime =
+                    Runtime::new(state, crate::view, (width, 960.0), Env::new(true, 1.0));
+                runtime.set_system_reduced_motion(true);
+                settle(&mut runtime);
+                assert_eq!(runtime.find("session-sidenav").is_some(), was_open);
+                runtime.update(|state, _| open(state, helper("helper-first-example")));
+                settle(&mut runtime);
+                assert!(runtime.state.canvas_open);
+                assert_eq!(runtime.state.session_sidenav_visible, was_open);
+                assert!(runtime.find("session-sidenav").is_none());
+                runtime.update(|state, _| crate::swarm_canvas::open_main(state));
+                settle(&mut runtime);
+                click(&mut runtime, "swarm-canvas-close");
+                assert!(!runtime.state.canvas_open);
+                assert_eq!(runtime.state.session_sidenav_visible, was_open);
+                assert_eq!(runtime.find("session-sidenav").is_some(), was_open);
+                runtime.update(|state, _| open(state, helper("helper-second-example")));
+                settle(&mut runtime);
+                runtime.update(|state, _| open(state, helper("helper-first-example")));
+                settle(&mut runtime);
+                click(&mut runtime, "subagent-canvas-close");
+                assert!(!runtime.state.canvas_open);
+                assert_eq!(runtime.state.session_sidenav_visible, was_open);
+                assert_eq!(runtime.find("session-sidenav").is_some(), was_open);
+            }
+        }
+    }
+
+    #[test]
+    fn header_sidebar_toggle_uses_visible_state_while_canvas_hides_the_preference() {
+        for was_open in [false, true] {
+            let mut state = crate::visual_preview::fixture("session");
+            state.session_sidenav_visible = was_open;
+            state.session_sidenav_triggered = true;
+            open(&mut state, helper("helper-example"));
+            let mut runtime =
+                Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            settle(&mut runtime);
+            click(&mut runtime, "header-session-sidenav-toggle");
+            assert!(!runtime.state.canvas_open);
+            assert!(runtime.state.session_sidenav_visible);
+            assert!(runtime.find("session-sidenav").is_some());
+            click(&mut runtime, "header-session-sidenav-toggle");
+            assert!(!runtime.state.session_sidenav_visible);
+            runtime.update(|state, _| open(state, helper("helper-example")));
+            settle(&mut runtime);
+            click(&mut runtime, "subagent-canvas-close");
+            assert!(!runtime.state.session_sidenav_visible);
+            assert!(runtime.find("session-sidenav").is_none());
+        }
+    }
+
+    #[test]
+    fn response_footers_copy_saved_and_live_text_without_moving_or_inventing_times() {
+        for mode in ["result", "duplicate", "partial", "unknown", "live"] {
+            let mut state = crate::visual_preview::fixture("subagent-canvas");
+            let view = state.canvas_subagent.as_mut().unwrap();
+            let agent_id = view.summary.id.clone();
+            let detail = view.detail.as_mut().unwrap();
+            detail.items = ["Example earlier response.", "Example final response."]
+                .into_iter()
+                .map(|text| beale_contracts::v1::SessionSubagentItem {
+                    kind: "message".into(),
+                    text: text.into(),
+                    ..Default::default()
+                })
+                .collect();
+            detail.next_offset = 2;
+            detail.total_items = 2;
+            detail.result = if mode == "result" {
+                "Example additional result."
+            } else {
+                "Example final response."
+            }
+            .into();
+            if mode == "partial" {
+                detail.items.truncate(1);
+                detail.next_offset = 1;
+                detail.result.clear();
+            }
+            if matches!(mode, "unknown" | "live") {
+                view.summary.completed_at_ms = 0;
+            }
+            if mode == "live" {
+                view.summary.status = "active".into();
+                view.detail = None;
+                state.session_live_events = vec![beale_contracts::v1::SessionStreamEvent {
+                    kind: SessionStreamKind::MessageDelta as i32,
+                    subagent_id: agent_id.clone(),
+                    text: "Example live response.".into(),
+                    ..Default::default()
+                }];
+            }
+            let (message, content) = match mode {
+                "result" => ("subagent-result", "Example additional result."),
+                "partial" => ("subagent-message-0", "Example earlier response."),
+                "live" => ("subagent-live-message-0", "Example live response."),
+                _ => ("subagent-message-1", "Example final response."),
+            };
+            let footer = format!("{message}-footer-{agent_id}");
+            let mut runtime =
+                Runtime::new(state, crate::view, (1440.0, 960.0), Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            for _ in 0..8 {
+                runtime.frame(0.05);
+            }
+            assert_eq!(
+                runtime.find(&format!("{footer}-time")).is_some(),
+                matches!(mode, "result" | "duplicate")
+            );
+            assert!(
+                runtime
+                    .find(&format!("subagent-message-0-footer-{agent_id}-time"))
+                    .is_none()
+            );
+            if mode == "duplicate" {
+                assert!(runtime.find("subagent-result-response").is_none());
+            }
+            let bounds = runtime.presented(&format!("{message}-response")).unwrap().0;
+            let footer_bounds = runtime.presented(&footer).unwrap().0;
+            assert!(runtime.presented(&format!("{footer}-cover")).is_some());
+            let (x, y) = runtime.find(message).unwrap();
+            runtime.pointer_move(x, y);
+            runtime.frame(0.1);
+            runtime.frame(0.0);
+            assert!(runtime.presented(&format!("{footer}-cover")).is_none());
+            assert_eq!(
+                runtime.presented(&format!("{message}-response")).unwrap().0,
+                bounds
+            );
+            assert_eq!(runtime.presented(&footer).unwrap().0, footer_bounds);
+            let (x, y) = runtime.find(&format!("{footer}-copy")).unwrap();
+            runtime.pointer_move(x, y);
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            runtime.frame(0.0);
+            assert_eq!(runtime.take_copy_request().as_deref(), Some(content));
+            runtime.pointer_leave();
+            runtime.frame(0.1);
+            runtime.frame(0.0);
+            assert!(runtime.presented(&format!("{footer}-cover")).is_some());
+            runtime.update(|_, tx| tx.focus("new-research-composer-input", true));
+            runtime.frame(0.1);
+            runtime.update(|_, tx| tx.focus(format!("{footer}-copy"), true));
+            runtime.frame(0.1);
+            runtime.frame(0.0);
+            assert!(runtime.presented(&format!("{footer}-cover")).is_none());
+            assert_eq!(runtime.presented(&footer).unwrap().0, footer_bounds);
+        }
+    }
+
+    #[test]
+    fn saved_and_live_transcripts_scroll_at_the_canvas_edge_and_hide_the_bar_when_they_fit() {
+        for width in [640.0, 840.0, 1440.0] {
+            for live in [false, true] {
+                let mut state = crate::visual_preview::fixture("subagent-canvas");
+                if live {
+                    let view = state.canvas_subagent.as_mut().unwrap();
+                    view.summary.status = "active".into();
+                    view.detail = None;
+                    state.session_live_events = vec![beale_contracts::v1::SessionStreamEvent {
+                        kind: SessionStreamKind::MessageDelta as i32,
+                        subagent_id: view.summary.id.clone(),
+                        text: "Synthetic live subagent paragraph.\n\n".repeat(80),
+                        ..Default::default()
+                    }];
+                }
+                let mut runtime =
+                    Runtime::new(state, crate::view, (width, 960.0), Env::new(true, 1.0));
+                runtime.set_system_reduced_motion(true);
+                for _ in 0..8 {
+                    runtime.frame(0.05);
+                }
+                let canvas = runtime.presented("canvas").unwrap().0;
+                let viewport = runtime.presented("subagent-transcript-scroll").unwrap().0;
+                let bar = runtime
+                    .presented("subagent-transcript-scrollbar")
+                    .unwrap()
+                    .0;
+                let tab = runtime.presented("subagent-canvas-tab-bar").unwrap().0;
+                assert!((bar[0] + bar[2] - canvas[0] - canvas[2]).abs() < 1.0);
+                assert!((bar[1] - viewport[1]).abs() < 1.0);
+                assert!((bar[3] - viewport[3]).abs() < 1.0);
+                assert!(viewport[1] >= tab[1] + tab[3] - 1.0);
+                let position = runtime.state.canvas_subagent_scroll.position();
+                assert!(position.max[1] > 48.0);
+                assert!((position.offset[1] - position.max[1]).abs() < 1.0);
+                assert!(
+                    runtime
+                        .state
+                        .canvas_subagent_scroll
+                        .overflow_opacity()
+                        .get()
+                        > 0.99
+                );
+                let (x, y) = runtime.find("subagent-transcript-scroll-up").unwrap();
+                runtime.pointer_down(x, y);
+                runtime.pointer_up(x, y);
+                for _ in 0..8 {
+                    runtime.frame(0.05);
+                }
+                assert!(
+                    runtime.state.canvas_subagent_scroll.offset_y() < position.offset[1] - 40.0
+                );
+                assert_eq!(runtime.presented("subagent-canvas-tab-bar").unwrap().0, tab);
+                runtime.update(|state, _| {
+                    if live {
+                        state.session_live_events[0].text = "Example live result.".into();
+                    } else {
+                        state
+                            .canvas_subagent
+                            .as_mut()
+                            .unwrap()
+                            .detail
+                            .as_mut()
+                            .unwrap()
+                            .result = "Example saved result.".into();
+                    }
+                });
+                for _ in 0..8 {
+                    runtime.frame(0.05);
+                }
+                assert!(runtime.state.canvas_subagent_scroll.position().max[1] <= 1.0);
+                assert_eq!(
+                    runtime
+                        .state
+                        .canvas_subagent_scroll
+                        .overflow_opacity()
+                        .get(),
+                    0.0
+                );
+            }
+        }
+    }
 
     #[test]
     fn restarted_coordinator_discards_old_detail_and_fences_pending_pages() {

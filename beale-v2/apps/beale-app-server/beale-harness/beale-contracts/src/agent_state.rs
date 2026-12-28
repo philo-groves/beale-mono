@@ -86,6 +86,10 @@ pub struct LoopState {
     /// Context reassessments after an explicit provider safeguard, per turn.
     #[serde(default)]
     pub safeguard_recoveries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<crate::inference::ContextUsage>,
+    #[serde(default)]
+    pub context_compactions: u32,
     pub executed_calls: u32,
     pub replayed_calls: u32,
     pub completed: BTreeMap<String, CompletedCall>,
@@ -99,6 +103,8 @@ impl LoopState {
             input,
             provider_failures: 0,
             safeguard_recoveries: 0,
+            context_usage: None,
+            context_compactions: 0,
             executed_calls: 0,
             replayed_calls: 0,
             completed: BTreeMap::new(),

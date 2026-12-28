@@ -269,6 +269,7 @@ fn parse_step(value: &Value, tools: &[Value]) -> Result<ProviderStep> {
         ]
     };
     Ok(ProviderStep {
+        compacted_input: None,
         response_id: None,
         text: text.to_owned(),
         calls,
@@ -362,6 +363,8 @@ mod tests {
     fn long_subscription_conversation_is_not_rejected_by_item_count() {
         let input = vec![json!({"role":"user","content":"Example"}); 193];
         let prompt = step_prompt(&ToolStepRequest {
+            response_schema: None,
+            context_usage: None,
             model: "example-model",
             input: &input,
             tools: &[],

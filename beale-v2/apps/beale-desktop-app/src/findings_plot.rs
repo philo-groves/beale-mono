@@ -21,7 +21,7 @@ pub(super) fn selection_dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[
     let records: Vec<_> = board
         .records
         .iter()
-        .filter(|record| board.plot_stage_visible(record.status) && scores(record) == Some(pair))
+        .filter(|record| board.plot_record_visible(record) && scores(record) == Some(pair))
         .collect();
     if records.len() < 2 {
         return None;
@@ -75,8 +75,8 @@ fn coordinate(impact: u8, reachability: u8, bounds: [f32; 4]) -> [f32; 2] {
 
 fn status_color(status: Status, theme: ThemeStyle<'_>) -> rune::Color {
     theme.color(
-        LANES
-            .iter()
+        std::iter::once(REJECTED_LANE)
+            .chain(LANES)
             .find(|lane| lane.0 == status)
             .map_or("#999999", |lane| lane.2),
     )
@@ -96,7 +96,7 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
     for record in board
         .records
         .iter()
-        .filter(|record| board.plot_stage_visible(record.status))
+        .filter(|record| board.plot_record_visible(record))
     {
         if let Some(pair) = scores(record) {
             groups.entry(pair).or_default().push(record);
@@ -107,11 +107,19 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
     let graph_width = (width - 88.0).max(80.0);
     let mut legend_rows = 1;
     let mut legend_row_width = 0.0;
-    for (status, label, _) in LANES {
+    let legend_stages: Vec<_> = std::iter::once(REJECTED_LANE)
+        .filter(|_| board.show_rejected)
+        .chain(LANES)
+        .collect();
+    for &(status, label, _) in &legend_stages {
         let count = board
             .records
             .iter()
-            .filter(|record| record.status == status && scores(record).is_some())
+            .filter(|record| {
+                record.status == status
+                    && board.severity.matches(record)
+                    && scores(record).is_some()
+            })
             .count();
         let item_width = 43.0
             + rune::text::measure(label, &[], ui_font(11.0, 500.0), None).0
@@ -260,8 +268,8 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
             format!("{count} findings at this point")
         };
         let stage = if records.iter().all(|record| record.status == first.status) {
-            let name = LANES
-                .iter()
+            let name = std::iter::once(REJECTED_LANE)
+                .chain(LANES)
                 .find(|lane| lane.0 == first.status)
                 .map_or("Unknown", |lane| lane.1);
             if matches!(first.status, Status::Candidate | Status::Validated) {
@@ -398,7 +406,9 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
         graph = graph.child(card);
     }
     if groups.is_empty() {
-        let all_hidden = LANES.iter().all(|lane| !board.plot_stage_visible(lane.0));
+        let all_hidden = std::iter::once(REJECTED_LANE)
+            .chain(LANES)
+            .all(|lane| !board.plot_stage_visible(lane.0));
         let (title, description) = if all_hidden {
             (
                 "No stages selected",
@@ -444,13 +454,17 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
         .flex_wrap()
         .center_y()
         .gap(8.0);
-    for (status, label, color) in LANES {
+    for (status, label, color) in legend_stages {
         let visible = board.plot_stage_visible(status);
         let color = theme.color(color);
         let count = board
             .records
             .iter()
-            .filter(|record| record.status == status && scores(record).is_some())
+            .filter(|record| {
+                record.status == status
+                    && board.severity.matches(record)
+                    && scores(record).is_some()
+            })
             .count();
         legend = legend.child(
             row()
@@ -491,9 +505,7 @@ pub(super) fn render(state: &State, theme: ThemeStyle<'_>, width: f32, height: f
                         .font(ui_font(10.0, 500.0))
                         .color(theme.color(if visible { "#dddddd" } else { "#777777" })),
                 )
-                .on_press(move |state: &mut State| {
-                    state.workspace_findings.toggle_plot_stage(status)
-                }),
+                .on_press(move |state: &mut State| toggle_stage(state, status)),
         );
     }
     let mut content = col().w_full().gap(12.0).child(graph).child(legend);

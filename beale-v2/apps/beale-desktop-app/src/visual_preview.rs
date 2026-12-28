@@ -45,9 +45,20 @@ pub(crate) fn fixture(variant: &str) -> State {
         | "session-question-other"
         | "session-approval"
         | "session-insights"
+        | "session-message-headers"
+        | "session-message-headers-large"
+        | "session-scroll"
+        | "session-scroll-no-sidenav"
         | "session-swarm"
         | "session-swarm-graph"
         | "session-swarm-graph-many"
+        | "session-swarm-graph-busy"
+        | "session-swarm-graph-busy-focused"
+        | "session-swarm-graph-branches"
+        | "session-swarm-graph-branches-focused"
+        | "session-swarm-graph-thousand"
+        | "session-swarm-graph-thousand-focused"
+        | "session-swarm-graph-thousand-hub"
         | "session-swarm-graph-motion"
         | "session-swarm-graph-popup"
         | "session-swarm-messaging"
@@ -635,16 +646,43 @@ pub(crate) fn fixture(variant: &str) -> State {
                     summary: Some(s.session_summaries[0].clone()), model: "example-lead".into(), provider: ProviderId::Openai as i32, method: AuthMethod::ApiKey as i32,
                     total_duration_ms: 142_000,
                     messages: vec![
-                        SessionMessage { role: SessionRole::User as i32, text: "Map the trust boundary for the local example application and identify the next verification step.".into(), ..Default::default() },
-                        SessionMessage { role: SessionRole::Assistant as i32, text: "## Boundary review\nThe example request passes through three stages: parsing, authorization, and storage.\n\n### Observations\n- The local fixture defines two caller roles.\n- The authorization check runs before the storage operation.\n- No vulnerability has been confirmed.\n\n### Next verification\nCompare both roles against the same synthetic object and preserve the results as an artifact.".into(), duration_ms: 142_000, ..Default::default() }
+                        SessionMessage { role: SessionRole::User as i32, text: "Map the trust boundary for the local example application and identify the next verification step.".into(), completed_at_ms: 1_800_000_000_000, ..Default::default() },
+                        SessionMessage { role: SessionRole::Assistant as i32, text: "## Boundary review\nThe example request passes through three stages: parsing, authorization, and storage.\n\n### Observations\n- The local fixture defines two caller roles.\n- The authorization check runs before the storage operation.\n- No vulnerability has been confirmed.\n\n### Next verification\nCompare both roles against the same synthetic object and preserve the results as an artifact.".into(), duration_ms: 142_000, completed_at_ms: 1_800_000_142_000, ..Default::default() }
                     ], token_usage: Some(SessionTokenUsage { input_tokens: 18200, output_tokens: 2400, cache_read_tokens: 12000, cache_input_tokens: 18200, measured_calls: 4, total_calls: 4, cache_measured_calls: 4 }), ..Default::default()
                 });
                 s.session_sidenav_visible = name == "session";
+                if matches!(variant, "session-scroll" | "session-scroll-no-sidenav") {
+                    s.session_sidenav_visible = variant == "session-scroll";
+                    s.active_session.as_mut().unwrap().messages[1].text =
+                        (0..40).map(|index| format!("### Example section {index}\nThis synthetic paragraph keeps the session transcript long enough to check scrolling, edge fades, and the fixed composer.")).collect::<Vec<_>>().join("\n\n");
+                }
+                if matches!(
+                    variant,
+                    "session-message-headers" | "session-message-headers-large"
+                ) {
+                    s.session_sidenav_visible = false;
+                    let detail = s.active_session.as_mut().unwrap();
+                    detail.messages[0].text = "Example short message.".into();
+                    detail.messages[1].text = "Example response.\n\nA second paragraph with **formatted text** precedes the next example message.".into();
+                    let mut follow_up = detail.messages[0].clone();
+                    follow_up.text = "Example message with enough content to wrap across multiple lines and keep the same header alignment as the shorter message above.".into();
+                    detail.messages.push(follow_up);
+                    if variant == "session-message-headers-large" {
+                        s.appearance.text_size = TextSize::Large;
+                    }
+                }
                 if matches!(
                     variant,
                     "session-swarm"
                         | "session-swarm-graph"
                         | "session-swarm-graph-many"
+                        | "session-swarm-graph-busy"
+                        | "session-swarm-graph-busy-focused"
+                        | "session-swarm-graph-branches"
+                        | "session-swarm-graph-branches-focused"
+                        | "session-swarm-graph-thousand"
+                        | "session-swarm-graph-thousand-focused"
+                        | "session-swarm-graph-thousand-hub"
                         | "session-swarm-graph-motion"
                         | "session-swarm-graph-popup"
                         | "session-swarm-messaging"
@@ -656,7 +694,6 @@ pub(crate) fn fixture(variant: &str) -> State {
                         description: String::new(),
                         enabled: true,
                         has_prompt_extension: true,
-                        tool_count: 0,
                         min_tool_count: 0,
                         max_tool_count: 0,
                         workspace_ids: vec![],
@@ -664,6 +701,33 @@ pub(crate) fn fixture(variant: &str) -> State {
                     });
                     s.session_sidenav_visible = true;
                     s.session_execution = Some(execution::Response {
+                        lineage: vec![
+                            execution::LineageAgent {
+                                id: "agent-example-main".into(),
+                                parent_agent_id: None,
+                                role: "main".into(),
+                                status: "running".into(),
+                            },
+                            execution::LineageAgent {
+                                id: "agent-example-1".into(),
+                                parent_agent_id: Some("agent-example-main".into()),
+                                role: "orchestrator".into(),
+                                status: "running".into(),
+                            },
+                            execution::LineageAgent {
+                                id: "agent-example-2".into(),
+                                parent_agent_id: Some("agent-example-1".into()),
+                                role: "worker".into(),
+                                status: "running".into(),
+                            },
+                        ],
+                        conversations: vec![execution::Conversation {
+                            agent_a: "agent-example-1".into(),
+                            agent_b: "agent-example-2".into(),
+                            message_count: 2,
+                            last_sequence: 2,
+                        }],
+                        conversations_truncated: false,
                         version: execution::VERSION,
                         workspace_id: workspace.id.clone(),
                         session_id: s.session_summaries[0].id.clone(),
@@ -698,6 +762,13 @@ pub(crate) fn fixture(variant: &str) -> State {
                         variant,
                         "session-swarm-graph"
                             | "session-swarm-graph-many"
+                            | "session-swarm-graph-busy"
+                            | "session-swarm-graph-busy-focused"
+                            | "session-swarm-graph-branches"
+                            | "session-swarm-graph-branches-focused"
+                            | "session-swarm-graph-thousand"
+                            | "session-swarm-graph-thousand-focused"
+                            | "session-swarm-graph-thousand-hub"
                             | "session-swarm-graph-motion"
                     ) {
                         let snapshot = s.session_execution.as_mut().unwrap();
@@ -739,6 +810,19 @@ pub(crate) fn fixture(variant: &str) -> State {
                             }],
                         });
                         if variant == "session-swarm-graph" {
+                            snapshot.servers[0].resources.push(execution::Resource {
+                                id: "resource-example-main".into(),
+                                key: "local".into(),
+                                max_concurrent_agents: 1,
+                                prepared: true,
+                                agents: vec![execution::Agent {
+                                    id: "agent-example-main".into(),
+                                    role: "main".into(),
+                                    last_message: "Coordinating example research".into(),
+                                    cluster_id: None,
+                                    cluster_name: None,
+                                }],
+                            });
                             snapshot.completed = vec![
                                 execution::CompletedAgent {
                                     agent: execution::Agent {
@@ -818,21 +902,17 @@ pub(crate) fn fixture(variant: &str) -> State {
                         variant,
                         "session-swarm-graph"
                             | "session-swarm-graph-many"
+                            | "session-swarm-graph-busy"
+                            | "session-swarm-graph-busy-focused"
+                            | "session-swarm-graph-branches"
+                            | "session-swarm-graph-branches-focused"
+                            | "session-swarm-graph-thousand"
+                            | "session-swarm-graph-thousand-focused"
+                            | "session-swarm-graph-thousand-hub"
                             | "session-swarm-graph-motion"
                             | "session-swarm-graph-popup"
                             | "session-swarm-messaging"
                     ) {
-                        s.swarm_object_counts = Some(beale_contracts::swarm::objects::Response {
-                            version: beale_contracts::swarm::objects::VERSION,
-                            workspace_id: workspace.id.clone(),
-                            session_id: s.session_summaries[0].id.clone(),
-                            findings: Some(8),
-                            surfaces: Some(6),
-                            artifacts: Some(12),
-                            session_findings: Some(3),
-                            session_surfaces: Some(2),
-                            session_artifacts: Some(5),
-                        });
                         let detail = s.active_session.as_mut().unwrap();
                         detail.compute = Some(ComputeSelection {
                             swarm_configuration: "subagents".into(),
@@ -864,10 +944,63 @@ pub(crate) fn fixture(variant: &str) -> State {
                                 ..Default::default()
                             },
                         ];
+                        if let Some(snapshot) = s.session_execution.as_mut() {
+                            let mut lineage = snapshot
+                                .lineage
+                                .iter()
+                                .map(|agent| (agent.id.clone(), agent.clone()))
+                                .collect::<std::collections::BTreeMap<_, _>>();
+                            for (agent, status) in snapshot
+                                .servers
+                                .iter()
+                                .flat_map(|server| &server.resources)
+                                .flat_map(|resource| &resource.agents)
+                                .map(|agent| (agent, "running"))
+                                .chain(
+                                    snapshot
+                                        .completed
+                                        .iter()
+                                        .map(|item| (&item.agent, "completed")),
+                                )
+                            {
+                                lineage.entry(agent.id.clone()).or_insert_with(|| {
+                                    execution::LineageAgent {
+                                        id: agent.id.clone(),
+                                        parent_agent_id: Some("agent-example-1".into()),
+                                        role: agent.role.clone(),
+                                        status: status.into(),
+                                    }
+                                });
+                            }
+                            for summary in &detail.subagents {
+                                let agent =
+                                    lineage.entry(summary.id.clone()).or_insert_with(|| {
+                                        execution::LineageAgent {
+                                            id: summary.id.clone(),
+                                            parent_agent_id: Some("agent-example-1".into()),
+                                            role: summary.role.clone(),
+                                            status: "running".into(),
+                                        }
+                                    });
+                                agent.role = summary.role.clone();
+                                agent.status = if summary.status == "active" {
+                                    "running".into()
+                                } else {
+                                    summary.status.clone()
+                                };
+                            }
+                            snapshot.lineage = lineage.into_values().collect();
+                        }
                         s.session_swarm_graph_open = true;
                         s.session_sidenav_visible = false;
                         if variant == "session-swarm-messaging" {
-                            s.session_swarm_panel = crate::swarm_graph::Panel::Messaging;
+                            s.canvas_swarm = Some(crate::swarm_canvas::View::Pair([
+                                "agent-example-1".into(),
+                                "agent-example-2".into(),
+                            ]));
+                            s.canvas_open = true;
+                            s.swarm_board.participants =
+                                Some(["agent-example-1".into(), "agent-example-2".into()]);
                             s.swarm_board.session_id = s
                                 .active_session
                                 .as_ref()
@@ -875,21 +1008,25 @@ pub(crate) fn fixture(variant: &str) -> State {
                                 .map(|summary| summary.id.clone());
                             s.swarm_board.entries = vec![
                                 beale_contracts::swarm::board::Entry {
+                                    posted_at_ms:0,
                                     run_id: "run-example".into(),
-                                    recipient_role: None,
+                                    recipient_role: Some("worker".into()),
                                     note: beale_contracts::swarm::BoardMessage {
+                                        priority: Default::default(),
                                         sequence: 1,
                                         from_agent_id: "agent-example-1".into(),
                                         from_role: "orchestrator".into(),
-                                        recipient_agent_id: None,
+                                        recipient_agent_id: Some("agent-example-2".into()),
                                         reply_to_sequence: None,
                                         message: "I am covering the shared example boundary. Please flag overlapping work before continuing.".into(),
                                     },
                                 },
                                 beale_contracts::swarm::board::Entry {
+                                    posted_at_ms:0,
                                     run_id: "run-example".into(),
                                     recipient_role: Some("orchestrator".into()),
                                     note: beale_contracts::swarm::BoardMessage {
+                                        priority: Default::default(),
                                         sequence: 2,
                                         from_agent_id: "agent-example-2".into(),
                                         from_role: "worker".into(),
@@ -984,7 +1121,32 @@ pub(crate) fn fixture(variant: &str) -> State {
                         },
                     ];
                 }
-                s.canvas_open = variant == "subagent-canvas";
+                s.canvas_open = matches!(variant, "subagent-canvas" | "session-swarm-messaging");
+                if variant == "subagent-canvas" {
+                    let summary = beale_contracts::v1::SessionSubagentSummary {
+                        id: "agent-example-canvas".into(),
+                        role: "worker".into(),
+                        task: "Review the synthetic example boundary.".into(),
+                        status: "completed".into(),
+                        completed_at_ms: 1_800_000_142_000,
+                        ..Default::default()
+                    };
+                    s.canvas_subagent = Some(crate::subagent_canvas::SubagentCanvas {
+                        session_id: s.session_summaries[0].id.clone(),
+                        detail: Some(beale_contracts::v1::SessionSubagentDetail {
+                            summary: Some(summary.clone()),
+                            task: summary.task.clone(),
+                            result: (0..40).map(|index| format!("### Example section {index}\nSynthetic subagent content for checking scrollbars and overflow fades.")).collect::<Vec<_>>().join("\n\n"),
+                            ..Default::default()
+                        }),
+                        summary,
+                        loading: false,
+                        error: String::new(),
+                        generation: 0,
+                    });
+                    s.session_work_expanded.insert(usize::MAX);
+                    s.session_sidenav_visible = false;
+                }
             }
         }
         "features" | "plugins" | "kits" => {
@@ -1430,6 +1592,121 @@ pub(crate) fn fixture(variant: &str) -> State {
             s.appearance.text_size = TextSize::ExtraLarge;
         }
     }
+    if matches!(
+        variant,
+        "session-swarm-graph-busy"
+            | "session-swarm-graph-busy-focused"
+            | "session-swarm-graph-branches"
+            | "session-swarm-graph-branches-focused"
+            | "session-swarm-graph-thousand"
+            | "session-swarm-graph-thousand-focused"
+            | "session-swarm-graph-thousand-hub"
+    ) {
+        use beale_contracts::swarm::execution;
+        let snapshot = s.session_execution.as_mut().unwrap();
+        snapshot.servers.clear();
+        snapshot.completed.clear();
+        let agent_count = if variant.starts_with("session-swarm-graph-thousand") {
+            1000
+        } else {
+            31
+        };
+        snapshot.lineage = (0..agent_count)
+            .map(|index| execution::LineageAgent {
+                id: if index == 0 {
+                    "agent-example-main".into()
+                } else {
+                    format!("agent-example-{index}")
+                },
+                parent_agent_id: if index == 0 {
+                    None
+                } else if index == 1 {
+                    Some("agent-example-main".into())
+                } else {
+                    Some("agent-example-1".into())
+                },
+                role: if index == 0 {
+                    "main".into()
+                } else if index == 1 {
+                    "orchestrator".into()
+                } else {
+                    format!("Branch {index:02} / Example workstream")
+                },
+                status: if agent_count == 1000 && (index <= 1 || index % 17 == 0) {
+                    "running"
+                } else {
+                    "completed"
+                }
+                .into(),
+            })
+            .collect();
+        snapshot.conversations = (2..agent_count)
+            .map(|index| execution::Conversation {
+                agent_a: "agent-example-1".into(),
+                agent_b: format!("agent-example-{index}"),
+                message_count: index as u64 + 2,
+                last_sequence: index as u64,
+            })
+            .collect();
+        if variant.starts_with("session-swarm-graph-branches") {
+            for index in 31..40 {
+                let parent = if index == 39 {
+                    31
+                } else {
+                    2 + (index - 31) / 2
+                };
+                let id = format!("agent-example-{index}");
+                let parent = format!("agent-example-{parent}");
+                snapshot.lineage.push(execution::LineageAgent {
+                    id: id.clone(),
+                    parent_agent_id: Some(parent.clone()),
+                    role: format!("Example review branch {index}"),
+                    status: "completed".into(),
+                });
+                let mut pair = [id, parent];
+                pair.sort();
+                snapshot.conversations.push(execution::Conversation {
+                    agent_a: pair[0].clone(),
+                    agent_b: pair[1].clone(),
+                    message_count: 3,
+                    last_sequence: index,
+                });
+            }
+            snapshot.conversations.push(execution::Conversation {
+                agent_a: "agent-example-1".into(),
+                agent_b: "agent-example-main".into(),
+                message_count: 4,
+                last_sequence: 50,
+            });
+        }
+        s.active_session.as_mut().unwrap().subagents = snapshot
+            .lineage
+            .iter()
+            .filter(|agent| agent.parent_agent_id.is_some())
+            .map(|agent| SessionSubagentSummary {
+                id: agent.id.clone(),
+                role: agent.role.clone(),
+                status: agent.status.clone(),
+                ..Default::default()
+            })
+            .collect();
+        s.session_live_events.clear();
+        s.session_busy = agent_count == 1000;
+        s.canvas_open = false;
+        s.canvas_swarm = None;
+        if variant.ends_with("-focused") {
+            s.swarm_hovered_agent = Some(
+                if variant.starts_with("session-swarm-graph-branches") {
+                    "agent-example-2"
+                } else {
+                    "agent-example-12"
+                }
+                .into(),
+            );
+        } else if variant.ends_with("-hub") {
+            s.swarm_hovered_agent = Some("agent-example-1".into());
+        }
+    }
     if variant.starts_with("findings-plot") {
         s.workspace_findings.mode = findings_view::FindingsMode::Plot;
         match variant {
@@ -1482,7 +1759,7 @@ pub(crate) fn fixture(variant: &str) -> State {
                 page_anchor: None,
             });
         }
-        "surfaces-review" => s.workspace_surface_focus = workspace_surface_layout::Focus::Review,
+        "surfaces-review" => s.workspace_surface_focus = workspace_surface_layout::Focus::Unscoped,
         "surfaces-search" => s.workspace_surface_query = TextEdit::new("archive"),
         "surfaces-large" => s.appearance.text_size = TextSize::ExtraLarge,
         "surfaces-dense" => {

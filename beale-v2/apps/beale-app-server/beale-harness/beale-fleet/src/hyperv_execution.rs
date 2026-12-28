@@ -79,6 +79,19 @@ pub(crate) async fn run_command(
         })
 }
 
+pub(crate) async fn run_inspection(
+    machine: &str,
+    guest: &VmGuestCredential,
+    command: &str,
+    workspace: &Path,
+    timeout: u64,
+) -> Result<CommandOutput> {
+    let process = guest_process(machine, guest, command)?;
+    beale_tools::run_inspection_process(process, workspace, timeout)
+        .await
+        .map_err(|_| anyhow::anyhow!("VM source inspection failed or timed out"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

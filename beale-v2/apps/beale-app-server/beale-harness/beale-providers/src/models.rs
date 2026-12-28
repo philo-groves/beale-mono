@@ -208,9 +208,10 @@ fn filter_for_daybreak(
                 if daybreak_mode != Some("blue") {
                     return true;
                 }
-                // Codex subscription accounts can have the Astra Blue alpha
+                // Codex subscription accounts can have additional Blue model access
                 // even though API-key projects follow the Red approval table.
-                (auth_mode == AuthMode::Subscription && model.id == "gpt-6-astra")
+                (auth_mode == AuthMode::Subscription
+                    && crate::wire::openai_supports_subscription_blue(&model.id))
                     || !crate::wire::openai_requires_daybreak_red(&model.id)
             })
             .collect()
@@ -425,6 +426,7 @@ mod tests {
                 .any(|model| model.id == "gpt-daybreak-blue-latest")
         );
         assert!(blue.models.iter().any(|model| model.id == "gpt-6-astra"));
+        assert!(blue.models.iter().any(|model| model.id == "gpt-6.1-sol"));
         assert!(!blue.models.iter().any(|model| model.id == "gpt-6.3-astra"));
         assert!(
             !blue
@@ -440,6 +442,7 @@ mod tests {
                 .any(|model| model.id == "gpt-daybreak-red-latest")
         );
         assert!(red.models.iter().any(|model| model.id == "gpt-6-astra"));
+        assert!(red.models.iter().any(|model| model.id == "gpt-6.1-sol"));
         assert!(!red.models.iter().any(|model| model.id == "gpt-6.3-astra"));
         let history = codex_catalog_for(&store, WorkspaceMode::History).unwrap();
         assert!(
@@ -454,25 +457,38 @@ mod tests {
                 .iter()
                 .any(|model| model.id.starts_with("gpt-daybreak-"))
         );
-        for id in [
-            "gpt-6.1-sol",
-            "gpt-6.1-terra",
-            "gpt-6.2-sol",
-            "gpt-6.2-astra",
-        ] {
+        for id in ["gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"] {
             assert!(red.models.iter().any(|model| model.id == id));
             assert!(!blue.models.iter().any(|model| model.id == id));
         }
+        store.save_daybreak_mode("blue").unwrap();
+        store
+            .save_model_defaults(
+                "openai",
+                "subscription",
+                &crate::credentials::ModelDefaults {
+                    lead: "gpt-6.1-sol".into(),
+                    small: "gpt-6-luna".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(codex_catalog(&store).unwrap().lead_model, "gpt-6.1-sol");
         drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn astra_blue_alpha_is_subscription_only() {
-        let models = vec![ModelEntry {
-            id: "gpt-6-astra".into(),
-            name: "GPT-6 Astra".into(),
-        }];
+    fn additional_blue_model_access_is_subscription_only() {
+        let models = [
+            ("gpt-6-astra", "GPT-6 Astra"),
+            ("gpt-6.1-sol", "GPT-6.1 Sol"),
+        ]
+        .into_iter()
+        .map(|(id, name)| ModelEntry {
+            id: id.into(),
+            name: name.into(),
+        })
+        .collect::<Vec<_>>();
         assert_eq!(
             filter_for_daybreak(
                 models.clone(),

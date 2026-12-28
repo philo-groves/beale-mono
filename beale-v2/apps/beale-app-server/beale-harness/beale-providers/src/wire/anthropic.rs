@@ -265,6 +265,7 @@ pub(super) async fn read_stream(
         "Anthropic returned no tool calls"
     );
     Ok(ProviderStep {
+        compacted_input: None,
         response_id: None,
         text,
         calls,

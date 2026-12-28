@@ -421,7 +421,7 @@ fn quick_access_surface(panel: El, state: &State, theme: ThemeStyle<'_>) -> El {
 
 pub(crate) fn quick_access_menu(state: &State, theme: ThemeStyle<'_>) -> El {
     let group = state.header_quick_access_group;
-    let workspace_list_height = (state.workspaces.len().max(1).min(5) as f32) * 36.0 - 2.0;
+    let workspace_list_height = (state.workspaces.len().clamp(1, 5) as f32) * 36.0 - 2.0;
     let mut groups = col()
         .key("header-quick-access-groups")
         .role("menu")
@@ -731,22 +731,15 @@ pub(crate) fn quick_access_history_menu(state: &State, theme: ThemeStyle<'_>) ->
         .iter()
         .filter(|session| session.workspace_id == workspace_id)
         .collect();
-    let list_height = (sessions.len().max(1).min(8) as f32) * 36.0;
+    let list_height = (sessions.len().clamp(1, 8) as f32) * 36.0;
     let mut rows = col().w_full().gap(2.0);
     if sessions.is_empty() {
         rows = rows.child(
-            row()
-                .h(34.0)
-                .px(9.0)
-                .center_y()
-                .on_hover(|state: &mut State| {
-                    state.header_quick_access_history_hovered = true;
-                })
-                .child(
-                    text("No sessions")
-                        .font(ui_font(13.5, 400.0))
-                        .color(theme.color("#969696")),
-                ),
+            row().h(34.0).px(9.0).center_y().child(
+                text("No sessions")
+                    .font(ui_font(13.5, 400.0))
+                    .color(theme.color("#969696")),
+            ),
         );
     }
     for session in sessions {
@@ -767,9 +760,6 @@ pub(crate) fn quick_access_history_menu(state: &State, theme: ThemeStyle<'_>) ->
                 .center_y()
                 .radius(7.0)
                 .hover(theme.color("#424242"))
-                .on_hover(|state: &mut State| {
-                    state.header_quick_access_history_hovered = true;
-                })
                 .on_press(move |state: &mut State| {
                     close_quick_access(state);
                     if state
@@ -853,7 +843,7 @@ fn quick_access_automation_history_menu(state: &State, theme: ThemeStyle<'_>) ->
             .map(|run| (run.id.clone(), run.title.clone()))
             .collect(),
     };
-    let list_height = (items.len().max(1).min(8) as f32) * 36.0;
+    let list_height = (items.len().clamp(1, 8) as f32) * 36.0;
     let mut rows = col().w_full().gap(2.0);
     if items.is_empty() {
         rows = rows.child(
@@ -881,9 +871,6 @@ fn quick_access_automation_history_menu(state: &State, theme: ThemeStyle<'_>) ->
                 .center_y()
                 .radius(7.0)
                 .hover(theme.color("#424242"))
-                .on_hover(|state: &mut State| {
-                    state.header_quick_access_history_hovered = true;
-                })
                 .on_press(move |state: &mut State| {
                     close_quick_access(state);
                     automations_view::open_quick_access_item(state, list, &row_id);
@@ -1128,7 +1115,7 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
             tab(
                 "header-swarm-tab",
                 &format!("Swarm, {swarm_label}"),
-                Some(&icons::AGENT),
+                Some(&icons::SWARM),
                 state.session_swarm_graph_open,
                 false,
                 TabSeparators {
@@ -1152,7 +1139,6 @@ pub(crate) fn tabs(state: &State, theme: ThemeStyle<'_>, _window_width: f32) -> 
             .on_press(|state: &mut State| {
                 state.navigate_to(ViewLocation::Swarm);
                 crate::session_sidenav::start_execution_load(state);
-                crate::swarm_graph::start_object_counts_load(state);
                 crate::swarm_graph::start_board_load(state);
             }),
         );
@@ -1543,7 +1529,27 @@ mod tests {
             .unwrap();
         runtime.pointer_move(x, y);
         runtime.frame(0.3);
+        runtime.frame(0.6);
         assert!(runtime.state.header_quick_access_open);
+        let commits = runtime.present_view_commits();
+        let session_keys: Vec<_> = runtime
+            .state
+            .session_summaries
+            .iter()
+            .map(|session| format!("header-quick-access-session-{}", session.id))
+            .collect();
+        for key in session_keys {
+            let (x, y) = runtime.find(&key).unwrap();
+            runtime.pointer_move(x, y);
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.state.header_quick_access_open);
+            assert!(runtime.state.header_quick_access_history_hovered);
+        }
+        assert_eq!(
+            runtime.present_view_commits(),
+            commits,
+            "moving between session rows should only repaint hover styles"
+        );
         click(
             &mut runtime,
             &format!("header-quick-access-session-{active_session}"),

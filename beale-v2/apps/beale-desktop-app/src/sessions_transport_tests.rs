@@ -10,6 +10,187 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+#[test]
+fn sleep_progress_validates_phases_identity_and_payload() {
+    let mut event = SessionStreamEvent {
+        kind: SessionStreamKind::SleepUpdated as i32,
+        sleep: Some(beale_contracts::v1::SessionSleepState {
+            tool_id: uuid::Uuid::new_v4().to_string(),
+            deadline_ms: 123_000,
+            phase: "waiting".into(),
+        }),
+        ..Default::default()
+    };
+    for phase in ["waiting", "polling", "pending", "urgent", "finished"] {
+        event.sleep.as_mut().unwrap().phase = phase.into();
+        assert!(valid_stream_event(&event), "rejected sleep phase: {phase}");
+    }
+    let valid = event.clone();
+    event.sleep.as_mut().unwrap().phase = "unknown".into();
+    assert!(!valid_stream_event(&event));
+    event = valid.clone();
+    event.sleep.as_mut().unwrap().tool_id = "invalid".into();
+    assert!(!valid_stream_event(&event));
+    event = valid.clone();
+    event.sleep.as_mut().unwrap().deadline_ms = 0;
+    assert!(!valid_stream_event(&event));
+    event = valid.clone();
+    event.sleep = None;
+    assert!(!valid_stream_event(&event));
+    event = valid.clone();
+    event.text = "Unexpected text".into();
+    assert!(!valid_stream_event(&event));
+    event = valid;
+    event.kind = SessionStreamKind::Recovering as i32;
+    event.text = "Recovery: example".into();
+    assert!(!valid_stream_event(&event));
+}
+
+#[tokio::test]
+async fn sleep_progress_keeps_the_session_active_and_stop_reachable() {
+    let turn = uuid::Uuid::new_v4().to_string();
+    let detail = SessionDetail {
+        summary: Some(SessionSummary {
+            id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: uuid::Uuid::new_v4().to_string(),
+            title: "Example session".into(),
+            last_message_at_ms: 1,
+            ..Default::default()
+        }),
+        provider: 1,
+        method: 1,
+        model: "example-model".into(),
+        first_turn_number: 1,
+        committed_turn_number: 1,
+        ..Default::default()
+    };
+    let request = SubmitSessionTurnRequest {
+        workspace_id: detail.summary.as_ref().unwrap().workspace_id.clone(),
+        prompt: "Example task".into(),
+        ..Default::default()
+    };
+    let tool_id = uuid::Uuid::new_v4().to_string();
+    let mut progress = Vec::new();
+    for phase in ["waiting", "polling", "pending", "urgent", "finished"] {
+        progress.extend(
+            beale_contracts::session_stream_frame(&SessionStreamEvent {
+                kind: SessionStreamKind::SleepUpdated as i32,
+                turn_number: 1,
+                sleep: Some(beale_contracts::v1::SessionSleepState {
+                    tool_id: tool_id.clone(),
+                    deadline_ms: 123_000,
+                    phase: phase.into(),
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+    }
+    let terminal = beale_contracts::session_stream_frame(&SessionStreamEvent {
+        kind: SessionStreamKind::Completed as i32,
+        detail: Some(detail.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let stopped = Arc::new(tokio::sync::Semaphore::new(0));
+    let stop_calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            SESSION_TURN_STREAM_PATH,
+            post({
+                let stopped = stopped.clone();
+                move || {
+                    let stopped = stopped.clone();
+                    let progress = progress.clone();
+                    let terminal = terminal.clone();
+                    async move {
+                        let first =
+                            futures_util::stream::once(
+                                async move { Ok::<_, std::io::Error>(progress) },
+                            );
+                        let last = futures_util::stream::once(async move {
+                            stopped.acquire().await.unwrap().forget();
+                            Ok::<_, std::io::Error>(terminal)
+                        });
+                        (
+                            [(CONTENT_TYPE, PROTOBUF_STREAM_CONTENT_TYPE)],
+                            Body::from_stream(futures_util::StreamExt::chain(first, last)),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            &SESSION_TURN_STOP_PATH.replace("{id}", &turn),
+            post({
+                let stopped = stopped.clone();
+                let stop_calls = stop_calls.clone();
+                move || {
+                    stop_calls.fetch_add(1, Ordering::SeqCst);
+                    stopped.add_permits(1);
+                    async { StatusCode::NO_CONTENT }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = stream_client().unwrap();
+    let control = SubmissionControl::default();
+    let mut state = crate::State {
+        session_busy: true,
+        session_stop_id: Some(turn.clone()),
+        session_submission: Some(control.clone()),
+        ..Default::default()
+    };
+    let mut phases = Vec::new();
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        submit_authenticated_stream(
+            &client,
+            addr,
+            request,
+            &turn,
+            control.clone(),
+            "example-token".into(),
+            |event| {
+                phases.push(event.sleep.as_ref().unwrap().phase.clone());
+                state.apply_session_progress(0, event);
+                assert!(state.session_busy);
+                assert_eq!(state.session_stop_id.as_deref(), Some(turn.as_str()));
+                if phases.len() == 1 {
+                    assert!(
+                        control.cancel(),
+                        "turn must be registered before sleep progress"
+                    );
+                    let client = client.clone();
+                    let turn = turn.clone();
+                    tokio::spawn(async move {
+                        stop_authenticated(&client, addr, &turn, "example-token")
+                            .await
+                            .unwrap()
+                    });
+                }
+            },
+            |_| panic!("Stop unexpectedly failed"),
+        ),
+    )
+    .await
+    .unwrap();
+    server.abort();
+    let _ = server.await;
+    assert_eq!(result.unwrap(), detail);
+    assert_eq!(
+        phases,
+        ["waiting", "polling", "pending", "urgent", "finished"]
+    );
+    assert_eq!(stop_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.session_live_events.len(), 1);
+    state.finish_session_turn(0, Ok(detail));
+    assert!(!state.session_busy);
+    assert!(state.session_stop_id.is_none());
+}
+
 #[tokio::test]
 async fn startup_notices_reach_ui_and_terminal_failure_does_not_reconnect() {
     let calls = Arc::new(AtomicUsize::new(0));
@@ -153,6 +334,8 @@ async fn reconnect_uses_stable_identity_and_skips_consumed_events() {
         model: "example-model".into(),
         first_turn_number: 1,
         committed_turn_number: 1,
+        time_limit_minutes: 90,
+        time_limit_soft_ms: 5_401_000,
         summary: Some(SessionSummary {
             id: uuid::Uuid::new_v4().to_string(),
             workspace_id: request.workspace_id.clone(),

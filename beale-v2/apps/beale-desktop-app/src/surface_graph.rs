@@ -39,12 +39,12 @@ pub(super) fn filter_items(state: &State) -> Vec<crate::in_place_menu::MenuItem>
             surfaces.iter().filter(included).count(),
         ),
         (
-            "review",
-            Focus::Review,
-            "Needs review",
+            "unscoped",
+            Focus::Unscoped,
+            "Unknown scope",
             surfaces
                 .iter()
-                .filter(|s| included(s) && atlas::needs_review(s))
+                .filter(|s| included(s) && atlas::missing_scope(s))
                 .count(),
         ),
         (
@@ -99,7 +99,7 @@ pub(super) fn select_filter(state: &mut State, value: &str) {
     }
     let focus = match value {
         "all" => Focus::All,
-        "review" => Focus::Review,
+        "unscoped" => Focus::Unscoped,
         "unevidenced" => Focus::Unevidenced,
         "excluded" => Focus::Excluded,
         _ => return,
@@ -165,7 +165,7 @@ pub(super) fn filter_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                 })
                 .hover(theme.color("#424242"))
                 .on_hover(move |state: &mut State| state.menu_cursor = index)
-                .on_press_tx(move |state: &mut State, tx| {
+                .on_press(move |state: &mut State, tx: &mut Tx| {
                     crate::choose_selection_menu_item(
                         state,
                         SelectionMenu::SurfaceFilter,
@@ -209,7 +209,7 @@ pub(super) fn filter_menu(state: &State, theme: ThemeStyle<'_>) -> El {
         })
         .hover(theme.color("#424242"))
         .on_hover(|state: &mut State| state.menu_cursor = 4)
-        .on_press_tx(|state: &mut State, tx| {
+        .on_press(|state: &mut State, tx: &mut Tx| {
             crate::choose_selection_menu_item(
                 state,
                 SelectionMenu::SurfaceFilter,
@@ -276,11 +276,12 @@ pub(super) fn filter_menu(state: &State, theme: ThemeStyle<'_>) -> El {
             .child(scope_toggle)
             .child(divider().key("workspace-surface-filter-bottom-divider"))
             .child(search),
-        theme.color("#242424"),
+        theme.content_surface_background(),
     )
+    .border(1.0, theme.color("#3a3a3a"))
     .anchored_fit(
         "workspace-surface-filter-control",
-        Side::Bottom,
+        Side::Top,
         Align::End,
         4.0,
     )
@@ -407,6 +408,7 @@ fn inventory(
 ) -> El {
     let wide = width >= 850.0;
     let mut list = col()
+        .pb(56.0)
         .key(format!(
             "surface-inventory-page-{:?}-{}-{}",
             state.workspace_surface_explorer.sort,
@@ -464,9 +466,8 @@ fn inventory(
         if !wide {
             info = info.child(
                 text(format!(
-                    "{} · {} · {evidence} refs · {} in / {} out",
+                    "{} · {evidence} refs · {} in / {} out",
                     scope(surface),
-                    scope_state_label(surface_scope_state(surface)),
                     analysis.incoming[index],
                     analysis.outgoing[index]
                 ))
@@ -486,10 +487,9 @@ fn inventory(
             .key(format!("workspace-surface-row-{index}"))
             .role("button")
             .label(format!(
-                "Open {}; {}; {}; {evidence} definition/link references; {} incoming; {} outgoing",
+                "Open {}; {}; {evidence} definition/link references; {} incoming; {} outgoing",
                 atlas::name(surface),
                 scope(surface),
-                scope_state_label(surface_scope_state(surface)),
                 analysis.incoming[index],
                 analysis.outgoing[index]
             ))
@@ -512,26 +512,16 @@ fn inventory(
         if wide {
             entry = entry
                 .child(
-                    col()
-                        .w(116.0)
-                        .gap(5.0)
-                        .child(
-                            row()
-                                .self_start()
-                                .h(22.0)
-                                .px(8.0)
-                                .center_y()
-                                .radius(6.0)
-                                .fill(color.alpha(0.12))
-                                .child(
-                                    text(scope(surface)).font(ui_font(11.0, 550.0)).color(color),
-                                ),
-                        )
-                        .child(
-                            text(scope_state_label(surface_scope_state(surface)))
-                                .font(ui_font(11.0, 400.0))
-                                .color(theme.color("#999999")),
-                        ),
+                    col().w(116.0).gap(5.0).child(
+                        row()
+                            .self_start()
+                            .h(22.0)
+                            .px(8.0)
+                            .center_y()
+                            .radius(6.0)
+                            .fill(color.alpha(0.12))
+                            .child(text(scope(surface)).font(ui_font(11.0, 550.0)).color(color)),
+                    ),
                 )
                 .child(
                     text(format!("{evidence} refs"))
@@ -637,7 +627,7 @@ pub(super) fn render(
                 analysis,
                 visible,
                 (width - 48.0).max(1.0),
-                (height - 196.0).max(100.0),
+                (height - 126.0).max(100.0),
             )
             .absolute(24.0, 118.0),
         )
@@ -657,7 +647,7 @@ pub(super) fn render(
     let mut actions = row()
         .key("workspace-surface-actions")
         .absolute(24.0, height - 56.0)
-        .w((width - 48.0).max(1.0))
+        .w((width - 90.0).max(1.0))
         .h(32.0)
         .center_y()
         .gap(6.0);
@@ -713,46 +703,16 @@ pub(super) fn render(
             save
         });
     }
-    actions = actions
-        .child(
-            text(format!(
-                "{} / {} {}",
-                matching.len(),
-                surfaces.len(),
-                state.workspace_mode().map_items_label()
-            ))
-            .key("workspace-surface-match-count")
-            .font(ui_font(12.0, 550.0))
-            .color(theme.color("#b8b8b8")),
-        )
-        .child(
-            el().key("workspace-surface-filter-control")
-                .role("button")
-                .label(format!(
-                    "Filter {}",
-                    state.workspace_mode().map_items_label()
-                ))
-                .help(format!(
-                    "Filter {}",
-                    state.workspace_mode().map_items_label()
-                ))
-                .size(30.0, 30.0)
-                .center()
-                .radius(8.0)
-                .fill(theme.color("#0d0d0d"))
-                .border(1.0, theme.color("#2a2a2a").alpha(0.65))
-                .child(icon(&crate::icons::FILTER, 16.0).color(
-                    if state.workspace_surface_focus != Focus::All
-                        || state.workspace_surface_explorer.show_out_of_scope
-                    {
-                        theme.accent()
-                    } else {
-                        theme.color("#bdbdbd")
-                    },
-                ))
-                .on_press(|state: &mut State| {
-                    toggle_selection_menu(state, SelectionMenu::SurfaceFilter)
-                }),
-        );
+    actions = actions.child(
+        text(format!(
+            "{} / {} {}",
+            matching.len(),
+            surfaces.len(),
+            state.workspace_mode().map_items_label()
+        ))
+        .key("workspace-surface-match-count")
+        .font(ui_font(12.0, 550.0))
+        .color(theme.color("#b8b8b8")),
+    );
     result.child(actions)
 }

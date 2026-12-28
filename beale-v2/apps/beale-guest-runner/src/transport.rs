@@ -242,8 +242,13 @@ async fn serve(
         let mut heartbeat = tokio::time::interval(Duration::from_millis(heartbeat_interval_ms));
         let mut liveness = tokio::time::interval(Duration::from_secs(1));
         let mut last_receive = now();
+        let (inspection_sender, mut inspection_replies) = mpsc::channel::<Frame<Request>>(16);
+        let inspection_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
         loop {
             tokio::select! {
+                Some(reply)=inspection_replies.recv()=> {
+                    if send(&mut socket,message(&reply)?).await.is_err() {break;}
+                }
                 call=calls.recv()=> {
                     let Some(call)=call else {state.send_modify(|s|s.connected=false);return Ok(());};
                     let message=message(&call.frame)?;
@@ -257,6 +262,19 @@ async fn serve(
                         Message::Text(text)=> {
                             let frame:Frame<Response>=decode(text.as_bytes()).map_err(anyhow::Error::msg)?;
                             match &frame.body {
+                                Response::ReviewInspection(operation)=> {
+                                    let proposed = pending.values().any(|call| !call.reply.is_closed() && matches!(&call.frame.body, Request::CallTool(op) if op.context == operation.context && op.payload.publish_id == operation.context.operation_id));
+                                    let assignment = state.borrow().assignments.get(&operation.context.lease.assignment_id).cloned();
+                                    if proposed && let Some(assignment) = assignment && let Ok(slot) = inspection_slots.clone().try_acquire_owned() {
+                                        let operation = operation.clone(); let journal = journal.clone();
+                                        let sender = inspection_sender.clone(); let live = state.subscribe();
+                                        tokio::spawn(async move {
+                                            let _slot = slot;
+                                            let reply = inspect_source(&journal, &live, &assignment, operation).await;
+                                            let _ = sender.send(reply).await;
+                                        });
+                                    }
+                                }
                                 Response::Assignment(assignment)=> {
                                     assignment.validate(&hello).map_err(anyhow::Error::msg)?;
                                     ensure!(assignment.runner_id==runner_id,"assignment runner mismatch");
@@ -301,6 +319,55 @@ async fn serve(
             }
         }
     }
+}
+
+async fn inspect_source(
+    journal: &Journal,
+    live: &watch::Receiver<LiveState>,
+    assignment: &Assignment,
+    operation: Operation<beale_contracts::review::Inspection>,
+) -> Frame<Request> {
+    let connection_generation = live.borrow().connection_generation;
+    let valid = || {
+        operation.context.matches(assignment)
+            && live.borrow().connection_generation == connection_generation
+            && live.borrow().leased(assignment, now())
+            && live.borrow().control(assignment) == Control::Continue
+    };
+    let mut source = None;
+    if valid() && operation.payload.valid() {
+        let read = async {
+            let workspace = crate::files::inspection_workspace(journal, assignment)?;
+            beale_tools::inspection::read_source(
+                &workspace,
+                journal.root(),
+                &operation.payload.path,
+            )
+            .await
+        };
+        if let Ok(Ok(text)) = tokio::time::timeout(Duration::from_secs(8), read).await
+            && valid()
+        {
+            source = Some(text);
+        }
+    }
+    let mut frame = Frame {
+        version: VERSION,
+        message_id: uuid::Uuid::new_v4().to_string(),
+        body: Request::ReviewInspection(Operation {
+            context: operation.context,
+            payload: beale_contracts::review::InspectionReply {
+                id: operation.payload.id,
+                source,
+            },
+        }),
+    };
+    if message(&frame).is_err()
+        && let Request::ReviewInspection(reply) = &mut frame.body
+    {
+        reply.payload.source = None;
+    }
+    frame
 }
 
 fn message(frame: &Frame<Request>) -> Result<Message> {

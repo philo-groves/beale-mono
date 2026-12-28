@@ -9,6 +9,8 @@ pub const INTERRUPTED_ANSWER: &str =
 pub const STOPPED_ANSWER: &str = "Stopped by the user. Completed tool activity was saved.";
 /// Saved answer for a turn that ended because Auto-Review was unavailable.
 pub const REVIEW_UNAVAILABLE_ANSWER: &str = "Auto-Review was unavailable, so the requested tool was not run. Send a follow-up after the review service is available to resume from the saved activity.";
+/// Current review failures lead with their cause so bounded status previews show it.
+pub const REVIEW_UNAVAILABLE_PREFIX: &str = "Tool review unavailable: ";
 /// Saved answer for a turn paused by the per-turn tool activity safeguard.
 pub const SAFEGUARD_ANSWER: &str =
     "Execution paused after the per-turn tool activity safeguard; saved work can be resumed.";
@@ -44,4 +46,27 @@ pub const EMPTY_ANSWER_DETAIL: &str = "The provider completed without a message.
 /// An interrupted answer with its reason.
 pub fn interrupted(detail: &str) -> String {
     format!("{INTERRUPTED_ANSWER} {detail}")
+}
+
+/// Keep the host's review failure visible in the saved worker answer. The
+/// executor supplies redacted model output; bound it again for status summaries.
+pub fn review_unavailable(detail: &str) -> String {
+    let detail: String = detail
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(1_024)
+        .collect();
+    if detail.trim().is_empty() {
+        REVIEW_UNAVAILABLE_ANSWER.into()
+    } else {
+        let detail = detail
+            .trim()
+            .strip_prefix("Review unavailable: ")
+            .unwrap_or(detail.trim());
+        format!("{REVIEW_UNAVAILABLE_PREFIX}{detail} Tool activity was saved.")
+    }
+}
+
+pub fn is_review_unavailable(answer: &str) -> bool {
+    answer.starts_with(REVIEW_UNAVAILABLE_PREFIX) || answer.starts_with(REVIEW_UNAVAILABLE_ANSWER)
 }

@@ -2,9 +2,13 @@
 
 ### Record a candidate
 
+Candidate records capture specific, unvalidated hypotheses; creating one is not validation, screening, reporting, or publication. A request to defer screening/reporting does not defer Candidate capture. When authorized research produces a concrete hypothesis, check for duplicates and record it promptly with provisional assessments, supporting references, unknowns, and limitations. Runtime unavailability may block validation but is not itself a reason to keep a supported hypothesis only in chat or a report. Respect explicit operator restrictions on writes and required metadata; report missing requirements rather than inventing values. Do not create speculative records to meet a quota. Before closing substantive work, identify the canonical finding created/updated, link an existing finding, or give an explicit no-candidate/blocked rationale and counter-evidence. Reports and artifact counts alone are not finding progress.
+
 Use Candidate for a specific hypothesis. Query relevant existing findings and read likely matches before creating another record. A finding may cover multiple surfaces; keep its summary concise. At creation, assign integer impact_score and reachability_score values from 0 to 100. Their sum rates the finding: Critical above 175, High above 140, Medium above 100, otherwise Low. These are provisional assessments, not probabilities. Record root_cause and attack_path as they become supported, and remediation when known.
 
 ### Validate with evidence
+
+Validate on the available execution compute, including Local Only. A separate VM/container or verified isolation is not a validation prerequisite. In Classic Subagents, request a validation-purpose worker so the harness uses the session's selected Validation Compute. Respect recorded authorization and explicit operator execution restrictions, and record the actual environment and limitations with the evidence.
 
 Complete Validated only after evidence establishes the behavior. Name and describe the validation method, its result and limitations, and counter_evidence when present. Cite the exact Finding evidence reference returned by a successful workspace read, command tool, or verified findings_verify result produced after the Candidate was recorded. Earlier evidence can motivate the hypothesis but cannot complete validation; gather fresh evidence after recording it.
 

@@ -2,6 +2,93 @@ use super::*;
 use serde_json::json;
 
 #[test]
+fn review_inspection_contract_is_bounded_and_preserves_the_pending_operation_identity() {
+    let request = frame(Request::ReviewInspection(Operation {
+        context: context(),
+        payload: crate::review::InspectionReply {
+            id: "inspection-example".into(),
+            source: Some("print('example')".into()),
+        },
+    }));
+    assert_eq!(
+        decode_request(&serde_json::to_vec(&request).unwrap()).unwrap(),
+        request
+    );
+    for source in [
+        Some("\0".into()),
+        Some("x".repeat(crate::review::MAX_SOURCE_BYTES + 1)),
+    ] {
+        let mut invalid = request.clone();
+        if let Request::ReviewInspection(op) = &mut invalid.body {
+            op.payload.source = source;
+        }
+        assert!(decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    }
+    let response = frame(Response::ReviewInspection(Operation {
+        context: context(),
+        payload: crate::review::Inspection {
+            id: "inspection-example".into(),
+            path: "scripts/example.py".into(),
+        },
+    }));
+    assert_eq!(
+        decode::<Response>(&serde_json::to_vec(&response).unwrap()).unwrap(),
+        response
+    );
+    let mut invalid = serde_json::to_value(&request).unwrap();
+    invalid["body"]["payload"]["payload"]["unexpected_execution"] = json!("example");
+    assert!(decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+}
+#[test]
+fn compaction_contract_round_trips_and_old_checkpoints_default_token_state() {
+    let usage = inference::ContextUsage {
+        tokens: 450_000,
+        estimated_tokens: 440_000,
+    };
+    let request = frame(Request::Infer(Operation {
+        context: context(),
+        payload: Infer {
+            input: vec![json!({"role":"user","content":"Example request"})],
+            context_usage: Some(usage),
+            attempt: 0,
+        },
+    }));
+    assert_eq!(
+        decode_request(&serde_json::to_vec(&request).unwrap()).unwrap(),
+        request
+    );
+    let mut invalid = request.clone();
+    let Request::Infer(op) = &mut invalid.body else {
+        unreachable!()
+    };
+    op.payload.context_usage.as_mut().unwrap().tokens = u64::MAX;
+    assert!(decode_request(&serde_json::to_vec(&invalid).unwrap()).is_err());
+    let response = Frame {
+        version: VERSION,
+        message_id: "compaction-receipt-example".into(),
+        body: Response::Inference(InferenceResult::Compacted {
+            input: vec![json!({"type":"compaction","encrypted_content":"opaque-example"})],
+            usage: Some(inference::InferenceUsage {
+                input_tokens: 450_000,
+                output_tokens: 100,
+                cache_read_tokens: None,
+            }),
+        }),
+    };
+    let bytes = serde_json::to_vec(&response).unwrap();
+    assert_eq!(decode::<Response>(&bytes).unwrap(), response);
+    let mut previous: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    previous["version"]["minor"] = json!(VERSION.minor - 1);
+    assert!(decode::<Response>(&serde_json::to_vec(&previous).unwrap()).is_err());
+    let mut saved = serde_json::to_value(assignment().checkpoint.state).unwrap();
+    saved.as_object_mut().unwrap().remove("context_usage");
+    saved.as_object_mut().unwrap().remove("context_compactions");
+    let state: agent_state::LoopState = serde_json::from_value(saved).unwrap();
+    assert_eq!(state.context_usage, None);
+    assert_eq!(state.context_compactions, 0);
+}
+
+#[test]
 fn workspace_paths_support_source_files_but_reject_aliases_and_collisions() {
     let file = |path: &str| WorkspaceFile {
         path: path.into(),
@@ -130,7 +217,7 @@ fn context() -> OperationContext {
         config_revision: 1,
     }
 }
-fn frame(body: Request) -> Frame<Request> {
+fn frame<T>(body: T) -> Frame<T> {
     Frame {
         version: VERSION,
         message_id: "message-example".into(),

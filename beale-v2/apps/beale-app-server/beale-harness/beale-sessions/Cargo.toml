@@ -10,10 +10,11 @@ swarm = ["dep:beale-swarm", "dep:sysinfo", "dep:beale-artifact-io"]
 webfetch = ["dep:beale-webfetch"]
 default = []
 agent-feedback = ["dep:beale-agent-feedback"]
-surfaces = ["dep:beale-surfaces"]
-findings = ["dep:beale-findings"]
+surfaces = ["dep:beale-surfaces", "beale-research-mcp/surfaces"]
+findings = ["dep:beale-findings", "beale-research-mcp/findings"]
 
 [dependencies]
+beale-research-mcp = { path = "../../../../extensions/mcp/beale-research-mcp", default-features = false }
 beale-artifact-io = { path = "../beale-artifact-io", optional = true }
 sysinfo = { version = "0.27.8", optional = true }
 beale-swarm = { path = "../../../../extensions/features/beale-swarm", optional = true }

@@ -11,7 +11,7 @@ use std::{
 use uuid::Uuid;
 
 mod backend;
-pub(crate) use backend::{model as profile_model, route as profile_route};
+pub(crate) use backend::{current_session_prompt, model as profile_model, route as profile_route};
 #[cfg(feature = "swarm")]
 mod host_recovery;
 #[cfg(feature = "swarm")]
@@ -19,7 +19,13 @@ pub(crate) mod local;
 
 // This identity has no transport credential and is never enrolled as a guest.
 pub(crate) const HOST_RUNNER: &str = "beale-in-process-host";
+#[cfg(feature = "swarm")]
+mod activity;
+mod inspection;
 mod journal;
+mod review_history;
+pub(crate) mod timings;
+pub use inspection::InspectionBroker;
 mod resources;
 #[cfg(feature = "swarm")]
 mod swarm_artifacts;
@@ -57,6 +63,9 @@ pub enum Action {
 /// Adapters own provider calls, existing review/feature dispatch and redaction.
 /// Returning an error means an effect's outcome is uncertain, not retryable.
 pub trait Backend: Send + Sync {
+    fn review_inspections(&self) -> Option<Arc<InspectionBroker>> {
+        None
+    }
     /// Ask about unknown host effects without occupying an execution slot.
     #[cfg(feature = "swarm")]
     fn recover_host<'a>(
@@ -77,6 +86,12 @@ pub trait Backend: Send + Sync {
     /// Host-only fingerprint of the current authorization scope and review policy.
     /// Implementations must fail closed if their policy cannot be loaded.
     fn execution_scope(&self, assignment: &Assignment) -> anyhow::Result<String>;
+
+    /// Recheck transient host coordination immediately before a guest starts an
+    /// already reviewed effect. This never grants authorization or replays work.
+    fn execution_ready(&self, _assignment: &Assignment) -> anyhow::Result<()> {
+        Ok(())
+    }
 
     fn redact(&self, output: &str) -> String {
         output.to_owned()
@@ -139,6 +154,7 @@ impl std::error::Error for Fault {}
 fn fault(code: ErrorCode) -> anyhow::Error {
     Fault(code).into()
 }
+#[cfg(any(feature = "swarm", test))]
 pub(crate) fn is_stale_lease(error: &anyhow::Error) -> bool {
     matches!(
         error.downcast_ref::<Fault>(),
@@ -188,6 +204,7 @@ fn redact_runner_credential(response: &mut Response, principal: &Principal) {
 }
 fn context(request: &Request) -> Option<&OperationContext> {
     match request {
+        Request::ReviewInspection(op) => Some(&op.context),
         Request::Hello(_) => None,
         Request::SwarmArtifact(op) => Some(&op.context),
         Request::ReconcileExecutions(op) => Some(&op.context),
@@ -284,6 +301,16 @@ impl Proxy {
         }
         // Authorization, reads and heartbeats are fresh observations, never cached effects.
         match request {
+            Request::ReviewInspection(op) => {
+                self.journal.principal(principal, now())?;
+                self.journal
+                    .inspection_context(&principal.runner_id, &op.context, now())?;
+                self.backend
+                    .review_inspections()
+                    .ok_or_else(|| fault(ErrorCode::UnsupportedCapability))?
+                    .accept(principal, op)?;
+                return Ok(Response::Accepted);
+            }
             Request::AuthorizeExecution(op) => {
                 let (assignment, approved_scope) = self.journal.execution_authorization(
                     &principal.runner_id,
@@ -296,6 +323,9 @@ impl Proxy {
                     .execution_scope(&assignment)
                     .map_err(|_| fault(ErrorCode::Unavailable))?;
                 ensure_code(current == approved_scope, ErrorCode::ConfigChanged)?;
+                self.backend
+                    .execution_ready(&assignment)
+                    .map_err(|_| fault(ErrorCode::Unavailable))?;
                 return Ok(Response::Accepted);
             }
             Request::SwarmArtifact(op) => {

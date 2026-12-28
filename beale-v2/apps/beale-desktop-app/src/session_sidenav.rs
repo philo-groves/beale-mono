@@ -155,6 +155,7 @@ fn start_findings_load(state: &mut State) {
     });
 }
 
+#[derive(Default)]
 pub(crate) struct ActivityViewer {
     pub(crate) session_id: Option<String>,
     pub(crate) entries: Vec<activity::Entry>,
@@ -170,27 +171,6 @@ pub(crate) struct ActivityViewer {
     hovered_sequence: Option<u64>,
     hovered_row_sequence: Option<u64>,
     popup_hovered: bool,
-}
-
-impl Default for ActivityViewer {
-    fn default() -> Self {
-        Self {
-            session_id: None,
-            entries: Vec::new(),
-            loading: false,
-            initial_load_finished: false,
-            error: String::new(),
-            requested_at: None,
-            generation: 0,
-            history_open: false,
-            history_entries: None,
-            history_loading: false,
-            history_error: String::new(),
-            hovered_sequence: None,
-            hovered_row_sequence: None,
-            popup_hovered: false,
-        }
-    }
 }
 
 pub(crate) fn start_activity_load(state: &mut State) {
@@ -658,10 +638,6 @@ fn usage_row(menu: UsageMenu, active: bool, content: UsageRowContent, theme: The
             Color::TRANSPARENT
         })
         .hover(theme.color("#303030"))
-        .on_hover(move |state: &mut State| {
-            state.session_usage_row_hovered = Some(menu);
-            open_menu(state, menu);
-        })
         .on_hover_change(move |state: &mut State, inside, _| {
             if inside {
                 state.session_usage_row_hovered = Some(menu);
@@ -913,10 +889,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(theme.color("#303030"))
-                .on_hover(|state: &mut State| {
-                    state.session_usage_row_hovered = Some(UsageMenu::Subagents);
-                    open_menu(state, UsageMenu::Subagents);
-                })
                 .on_hover_change(|state: &mut State, inside, _| {
                     if inside {
                         state.session_usage_row_hovered = Some(UsageMenu::Subagents);
@@ -980,10 +952,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>) -> El {
                     Color::TRANSPARENT
                 })
                 .hover(theme.color("#303030"))
-                .on_hover(|state: &mut State| {
-                    state.session_usage_row_hovered = Some(UsageMenu::Findings);
-                    open_menu(state, UsageMenu::Findings);
-                })
                 .on_hover_change(|state: &mut State, inside, _| {
                     if inside {
                         state.session_usage_row_hovered = Some(UsageMenu::Findings);
@@ -2265,7 +2233,6 @@ mod tests {
             description: String::new(),
             enabled: true,
             has_prompt_extension: true,
-            tool_count: 0,
             min_tool_count: 0,
             max_tool_count: 0,
             workspace_ids: vec![],
@@ -2709,7 +2676,6 @@ mod tests {
             description: String::new(),
             enabled: true,
             has_prompt_extension: true,
-            tool_count: 0,
             min_tool_count: 0,
             max_tool_count: 0,
             workspace_ids: vec![],

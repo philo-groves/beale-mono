@@ -386,11 +386,9 @@ async fn run(
         {
             return Err("The selected Research Kit is disabled.".to_owned());
         }
-        let source_name = if request.research_kit_id == research_kits::HACKERONE_ID {
-            "HackerOne"
-        } else {
-            "Bugcrowd"
-        };
+        let source_name = research_kits::definition(&request.research_kit_id)
+            .ok_or_else(|| "Unknown Research Kit.".to_owned())?
+            .name;
         let _ = tx
             .send(event(
                 WorkspaceImportEventKind::Progress,
@@ -399,13 +397,7 @@ async fn run(
             ))
             .await;
         let imported = tokio::select! {
-            result = async {
-                if request.research_kit_id == research_kits::HACKERONE_ID {
-                    research_kits::fetch(&request.source_identifier).await
-                } else {
-                    super::bugcrowd::fetch(&request.source_identifier).await
-                }
-            } => result?,
+            result = research_kits::fetch(&request.research_kit_id, &request.source_identifier) => result?,
             _ = tx.closed() => return Err("The import connection closed.".to_owned()),
         };
         let _ = tx.send(event(WorkspaceImportEventKind::Progress,
@@ -548,6 +540,7 @@ async fn run_model(
             None,
         ))
         .await;
+    let mut context_compactions = 0;
     loop {
         if tx.is_closed() {
             return Err("The import connection closed.".to_owned());
@@ -580,6 +573,8 @@ async fn run_model(
             streamed_reasoning
         });
         let step_request = ToolStepRequest {
+            response_schema: None,
+            context_usage: None,
             model: &request.model,
             input: &input,
             tools: &definitions,
@@ -602,6 +597,15 @@ async fn run_model(
         drop(progress_tx);
         let streamed_reasoning = forward.await.unwrap_or(false);
         let step = step.map_err(|error| provider_error_message(provider, mode, &error))?;
+        if let Some(compacted) = step.compacted_input {
+            context_compactions += 1;
+            if context_compactions > 8 {
+                return Err("Backend context compaction did not converge.".into());
+            }
+            input = compacted;
+            continue;
+        }
+        context_compactions = 0;
         for summary in step
             .reasoning_summaries
             .iter()

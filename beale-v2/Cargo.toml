@@ -17,18 +17,22 @@ members = [
     "apps/beale-app-server/beale-harness/beale-tools",
     "apps/beale-app-server/beale-harness/beale-tracking",
     "apps/beale-app-server/beale-harness/beale-workspaces",
+    "apps/beale-app-server/beale-harness/beale-research-kit-api",
+    "extensions/research-kits/hackerone-kit",
+    "extensions/research-kits/bugcrowd-kit",
     "apps/beale-desktop-app",
     "extensions/features/beale-agent-feedback",
     "extensions/features/beale-findings",
     "extensions/features/beale-surfaces",
     "extensions/features/beale-swarm",
     "extensions/features/beale-webfetch",
+    "extensions/mcp/beale-research-mcp",
 ]
 resolver = "3"
 
 [workspace.metadata.beale]
 # Placeholder directories become workspace members when they gain manifests.
-extension_roots = ["extensions/features", "extensions/plugins", "extensions/research-kits"]
+extension_roots = ["extensions/features", "extensions/mcp", "extensions/plugins", "extensions/research-kits"]
 
 [workspace.package]
 edition = "2024"

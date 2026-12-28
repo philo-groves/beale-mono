@@ -129,8 +129,28 @@ fn new_multi_host_container_edits_are_rejected() {
 fn session_and_automation_selections_commit_atomically_and_survive_restart() {
     let root = root();
     let db = HostDatabase::open(&root).unwrap();
-    let cluster = cluster();
-    let saved = db.compute_inventory().unwrap();
+    let container = Container {
+        id: Uuid::new_v4(),
+        name: "Example execution container".into(),
+        engine: ContainerEngine::Podman,
+        host: LOCAL_HOST.into(),
+        hosts: Vec::new(),
+        image: "registry.example.test/os:stable".into(),
+        dockerfile: None,
+        allow_auto_scaling: false,
+        max_concurrent_agents: 1,
+    };
+    let mut cluster = cluster();
+    cluster.members = vec![Member {
+        id: MemberId::Container { id: container.id },
+        label: container.name.clone(),
+    }];
+    let saved = db
+        .edit_compute_inventory(Mutation {
+            expected_revision: db.compute_inventory().unwrap().revision,
+            edit: Edit::SaveContainer(container),
+        })
+        .unwrap();
     db.edit_compute_inventory(Mutation {
         expected_revision: saved.revision,
         edit: Edit::SaveCluster(cluster.clone()),

@@ -34,6 +34,7 @@ pub(crate) struct Entry {
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub entries: Vec<Entry>,
+    active_features: HashSet<String>,
 }
 
 pub(crate) fn definition() -> Value {
@@ -55,9 +56,13 @@ pub(crate) fn loaded<'a>(receipts: impl Iterator<Item = (&'a str, &'a str)>) -> 
 }
 
 impl Catalog {
+    fn active(&self, entry: &Entry) -> bool {
+        entry.kind == Kind::Feature && self.active_features.contains(&entry.id)
+    }
+
     pub fn prompt(&self) -> String {
         let mut prompt = String::from(
-            "## Plugins and features\n\nThe catalogs below list what is available to this agent. Load only entries needed for the next step using `load_plugin_or_feature` with the kind and exact ID. Wait for the result before using its tools; their schemas appear on subsequent model calls. Use the advertised schemas and returned IDs, not guessed names or arguments. A successful load lasts for this turn; reuse it instead of loading before every call. Load again in a new turn when needed. Read linked skills and references selectively for the task. If loading fails, inspect the error and availability before retrying. Loading does not change workspace scope, role restrictions, or authorization.\n",
+            "## Plugins and features\n\nThe catalogs below list what is available to this agent. Entries marked active are already loaded by the harness: their instructions and tools are available immediately, without a loader call. For other entries, load only what is needed for the next step using `load_plugin_or_feature` with the kind and exact ID. Wait for the result before using its tools; their schemas appear on subsequent model calls. Use the advertised schemas and returned IDs, not guessed names or arguments. A successful load lasts for this turn; reuse it instead of loading before every call. Load again in a new turn when needed unless already active. Read linked skills and references selectively for the task. If loading fails, inspect the error and availability before retrying. Loading does not change workspace scope, role restrictions, or authorization.\n",
         );
         for (kind, heading) in [(Kind::Plugin, "Plugins"), (Kind::Feature, "Features")] {
             prompt.push_str(&format!("\n### {heading}\n\n"));
@@ -65,13 +70,22 @@ impl Catalog {
             for entry in self.entries.iter().filter(|entry| entry.kind == kind) {
                 found = true;
                 prompt.push_str(&format!(
-                    "- {} (`{}`): {}\n",
-                    entry.name, entry.id, entry.use_case
+                    "- {} (`{}`){}: {}\n",
+                    entry.name,
+                    entry.id,
+                    if self.active(entry) { " [active]" } else { "" },
+                    entry.use_case
                 ));
             }
             if !found {
                 prompt.push_str("None available.\n");
             }
+        }
+        for entry in self.entries.iter().filter(|entry| self.active(entry)) {
+            prompt.push_str(&format!(
+                "\n### Active {} instructions\n\n{}\n",
+                entry.name, entry.guidance
+            ));
         }
         prompt
     }
@@ -99,10 +113,11 @@ impl Catalog {
                         | beale_contracts::questions::TOOL
                         | LOAD
                 ) || owners.iter().any(|entry| {
-                    loaded.contains(&Selection {
-                        kind: entry.kind,
-                        id: entry.id.clone(),
-                    })
+                    self.active(entry)
+                        || loaded.contains(&Selection {
+                            kind: entry.kind,
+                            id: entry.id.clone(),
+                        })
                 })
             })
             .cloned()
@@ -129,7 +144,23 @@ impl Catalog {
                     crate::features::applies(&state.db, &entry.id, workspace)?,
                     "Feature is no longer available."
                 );
-                (entry.guidance.clone(), None)
+                let migrated = false;
+                #[cfg(feature = "surfaces")]
+                let migrated = migrated || entry.id == beale_surfaces::FEATURE_ID;
+                #[cfg(feature = "findings")]
+                let migrated = migrated || entry.id == beale_findings::FEATURE_ID;
+                if migrated {
+                    (
+                        state
+                            .research_mcp
+                            .client(workspace)?
+                            .guidance_for(&entry.id)
+                            .await?,
+                        None,
+                    )
+                } else {
+                    (entry.guidance.clone(), None)
+                }
             }
             Kind::Plugin => {
                 let snapshot = state.plugins.snapshot(&entry.id, workspace).await?;
@@ -205,6 +236,17 @@ pub(crate) fn assigned(state: &crate::SessionState, assignment: &Assignment) -> 
             .find(|feature| feature.id == binding.id)
             .ok_or_else(|| anyhow::anyhow!("Assigned feature is unavailable."))?;
         let profile = feature.for_mode(mode);
+        // Ordinary turns exclude Swarm from their catalog. A Swarm binding is
+        // supplied by its durable coordinator after the run has been selected.
+        if binding.id == beale_contracts::swarm::FEATURE_ID
+            || (binding.id == "beale-findings"
+                && assignment
+                    .features
+                    .iter()
+                    .any(|feature| feature.id == beale_contracts::swarm::FEATURE_ID))
+        {
+            catalog.active_features.insert(binding.id.clone());
+        }
         catalog.entries.push(Entry {
             kind: Kind::Feature,
             id: binding.id.clone(),
@@ -215,7 +257,11 @@ pub(crate) fn assigned(state: &crate::SessionState, assignment: &Assignment) -> 
             guidance: if binding.id == beale_goals::FEATURE_ID {
                 "Follow the active Goal Mode instructions in the system prompt.".into()
             } else {
-                binding.guidance.clone()
+                // Use current native guidance for active features so retained
+                // assignments also receive fixes to the research workflow.
+                if catalog.active_features.contains(&binding.id) && binding.id == "beale-findings" {
+                    profile.guidance.into()
+                } else { binding.guidance.clone() }
             },
             tools: assignment
                 .tools
@@ -256,6 +302,7 @@ mod tests {
 
     fn example() -> Catalog {
         Catalog {
+            active_features: HashSet::new(),
             entries: vec![
                 Entry {
                     kind: Kind::Feature,
@@ -314,6 +361,31 @@ mod tests {
                 .matches("None available.")
                 .count(),
             2
+        );
+    }
+
+    #[test]
+    fn active_feature_guidance_and_scoped_tools_are_available_without_loader_receipts() {
+        let mut catalog = example();
+        catalog.active_features.insert("example-feature".into());
+        let definitions = vec![
+            json!({"name":"read"}),
+            definition(),
+            json!({"name":"example_check"}),
+            json!({"name":"plugin_call"}),
+        ];
+        let prompt = catalog.prompt();
+        assert!(prompt.contains("[active]"));
+        assert_eq!(prompt.matches("Detailed example procedure.").count(), 1);
+        assert_eq!(
+            catalog.visible(&definitions, &HashSet::new()),
+            definitions[..3]
+        );
+        // A plugin sharing an active feature ID must still require its own receipt.
+        catalog.entries[1].id = "example-feature".into();
+        assert_eq!(
+            catalog.visible(&definitions, &HashSet::new()),
+            definitions[..3]
         );
     }
 
@@ -389,6 +461,7 @@ mod tests {
         )
         .unwrap();
         let catalog = Catalog {
+            active_features: HashSet::new(),
             entries: vec![Entry {
                 kind: Kind::Feature,
                 id: beale_goals::FEATURE_ID.into(),
@@ -483,6 +556,7 @@ mod tests {
             .await
             .unwrap();
         let catalog = Catalog {
+            active_features: HashSet::new(),
             entries: vec![Entry {
                 kind: Kind::Plugin,
                 id: "example-plugin".into(),

@@ -1,4 +1,122 @@
 use super::*;
+#[cfg(feature = "swarm")]
+mod activity;
+
+#[tokio::test]
+async fn inspection_replies_require_the_pending_operation_current_lease_and_one_time_challenge() {
+    let f = Fixture::new(FakeBackend::default());
+    let call = f.tool();
+    f.proxy
+        .journal
+        .begin(&f.principal, context(&call).unwrap(), &call, now())
+        .unwrap();
+    let broker = f.backend.inspection_broker.clone();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+    let registration = broker.register(&f.principal, sender).unwrap();
+    let redactor = beale_tools::Redactor::new(["example-review-secret-value".to_owned()]);
+    let inspector = crate::review_inspection::RemoteInspection {
+        broker: &broker,
+        assignment: &f.assignment,
+        operation: "tool-example",
+        redactor: &redactor,
+    };
+    let range = beale_safety::ReviewFileRead {
+        path: "scripts/example.py".into(),
+        offset: 0,
+        limit: 8192,
+    };
+    let read = beale_safety::ReviewInspector::read(&inspector, &range);
+    let respond = async {
+        let challenge_frame = receiver.recv().await.unwrap();
+        let Response::ReviewInspection(op) = challenge_frame.body else {
+            panic!("expected inspection")
+        };
+        let reply = Request::ReviewInspection(Operation {
+            context: op.context.clone(),
+            payload: beale_contracts::review::InspectionReply {
+                id: op.payload.id,
+                source: Some("print('example-review-secret-value')".into()),
+            },
+        });
+        let mut wrong = reply.clone();
+        if let Request::ReviewInspection(op) = &mut wrong {
+            op.context.config_revision += 1;
+        }
+        assert!(matches!(f.call(wrong).await, Response::Error { .. }));
+        let mut wrong_principal = f.principal.clone();
+        wrong_principal.generation += 1;
+        assert!(matches!(
+            f.proxy
+                .handle(&wrong_principal, frame(reply.clone()))
+                .await
+                .body,
+            Response::Error { .. }
+        ));
+        let mut wrong = reply.clone();
+        if let Request::ReviewInspection(op) = &mut wrong {
+            op.context.lease.epoch += 1;
+        }
+        assert!(matches!(f.call(wrong).await, Response::Error { .. }));
+        let mut wrong = reply.clone();
+        if let Request::ReviewInspection(op) = &mut wrong {
+            op.payload.id = "wrong-challenge".into();
+        }
+        assert!(matches!(f.call(wrong).await, Response::Error { .. }));
+        assert_eq!(f.call(reply.clone()).await, Response::Accepted);
+        assert!(matches!(f.call(reply).await, Response::Error { .. }));
+    };
+    let (source, ()) = tokio::join!(read, respond);
+    let source = source.unwrap();
+    assert_eq!(source["content"], "print('[redacted host secret]')");
+    assert_eq!(source["eof"], true);
+    drop(registration);
+    assert!(
+        broker
+            .inspect(&f.assignment, "tool-example", "scripts/example.py")
+            .await
+            .is_err()
+    );
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 0);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn inspection_drops_disconnected_reads_and_rejects_stopped_operations() {
+    let f = Fixture::new(FakeBackend::default());
+    let call = f.tool();
+    f.proxy
+        .journal
+        .begin(&f.principal, context(&call).unwrap(), &call, now())
+        .unwrap();
+    let broker = f.backend.inspection_broker.clone();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+    let registration = broker.register(&f.principal, sender).unwrap();
+    let read = broker.inspect(&f.assignment, "tool-example", "example.py");
+    let disconnect = async {
+        let Response::ReviewInspection(op) = receiver.recv().await.unwrap().body else {
+            panic!("expected inspection")
+        };
+        f.proxy
+            .journal
+            .control(&f.assignment.lease, Control::Stop)
+            .unwrap();
+        assert!(matches!(
+            f.call(Request::ReviewInspection(Operation {
+                context: op.context,
+                payload: beale_contracts::review::InspectionReply {
+                    id: op.payload.id,
+                    source: Some("example".into())
+                }
+            }))
+            .await,
+            Response::Error { .. }
+        ));
+        drop(registration);
+    };
+    let (read, ()) = tokio::join!(read, disconnect);
+    assert!(read.is_err());
+    f.cleanup();
+}
 
 #[tokio::test]
 async fn failed_empty_unknown_and_legacy_guest_receipts_do_not_become_evidence() {
@@ -99,6 +217,64 @@ async fn safeguard_receipt_replays_after_restart_but_cannot_retry_unchanged_inpu
     }
     assert!(matches!(f.call(retry).await, Response::Error { .. }));
     assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    f.cleanup();
+}
+
+#[tokio::test]
+async fn compaction_receipt_replays_after_restart_and_authorizes_exact_context_replacement() {
+    let mut f = Fixture::new(FakeBackend {
+        compact: true,
+        ..Default::default()
+    });
+    let inference = f.infer();
+    let response = f.call(inference.clone()).await;
+    let Response::Inference(InferenceResult::Compacted { input, .. }) = &response else {
+        panic!("expected backend compaction");
+    };
+    let mut checkpoint = f.assignment.checkpoint.clone();
+    checkpoint.revision = 1;
+    checkpoint.state.input = input.clone();
+    checkpoint.state.context_compactions = 1;
+    let request = Request::Checkpoint(Operation {
+        context: f.context("compaction-checkpoint-example"),
+        payload: SaveCheckpoint {
+            expected_revision: 0,
+            checkpoint: checkpoint.clone(),
+            incorporated_operations: vec![],
+        },
+    });
+    error(&f.call(request.clone()).await, ErrorCode::OperationConflict);
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert_eq!(f.call(inference).await, response);
+    assert_eq!(f.backend.inference.load(Ordering::SeqCst), 1);
+    let mut authorized = request;
+    let Request::Checkpoint(op) = &mut authorized else {
+        unreachable!()
+    };
+    op.context.operation_id = "compaction-checkpoint-authorized".into();
+    op.payload.incorporated_operations = vec!["infer-example".into()];
+    op.payload
+        .checkpoint
+        .state
+        .input
+        .push(json!({"role":"user","content":"Forged example context"}));
+    error(
+        &f.call(authorized.clone()).await,
+        ErrorCode::OperationConflict,
+    );
+    let Request::Checkpoint(op) = &mut authorized else {
+        unreachable!()
+    };
+    op.context.operation_id = "compaction-checkpoint-exact".into();
+    op.payload.checkpoint = checkpoint;
+    assert_eq!(
+        f.call(authorized.clone()).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
+    assert_eq!(
+        f.call(authorized).await,
+        Response::CheckpointCommitted { revision: 1 }
+    );
     f.cleanup();
 }
 
@@ -391,6 +567,9 @@ mod resource_tests;
 #[tokio::test]
 async fn interrupted_swarm_proxy_intent_resumes_then_replays_its_receipt() {
     for name in beale_swarm::FEATURE.tool_names {
+        if *name == beale_contracts::swarm::sleep::TOOL {
+            continue;
+        }
         let mut f = Fixture::new(FakeBackend {
             host_reply: true,
             ..Default::default()
@@ -417,6 +596,57 @@ async fn interrupted_swarm_proxy_intent_resumes_then_replays_its_receipt() {
         f.cleanup();
     }
 }
+#[cfg(feature = "swarm")]
+#[tokio::test]
+async fn interrupted_sleep_never_redispatches_commands() {
+    let mut f = Fixture::new(FakeBackend {
+        host_reply: true,
+        ..Default::default()
+    });
+    let mut request = f.tool();
+    if let Request::CallTool(operation) = &mut request {
+        operation.payload.call.name = beale_contracts::swarm::sleep::TOOL.into();
+        operation.payload.call.arguments = serde_json::json!({"reason":"Example wait","duration_seconds":1,"pending_commands":[{"command":"echo example"}]}).to_string();
+    }
+    assert!(matches!(
+        f.proxy
+            .journal
+            .begin(&f.principal, context(&request).unwrap(), &request, now())
+            .unwrap(),
+        Begin::New(..)
+    ));
+    f.proxy = Proxy::new(HostDatabase::open(&f.root).unwrap(), f.backend.clone()).unwrap();
+    assert!(matches!(
+        f.call(request).await,
+        Response::Error {
+            code: ErrorCode::Indeterminate,
+            ..
+        }
+    ));
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 0);
+    f.cleanup();
+}
+#[cfg(feature = "swarm")]
+#[tokio::test]
+async fn host_owned_waits_observe_stop_for_a_guest_assignment() {
+    let f = Fixture::new(FakeBackend::default());
+    assert_ne!(f.assignment.runner_id, HOST_RUNNER);
+    let mut monitor =
+        super::local::monitor_operation_stop(f.proxy.journal.db.clone(), &f.assignment);
+    f.proxy
+        .journal
+        .control(&f.assignment.lease, Control::Stop)
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        monitor.receiver.wait_for(|stop| *stop),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    monitor.close().await;
+    f.cleanup();
+}
 use beale_contracts::{
     agent_state::{LoopState, PendingCall, Phase},
     inference::{InferenceCall, MessageFormat},
@@ -431,8 +661,11 @@ use tokio_tungstenite::{
 
 #[derive(Default)]
 struct FakeBackend {
+    inspection_broker: Arc<InspectionBroker>,
+    compact: bool,
     safeguard: bool,
     policy_revision: AtomicUsize,
+    execution_blocked: AtomicUsize,
     inference: AtomicUsize,
     tools: AtomicUsize,
     release: tokio::sync::Notify,
@@ -442,6 +675,16 @@ struct FakeBackend {
     host_reply: bool,
 }
 impl Backend for FakeBackend {
+    fn review_inspections(&self) -> Option<Arc<InspectionBroker>> {
+        Some(self.inspection_broker.clone())
+    }
+    fn execution_ready(&self, _: &Assignment) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.execution_blocked.load(Ordering::SeqCst) == 0,
+            "Synthetic coordination pause"
+        );
+        Ok(())
+    }
     fn execution_scope(&self, _: &Assignment) -> anyhow::Result<String> {
         Ok(format!(
             "synthetic-policy-{}",
@@ -465,6 +708,12 @@ impl Backend for FakeBackend {
             }
             if self.safeguard {
                 return Ok(Response::Inference(InferenceResult::Safeguard));
+            }
+            if self.compact {
+                return Ok(Response::Inference(InferenceResult::Compacted {
+                    input: vec![json!({"type":"compaction","encrypted_content":"opaque-example"})],
+                    usage: None,
+                }));
             }
             if self.retryable {
                 return Ok(Response::Inference(InferenceResult::Failed {
@@ -575,6 +824,7 @@ impl Fixture {
         Request::Infer(Operation {
             context: self.context("infer-example"),
             payload: Infer {
+                context_usage: None,
                 input: vec![json!({"role":"user","content":"Example task"})],
                 attempt: 0,
             },
@@ -1680,6 +1930,28 @@ async fn host_adapter_redacts_guest_output_and_rejects_unavailable_tools() {
         );
     }
     // Also exercise construction and route merging with the real session service.
+    // Structural errors must be correctable even before workspace lookup,
+    // review, or a write can be attempted.
+    let mut malformed_assignment = assignment.clone();
+    malformed_assignment.tools.push(ToolBinding {
+        name: "write".into(),
+        owner: ToolOwner::Base,
+        definition: beale_tools::definitions()
+            .into_iter()
+            .find(|definition| definition["name"] == "write")
+            .unwrap(),
+        location: ToolLocation::AppServer,
+        review: Review::Required,
+    });
+    let malformed = PendingCall::new(InferenceCall {
+        id: "malformed-example".into(),
+        name: "write".into(),
+        arguments: json!({"elided":"example placeholder"}).to_string(),
+    });
+    assert!(
+        matches!(backend.tool(&malformed_assignment, &profile(), &malformed).await.unwrap(),
+        Action::Reply(Response::ToolResult(result)) if result.is_error && !result.review_unavailable && result.model_output.contains("required"))
+    );
     let proxy = Proxy::new(
         backend.0.db.clone(),
         Arc::new(HostBackend(backend.0.clone())),
@@ -2287,6 +2559,11 @@ async fn execution_authorization_is_fresh_and_bound_to_its_operation_and_policy(
         },
     });
     assert_eq!(f.call(request.clone()).await, Response::Accepted);
+    f.backend.execution_blocked.store(1, Ordering::SeqCst);
+    error(&f.call(request.clone()).await, ErrorCode::Unavailable);
+    f.backend.execution_blocked.store(0, Ordering::SeqCst);
+    assert_eq!(f.call(request.clone()).await, Response::Accepted);
+    assert_eq!(f.backend.tools.load(Ordering::SeqCst), 1);
     f.backend.policy_revision.store(1, Ordering::SeqCst);
     // Identical request IDs do not replay a prior authorization acknowledgement.
     error(&f.call(request.clone()).await, ErrorCode::ConfigChanged);

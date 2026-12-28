@@ -394,6 +394,7 @@ pub(crate) fn edit_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                     &state.permission_name_edit,
                     "permission-name-input",
                     "Rule name",
+                    "Rule name",
                     theme,
                     |state| &mut state.permission_name_edit,
                 )
@@ -405,6 +406,7 @@ pub(crate) fn edit_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
                 "Instruction used by model review.",
                 text_input(&state.permission_description_edit, ui_font(14.0, 400.0))
                     .key("permission-description-input")
+                    .label("Rule description")
                     .w(280.0)
                     .h(120.0)
                     .padding(10.0)

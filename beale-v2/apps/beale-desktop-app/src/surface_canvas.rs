@@ -71,8 +71,8 @@ pub(crate) fn open(state: &mut State, index: usize) {
     crate::surface_transport::load_history(state, surface_id);
     state.workspace_surface_selected = Some(index);
     state.canvas_subagent = None;
+    state.canvas_swarm = None;
     state.canvas_open = true;
-    state.session_sidenav_visible = false;
     state.session_usage_menu = None;
     state.session_usage_row_hovered = None;
     state.session_usage_popup_hovered = false;

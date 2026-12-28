@@ -2,6 +2,8 @@ packages:
   - "apps/*"
   - "packages/*"
   - "app-server"
+  - "beale-v2/extensions/mcp/beale-research-mcp/web"
+  - "beale-v2/integrations/beale-for-codex"
 allowBuilds:
   '@google/genai': false
   esbuild: false

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "beale-for-codex",
+  "version": "0.1.0",
+  "description": "Beale research persistence, evidence, and workspace visualization for Codex.",
+  "author": { "name": "Beale" },
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Beale",
+        "shortDescription": "Explore surfaces and evidence-backed findings.",
+        "longDescription": "Use Beale's shared research MCP tools from Codex and explore workspace surfaces and findings in a global sidebar app with an explicit workspace selector.",
+        "developerName": "Beale",
+        "category": "Developer Tools",
+        "capabilities": ["Read", "Write", "Research"],
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png",
+        "defaultPrompt": ["Explore this Beale workspace's surfaces and findings.", "Record a research candidate with its evidence in Beale."]
+      }
+    }
+  }
+}

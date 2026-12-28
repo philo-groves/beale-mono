@@ -27,6 +27,8 @@ struct Scripted {
     host: HostBackend,
     steps: StdMutex<HashMap<String, usize>>,
     delegate: bool,
+    children: usize,
+    record_candidate: bool,
     hold_command: bool,
     delay_child_tool: bool,
     hold_after_delegate: bool,
@@ -46,7 +48,7 @@ impl Backend for Scripted {
         &'a self,
         assignment: &'a Assignment,
         _: &'a Profile,
-        _: &'a Infer,
+        inference: &'a Infer,
     ) -> BoxFuture<'a, anyhow::Result<Response>> {
         Box::pin(async move {
             assert_eq!(assignment.runner_id, crate::runner::HOST_RUNNER);
@@ -60,6 +62,16 @@ impl Backend for Scripted {
                 step
             };
             let lead = assignment.role == "main";
+            if self.record_candidate && step > 0 && lead {
+                assert!(
+                    inference
+                        .input
+                        .iter()
+                        .filter(|item| item["type"] == "function_call_output")
+                        .all(|item| item["output"].as_str().is_none_or(|text| text.len()
+                            <= beale_contracts::inference::MAX_MODEL_TOOL_OUTPUT_BYTES))
+                );
+            }
             let catalog = crate::catalog::assigned(&self.host.0, assignment).unwrap();
             let loaded = crate::catalog::loaded(
                 assignment
@@ -75,9 +87,19 @@ impl Backend for Scripted {
                 .map(|tool| tool.definition.clone())
                 .collect();
             let visible = catalog.visible(&definitions, &loaded);
-            if step == 0 {
+            if self.record_candidate {
                 assert!(
-                    !visible
+                    catalog
+                        .prompt()
+                        .contains("Candidate records capture specific, unvalidated hypotheses")
+                );
+                assert!(visible.iter().any(|tool| tool["name"] == "findings_create"));
+            }
+            if step == 0 {
+                assert!(catalog.prompt().contains("### Active Swarm instructions"));
+                assert!(loaded.is_empty());
+                assert!(
+                    visible
                         .iter()
                         .any(|tool| tool["name"] == beale_swarm::STATUS)
                 );
@@ -86,19 +108,6 @@ impl Backend for Scripted {
                         .iter()
                         .any(|tool| tool["name"] == crate::catalog::LOAD)
                 );
-                return Ok(Response::Inference(InferenceResult::Completed {
-                    continue_after_answer: None,
-                    text: String::new(),
-                    calls: vec![InferenceCall {
-                        id: "load-swarm-example".into(),
-                        name: crate::catalog::LOAD.into(),
-                        arguments: json!({"kind":"feature","id":beale_swarm::FEATURE_ID})
-                            .to_string(),
-                    }],
-                    continuation: vec![],
-                    reasoning_summaries: vec![],
-                    usage: None,
-                }));
             }
             assert!(
                 visible
@@ -114,8 +123,16 @@ impl Backend for Scripted {
                     .iter()
                     .any(|tool| tool.name == beale_swarm::DELEGATE)
             );
-            let step = step - 1;
             let orchestrator = assignment.role == "orchestrator";
+            assert_eq!(
+                visible
+                    .iter()
+                    .any(|tool| tool["name"] == beale_swarm::STEER),
+                assignment
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == beale_swarm::STEER)
+            );
             let worker = !lead && !orchestrator;
             let calls = if (self.hold_command && lead && step == 0)
                 || (self.hold_after_delegate && (orchestrator || lead) && step >= 1)
@@ -123,8 +140,10 @@ impl Backend for Scripted {
                 vec![InferenceCall { id: "command-example".into(), name: beale_tools::COMMAND_TOOL_NAME.into(),
                     arguments: json!({"command":if cfg!(windows) { "Start-Sleep -Seconds 60" } else { "sleep 60" }}).to_string() }]
             } else if orchestrator && self.delegate && step == 0 {
-                vec![InferenceCall { id: "delegate-example".into(), name: beale_swarm::DELEGATE.into(),
-                    arguments: json!({"purpose":"discovery","role":"worker","task":"Write a synthetic fixture on the selected compute."}).to_string() }]
+                (0..self.children).map(|index| InferenceCall {
+                    id: format!("delegate-example-{index}"), name: beale_swarm::DELEGATE.into(),
+                    arguments: json!({"purpose":"discovery","role":"worker","task":"Write a synthetic fixture on the selected compute."}).to_string()
+                }).collect()
             } else if orchestrator {
                 if self.delegate {
                     let run_id: String = self
@@ -139,13 +158,20 @@ impl Backend for Scripted {
                             )?)
                         })
                         .unwrap();
-                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let wait_seconds = if self.children > 1 { 90 } else { 10 };
+                    tokio::time::timeout(std::time::Duration::from_secs(wait_seconds), async {
                         loop {
                             let run = self.host.0.swarm.get().unwrap().get(&run_id).unwrap();
-                            if run.agents.iter().any(|agent| {
-                                agent.parent_id.as_deref() == Some(&assignment.agent_id)
-                                    && agent.status.terminal()
-                            }) {
+                            if run
+                                .agents
+                                .iter()
+                                .filter(|agent| {
+                                    agent.parent_id.as_deref() == Some(&assignment.agent_id)
+                                        && agent.status.terminal()
+                                })
+                                .count()
+                                == self.children
+                            {
                                 break;
                             }
                             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -157,11 +183,27 @@ impl Backend for Scripted {
                 vec![]
             } else if step == 0 {
                 vec![InferenceCall { id: "write-example".into(), name: "write".into(),
-                    arguments: serde_json::to_string_pretty(&json!({"path":if worker { "child-example.txt" } else { "main-example.txt" },"content":"Synthetic host output"})).unwrap() }]
-            } else if !self.delegate && !self.hold_command && lead && step == 1 {
+                    arguments: serde_json::to_string_pretty(&json!({"path":if worker && self.children > 1 { format!("child-example-{}.txt", assignment.agent_id) } else if worker { "child-example.txt".into() } else { "main-example.txt".into() },"content":"Synthetic host output"})).unwrap() }]
+            } else if self.record_candidate && lead && step == 1 {
+                vec![InferenceCall {id:"candidate-example".into(),name:"findings_create".into(),arguments:json!({
+                    "title":"Example resource-bound hypothesis","summary":"Synthetic source-only observation; runtime remains untested.",
+                    "hypothesis":"An example input may exceed a documented resource bound; applicability and impact are unknown.",
+                    "impact_score":10,"reachability_score":20
+                }).to_string()}]
+            } else if !self.record_candidate
+                && !self.delegate
+                && !self.hold_command
+                && lead
+                && step == 1
+            {
                 vec![InferenceCall { id: "publish-example".into(), name: beale_contracts::swarm::artifacts::PUBLISH.into(),
                     arguments: json!({"path":"main-example.txt","name":"Example host artifact","description":"Synthetic fixture"}).to_string() }]
-            } else if !self.delegate && !self.hold_command && lead && step == 2 {
+            } else if !self.record_candidate
+                && !self.delegate
+                && !self.hold_command
+                && lead
+                && step == 2
+            {
                 vec![InferenceCall { id: "fetch-example".into(), name: beale_contracts::swarm::artifacts::FETCH.into(),
                     arguments: json!({"source":"workspace","reference":"main-example.txt","destination":"fetched-example.txt"}).to_string() }]
             } else {
@@ -191,7 +233,16 @@ impl Backend for Scripted {
             if self.delay_child_tool && assignment.role == "worker" {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
-            self.host.tool(assignment, profile, call).await
+            let mut action = self.host.tool(assignment, profile, call).await?;
+            if self.record_candidate
+                && call.call.name == "write"
+                && let Action::Reply(Response::ToolResult(result)) = &mut action
+            {
+                result
+                    .model_output
+                    .push_str(&"Synthetic retained output. ".repeat(120_000));
+            }
+            Ok(action)
         })
     }
     fn output(&self, report: &beale_contracts::runner::ExecutionReport) -> Response {
@@ -200,12 +251,27 @@ impl Backend for Scripted {
 }
 
 fn scripted_swarm(state: &SessionState, delegate: bool) -> Proxy {
+    scripted_swarm_with_children(state, delegate, 1)
+}
+
+fn scripted_swarm_with_children(state: &SessionState, delegate: bool, children: usize) -> Proxy {
+    scripted_research_swarm(state, delegate, children, false)
+}
+
+fn scripted_research_swarm(
+    state: &SessionState,
+    delegate: bool,
+    children: usize,
+    record_candidate: bool,
+) -> Proxy {
     let proxy = Proxy::new(
         state.db.clone(),
         Arc::new(Scripted {
             host: HostBackend(state.clone()),
             steps: StdMutex::new(HashMap::new()),
             delegate,
+            children,
+            record_candidate,
             hold_command: false,
             delay_child_tool: false,
             hold_after_delegate: false,
@@ -519,6 +585,169 @@ async fn local_only_first_swarm_turn_and_child_execute_host_tools_without_guests
     }
 }
 
+#[test]
+fn eighty_agent_local_swarm_completes_on_server_sized_worker_stacks() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Run the whole turn on a worker rather than the test caller's stack.
+        tokio::spawn(async {
+            let (root, state, recovery) = registered_fixture().await;
+            let (mut request, _) = recovery.current().unwrap();
+            request.swarm_max_agents = 80;
+            request.compute = Some(
+                beale_contracts::compute::Selection {
+                    swarm_configuration: Some(
+                        beale_contracts::compute::SwarmConfiguration::Subagents,
+                    ),
+                    ..Default::default()
+                }
+                .into(),
+            );
+            for rule in beale_safety::rules(&state.db).unwrap() {
+                state
+                    .db
+                    .save_permission_rule(&rule.id, &rule.title, &rule.instruction, false)
+                    .unwrap();
+            }
+            let proxy = scripted_swarm_with_children(&state, true, 78);
+            let id = Uuid::new_v4();
+            let detail = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                engine::run_turn_named(state.clone(), request, None, None, id),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                detail.messages.last().unwrap().text,
+                "Synthetic task complete."
+            );
+            let swarm = state.swarm.get().unwrap();
+            let run = swarm.get(&format!("{id}.1")).unwrap();
+            assert_eq!(run.agents.len(), 80);
+            for agent in run.agents {
+                let observed = proxy
+                    .journal()
+                    .observation(&agent.assignment_id, crate::runner::now())
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    observed.completed,
+                    "unfinished synthetic agent: {}",
+                    agent.id
+                );
+                assert_eq!(observed.assignment.runner_id, crate::runner::HOST_RUNNER);
+            }
+            assert_eq!(
+                std::fs::read_dir(root.join("workspace"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .filter(|file| file
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("child-example-"))
+                    .count(),
+                78
+            );
+            drop(proxy);
+            drop(recovery);
+            drop(state);
+            std::fs::remove_dir_all(root).unwrap();
+        })
+        .await
+        .unwrap();
+    });
+}
+
+#[tokio::test]
+#[cfg(feature = "findings")]
+async fn source_only_swarm_records_a_candidate_and_keeps_full_large_tool_evidence() {
+    let (root, state, recovery) = registered_fixture().await;
+    let (mut request, _) = recovery.current().unwrap();
+    request.prompt="Inspect synthetic source only. Runtime validation is unavailable; defer screening and reporting.".into();
+    request.compute = Some(
+        beale_contracts::compute::Selection {
+            swarm_configuration: Some(beale_contracts::compute::SwarmConfiguration::Subagents),
+            ..Default::default()
+        }
+        .into(),
+    );
+    for rule in beale_safety::rules(&state.db).unwrap() {
+        state
+            .db
+            .save_permission_rule(&rule.id, &rule.title, &rule.instruction, false)
+            .unwrap();
+    }
+    let proxy = scripted_research_swarm(&state, false, 1, true);
+    let id = Uuid::new_v4();
+    let detail = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        engine::run_turn_named(state.clone(), request, None, None, id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let session = &detail.summary.as_ref().unwrap().id;
+    let (record,full_output):(String,String)=state.db.with_connection(|db|Ok((
+        db.query_row("SELECT record_json FROM findings WHERE workspace_id=?1",[&detail.summary.as_ref().unwrap().workspace_id],|r|r.get(0))?,
+        db.query_row("SELECT output FROM session_tool_calls WHERE session_id=?1 AND name='write' AND agent_role='main'",[session],|r|r.get(0))?
+    ))).unwrap();
+    let finding: Value = serde_json::from_str(&record).unwrap();
+    assert!(finding["state"]["candidate"].is_object());
+    assert!(finding["state"]["validated"].is_null());
+    assert!(full_output.len() > 3_000_000);
+    let run = state.swarm.get().unwrap().get(&format!("{id}.1")).unwrap();
+    let progress = state
+        .swarm
+        .get()
+        .unwrap()
+        .research_progress(&run)
+        .unwrap()
+        .unwrap();
+    assert_eq!(progress.candidates_created, 1);
+    assert!(!progress.disposition_check_required);
+    // Reports/completions in another session must not inherit this candidate.
+    let mut other = run.clone();
+    other.session_id = "session-other-example".into();
+    let mut completed = other.agents.last().unwrap().clone();
+    completed.parent_id = Some(other.root_agent_id.clone());
+    completed.status = beale_contracts::swarm::AgentStatus::Completed;
+    other
+        .agents
+        .extend([completed.clone(), completed.clone(), completed]);
+    let empty = state
+        .swarm
+        .get()
+        .unwrap()
+        .research_progress(&other)
+        .unwrap()
+        .unwrap();
+    assert_eq!(empty.candidates_created, 0);
+    assert!(empty.disposition_check_required);
+    state
+        .db
+        .set_feature_enabled(beale_findings::FEATURE_ID, false)
+        .unwrap();
+    assert!(
+        state
+            .swarm
+            .get()
+            .unwrap()
+            .research_progress(&run)
+            .unwrap()
+            .is_none()
+    );
+    drop(proxy);
+    drop(recovery);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn startup_staging_failure_is_terminal_and_replayable_without_guest_dispatch() {
     let (root, state, original) = registered_fixture().await;
@@ -576,6 +805,10 @@ async fn startup_staging_failure_is_terminal_and_replayable_without_guest_dispat
     super::start(&state, recovery.clone()).await.unwrap();
     assert_eq!(recovery.events(0).unwrap(), (events, true));
     assert!(state.turn_stops.lock().await.is_empty());
+    drop(recovery);
+    drop(original);
+    drop(proxy);
+    drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -602,6 +835,8 @@ async fn local_swarm_stop_interrupts_host_command_and_commits_a_stopped_turn() {
             host: HostBackend(state.clone()),
             steps: StdMutex::new(HashMap::new()),
             delegate: false,
+            children: 1,
+            record_candidate: false,
             hold_command: true,
             delay_child_tool: false,
             hold_after_delegate: false,
@@ -680,6 +915,8 @@ async fn stopped_swarm_turn_waits_for_child_to_finish_stopping() {
             host: HostBackend(state.clone()),
             steps: StdMutex::new(HashMap::new()),
             delegate: true,
+            children: 1,
+            record_candidate: false,
             hold_command: false,
             delay_child_tool: true,
             hold_after_delegate: true,
@@ -912,6 +1149,8 @@ async fn oai948_local_only_covers_frozen_map_with_one_or_many_slots() {
         } else {
             assert!(workers > 0);
         }
+        drop(recovery);
+        drop(proxy);
         drop(state);
         std::fs::remove_dir_all(root).unwrap();
     }

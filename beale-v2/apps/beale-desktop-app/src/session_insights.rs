@@ -918,6 +918,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>, window_width: f32) ->
         .gap(20.0)
         .child(
             row()
+                .key("session-insights-header")
                 .w_full()
                 .center_y()
                 .child(muted(title, theme).key("session-insights-session-title"))
@@ -965,29 +966,32 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>, window_width: f32) ->
     }
     body = body.child(tabs);
     if state.session_insights_tab == Tab::Tokens {
-        body = body.child(design::tabs_with_control(
-            token_charts::agent_filters(
-                state.session_insights_filter,
-                main_label,
-                "session-insights",
-                false,
-                |state, filter| state.session_insights_filter = filter,
-                theme,
-            ),
-            design::segmented_group_width(&AgentFilter::ALL.map(|filter| {
-                design::segmented_tab_width(
-                    if filter == AgentFilter::Main {
-                        main_label
-                    } else {
-                        filter.label()
-                    },
-                    true,
-                )
-            })),
-            design::badge("All recorded turns", theme),
-            145.0,
-            inner,
-        ));
+        body = body.child(
+            design::tabs_with_control(
+                token_charts::agent_filters(
+                    state.session_insights_filter,
+                    main_label,
+                    "session-insights",
+                    false,
+                    |state, filter| state.session_insights_filter = filter,
+                    theme,
+                ),
+                design::segmented_group_width(&AgentFilter::ALL.map(|filter| {
+                    design::segmented_tab_width(
+                        if filter == AgentFilter::Main {
+                            main_label
+                        } else {
+                            filter.label()
+                        },
+                        true,
+                    )
+                })),
+                design::badge("All recorded turns", theme),
+                145.0,
+                inner,
+            )
+            .key("session-insights-token-filters"),
+        );
         let filter = state.session_insights_filter;
         let models = detail
             .map(|detail| model_totals(detail, filter))
@@ -1021,6 +1025,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>, window_width: f32) ->
             };
             let activity = if points.is_empty() {
                 token_charts::card(theme)
+                    .key("tracking-model-card")
                     .w(chart_width)
                     .min_h(350.0)
                     .child(design::empty_state(
@@ -1039,23 +1044,36 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>, window_width: f32) ->
                 )
             };
             if inner >= 900.0 {
-                body = body.child(row().w_full().gap(16.0).child(activity).child(
-                    token_charts::mix_chart(total, inner - 16.0 - chart_width, theme),
-                ));
+                body = body.child(
+                    row()
+                        .key("session-insights-token-charts")
+                        .w_full()
+                        .gap(16.0)
+                        .child(activity)
+                        .child(token_charts::mix_chart(
+                            total,
+                            inner - 16.0 - chart_width,
+                            theme,
+                        )),
+                );
             } else {
                 body = body
                     .child(activity)
                     .child(token_charts::mix_chart(total, inner, theme));
             }
             if models.is_empty() {
-                body = body.child(token_charts::card(theme).child(muted(
-                    "Model breakdown is unavailable for this session.",
-                    theme,
-                )));
+                body = body.child(
+                    token_charts::card(theme)
+                        .key("session-insights-models-unavailable")
+                        .child(muted(
+                            "Model breakdown is unavailable for this session.",
+                            theme,
+                        )),
+                );
             } else {
                 body = body.child(token_charts::model_breakdown(total, &models, inner, theme));
             }
-            body = body.child(muted(format!("Reporting coverage · {} of {} calls include token counts. Cache telemetry is available for {} calls. Missing counts are excluded, not estimated.", total.measured, total.calls, total.cache_calls), theme));
+            body = body.child(muted(format!("Reporting coverage · {} of {} calls include token counts. Cache telemetry is available for {} calls. Missing counts are excluded, not estimated.", total.measured, total.calls, total.cache_calls), theme).key("session-insights-token-coverage"));
         } else {
             let (heading, description) = if filter != AgentFilter::All
                 && detail.is_some_and(|d| d.token_usage.as_ref().is_some_and(|u| u.total_calls > 0))
@@ -1082,27 +1100,36 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>, window_width: f32) ->
                     .key("session-insights-empty"),
             );
         }
-        body = body.child(muted(
-            if state.session_busy {
-                "A turn is running. These recorded totals update when it completes."
-            } else {
-                "Usage from this session only. Cached tokens are included in input."
-            },
-            theme,
-        ));
-    } else if state.session_insights_tab == Tab::Compare {
-        body = body.child(comparison(state, inner, theme));
-    } else if let Some(metrics) = state.session_insights_metrics.as_ref() {
-        body = body.child(if state.session_insights_tab == Tab::Swarm {
-            swarm(
-                metrics,
-                detail.map_or(0, |detail| detail.swarm_max_agents),
-                inner,
+        body = body.child(
+            muted(
+                if state.session_busy {
+                    "A turn is running. These recorded totals update when it completes."
+                } else {
+                    "Usage from this session only. Cached tokens are included in input."
+                },
                 theme,
             )
-        } else {
-            overview(metrics, inner, theme)
-        });
+            .key("session-insights-token-note"),
+        );
+    } else if state.session_insights_tab == Tab::Compare {
+        body = body.child(comparison(state, inner, theme).key("session-insights-comparison-view"));
+    } else if let Some(metrics) = state.session_insights_metrics.as_ref() {
+        body = body.child(
+            (if state.session_insights_tab == Tab::Swarm {
+                swarm(
+                    metrics,
+                    detail.map_or(0, |detail| detail.swarm_max_agents),
+                    inner,
+                    theme,
+                )
+            } else {
+                overview(metrics, inner, theme)
+            })
+            .key(format!(
+                "session-insights-metrics-{:?}",
+                state.session_insights_tab
+            )),
+        );
         let mut notes = Vec::new();
         if !metrics.event_history_complete {
             notes.push("Earlier turns have totals but no event history.");
@@ -1117,7 +1144,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>, window_width: f32) ->
             notes.push("A turn is running; committed totals update when it finishes.");
         }
         for note in notes {
-            body = body.child(muted(note, theme));
+            body = body.child(muted(note, theme).key(format!("session-insights-note-{note}")));
         }
     } else {
         body = body.child(
@@ -1162,10 +1189,16 @@ mod tests {
     use rune::{Env, Key, KeyEvent, Runtime, WheelEvent};
 
     fn click(runtime: &mut Runtime<State>, key: &str) {
+        runtime.enable_key_warnings();
         let (x, y) = runtime.find(key).unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
         runtime.frame(0.0);
+        assert!(
+            runtime.key_warnings().unwrap().is_empty(),
+            "{key}: {:?}",
+            runtime.key_warnings()
+        );
     }
 
     #[test]

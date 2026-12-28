@@ -11,8 +11,8 @@ use rune_kit::{Markdown, MarkdownStyle};
 use crate::{
     Provider, SelectionMenu, State, ThemeStyle, catalog_index, effective_model_method,
     icons::{
-        AGENT, ARROW_RIGHT, BRAIN, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, HEXAGON_FILLED, STOP,
-        TARGET, TERMINAL, WRENCH,
+        ARROW_RIGHT, BRAIN, CAPACITY, CHECK, CHEVRON_DOWN, CHEVRON_RIGHT, CLOCK, HEXAGON_FILLED,
+        STOP, TARGET, TERMINAL, WRENCH,
     },
     in_place_menu, input_history, load_tool_detail_page, start_session_turn, toggle_selection_menu,
     toggle_tool_detail, ui_font, update_session_swarm_limit,
@@ -1082,7 +1082,8 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
         "Choose a configuration for agents in this workspace.",
         swarm_selection,
         theme,
-    );
+    )
+    .key("new-research-swarm-row");
     let compute_rows = ComputePurpose::visible(state)
         .iter()
         .copied()
@@ -1107,6 +1108,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 selection,
                 theme,
             )
+            .key(format!("{}-row", purpose.key()))
         });
     let phase_row = (swarm_available && state.new_research_swarm == SwarmConfiguration::Oai948)
         .then(|| {
@@ -1124,6 +1126,7 @@ fn new_research_setup(state: &State, theme: ThemeStyle<'_>, _available_width: f3
                 .label("Phase: Find Audit Targets"),
                 theme,
             )
+            .key("new-research-phase-row")
         });
     let compute = crate::settings_form_card(
         std::iter::once(swarm_row)
@@ -1165,7 +1168,7 @@ pub(crate) fn transcript_message(
     streaming: bool,
     theme: ThemeStyle<'_>,
 ) -> El {
-    transcript_message_sized(key, content, user, streaming, theme, false)
+    transcript_message_sized(key, content, user, streaming, theme, false, None)
 }
 
 pub(crate) fn transcript_message_compact(
@@ -1175,7 +1178,59 @@ pub(crate) fn transcript_message_compact(
     streaming: bool,
     theme: ThemeStyle<'_>,
 ) -> El {
-    transcript_message_sized(key, content, user, streaming, theme, true)
+    transcript_message_sized(key, content, user, streaming, theme, true, None)
+}
+
+pub(crate) fn message_time_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().min(u64::MAX as u128) as u64
+        })
+}
+
+struct SentMessageMetadata {
+    at_ms: u64,
+    footer_visible: bool,
+}
+
+fn footer_visible(state: &State, key: &str) -> bool {
+    state.session_message_hovered.as_deref() == Some(key)
+        || state.session_message_footer_focused.as_deref() == Some(key)
+}
+
+fn message_hover(message: El, footer_key: String) -> El {
+    message
+        .hover_group()
+        .on_hover_change(move |state: &mut State, inside, _| {
+            if inside {
+                state.session_message_hovered = Some(footer_key.clone());
+            } else if state.session_message_hovered.as_deref() == Some(footer_key.as_str()) {
+                state.session_message_hovered = None;
+            }
+        })
+}
+
+fn sent_session_message(
+    key: String,
+    content: String,
+    at_ms: u64,
+    theme: ThemeStyle<'_>,
+    state: &State,
+) -> El {
+    let footer_visible = footer_visible(state, &format!("{key}-footer"));
+    transcript_message_sized(
+        key,
+        content,
+        true,
+        false,
+        theme,
+        false,
+        Some(SentMessageMetadata {
+            at_ms,
+            footer_visible,
+        }),
+    )
 }
 
 fn response_time(at_ms: u64) -> Option<String> {
@@ -1192,34 +1247,103 @@ fn response_time(at_ms: u64) -> Option<String> {
 fn response_clock(hour: u32, minute: u32) -> String {
     format!(
         "{}:{:02}{}",
-        if hour % 12 == 0 { 12 } else { hour % 12 },
+        if hour.is_multiple_of(12) {
+            12
+        } else {
+            hour % 12
+        },
         minute,
         if hour < 12 { "a" } else { "p" }
     )
 }
 
-fn response_footer(key: String, content: String, at_ms: u64, theme: ThemeStyle<'_>) -> El {
+fn response_footer(
+    key: String,
+    content: String,
+    at_ms: u64,
+    visible: bool,
+    theme: ThemeStyle<'_>,
+) -> El {
+    message_footer(key, content, at_ms, "Copy response", visible, theme).w_full()
+}
+
+pub(crate) fn response_with_footer(
+    message: El,
+    footer_key: String,
+    content: String,
+    at_ms: u64,
+    state: &State,
+    theme: ThemeStyle<'_>,
+) -> El {
+    message_hover(
+        col()
+            .w_full()
+            .gap(10.0)
+            .child(message)
+            .child(response_footer(
+                footer_key.clone(),
+                content,
+                at_ms,
+                footer_visible(state, &footer_key),
+                theme,
+            )),
+        footer_key,
+    )
+}
+
+fn message_footer(
+    key: String,
+    content: String,
+    at_ms: u64,
+    copy_label: &'static str,
+    visible: bool,
+    theme: ThemeStyle<'_>,
+) -> El {
     let copy_key = format!("{key}-copy");
+    let time_key = format!("{key}-time");
+    let cover_key = format!("{key}-cover");
+    let focus_key = key.clone();
+    let color = theme.color("#969696");
     row()
         .key(key)
-        .w_full()
         .center_y()
         .gap(6.0)
         .child(
             el().key(copy_key)
                 .role("button")
-                .label("Copy response")
+                .focusable(true)
+                .label(copy_label)
                 .size(24.0, 24.0)
                 .center()
                 .radius(6.0)
                 .hover(theme.color("#303030"))
-                .on_press_tx(move |_: &mut State, tx| tx.copy(content.clone()))
-                .child(icon(&crate::icons::COPY, 14.0).color(theme.color("#969696"))),
+                .on_press(move |_: &mut State, tx: &mut Tx| tx.copy(content.clone()))
+                .on_focus_change(move |state: &mut State, focused, tx| {
+                    if focused && tx.focus_visible() {
+                        state.session_message_footer_focused = Some(focus_key.clone());
+                    } else if state.session_message_footer_focused.as_deref()
+                        == Some(focus_key.as_str())
+                    {
+                        state.session_message_footer_focused = None;
+                    }
+                })
+                .child(icon(&crate::icons::COPY, 14.0).color(color)),
         )
         .children(response_time(at_ms).map(|time| {
             text(time)
+                .key(time_key)
                 .font(ui_font(14.0, 400.0))
-                .color(theme.color("#969696"))
+                .color(color)
+        }))
+        // Cover hidden controls instead of dropping cached glyphs from the paint path.
+        // Disabling occlusion keeps those glyphs painted underneath the cover.
+        .children((!visible).then(|| {
+            el().key(cover_key)
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(theme.content_surface_background())
+                .occludes(false)
+                .transition(Transition::none())
+                .inert()
         }))
 }
 
@@ -1230,7 +1354,19 @@ fn transcript_message_sized(
     streaming: bool,
     theme: ThemeStyle<'_>,
     compact: bool,
+    sent: Option<SentMessageMetadata>,
 ) -> El {
+    let footer = sent.as_ref().map(|sent| {
+        message_footer(
+            format!("{key}-footer"),
+            content.clone(),
+            sent.at_ms,
+            "Copy message",
+            sent.footer_visible,
+            theme,
+        )
+        .self_end()
+    });
     let message = if user {
         text(content)
             .key(format!("{key}-text"))
@@ -1244,18 +1380,44 @@ fn transcript_message_sized(
             .key(format!("{key}-markdown"))
     };
     if user {
-        row().key(key.clone()).w_full().child(el().grow(1.0)).child(
-            col()
-                .key(format!("{key}-bubble"))
-                .max_w(if compact { 310.0 } else { 620.0 })
-                .shrink()
-                .px(if compact { 11.0 } else { 13.0 })
-                .py(if compact { 8.0 } else { 10.0 })
-                .radius(if compact { 12.0 } else { 14.0 })
-                .continuous_corners()
-                .fill(Color::TRANSPARENT)
-                .child(message),
-        )
+        let mut bubble = col()
+            .key(format!("{key}-bubble"))
+            .max_w(if compact { 310.0 } else { 620.0 })
+            .shrink()
+            // Match the session composer shell plus its text input padding.
+            .px(if compact { 11.0 } else { 14.0 })
+            .py(if compact { 8.0 } else { 19.0 })
+            .radius(if compact { 12.0 } else { 20.0 })
+            .continuous_corners()
+            .fill(Color::TRANSPARENT);
+        if sent.is_some() {
+            bubble = bubble.gap(10.0).py(16.0).child(
+                text("You → Main Agent")
+                    .key(format!("{key}-participants"))
+                    .label("You to Main Agent")
+                    .font(ui_font(14.0, 400.0))
+                    .color(theme.color("#969696")),
+            );
+        }
+        bubble = bubble.child(message);
+        if !compact {
+            bubble = bubble.border(1.0, theme.color("#2a2a2a"));
+        }
+        let message = if let Some(footer) = footer {
+            message_hover(
+                col()
+                    .key(format!("{key}-content"))
+                    .max_w(620.0)
+                    .shrink()
+                    .gap(10.0)
+                    .child(bubble)
+                    .child(footer),
+                format!("{key}-footer"),
+            )
+        } else {
+            bubble
+        };
+        row().key(key).w_full().child(el().grow(1.0)).child(message)
     } else {
         col().key(key).w_full().child(message)
     }
@@ -1586,7 +1748,17 @@ pub(crate) fn transcript_tool_series(
     theme: ThemeStyle<'_>,
 ) -> El {
     let first = tools[0];
-    let label = combined_tool_series_label(tools, active);
+    let label = if first.name == beale_contracts::swarm::sleep::TOOL {
+        let sleep = state
+            .session_live_events
+            .iter()
+            .rev()
+            .filter_map(|event| event.sleep.as_ref())
+            .find(|sleep| sleep.tool_id == first.id);
+        sleep_tool_label(first, active, sleep, message_time_now())
+    } else {
+        combined_tool_series_label(tools, active)
+    };
     if tools.len() == 1 {
         return transcript_tool_view(first, state, theme, saved, &label);
     }
@@ -1660,6 +1832,69 @@ pub(crate) fn transcript_tool_series(
     series
 }
 
+fn sleep_tool_label(
+    tool: &SessionToolSummary,
+    active: bool,
+    sleep: Option<&beale_contracts::v1::SessionSleepState>,
+    now_ms: u64,
+) -> String {
+    let reason = tool
+        .summary
+        .split_once(" with reason: ")
+        .map_or("Waiting for Swarm activity", |(_, reason)| reason);
+    if !tool.is_error && sleep.is_some_and(|sleep| sleep.phase == "urgent") {
+        return format!("Woken by urgent message with reason: {reason}");
+    }
+    if !active {
+        return format!(
+            "{} with reason: {reason}",
+            if tool.is_error {
+                "Sleep stopped"
+            } else {
+                "Sleep completed"
+            }
+        );
+    }
+    let Some(sleep) = sleep else {
+        return format!("Preparing sleep with reason: {reason}");
+    };
+    if sleep.phase == "pending" {
+        return format!("Running pending commands with reason: {reason}");
+    }
+    if sleep.phase == "finished" {
+        return format!("Finished waiting with reason: {reason}");
+    }
+    let seconds = sleep.deadline_ms.saturating_sub(now_ms).div_ceil(1000);
+    let length = if seconds >= 3600 {
+        format!(
+            "{}h {}m {}s",
+            seconds / 3600,
+            (seconds % 3600) / 60,
+            seconds % 60
+        )
+    } else if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
+    };
+    let phase = if sleep.phase == "polling" {
+        " · polling"
+    } else {
+        ""
+    };
+    format!("Sleeping for {length} with reason: {reason}{phase}")
+}
+
+pub(crate) fn sleep_countdown_active(state: &State) -> bool {
+    state.session_live_events.iter().any(|event| {
+        event.kind == SessionStreamKind::ToolStarted as i32
+            && event
+                .tool
+                .as_ref()
+                .is_some_and(|tool| tool.name == beale_contracts::swarm::sleep::TOOL)
+    })
+}
+
 fn transcript_tool_view(
     tool: &SessionToolSummary,
     state: &State,
@@ -1724,14 +1959,21 @@ fn transcript_tool_view(
             .continuous_corners()
             .fill(theme.color("#181818"));
         if let Some(page) = state.tool_detail.as_ref().filter(|page| page.id == tool.id) {
+            let sleep_details = (tool.name == beale_contracts::swarm::sleep::TOOL)
+                .then(|| format_sleep_details(&page.arguments))
+                .flatten();
             detail = detail
                 .child(
-                    text("Arguments")
-                        .font(ui_font(12.0, 600.0))
-                        .color(theme.color("#969696")),
+                    text(if sleep_details.is_some() {
+                        "Sleep details"
+                    } else {
+                        "Arguments"
+                    })
+                    .font(ui_font(12.0, 600.0))
+                    .color(theme.color("#969696")),
                 )
                 .child(
-                    text(page.arguments.clone())
+                    text(sleep_details.unwrap_or_else(|| page.arguments.clone()))
                         .font(ui_font(12.0, 400.0))
                         .color(theme.color("#d0d0d0"))
                         .wrap(),
@@ -1826,6 +2068,41 @@ fn transcript_tool_view(
     entry
 }
 
+fn format_sleep_details(arguments: &str) -> Option<String> {
+    let request: beale_contracts::swarm::sleep::Request = serde_json::from_str(arguments).ok()?;
+    let command = |command: &beale_contracts::swarm::sleep::Command| {
+        format!(
+            "Shell: {} · Machine: {} · Timeout: {}s\n{}",
+            command.shell.as_deref().unwrap_or("Default"),
+            command
+                .machine
+                .as_deref()
+                .unwrap_or("Coordinating app server"),
+            command.timeout_seconds,
+            command.command
+        )
+    };
+    let mut detail = format!(
+        "Reason: {}\nDuration: {} seconds",
+        request.reason, request.duration_seconds
+    );
+    if let Some(poll) = request.polling {
+        detail.push_str(&format!(
+            "\n\nPoll every {} seconds (exit 0 ends the wait):\n{}",
+            poll.interval_seconds,
+            command(&poll.command)
+        ));
+    }
+    for (index, pending) in request.pending_commands.iter().enumerate() {
+        detail.push_str(&format!(
+            "\n\nPending command {}:\n{}",
+            index + 1,
+            command(pending)
+        ));
+    }
+    Some(detail)
+}
+
 pub(crate) fn transcript_reasoning(
     content: String,
     key: String,
@@ -1881,8 +2158,10 @@ pub(crate) fn work_header(
             work_duration(duration_ms)
         )
     };
-    let mut header = row().key(key).w_full().gap(5.0).pt(5.0).child(
+    let label_key = format!("{key}-label");
+    let mut header = row().key(key).w_full().gap(5.0).child(
         text(label)
+            .key(label_key)
             .font(ui_font(14.0, 400.0))
             .color(theme.color("#969696")),
     );
@@ -2018,27 +2297,28 @@ fn ribbon_status_hexagon(key: &'static str, theme: ThemeStyle<'_>) -> El {
 }
 
 fn time_left_shorthand(seconds: u64) -> String {
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else if seconds < 3_600 {
-        format!("{:.1}m", seconds as f64 / 60.0)
-    } else if seconds < 86_400 {
-        format!("{:.1}h", seconds as f64 / 3_600.0)
-    } else {
-        format!("{}d", seconds.div_ceil(86_400))
+    let mut parts = Vec::new();
+    if seconds >= 3_600 {
+        parts.push(format!("{}h", seconds / 3_600));
     }
+    if !(seconds / 60).is_multiple_of(60) {
+        parts.push(format!("{}m", seconds / 60 % 60));
+    }
+    if !seconds.is_multiple_of(60) || parts.is_empty() {
+        parts.push(format!("{}s", seconds % 60));
+    }
+    parts.join(" ")
 }
 
 fn time_left_value(state: &State) -> String {
+    time_left_value_at(state, message_time_now())
+}
+
+fn time_left_value_at(state: &State, now_ms: u64) -> String {
     if let Some(detail) = &state.active_session {
         if detail.time_limit_soft_ms == 0 {
             return "∞".to_owned();
         }
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                elapsed.as_millis().min(u64::MAX as u128) as u64
-            });
         return time_left_shorthand(
             detail
                 .time_limit_soft_ms
@@ -2057,13 +2337,26 @@ fn time_left_value(state: &State) -> String {
     }
 }
 
+fn time_limit_label(state: &State) -> String {
+    let minutes = state.active_session.as_ref().map_or_else(
+        || crate::parse_positive_limit(&state.new_research_time_limit_minutes.text),
+        |detail| Some(detail.time_limit_minutes),
+    );
+    match minutes {
+        Some(0) => "Untimed".into(),
+        Some(minutes) => format!("{} Limit", time_left_shorthand(minutes.saturating_mul(60))),
+        None => "— Limit".into(),
+    }
+}
+
 fn time_left_control(state: &State, theme: ThemeStyle<'_>) -> El {
     let draft = state.active_session.is_none();
+    let label = time_limit_label(state);
     let value = time_left_value(state);
     let mut control = row()
         .key("new-research-time-left-control")
         .role(if draft { "button" } else { "status" })
-        .label(format!("Time Left: {value}"))
+        .label(format!("{label}, {value} remaining"))
         .h(32.0)
         .px(9.0)
         .center_y()
@@ -2077,12 +2370,14 @@ fn time_left_control(state: &State, theme: ThemeStyle<'_>) -> El {
         })
         .child(icon(&CLOCK, 16.0).color(theme.color("#b8b8b8")))
         .child(
-            text("Time Left")
-                .font(ui_font(13.0, 550.0))
+            text(label)
+                .key("new-research-time-limit-label")
+                .font(ui_font(13.0, 450.0))
                 .color(theme.color("#eeeeee")),
         )
         .child(
             text(value)
+                .key("new-research-time-remaining")
                 .font(ui_font(13.0, 400.0))
                 .color(theme.color("#888888")),
         );
@@ -2099,17 +2394,42 @@ fn time_left_control(state: &State, theme: ThemeStyle<'_>) -> El {
     control
 }
 
+fn capacity_label(limit: u32) -> String {
+    if limit == 0 {
+        "∞ Agents".into()
+    } else {
+        format!("{limit} Agents")
+    }
+}
+
+fn active_agent_count(state: &State) -> usize {
+    let workers = crate::session_sidenav::subagent_entries(
+        state.active_session.as_ref(),
+        &state.session_live_events,
+    );
+    workers
+        .iter()
+        .filter(|agent| {
+            matches!(
+                agent.status.as_str(),
+                "active" | "dispatching" | "stopping" | "uncertain"
+            )
+        })
+        .count()
+        + usize::from(state.session_busy)
+}
+
 fn draft_capacity_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
     if !subagents_selected(state) {
         return None;
     }
-    let agents = state.new_research_swarm_max_agents.text.trim();
-    let value = format!("{} Agents", if agents.is_empty() { "—" } else { agents });
+    let value = crate::parse_swarm_limit(&state.new_research_swarm_max_agents.text)
+        .map_or_else(|| "— Agents".into(), capacity_label);
     Some(
         row()
             .key("new-research-capacity-control")
             .role("button")
-            .label(format!("Capacity: {value}"))
+            .label(format!("{value}, 0 Active"))
             .h(32.0)
             .px(9.0)
             .center_y()
@@ -2127,14 +2447,16 @@ fn draft_capacity_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
                 state.new_research_time_left_open = false;
                 state.composer_menu_open = false;
             })
-            .child(icon(&AGENT, 16.0).color(theme.color("#b8b8b8")))
+            .child(icon(&CAPACITY, 16.0).color(theme.color("#b8b8b8")))
             .child(
-                text("Capacity")
-                    .font(ui_font(13.0, 550.0))
+                text(value)
+                    .key("new-research-capacity-label")
+                    .font(ui_font(13.0, 450.0))
                     .color(theme.color("#eeeeee")),
             )
             .child(
-                text(value)
+                text("0 Active")
+                    .key("new-research-active-agents")
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#888888")),
             ),
@@ -2153,16 +2475,13 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
     ) {
         return None;
     }
-    let value = if detail.swarm_max_agents == 0 {
-        beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS
-    } else {
-        detail.swarm_max_agents
-    };
+    let value = capacity_label(detail.swarm_max_agents);
+    let active = format!("{} Active", active_agent_count(state));
     Some(
         row()
             .key("session-swarm-limit-control")
             .role("button")
-            .label(format!("Capacity: {value} Agents"))
+            .label(format!("{value}, {active}"))
             .h(32.0)
             .px(9.0)
             .center_y()
@@ -2181,27 +2500,27 @@ fn session_swarm_limit_control(state: &State, theme: ThemeStyle<'_>) -> Option<E
                 state.new_research_capacity_open = false;
                 state.new_research_time_left_open = false;
                 if state.session_swarm_limit_open {
-                    let value = state.active_session.as_ref().map_or(
-                        beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS,
-                        |detail| {
-                            if detail.swarm_max_agents == 0 {
-                                beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS
-                            } else {
-                                detail.swarm_max_agents
-                            }
-                        },
-                    );
-                    state.session_swarm_limit_edit = TextEdit::new(value.to_string());
+                    let value = state
+                        .active_session
+                        .as_ref()
+                        .map_or(0, |detail| detail.swarm_max_agents);
+                    state.session_swarm_limit_edit = TextEdit::new(if value == 0 {
+                        String::new()
+                    } else {
+                        value.to_string()
+                    });
                 }
             })
-            .child(icon(&AGENT, 16.0).color(theme.color("#b8b8b8")))
+            .child(icon(&CAPACITY, 16.0).color(theme.color("#b8b8b8")))
             .child(
-                text("Capacity")
-                    .font(ui_font(13.0, 550.0))
+                text(value)
+                    .key("session-capacity-label")
+                    .font(ui_font(13.0, 450.0))
                     .color(theme.color("#eeeeee")),
             )
             .child(
-                text(format!("{value} Agents"))
+                text(active)
+                    .key("session-active-agents")
                     .font(ui_font(13.0, 400.0))
                     .color(theme.color("#888888")),
             ),
@@ -2225,10 +2544,12 @@ pub(crate) fn swarm_limit_menu(state: &State, theme: ThemeStyle<'_>) -> El {
             .child(
                 text_input(&state.session_swarm_limit_edit, ui_font(13.0, 400.0))
                     .key("session-swarm-limit-input")
+                    .label("Maximum agents")
                     .single_line()
                     .w_full()
                     .h(34.0)
                     .padding(8.0)
+                    .placeholder("∞", theme.color("#888888"))
                     .radius(8.0)
                     .continuous_corners()
                     .fill(theme.color("#303030"))
@@ -2240,6 +2561,11 @@ pub(crate) fn swarm_limit_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                             u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
                         );
                     }),
+            )
+            .child(
+                text("Leave blank for unlimited agents.")
+                    .font(ui_font(12.0, 400.0))
+                    .color(theme.color("#888888")),
             )
             .child(
                 row()
@@ -2286,10 +2612,12 @@ pub(crate) fn draft_capacity_menu(state: &State, theme: ThemeStyle<'_>) -> El {
             .child(
                 text_input(&state.new_research_swarm_max_agents, ui_font(13.0, 400.0))
                     .key("new-research-capacity-input")
+                    .label("Maximum agents")
                     .single_line()
                     .w_full()
                     .h(34.0)
                     .padding(8.0)
+                    .placeholder("∞", theme.color("#888888"))
                     .radius(8.0)
                     .continuous_corners()
                     .fill(theme.color("#303030"))
@@ -2301,6 +2629,11 @@ pub(crate) fn draft_capacity_menu(state: &State, theme: ThemeStyle<'_>) -> El {
                             u64::from(beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS),
                         )
                     }),
+            )
+            .child(
+                text("Leave blank for unlimited agents.")
+                    .font(ui_font(12.0, 400.0))
+                    .color(theme.color("#888888")),
             ),
         crate::content_surface_background(&state.appearance),
     )
@@ -2318,7 +2651,7 @@ pub(crate) fn draft_time_left_menu(state: &State, theme: ThemeStyle<'_>) -> El {
         col()
             .key("new-research-time-left-menu")
             .role("menu")
-            .label("Time Left")
+            .label("Time limit")
             .w(240.0)
             .padding(10.0)
             .gap(8.0)
@@ -2330,6 +2663,7 @@ pub(crate) fn draft_time_left_menu(state: &State, theme: ThemeStyle<'_>) -> El {
             .child(
                 text_input(&state.new_research_time_limit_minutes, ui_font(13.0, 400.0))
                     .key("new-research-time-limit")
+                    .label("Time limit in minutes")
                     .single_line()
                     .w_full()
                     .h(34.0)
@@ -2428,9 +2762,9 @@ fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
             Color::TRANSPARENT
         })
         .child(if let Some(choice) = selected {
-            icon(choice.selection.provider.logo(), 18.0).color(theme.color("#b8b8b8"))
+            icon(choice.selection.provider.logo(), 16.0).color(theme.color("#b8b8b8"))
         } else {
-            el().size(18.0, 18.0)
+            el().size(16.0, 16.0)
         })
         .child(
             text(model_label)
@@ -2447,7 +2781,7 @@ fn composer_model_control(state: &State, theme: ThemeStyle<'_>) -> Option<El> {
             text(state.new_research_effort.label())
                 .min_w(0.0)
                 .fade_truncate()
-                .font(ui_font(12.0, 400.0))
+                .font(ui_font(13.0, 400.0))
                 .color(theme.color("#888888")),
         );
     if !choices.is_empty() || has_configured_provider(state) {
@@ -2546,7 +2880,19 @@ fn composer_action(state: &State, theme: ThemeStyle<'_>, has_workspaces: bool) -
     button
 }
 
-pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32) -> El {
+pub(crate) fn transcript_visible(state: &State) -> bool {
+    state.active_session.is_some()
+        || state.session_pending_prompt.is_some()
+        || state.session_busy
+        || !state.session_error.is_empty()
+}
+
+pub(crate) fn render(
+    state: &State,
+    theme: ThemeStyle<'_>,
+    available_width: f32,
+    composer_height: f32,
+) -> El {
     let has_workspaces = !state.workspaces.is_empty();
     let no_workspaces = state.workspace_list_loaded && !has_workspaces;
     let show_draft_controls = state.active_session.is_none() && !state.session_busy;
@@ -2590,7 +2936,6 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
     };
     let composer = row()
         .key("new-research-composer")
-        .raise()
         .w_full()
         .min_h(0.0)
         .px(7.0)
@@ -2642,44 +2987,137 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         )
         .children(session_swarm_limit_control(state, theme))
         .child(time_left_control(state, theme));
-    if show_draft_controls && crate::extensions_view::goal_mode_enabled(state) {
-        ribbon = ribbon.child(
-            row()
-                .key("new-research-goal-control")
-                .role("button")
-                .label(if state.new_research_goal_mode {
-                    "Goal Mode on"
-                } else {
-                    "Goal Mode off"
-                })
-                .size(32.0, 32.0)
-                .justify_center()
-                .center_y()
-                .radius(8.0)
-                .continuous_corners()
-                .fill(if state.new_research_goal_mode {
-                    theme.color("#303030")
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(theme.color("#303030"))
-                .on_press(|state: &mut State| {
-                    state.new_research_goal_mode = !state.new_research_goal_mode;
-                })
-                .child(
-                    icon(&TARGET, 15.0).color(theme.color(if state.new_research_goal_mode {
-                        "#eeeeee"
-                    } else {
-                        "#a0a0a0"
-                    })),
-                )
-                .child(if state.new_research_goal_mode {
-                    ribbon_status_hexagon("new-research-goal-indicator", theme)
-                } else {
-                    el().size(0.0, 0.0)
-                }),
-        );
+    if crate::extensions_view::goal_mode_enabled(state)
+        || state.active_session.is_some()
+        || state.session_busy
+    {
+        let goal_mode = state
+            .active_session
+            .as_ref()
+            .map_or(state.new_research_goal_mode, |detail| detail.goal.is_some());
+        let mut goal_control = row()
+            .key("new-research-goal-control")
+            .role("button")
+            .label(if goal_mode {
+                "Goal Mode on"
+            } else {
+                "Goal Mode off"
+            })
+            .size(32.0, 32.0)
+            .justify_center()
+            .center_y()
+            .radius(8.0)
+            .continuous_corners()
+            .disabled(!show_draft_controls)
+            .fill(if goal_mode {
+                theme.color("#303030")
+            } else {
+                Color::TRANSPARENT
+            })
+            .child(icon(&TARGET, 15.0).color(theme.color(if goal_mode {
+                "#eeeeee"
+            } else {
+                "#a0a0a0"
+            })))
+            .child(if goal_mode {
+                ribbon_status_hexagon("new-research-goal-indicator", theme)
+            } else {
+                el().size(0.0, 0.0)
+            });
+        if show_draft_controls {
+            goal_control =
+                goal_control
+                    .hover(theme.color("#303030"))
+                    .on_press(|state: &mut State| {
+                        state.new_research_goal_mode = !state.new_research_goal_mode;
+                    });
+        }
+        ribbon = ribbon.child(el().grow(1.0).min_w(0.0)).child(goal_control);
     }
+    let transcript = session_transcript(state, theme);
+    let show_transcript = transcript_visible(state);
+    let mut composer_stack = col()
+        .key("new-research-composer-stack")
+        .w_full()
+        .max_w(750.0)
+        .self_center();
+    if let Some(coverage) = crate::session_coverage::view(state, theme) {
+        composer_stack = composer_stack.child(coverage);
+    }
+    if let Some(question) = crate::session_questions::view(state, theme) {
+        composer_stack = composer_stack.child(question);
+    } else {
+        if show_ribbon {
+            composer_stack = composer_stack.child(col().w_full().px(20.0).child(ribbon));
+        }
+        composer_stack = composer_stack.child(composer);
+    }
+    let root = col()
+        .key("new-research-view")
+        .min_w(0.0)
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .clip_rounded(0.0);
+    if show_transcript {
+        let scroll_watch = state.session_scroll.clone();
+        root.child(
+            col()
+                .key("session-transcript-scroll")
+                .w_full()
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .scroll_edge_fade(16.0)
+                .on_scroll_offset(move |position| scroll_watch.watch_scroll(position))
+                .on_wheel(|state: &mut State, event, tx| state.session_scroll.wheel(event, tx))
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .child(transcript.pb(24.0 + composer_height + 6.0)),
+                ),
+        )
+        .child(
+            col()
+                .key("session-composer-overlay")
+                .pin(Some(0.0), None, Some(0.0), Some(6.0))
+                .px(20.0)
+                // Keep the fade and controls in local tree order across remounts.
+                .child(
+                    col()
+                        .key("session-composer-background")
+                        .pin(Some(0.0), Some(-24.0), Some(0.0), Some(-6.0))
+                        .occludes(false)
+                        .inert()
+                        .child(
+                            el().key("session-composer-fade")
+                                .w_full()
+                                .h(24.0)
+                                .gradient(
+                                    theme.content_surface_background().alpha(0.0),
+                                    theme.content_surface_background(),
+                                )
+                                .occludes(false),
+                        )
+                        .child(
+                            el().w_full()
+                                .grow(1.0)
+                                .fill(theme.content_surface_background())
+                                .occludes(false),
+                        ),
+                )
+                .child(composer_stack),
+        )
+    } else {
+        root.px(20.0)
+            .pb(6.0)
+            .child(new_research_setup(state, theme, available_width))
+            .child(composer_stack)
+    }
+}
+
+pub(crate) fn session_transcript(state: &State, theme: ThemeStyle<'_>) -> El {
     let mut transcript = col()
         .key("session-transcript")
         .w_full()
@@ -2785,24 +3223,34 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
                     }
                 }
             }
-            let response = transcript_message(
-                format!("session-message-{index}"),
-                message.text.clone(),
-                user,
-                false,
-                theme,
-            );
             if user {
-                transcript = transcript.child(response);
+                transcript = transcript.child(sent_session_message(
+                    format!("session-message-{index}"),
+                    message.text.clone(),
+                    message.completed_at_ms,
+                    theme,
+                    state,
+                ));
             } else {
-                transcript = transcript.child(col().w_full().gap(10.0).child(response).child(
-                    response_footer(
-                        format!("session-response-footer-{index}"),
+                let response = transcript_message(
+                    format!("session-message-{index}"),
+                    message.text.clone(),
+                    false,
+                    false,
+                    theme,
+                );
+                let footer_key = format!("session-response-footer-{index}");
+                transcript = transcript.child(
+                    response_with_footer(
+                        response,
+                        footer_key,
                         message.text.clone(),
                         message.completed_at_ms,
+                        state,
                         theme,
-                    ),
-                ));
+                    )
+                    .key(format!("session-response-{index}")),
+                );
             }
         }
         if !state.session_busy
@@ -2846,21 +3294,21 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
         }
     }
     if let Some(prompt) = &state.session_pending_prompt {
-        transcript = transcript.child(transcript_message(
+        transcript = transcript.child(sent_session_message(
             "session-pending-message".to_owned(),
             prompt.clone(),
-            true,
-            false,
+            state.session_pending_prompt_at_ms,
             theme,
+            state,
         ));
     }
-    for (index, message) in state.session_steering_messages.iter().enumerate() {
-        transcript = transcript.child(transcript_message(
+    for (index, (message, at_ms)) in state.session_steering_messages.iter().enumerate() {
+        transcript = transcript.child(sent_session_message(
             format!("session-steering-message-{index}"),
             message.clone(),
-            true,
-            false,
+            *at_ms,
             theme,
+            state,
         ));
     }
     let role_busy = state.session_role_busy();
@@ -2987,61 +3435,168 @@ pub(crate) fn render(state: &State, theme: ThemeStyle<'_>, available_width: f32)
     if let Some(recovery) = crate::session_recovery::view(state, theme) {
         transcript = transcript.child(recovery);
     }
-    let show_transcript = state.active_session.is_some()
-        || state.session_pending_prompt.is_some()
-        || state.session_busy
-        || !state.session_error.is_empty();
-    let mut composer_stack = col()
-        .key("new-research-composer-stack")
-        .w_full()
-        .max_w(750.0)
-        .self_center();
-    if let Some(coverage) = crate::session_coverage::view(state, theme) {
-        composer_stack = composer_stack.child(coverage);
-    }
-    if let Some(question) = crate::session_questions::view(state, theme) {
-        composer_stack = composer_stack.child(question);
-    } else {
-        if show_ribbon {
-            composer_stack = composer_stack.child(col().w_full().px(20.0).child(ribbon));
-        }
-        composer_stack = composer_stack.child(composer);
-    }
-    col()
-        .key("new-research-view")
-        .min_w(0.0)
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .px(20.0)
-        .pb(6.0)
-        .child(if show_transcript {
-            col()
-                .key("session-transcript-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: true })
-                .child(transcript)
-        } else {
-            new_research_setup(state, theme, available_width)
-        })
-        .child(composer_stack)
+    transcript
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sleep_countdown_uses_the_saved_deadline_and_shows_polling_and_pending_phases() {
+        let tool = SessionToolSummary {
+            id: "sleep-example".into(),
+            name: "swarm_sleep".into(),
+            summary: "Sleep for 180s with reason: Waiting for example results".into(),
+            ..Default::default()
+        };
+        let mut sleep = beale_contracts::v1::SessionSleepState {
+            tool_id: tool.id.clone(),
+            deadline_ms: 181_000,
+            phase: "waiting".into(),
+        };
+        assert_eq!(
+            super::sleep_tool_label(&tool, true, Some(&sleep), 1000),
+            "Sleeping for 3m 0s with reason: Waiting for example results"
+        );
+        assert_eq!(
+            super::sleep_tool_label(&tool, true, Some(&sleep), 120_001),
+            "Sleeping for 1m 1s with reason: Waiting for example results"
+        );
+        sleep.phase = "polling".into();
+        assert_eq!(
+            super::sleep_tool_label(&tool, true, Some(&sleep), 181_001),
+            "Sleeping for 0s with reason: Waiting for example results · polling"
+        );
+        sleep.phase = "pending".into();
+        assert_eq!(
+            super::sleep_tool_label(&tool, true, Some(&sleep), 181_001),
+            "Running pending commands with reason: Waiting for example results"
+        );
+        assert!(
+            !super::sleep_tool_label(&tool, false, Some(&sleep), 181_001).contains("Sleeping for")
+        );
+        assert!(!super::series_tool(&tool));
+        sleep.phase = "urgent".into();
+        assert_eq!(
+            super::sleep_tool_label(&tool, true, Some(&sleep), 181_001),
+            "Woken by urgent message with reason: Waiting for example results"
+        );
+    }
+    #[test]
+    fn sleep_details_include_complete_polling_scripts_and_ordered_pending_commands() {
+        let details = super::format_sleep_details(r#"{"reason":"Waiting for example files","duration_seconds":30,"polling":{"command":{"command":"test -f 'example.txt'\nexit $?","shell":"sh"},"interval_seconds":2},"pending_commands":[{"command":"cat 'example.txt'","shell":"sh"}]}"#).unwrap();
+        for expected in [
+            "Waiting for example files",
+            "Duration: 30 seconds",
+            "Poll every 2 seconds",
+            "test -f 'example.txt'\nexit $?",
+            "Pending command 1:",
+            "cat 'example.txt'",
+        ] {
+            assert!(details.contains(expected), "missing {expected}");
+        }
+    }
     use super::{
-        ComputePurpose, MenuSection, SwarmConfiguration, choices, combined_tool_series_label,
-        compute_menu_items, has_configured_provider, is_web_link, normalize_positive_limit,
-        options, reconcile_compute_selections, response_clock, response_time,
-        select_compute_cluster, select_swarm_configuration, selected_model, series_tool,
-        swarm_enabled, swarm_menu_items, time_left_shorthand, time_left_value, tool_single_label,
-        work_duration,
+        ComputePurpose, MenuSection, SwarmConfiguration, active_agent_count, capacity_label,
+        choices, combined_tool_series_label, compute_menu_items, has_configured_provider,
+        is_web_link, normalize_positive_limit, options, reconcile_compute_selections,
+        response_clock, response_time, select_compute_cluster, select_swarm_configuration,
+        selected_model, series_tool, swarm_enabled, swarm_menu_items, time_left_shorthand,
+        time_left_value, time_left_value_at, time_limit_label, tool_single_label, work_duration,
     };
     use crate::{AuthStatus, Provider, State, view, visual_preview};
     use beale_contracts::v1::{CustomProvider, ModelEntry, SessionToolSummary};
     use rune::{Env, Runtime, TextEdit};
+
+    #[test]
+    fn session_scrollbar_stays_at_the_content_edge_and_composer_overlays_the_viewport() {
+        for (width, sidenav) in [
+            (640.0, true),
+            (840.0, false),
+            (840.0, true),
+            (1440.0, false),
+            (1440.0, true),
+        ] {
+            let mut state = visual_preview::fixture("session");
+            state.session_sidenav_visible = sidenav;
+            state.active_session.as_mut().unwrap().messages[1].text =
+                (0..40).map(|index| format!("Example paragraph {index} keeps the synthetic session long enough to scroll.")).collect::<Vec<_>>().join("\n\n");
+            let mut runtime = Runtime::new(state, view, (width, 960.0), Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            for _ in 0..8 {
+                runtime.frame(0.05);
+            }
+            let area = runtime.presented("session-content-area").unwrap().0;
+            let viewport = runtime.presented("session-transcript-scroll").unwrap().0;
+            let bar = runtime.presented("session-transcript-scrollbar").unwrap().0;
+            let composer = runtime.presented("new-research-composer-stack").unwrap().0;
+            let footer = runtime.presented("session-response-footer-1").unwrap().0;
+            assert!((bar[0] + bar[2] - area[0] - area[2]).abs() < 1.0);
+            assert!((bar[1] - viewport[1]).abs() < 1.0);
+            assert!((bar[3] - viewport[3]).abs() < 1.0);
+            assert!(viewport[1] + viewport[3] >= composer[1] + composer[3]);
+            assert!(composer[1] < viewport[1] + viewport[3] - 20.0);
+            assert!(
+                footer[1] + footer[3] <= composer[1] - 20.0,
+                "footer {footer:?} overlaps composer {composer:?} at width {width}"
+            );
+            let position = runtime.state.session_scroll.position();
+            assert!(position.max[1] > 48.0);
+            assert!((position.offset[1] - position.max[1]).abs() < 1.0);
+            assert!(runtime.state.session_scroll.overflow_opacity().get() > 0.99);
+            runtime.update(|_, tx| {
+                tx.scroll_to_y("session-transcript-scroll", position.max[1] - 48.0)
+            });
+            for _ in 0..8 {
+                runtime.frame(0.05);
+            }
+            let moved_footer = runtime.presented("session-response-footer-1").unwrap().0;
+            assert!(moved_footer[1] > footer[1] + 40.0);
+            assert!(moved_footer[1] + moved_footer[3] > composer[1]);
+            assert_eq!(
+                runtime.presented("new-research-composer-stack").unwrap().0,
+                composer
+            );
+            if sidenav && width >= 840.0 {
+                let slot = runtime.presented("session-sidenav-slot").unwrap().0;
+                assert!(viewport[0] + viewport[2] <= slot[0] + 1.0);
+                assert!(bar[0] >= slot[0] + slot[2] - 12.0 - 1.0);
+            }
+            let before_arrow = runtime.state.session_scroll.offset_y();
+            let (x, y) = runtime.find("session-transcript-scroll-up").unwrap();
+            runtime.pointer_down(x, y);
+            runtime.pointer_up(x, y);
+            for _ in 0..8 {
+                runtime.frame(0.05);
+            }
+            assert!(runtime.state.session_scroll.offset_y() < before_arrow - 40.0);
+            runtime.update(|_, tx| tx.scroll_to_y("session-transcript-scroll", f32::MAX));
+            for _ in 0..8 {
+                runtime.frame(0.05);
+            }
+            runtime.update(|state, _| {
+                state.new_research_prompt = TextEdit::new("Example composer line\n".repeat(7));
+            });
+            for _ in 0..8 {
+                runtime.frame(0.05);
+            }
+            let grown_composer = runtime.presented("new-research-composer-stack").unwrap().0;
+            let final_footer = runtime.presented("session-response-footer-1").unwrap().0;
+            assert!(grown_composer[3] > composer[3] + 20.0);
+            assert!(final_footer[1] + final_footer[3] <= grown_composer[1] - 20.0);
+        }
+    }
+
+    #[test]
+    fn session_scrollbar_is_hidden_when_the_transcript_fits() {
+        let mut state = visual_preview::fixture("session");
+        state.session_sidenav_visible = false;
+        let mut runtime = Runtime::new(state, view, (1440.0, 960.0), Env::new(true, 1.0));
+        for _ in 0..8 {
+            runtime.frame(0.05);
+        }
+        assert!(runtime.state.session_scroll.position().max[1] <= 1.0);
+        assert_eq!(runtime.state.session_scroll.overflow_opacity().get(), 0.0);
+    }
 
     #[test]
     fn response_clock_uses_short_local_time() {
@@ -3050,6 +3605,158 @@ mod tests {
         assert_eq!(response_clock(12, 0), "12:00p");
         assert_eq!(response_clock(15, 30), "3:30p");
         assert_eq!(response_time(0), None);
+    }
+
+    #[test]
+    fn sent_session_message_footer_sits_below_and_right_aligned() {
+        for width in [840.0, 1440.0] {
+            for content in [
+                "Example message".to_owned(),
+                "Example message with enough content to wrap across several lines. ".repeat(4),
+            ] {
+                let mut state = visual_preview::fixture("session");
+                state.active_session.as_mut().unwrap().messages[0].text = content;
+                let mut runtime = Runtime::new(state, view, (width, 960.0), Env::new(true, 1.0));
+                runtime.frame(0.0);
+                let bubble = runtime.presented("session-message-0-bubble").unwrap().0;
+                let header = runtime
+                    .presented("session-message-0-participants")
+                    .unwrap()
+                    .0;
+                let body = runtime.presented("session-message-0-text").unwrap().0;
+                let footer = runtime.presented("session-message-0-footer").unwrap().0;
+                assert!(header[1] + header[3] <= body[1]);
+                assert!((header[1] - bubble[1] - 16.0).abs() < 2.0);
+                assert!((bubble[1] + bubble[3] - body[1] - body[3] - 16.0).abs() < 2.0);
+                assert!((bubble[0] + bubble[2] - footer[0] - footer[2]).abs() < 2.0);
+                assert!((footer[1] - bubble[1] - bubble[3] - 10.0).abs() < 2.0);
+                assert!(runtime.find("session-message-0-footer-copy").is_some());
+                assert!(runtime.find("session-message-0-footer-time").is_some());
+                assert!(runtime.find("session-response-footer-1-copy").is_some());
+                assert!(runtime.find("session-response-footer-1-time").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn pending_and_steering_messages_have_metadata_and_unknown_times_stay_hidden() {
+        let mut state = visual_preview::fixture("session");
+        state.active_session.as_mut().unwrap().messages[0].completed_at_ms = 0;
+        state.session_pending_prompt = Some("Example pending prompt".into());
+        state.session_pending_prompt_at_ms = 1_800_000_000_000;
+        state
+            .session_steering_messages
+            .push(("Example direction".into(), 1_800_000_001_000));
+        let mut runtime = Runtime::new(state, view, (1440.0, 960.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        assert!(runtime.find("session-message-0-footer-copy").is_some());
+        assert!(runtime.find("session-message-0-footer-time").is_none());
+        for key in ["session-pending-message", "session-steering-message-0"] {
+            assert!(runtime.find(&format!("{key}-participants")).is_some());
+            assert!(runtime.find(&format!("{key}-footer-copy")).is_some());
+            assert!(runtime.find(&format!("{key}-footer-time")).is_some());
+        }
+    }
+
+    #[test]
+    fn sent_and_response_messages_reserve_equal_following_gaps() {
+        for width in [840.0, 1440.0] {
+            let mut state = visual_preview::fixture("session");
+            let detail = state.active_session.as_mut().unwrap();
+            detail.messages[1].text = "Example response.".into();
+            let mut follow_up = detail.messages[0].clone();
+            follow_up.text = "Example follow-up message.".into();
+            detail.messages.push(follow_up);
+            let mut runtime = Runtime::new(state, view, (width, 960.0), Env::new(true, 1.0));
+            runtime.frame(0.0);
+            let sent = runtime.presented("session-message-0-bubble").unwrap().0;
+            let worked = runtime.presented("session-work-header-1-label").unwrap().0;
+            let response = runtime.presented("session-message-1").unwrap().0;
+            let follow_up = runtime.presented("session-message-2-bubble").unwrap().0;
+            let sent_gap = worked[1] - sent[1] - sent[3];
+            let response_gap = follow_up[1] - response[1] - response[3];
+            assert!(
+                (sent_gap - response_gap).abs() < 1.0,
+                "sent gap {sent_gap} differs from response gap {response_gap}"
+            );
+            for footer in ["session-message-0-footer", "session-response-footer-1"] {
+                assert!(runtime.presented(&format!("{footer}-cover")).is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn message_footers_reveal_on_hover_without_moving_the_transcript() {
+        for width in [840.0, 1440.0] {
+            let state = visual_preview::fixture("session");
+            let mut runtime = Runtime::new(state, view, (width, 960.0), Env::new(true, 1.0));
+            runtime.set_system_reduced_motion(true);
+            runtime.frame(0.0);
+            let footers = ["session-message-0-footer", "session-response-footer-1"];
+            let tracked = [
+                "session-message-0-bubble",
+                "session-message-0-footer",
+                "session-work-header-1",
+                "session-message-1",
+                "session-response-footer-1",
+            ];
+            let resting = tracked.map(|key| runtime.presented(key).unwrap().0);
+            let footer_hidden = |runtime: &Runtime<State>, footer: &str| {
+                runtime.presented(&format!("{footer}-cover")).is_some()
+            };
+            for footer in footers {
+                assert!(footer_hidden(&runtime, footer));
+                assert_eq!(
+                    runtime.presented(&format!("{footer}-cover")).unwrap().0,
+                    runtime.presented(footer).unwrap().0
+                );
+            }
+            for (message, footer) in [
+                ("session-message-0-text", footers[0]),
+                ("session-message-1", footers[1]),
+            ] {
+                let (x, y) = runtime.find(message).unwrap();
+                runtime.pointer_move(x, y);
+                runtime.frame(0.1);
+                runtime.frame(0.0);
+                assert!(!footer_hidden(&runtime, footer));
+                let other = if footer == footers[0] {
+                    footers[1]
+                } else {
+                    footers[0]
+                };
+                assert!(footer_hidden(&runtime, other));
+                assert_eq!(
+                    tracked.map(|key| runtime.presented(key).unwrap().0),
+                    resting
+                );
+                let (x, y) = runtime.find(&format!("{footer}-copy")).unwrap();
+                runtime.pointer_move(x, y);
+                runtime.frame(0.1);
+                runtime.frame(0.0);
+                assert!(!footer_hidden(&runtime, footer));
+                runtime.pointer_leave();
+                runtime.frame(0.1);
+                runtime.frame(0.0);
+                assert!(footer_hidden(&runtime, footer));
+                assert_eq!(
+                    tracked.map(|key| runtime.presented(key).unwrap().0),
+                    resting
+                );
+            }
+            runtime.update(|_, tx| tx.focus("session-message-0-footer-copy", true));
+            runtime.frame(0.1);
+            runtime.frame(0.0);
+            assert!(!footer_hidden(&runtime, footers[0]));
+            runtime.update(|_, tx| tx.focus("new-research-composer-input", true));
+            runtime.frame(0.1);
+            runtime.frame(0.0);
+            assert!(footer_hidden(&runtime, footers[0]));
+            assert_eq!(
+                tracked.map(|key| runtime.presented(key).unwrap().0),
+                resting
+            );
+        }
     }
 
     fn compute_fixture() -> State {
@@ -3090,7 +3797,6 @@ mod tests {
             description: String::new(),
             enabled,
             has_prompt_extension: true,
-            tool_count: 0,
             min_tool_count: 0,
             max_tool_count: 0,
             workspace_ids: Vec::new(),
@@ -3168,6 +3874,9 @@ mod tests {
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         assert!(runtime.find("new-research-repeat-control").is_none());
+        let ribbon = runtime.presented("new-research-ribbon").unwrap().0;
+        let goal = runtime.presented("new-research-goal-control").unwrap().0;
+        assert!((goal[0] + goal[2] + 12.0 - ribbon[0] - ribbon[2]).abs() < 1.0);
         let (x, y) = runtime.find("new-research-goal-control").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -3183,10 +3892,52 @@ mod tests {
     }
 
     #[test]
+    fn session_goal_toggle_shows_saved_mode_and_stays_locked_between_turns() {
+        for width in [840.0, 1440.0] {
+            for busy in [false, true] {
+                for goal_mode in [false, true] {
+                    let mut state = visual_preview::fixture("session");
+                    state.session_busy = busy;
+                    state.new_research_goal_mode = !goal_mode;
+                    state.active_session.as_mut().unwrap().goal = goal_mode.then(Default::default);
+                    let mut runtime =
+                        Runtime::new(state, view, (width, 960.0), Env::new(true, 1.0));
+                    runtime.set_system_reduced_motion(true);
+                    for _ in 0..8 {
+                        runtime.frame(0.05);
+                    }
+                    let ribbon = runtime.presented("new-research-ribbon").unwrap().0;
+                    let goal = runtime.presented("new-research-goal-control").unwrap().0;
+                    assert!((goal[0] + goal[2] + 12.0 - ribbon[0] - ribbon[2]).abs() < 1.0);
+                    assert_eq!(
+                        runtime.find("new-research-goal-indicator").is_some(),
+                        goal_mode
+                    );
+                    runtime.pointer_down(goal[0] + goal[2] / 2.0, goal[1] + goal[3] / 2.0);
+                    runtime.pointer_up(goal[0] + goal[2] / 2.0, goal[1] + goal[3] / 2.0);
+                    runtime.frame(0.05);
+                    assert_eq!(runtime.state.new_research_goal_mode, !goal_mode);
+                    assert_eq!(
+                        runtime
+                            .state
+                            .active_session
+                            .as_ref()
+                            .unwrap()
+                            .goal
+                            .is_some(),
+                        goal_mode
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn compute_fields_follow_swarm_configuration() {
         let mut state = compute_fixture();
         state.new_research_swarm = SwarmConfiguration::None;
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.enable_key_warnings();
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
         assert!(runtime.find("new-research-capacity-control").is_none());
@@ -3196,9 +3947,8 @@ mod tests {
         assert!(runtime.find(ComputePurpose::Discovery.key()).is_none());
         assert!(runtime.find(ComputePurpose::Validation.key()).is_none());
 
-        let state = compute_fixture();
-        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
-        runtime.frame(0.0);
+        runtime.update(|state, _| state.new_research_swarm = SwarmConfiguration::Subagents);
+        runtime.frame(1.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_none());
         assert!(runtime.find("new-research-capacity-control").is_some());
         assert!(
@@ -3213,24 +3963,48 @@ mod tests {
             assert!(runtime.find(purpose.key()).is_some());
         }
 
-        let mut state = compute_fixture();
-        state.features.last_mut().unwrap().enabled = false;
-        let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
+        runtime.update(|state, _| state.new_research_swarm = SwarmConfiguration::Oai948);
+        runtime.frame(0.0);
+        assert!(runtime.find("new-research-phase-control").is_some());
+        for purpose in [
+            ComputePurpose::Lead,
+            ComputePurpose::Discovery,
+            ComputePurpose::Validation,
+        ] {
+            assert!(runtime.find(purpose.key()).is_some());
+        }
+        runtime.update(|state, _| state.features.last_mut().unwrap().enabled = false);
         runtime.frame(0.0);
         assert!(runtime.find(ComputePurpose::Agent.key()).is_some());
         assert!(runtime.find(ComputePurpose::Lead.key()).is_none());
         assert!(runtime.find("new-research-capacity-control").is_none());
         assert!(runtime.find("new-research-time-left-control").is_some());
+        assert!(runtime.find("new-research-phase-control").is_none());
+        assert!(
+            runtime.key_warnings().unwrap().is_empty(),
+            "{:?}",
+            runtime.key_warnings()
+        );
     }
 
     #[test]
     fn ribbon_limits_open_draft_inputs_and_use_compact_time() {
         assert_eq!(time_left_shorthand(58), "58s");
-        assert_eq!(time_left_shorthand(66), "1.1m");
-        assert_eq!(time_left_shorthand(8_280), "2.3h");
-        assert_eq!(time_left_shorthand(4 * 86_400), "4d");
+        assert_eq!(time_left_shorthand(0), "0s");
+        assert_eq!(time_left_shorthand(60), "1m");
+        assert_eq!(time_left_shorthand(66), "1m 6s");
+        assert_eq!(time_left_shorthand(8_280), "2h 18m");
+        assert_eq!(time_left_shorthand(4 * 86_400), "96h");
         let state = compute_fixture();
         assert_eq!(time_left_value(&state), "∞");
+        assert_eq!(time_limit_label(&state), "Untimed");
+        assert_eq!(
+            crate::parse_swarm_limit(&state.new_research_swarm_max_agents.text),
+            Some(0)
+        );
+        assert_eq!(capacity_label(0), "∞ Agents");
+        assert_eq!(capacity_label(8), "8 Agents");
+        assert_eq!(active_agent_count(&state), 0);
         let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.0));
         runtime.frame(0.0);
         let (x, y) = runtime.find("new-research-capacity-control").unwrap();
@@ -3253,6 +4027,60 @@ mod tests {
     }
 
     #[test]
+    fn ribbon_tracks_live_workers_and_keeps_the_configured_time_limit() {
+        let mut state = visual_preview::fixture("session-activity");
+        state.session_live_events.clear();
+        state.session_busy = true;
+        let detail = state.active_session.as_mut().unwrap();
+        detail.time_limit_minutes = 90;
+        detail.time_limit_soft_ms = 5_401_000;
+        detail.subagents = [
+            "active",
+            "queued",
+            "completed",
+            "dispatching",
+            "stopping",
+            "uncertain",
+            "cancelled",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(
+            |(index, status)| beale_contracts::v1::SessionSubagentSummary {
+                id: format!("agent-example-{index}"),
+                status: status.into(),
+                ..Default::default()
+            },
+        )
+        .collect();
+        assert_eq!(active_agent_count(&state), 5); // Main plus four admitted workers.
+        assert_eq!(time_limit_label(&state), "1h 30m Limit");
+        assert_eq!(time_left_value_at(&state, 3_602_000), "29m 59s");
+        assert_eq!(time_left_value_at(&state, 5_401_001), "0s");
+        state
+            .session_live_events
+            .push(beale_contracts::v1::SessionStreamEvent {
+                subagent: Some(beale_contracts::v1::SessionSubagentSummary {
+                    id: "agent-example-0".into(),
+                    status: "completed".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        assert_eq!(active_agent_count(&state), 4);
+        state.session_busy = false;
+        assert_eq!(active_agent_count(&state), 3);
+        assert_eq!(time_limit_label(&state), "1h 30m Limit");
+        state.active_session = None;
+        state.new_research_time_limit_minutes = TextEdit::new("10");
+        assert_eq!(time_limit_label(&state), "10m Limit");
+        assert_eq!(time_left_value(&state), "10m");
+        assert_eq!(crate::parse_swarm_limit(" 32 "), Some(32));
+        assert_eq!(crate::parse_swarm_limit("1025"), None);
+        assert_eq!(crate::parse_swarm_limit("invalid"), None);
+    }
+
+    #[test]
     fn active_swarm_session_opens_numeric_limit_popup() {
         let mut state = visual_preview::fixture("session-activity");
         state.active_session.as_mut().unwrap().compute =
@@ -3269,6 +4097,16 @@ mod tests {
         runtime.frame(1.0);
         assert!(runtime.find("session-swarm-limit-input").is_some());
         assert_eq!(runtime.state.session_swarm_limit_edit.text, "20");
+        runtime.update(|state, _| {
+            state.session_swarm_limit_open = false;
+            state.active_session.as_mut().unwrap().swarm_max_agents = 0;
+        });
+        runtime.frame(1.0);
+        let (x, y) = runtime.find("session-swarm-limit-control").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1.0);
+        assert_eq!(runtime.state.session_swarm_limit_edit.text, "");
     }
 
     #[test]

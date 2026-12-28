@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+beale-research-kit-api = { path = "../beale-research-kit-api" }
+beale-hackerone-kit = { path = "../../../../extensions/research-kits/hackerone-kit" }
+beale-bugcrowd-kit = { path = "../../../../extensions/research-kits/bugcrowd-kit" }
 beale-host-log = { path = "../beale-host-log" }
 anyhow.workspace = true
 axum.workspace = true
@@ -14,7 +17,6 @@ beale-providers = { path = "../beale-providers" }
 beale-storage = { path = "../beale-storage" }
 beale-tools = { path = "../beale-tools" }
 futures-util.workspace = true
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 prost.workspace = true
 reqwest.workspace = true
 serde.workspace = true

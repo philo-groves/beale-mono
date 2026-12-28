@@ -84,7 +84,7 @@ pub(crate) fn panel<S: 'static>(
             })
             .hover(color("#424242"))
             .on_hover(move |state: &mut S| on_hover(state, index))
-            .on_press_tx(move |state: &mut S, tx| on_select(state, value.clone(), tx));
+            .on_press(move |state: &mut S, tx: &mut Tx| on_select(state, value.clone(), tx));
         if let Some(help) = help {
             option = option.help(help);
         }

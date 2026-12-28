@@ -45,7 +45,7 @@ jobs:
           rustup target add '${{ matrix.target }}'
           cargo fmt --all -- --check
           cargo clippy --locked -p beale-guest-runner -p beale-sessions --features beale-sessions/swarm --all-targets -- -D warnings
-          cargo test --locked -p beale-guest-runner -p beale-sessions -p beale-contracts -p beale-tools
+          cargo test --locked -p beale-guest-runner -p beale-sessions -p beale-contracts -p beale-tools -p beale-fleet
           cargo test --locked -p beale-swarm -p beale-sessions --features beale-sessions/swarm
       - name: Package native binary
         run: python scripts/package-guest-runner.py --target '${{ matrix.target }}'

@@ -3,6 +3,7 @@
 //! still wants them; a reservation that stops being renewed is reclaimed.
 use super::{SetupError, allocation::Hosts, launch::NativeLauncher};
 use anyhow::{Context, Result, ensure};
+use beale_contracts::swarm::MessagePriority;
 use beale_contracts::{
     compute::{ContainerEngine, LOCAL_HOST},
     runner::{Bootstrap, Purpose},
@@ -45,6 +46,7 @@ CREATE TABLE swarm_compute_shouts(
 );
 CREATE INDEX swarm_compute_shouts_resource ON swarm_compute_shouts(resource_key,sequence);
 ";
+pub const SHOUT_PRIORITY_MIGRATION: &str = "ALTER TABLE swarm_compute_shouts ADD COLUMN priority TEXT NOT NULL DEFAULT 'standard' CHECK(priority IN ('standard','urgent'));";
 fn shout_area(db: &Connection, runtime_id: &str) -> Result<String> {
     let (key, encoded): (String, String) = db.query_row(
         "SELECT resource_key,resource FROM swarm_compute_instances WHERE id=?1",
@@ -324,6 +326,7 @@ impl Host {
                 Ok(Response::Released)
             }
             Request::ShoutPost {
+                priority,
                 assignment_id,
                 operation_id,
                 agent_id,
@@ -336,14 +339,17 @@ impl Host {
                 &agent_id,
                 &role,
                 &message,
+                priority,
             ),
             Request::ShoutRead {
+                priority,
                 assignment_id,
                 after_sequence,
                 limit,
-            } => self.shout_read(owner, &assignment_id, after_sequence, limit),
+            } => self.shout_read(owner, &assignment_id, after_sequence, limit, priority),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     fn shout_post(
         &self,
         owner: &str,
@@ -352,6 +358,7 @@ impl Host {
         agent_id: &str,
         role: &str,
         message: &str,
+        priority: MessagePriority,
     ) -> Result<Response> {
         ensure!(
             [assignment_id, operation_id, agent_id]
@@ -366,13 +373,13 @@ impl Host {
         );
         self.db.with_connection(|db| {
             let tx = db.transaction()?;
-            let prior: Option<(i64, String, String, String)> = tx.query_row(
-                "SELECT sequence,agent_id,role,message FROM swarm_compute_shouts WHERE owner=?1 AND assignment_id=?2 AND operation_id=?3",
+            let prior: Option<(i64, String, String, String,String)> = tx.query_row(
+                "SELECT sequence,agent_id,role,message,priority FROM swarm_compute_shouts WHERE owner=?1 AND assignment_id=?2 AND operation_id=?3",
                 params![owner, assignment_id, operation_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,row.get(4)?)),
             ).optional()?;
-            let sequence = if let Some((sequence, old_agent, old_role, old_message)) = prior {
-                ensure!(old_agent == agent_id && old_role == role && old_message == message, "resource Shout identity conflict");
+            let sequence = if let Some((sequence, old_agent, old_role, old_message,old_priority)) = prior {
+                ensure!(old_agent == agent_id && old_role == role && old_message == message && old_priority == priority.key(), "resource Shout identity conflict");
                 sequence
             } else {
                 let runtime_id: String = tx.query_row(
@@ -382,13 +389,14 @@ impl Host {
                 ).context("resource Shout author has no active reservation")?;
                 let area = shout_area(&tx, &runtime_id)?;
                 tx.execute(
-                    "INSERT INTO swarm_compute_shouts(resource_key,owner,assignment_id,operation_id,agent_id,role,message,posted_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch('now')*1000)",
-                    params![area, owner, assignment_id, operation_id, agent_id, role, message],
+                    "INSERT INTO swarm_compute_shouts(resource_key,owner,assignment_id,operation_id,agent_id,role,message,posted_at_ms,priority) VALUES(?1,?2,?3,?4,?5,?6,?7,unixepoch('now')*1000,?8)",
+                    params![area, owner, assignment_id, operation_id, agent_id, role, message,priority.key()],
                 )?;
                 tx.last_insert_rowid()
             };
             tx.commit()?;
             Ok(Response::ShoutPosted { message: beale_contracts::swarm::BoardMessage {
+                priority,
                 sequence: u64::try_from(sequence)?,
                 from_agent_id: agent_id.to_owned(),
                 from_role: role.to_owned(),
@@ -404,6 +412,7 @@ impl Host {
         assignment_id: &str,
         after_sequence: u64,
         limit: usize,
+        priority: Option<MessagePriority>,
     ) -> Result<Response> {
         ensure!(
             beale_contracts::swarm::identifier(assignment_id)
@@ -418,21 +427,23 @@ impl Host {
                 |row| row.get(0),
             ).context("resource Shout reader has no active reservation")?;
             let area = shout_area(db, &runtime_id)?;
-            let descending = after_sequence == 0;
+            let descending = after_sequence == 0 && priority.is_none();
             let direction = if descending { "DESC" } else { "ASC" };
-            let sql = format!("SELECT sequence,agent_id,role,message FROM swarm_compute_shouts WHERE resource_key=?1
+            let sql = format!("SELECT sequence,agent_id,role,message,priority FROM swarm_compute_shouts WHERE resource_key=?1
                    AND NOT (owner=?2 AND assignment_id=?3)
                    AND posted_at_ms>=unixepoch('now')*1000-600000
                    AND (?4=0 OR sequence>?4)
+                   AND (?6 IS NULL OR priority=?6)
                  ORDER BY sequence {direction} LIMIT ?5");
             let mut statement = db.prepare(&sql)?;
-            let rows = statement.query_map(params![area, owner, assignment_id, i64::try_from(after_sequence)?, i64::try_from(limit + 1)?], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            let rows = statement.query_map(params![area, owner, assignment_id, i64::try_from(after_sequence)?, i64::try_from(limit + 1)?, priority.map(MessagePriority::key)], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?,row.get::<_,String>(4)?))
             })?.collect::<std::result::Result<Vec<_>, _>>()?;
             let has_more = rows.len() > limit;
             let mut messages = rows.into_iter().take(limit).map(|item| {
-                let (sequence, agent_id, role, message) = item;
+                let (sequence, agent_id, role, message,priority) = item;
                 Ok(beale_contracts::swarm::BoardMessage {
+                    priority:MessagePriority::from_key(&priority).context("invalid Shout priority")?,
                     sequence: u64::try_from(sequence)?,
                     from_agent_id: agent_id,
                     from_role: role,

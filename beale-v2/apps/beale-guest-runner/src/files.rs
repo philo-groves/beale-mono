@@ -80,6 +80,19 @@ pub fn workspace(journal: &Journal, assignment: &Assignment) -> Result<PathBuf> 
     directory(&workspace)?;
     Ok(workspace)
 }
+
+/// Resolve an already materialized execution workspace without creating files.
+pub fn inspection_workspace(journal: &Journal, assignment: &Assignment) -> Result<PathBuf> {
+    let path = journal
+        .root()
+        .parent()
+        .context("guest state parent missing")?
+        .join("workspaces")
+        .join(hash(assignment.lease.assignment_id.as_bytes()))
+        .join("workspace");
+    ensure!(path.is_dir(), "guest workspace unavailable");
+    Ok(path)
+}
 pub async fn materialize(
     client: &Client,
     journal: &Journal,

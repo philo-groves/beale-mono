@@ -5,12 +5,15 @@ mod metrics;
 mod object_counts;
 mod questions;
 mod recovery;
+mod review_inspection;
 pub mod runner;
 pub mod runner_contract;
 mod session_title;
 #[cfg(feature = "swarm")]
 pub mod swarm;
 mod swarm_limit;
+#[cfg(feature = "swarm")]
+mod swarm_sleep;
 mod time_limit;
 
 #[cfg(feature = "swarm")]
@@ -37,8 +40,8 @@ use beale_contracts::{
         SessionModelUsage, SessionReasoningSummary, SessionRole, SessionStreamEvent,
         SessionStreamKind, SessionSubagentDetail, SessionSubagentItem, SessionSubagentSummary,
         SessionSummary, SessionTokenUsage, SessionToolDetailPage, SessionToolSummary,
-        SessionUsageSnapshot, SubmitSessionTurnRequest, SurfaceScopeState,
-        UpdateSessionSwarmLimitRequest, WorkspaceSurface,
+        SessionUsageSnapshot, SubmitSessionTurnRequest, UpdateSessionSwarmLimitRequest,
+        WorkspaceSurface,
     },
 };
 
@@ -129,6 +132,15 @@ fn tool_summary(
 ) -> String {
     if name == "goal_status" {
         return goal_status_summary(arguments);
+    }
+    if name == beale_contracts::swarm::sleep::TOOL {
+        return format!(
+            "Sleep for {}s with reason: {}",
+            arguments["duration_seconds"].as_u64().unwrap_or(0),
+            arguments["reason"]
+                .as_str()
+                .unwrap_or("Invalid sleep request")
+        );
     }
     #[cfg(feature = "agent-feedback")]
     if name == beale_agent_feedback::TOOL_NAME {
@@ -224,9 +236,8 @@ fn surface_context_line(surface: &WorkspaceSurface) -> String {
     } else {
         "out of scope"
     };
-    let scope_state = scope_state_name(definition.scope_state);
     let mut line = format!(
-        "{} [{scope}; {scope_state}] {}",
+        "{} [{scope}] {}",
         surface.id,
         bounded_context(
             definition
@@ -280,14 +291,13 @@ fn surface_review_line(surface: &WorkspaceSurface) -> String {
         200
     };
     format!(
-        "{} [{}; {}] {} {}",
+        "{} [{}] {} {}",
         surface.id,
         if definition.scope == 1 {
             "in scope"
         } else {
             "out of scope"
         },
-        scope_state_name(definition.scope_state),
         definition.type_id,
         bounded_context(locator, limit)
     )
@@ -323,7 +333,7 @@ fn startup_workspace_context(
         }
     }
     format!(
-        "Guidance: {guidance}\nRules: {}\nSurface navigation: {} records; {shown} top-level records shown: {navigation}\nThis is an incomplete navigation summary, not authorization. Load the Surfaces feature and query/get the relevant canonical records before acting on a target. If those records are unavailable, do not assume authorization. Out-of-scope and candidate surfaces do not authorize testing. Relationships and parent scope do not grant child scope. Full definitions, evidence and history remain on the app server; they are not copied into startup instructions.",
+        "Guidance: {guidance}\nRules: {}\nSurface navigation: {} records; {shown} top-level records shown: {navigation}\nThis is an incomplete navigation summary, not authorization. Load the Surfaces feature and query/get the relevant canonical records before acting on a target. If those records are unavailable, do not assume authorization. Out-of-scope surfaces do not authorize testing. Surface scope is recorded directly; no separate surface approval is required. Workspace rules and explicit exclusions still apply. Relationships and parent scope do not grant child scope. Full definitions, evidence and history remain on the app server; they are not copied into startup instructions.",
         rules.join("; "),
         surfaces.len(),
     )
@@ -345,21 +355,13 @@ fn review_workspace_context(
             lines.join("; ")
         };
         format!(
-            "\nRecorded surface scope: {}\nOut-of-scope and candidate surfaces do not authorize testing. Relationships do not grant scope.",
+            "\nRecorded surface scope: {}\nOut-of-scope surfaces do not authorize testing. Surface scope is recorded directly; no separate surface approval is required. Workspace rules and explicit exclusions still apply. Relationships do not grant scope.",
             records
         )
     } else {
         String::new()
     };
     format!("Guidance: {guidance}\nRules: {}{scope}", rules.join("; "))
-}
-
-fn scope_state_name(value: i32) -> &'static str {
-    match SurfaceScopeState::try_from(value) {
-        Ok(SurfaceScopeState::Candidate) => "candidate",
-        Ok(SurfaceScopeState::Approved) => "approved",
-        _ => "unknown",
-    }
 }
 
 mod engine;
@@ -385,7 +387,7 @@ const MAX_HISTORY_BYTES: usize = 4_194_304;
 const TOOL_PAGE_BYTES: usize = 8_000;
 /// Entries returned by the session and archive lists: the newest ones.
 const MAX_LISTED_SESSIONS: usize = 1_024;
-use beale_agent_loop::answers::{INTERRUPTED_ANSWER, REVIEW_UNAVAILABLE_ANSWER, STOPPED_ANSWER};
+use beale_agent_loop::answers::{INTERRUPTED_ANSWER, STOPPED_ANSWER};
 
 fn compact_openai_context(input: &[Value]) -> Vec<Value> {
     let start = input
@@ -486,6 +488,8 @@ fn review_failed(decision: &beale_safety::ReviewDecision) -> bool {
 
 #[derive(Clone)]
 struct SessionState {
+    review_inspections: Arc<runner::InspectionBroker>,
+    research_mcp: beale_research_mcp::Server,
     #[cfg(feature = "surfaces")]
     surface_activity: Arc<surface_activity::Activity>,
     #[cfg(feature = "swarm")]
@@ -513,6 +517,7 @@ struct StoredSession {
 }
 
 struct StoredTurn {
+    prompt_at_ms: u64,
     completed_at_ms: u64,
     number: i64,
     provider: i32,
@@ -619,6 +624,7 @@ impl SessionRuntime {
 
     pub fn router(&self) -> Router {
         let router = session_router(self.state.clone())
+            .merge(self.state.research_mcp.router())
             .merge(inference_routing::router(self.state.clone()))
             .merge(self.runner.router());
         #[cfg(feature = "swarm")]
@@ -812,8 +818,27 @@ fn build_state_with_runtime(
     swarm_limit::migrate(&db)?;
     system_prompt::ensure_file(workspaces.root())?;
     let credentials = Arc::new(CredentialStore::at(workspaces.root().to_path_buf()));
+    let mut secrets = credentials.host_secret_values();
+    secrets.push(token.clone());
+    secrets.extend(
+        std::env::vars()
+            .filter(|(name, _)| beale_tools::process::credential_env_name(name))
+            .map(|(_, value)| value),
+    );
+    let research_mcp = beale_research_mcp::Server::new(
+        token.clone(),
+        db.clone(),
+        workspaces.clone(),
+        Arc::new(references::ResearchReferences {
+            db: db.clone(),
+            workspaces: workspaces.clone(),
+        }),
+        beale_tools::Redactor::new(secrets),
+    );
     sweep_agent_files_once();
     Ok(SessionState {
+        review_inspections: Arc::new(runner::InspectionBroker::default()),
+        research_mcp,
         #[cfg(feature = "surfaces")]
         surface_activity: Arc::new(surface_activity::Activity::default()),
         #[cfg(feature = "swarm")]
@@ -926,6 +951,11 @@ fn load_persisted(
                 .session_turn_completed_at(&id.to_string(), row.number)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok(StoredTurn {
+                prompt_at_ms: u64::try_from(
+                    db.session_turn_prompt_at(&id.to_string(), row.number)
+                        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+                )
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                 completed_at_ms: u64::try_from(completed_at_ms)
                     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
                 number: row.number,
@@ -1064,7 +1094,7 @@ fn detail(
         }
         if !turn.internal_prompt {
             messages.push(SessionMessage {
-                completed_at_ms: 0,
+                completed_at_ms: turn.prompt_at_ms,
                 role: SessionRole::User as i32,
                 text: turn.prompt.clone(),
                 tools: Vec::new(),
@@ -1215,6 +1245,9 @@ fn detail(
         .collect::<Result<Vec<_>, StatusCode>>()?;
     #[allow(unused_mut)]
     let mut result = SessionDetail {
+        time_limit_minutes: time_limit::get(db, &session.id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .map_or(0, |limit| limit.minutes(session.created_at_ms)),
         time_limit_soft_ms: time_limit::get(db, &session.id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .map_or(0, |limit| limit.soft_ms.max(0) as u64),
@@ -1547,7 +1580,7 @@ async fn subagent_details(
                             name: tool.name,
                             summary: tool.summary,
                             is_error: tool.is_error,
-                            agent_role: child.parent_role.clone(),
+                            agent_role: tool.agent_role,
                         }),
                     });
                 }
@@ -1987,7 +2020,7 @@ mod tests {
                         },
                     }),
                     scope: 1,
-                    scope_state: SurfaceScopeState::Approved as i32,
+                    scope_state: beale_contracts::v1::SurfaceScopeState::Approved as i32,
                     description: "Synthetic description. ".repeat(30),
                     ..Default::default()
                 }),
@@ -2000,7 +2033,7 @@ mod tests {
         let context =
             review_workspace_context("Synthetic workspace guidance.", &rules, &surfaces, true);
         assert!(context.contains("example-repository-12"));
-        assert!(context.contains("S40 [in scope; approved]"));
+        assert!(context.contains("S40 [in scope]"));
         assert!(!context.contains("Synthetic description"));
         let input = json!({"tool":"findings_create","arguments":{"text":"x".repeat(4_800)},"workspace_context":context});
         assert!(input.to_string().len() < 24_000);
@@ -2041,14 +2074,56 @@ mod tests {
     }
 
     #[test]
+    fn scope_context_uses_inclusion_without_legacy_approval_gates() {
+        let mut previous = None;
+        for review in 0..=2 {
+            let surfaces: Vec<_> = [
+                ("S1", 1, "example.test"),
+                ("S2", 2, "excluded.example.test"),
+            ]
+            .into_iter()
+            .map(|(id, scope, value)| WorkspaceSurface {
+                id: id.into(),
+                definition: Some(beale_contracts::v1::SurfaceDefinition {
+                    type_id: "domain".into(),
+                    scope,
+                    scope_state: review,
+                    locator: Some(beale_contracts::v1::SurfaceLocator {
+                        kind: "domain".into(),
+                        value: value.into(),
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .collect();
+            let context = review_workspace_context(
+                "Example authorized scope",
+                &["Do not access excluded third parties".into()],
+                &surfaces,
+                true,
+            );
+            assert!(context.contains("S1 [in scope]"));
+            assert!(context.contains("S2 [out of scope]"));
+            assert!(context.contains("Out-of-scope surfaces do not authorize testing"));
+            if let Some(previous) = previous {
+                assert_eq!(context, previous);
+            }
+            previous = Some(context);
+        }
+    }
+
+    #[test]
     fn disabled_review_rules_do_not_stop_approved_tools() {
         assert!(!review_failed(&beale_safety::ReviewDecision {
+            failure: None,
             user_question: None,
             approved: true,
             reviewed: false,
             reason: "No active review rules".to_owned(),
         }));
         assert!(review_failed(&beale_safety::ReviewDecision {
+            failure: None,
             user_question: None,
             approved: false,
             reviewed: false,
@@ -2087,7 +2162,17 @@ mod tests {
         ));
         assert!(goal_signal_for_answer(INTERRUPTED_ANSWER, None).is_none());
         assert!(goal_signal_for_answer(STOPPED_ANSWER, None).is_none());
-        assert!(goal_signal_for_answer(REVIEW_UNAVAILABLE_ANSWER, None).is_none());
+        assert!(
+            goal_signal_for_answer(beale_agent_loop::answers::REVIEW_UNAVAILABLE_ANSWER, None)
+                .is_none()
+        );
+        assert!(
+            goal_signal_for_answer(
+                &beale_agent_loop::answers::review_unavailable("HTTP 403; tool was not run."),
+                None
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2539,7 +2624,7 @@ mod tests {
         assert_eq!(turns[1].prompt, "Internal continuation");
         assert!(turns[1].internal_prompt);
         let transcript = detail(&db, &loaded, &turns).unwrap();
-        assert_eq!(transcript.swarm_max_agents, 20);
+        assert_eq!(transcript.swarm_max_agents, 0);
         assert_eq!(transcript.messages.len(), 3);
         assert_eq!(transcript.messages[2].role, SessionRole::Assistant as i32);
         assert_eq!(transcript.messages[2].text, "Verified result");
@@ -2632,7 +2717,7 @@ mod tests {
             workspace_id: Uuid::new_v4().to_string(),
             title: title("Echo example\nmore details"),
             created_at_ms: 1,
-            last_message_at_ms: 1,
+            last_message_at_ms: 2,
         };
         let turn = TurnRow {
             number: 1,
@@ -2687,6 +2772,7 @@ mod tests {
             },
             None,
             TurnMetadata {
+                prompt_at_ms: 1,
                 model_usage: Some(&usage),
                 ..TurnMetadata::default()
             },
@@ -2696,12 +2782,13 @@ mod tests {
         let transcript = detail(&db, &loaded, &turns).unwrap();
         assert_eq!(loaded.title, "Echo example");
         assert_eq!(transcript.time_limit_soft_ms, 121_000);
-        assert_eq!(transcript.summary.as_ref().unwrap().last_message_at_ms, 1);
+        assert_eq!(transcript.time_limit_minutes, 2);
+        assert_eq!(transcript.summary.as_ref().unwrap().last_message_at_ms, 2);
         assert_eq!(transcript.messages.len(), 2);
         assert_eq!(transcript.messages[0].text, "Echo example");
         assert_eq!(transcript.messages[1].role, SessionRole::Assistant as i32);
-        assert_eq!(transcript.messages[0].completed_at_ms, 0);
-        assert_eq!(transcript.messages[1].completed_at_ms, 1);
+        assert_eq!(transcript.messages[0].completed_at_ms, 1);
+        assert_eq!(transcript.messages[1].completed_at_ms, 2);
         assert_eq!(transcript.total_duration_ms, 1_234);
         assert!(!transcript.has_campaign_activity);
         let tokens = transcript.token_usage.unwrap();
@@ -3277,7 +3364,7 @@ mod tests {
         );
         assert_eq!(
             app.clone()
-                .oneshot(request(true, 0))
+                .oneshot(request(true, swarm_limit::MAX + 1))
                 .await
                 .unwrap()
                 .status(),
@@ -3293,6 +3380,8 @@ mod tests {
             .max_agents,
             3
         );
+        let unlimited = app.clone().oneshot(request(true, 0)).await.unwrap();
+        assert_eq!(unlimited.status(), StatusCode::OK);
         let detail = app
             .oneshot(
                 Request::builder()
@@ -3308,7 +3397,7 @@ mod tests {
             SessionDetail::decode(to_bytes(detail.into_body(), 1 << 20).await.unwrap())
                 .unwrap()
                 .swarm_max_agents,
-            3
+            0
         );
         drop(db);
         std::fs::remove_dir_all(root).unwrap();
@@ -3461,7 +3550,7 @@ mod tests {
             arguments: "{}".to_owned(),
             output: "Synthetic output".to_owned(),
             is_error: false,
-            agent_role: "main".to_owned(),
+            agent_role: "scout".to_owned(),
             created_at_ms: 0,
         };
         db.append_turn_with_metadata(
@@ -3527,6 +3616,8 @@ mod tests {
         let detail = SessionSubagentDetail::decode(body).unwrap();
         assert_eq!(detail.summary.as_ref().unwrap().id, child_id);
         assert_eq!(detail.summary.as_ref().unwrap().status, "cancelled");
+        assert_eq!(detail.summary.as_ref().unwrap().parent_role, "main");
+        assert_eq!(detail.items[1].tool.as_ref().unwrap().agent_role, "scout");
         assert_eq!(
             detail
                 .items

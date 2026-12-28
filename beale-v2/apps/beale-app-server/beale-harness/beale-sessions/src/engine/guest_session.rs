@@ -57,6 +57,9 @@ fn session_started_detail(
         first_turn_number: 1,
         compute: Some(compute.clone().into()),
         swarm_max_agents: swarm_limit::get(&state.db, &session.id).map_err(internal)?,
+        time_limit_minutes: time_limit::get(&state.db, &session.id)
+            .map_err(internal)?
+            .map_or(0, |limit| limit.minutes(session.created_at_ms)),
         time_limit_soft_ms: time_limit::get(&state.db, &session.id)
             .map_err(internal)?
             .map_or(0, |limit| limit.soft_ms.max(0) as u64),
@@ -254,12 +257,21 @@ fn live_runner_activity(
     let operations = pending_guest_operations(&state.db, recovery, assignment_id)?;
     for (rowid, id, attempt, kind, status, request, response, profile) in operations {
         if kind == "infer" && status == "committed" {
-            if let Some(Ok(RunnerResponse::Inference(InferenceResult::Completed {
-                reasoning_summaries,
-                usage,
-                ..
-            }))) = response.as_deref().map(serde_json::from_str)
-            {
+            let completed = response
+                .as_deref()
+                .and_then(|response| serde_json::from_str::<RunnerResponse>(response).ok())
+                .and_then(|response| match response {
+                    RunnerResponse::Inference(InferenceResult::Completed {
+                        reasoning_summaries,
+                        usage,
+                        ..
+                    }) => Some((reasoning_summaries, usage)),
+                    RunnerResponse::Inference(InferenceResult::Compacted { usage, .. }) => {
+                        Some((Vec::new(), usage))
+                    }
+                    _ => None,
+                });
+            if let Some((reasoning_summaries, usage)) = completed {
                 for (index, text) in reasoning_summaries.into_iter().enumerate() {
                     let Some(segment_index) = u32::try_from(rowid)
                         .ok()
@@ -305,7 +317,7 @@ fn live_runner_activity(
                     )
                     .map_err(internal)?;
             } else {
-                // Non-completed provider replies have no billable usage row.
+                // Failed, stopped, and safeguard replies have no usage row.
                 recovery
                     .mark_guest_event_seen(&format!("{assignment_id}:infer:{id}:{attempt}:usage"))
                     .map_err(internal)?;
@@ -607,6 +619,23 @@ fn activity(
                     observed_at_ms: started_at_ms.max(0),
                 });
             }
+            (None, RunnerResponse::Inference(InferenceResult::Compacted { usage, .. })) => {
+                result.usage.push(ModelUsageRow {
+                    agent_id: "main".into(),
+                    role: "main".into(),
+                    provider: request.provider,
+                    method: request.method,
+                    model: request.model.clone(),
+                    input_tokens: usage.as_ref().map(|usage| usage.input_tokens as i64),
+                    output_tokens: usage.as_ref().map(|usage| usage.output_tokens as i64),
+                    cache_read_tokens: usage
+                        .as_ref()
+                        .and_then(|usage| usage.cache_read_tokens.map(|value| value as i64)),
+                    work_elapsed_ms: None,
+                    duration_ms: 0,
+                    observed_at_ms: started_at_ms.max(0),
+                });
+            }
             _ => {}
         }
     }
@@ -750,6 +779,32 @@ async fn prepare(
         }
         if features::applies(&state.db, feature.id, &request.workspace_id).map_err(internal)? {
             enabled.push(feature.id.to_owned());
+            #[cfg(feature = "surfaces")]
+            if feature.id == beale_surfaces::FEATURE_ID {
+                definitions.extend(
+                    state
+                        .research_mcp
+                        .client(&request.workspace_id)
+                        .map_err(internal)?
+                        .definitions_for(feature.id)
+                        .await
+                        .map_err(internal)?,
+                );
+                continue;
+            }
+            #[cfg(feature = "findings")]
+            if feature.id == beale_findings::FEATURE_ID {
+                definitions.extend(
+                    state
+                        .research_mcp
+                        .client(&request.workspace_id)
+                        .map_err(internal)?
+                        .definitions_for(feature.id)
+                        .await
+                        .map_err(internal)?,
+                );
+                continue;
+            }
             definitions.extend(feature.for_mode(workspace_mode).definitions);
         }
     }
@@ -1277,6 +1332,7 @@ pub(super) async fn run(
         answer.push_str(&format!("\n\nOAI 948 — Find Audit Targets: {} of {} surfaces have recorded outcomes ({} audit targets, {} not selected, {} limited). {} pending, {} assigned, {} failed. These are initial triage assessments, not validated vulnerabilities. Coverage and evidence are retained with this session.", coverage.total-coverage.remaining()-coverage.failed, coverage.total, coverage.audit_targets, coverage.not_selected, coverage.limited, coverage.pending, coverage.assigned, coverage.failed));
     }
     turns.push(StoredTurn {
+        prompt_at_ms: work_clock.prompt_at_ms,
         completed_at_ms: session.last_message_at_ms,
         number: turn_number,
         provider: request.provider,
@@ -1404,6 +1460,7 @@ pub(super) async fn run(
                 },
                 repeat,
                 TurnMetadata {
+                    prompt_at_ms: i64::try_from(latest.prompt_at_ms).map_err(internal)?,
                     model_usage: Some(&activity.usage),
                     child_turns: &child_turns,
                     extensions: &extensions,
@@ -1450,6 +1507,7 @@ mod tests {
         let initial =
             session_started_detail(&state, &session, &request, &Selection::default()).unwrap();
         assert_eq!(initial.time_limit_soft_ms, 1_201_000);
+        assert_eq!(initial.time_limit_minutes, 20);
         assert_eq!(initial.summary.unwrap().id, session.id);
         drop(state);
         let _ = std::fs::remove_dir_all(root);
@@ -1569,6 +1627,15 @@ mod tests {
 
     #[test]
     fn committed_guest_usage_backfills_after_legacy_done_marker_once() {
+        check_guest_usage_backfill(false);
+    }
+
+    #[test]
+    fn committed_guest_compaction_usage_backfills_once_without_answer_activity() {
+        check_guest_usage_backfill(true);
+    }
+
+    fn check_guest_usage_backfill(compaction: bool) {
         let path = std::env::temp_dir().join(format!(
             "beale-guest-usage-example-{}",
             uuid::Uuid::new_v4()
@@ -1589,17 +1656,25 @@ mod tests {
             reasoning_effort: 0,
             custom_provider_id: String::new(),
         };
-        let response = RunnerResponse::Inference(InferenceResult::Completed {
-            continue_after_answer: None,
-            text: String::new(),
-            calls: Vec::new(),
-            continuation: Vec::new(),
-            reasoning_summaries: Vec::new(),
-            usage: Some(InferenceUsage {
-                input_tokens: 12,
-                output_tokens: 8,
-                cache_read_tokens: Some(3),
-            }),
+        let usage = Some(InferenceUsage {
+            input_tokens: 12,
+            output_tokens: 8,
+            cache_read_tokens: Some(3),
+        });
+        let response = RunnerResponse::Inference(if compaction {
+            InferenceResult::Compacted {
+                input: vec![json!({"type":"compaction","encrypted_content":"opaque-example"})],
+                usage,
+            }
+        } else {
+            InferenceResult::Completed {
+                continue_after_answer: None,
+                text: String::new(),
+                calls: Vec::new(),
+                continuation: Vec::new(),
+                reasoning_summaries: Vec::new(),
+                usage,
+            }
         });
         db.with_connection(|db| {
             db.execute(
@@ -1617,7 +1692,21 @@ mod tests {
             .unwrap();
         let pending = pending_guest_operations(&db, &recovery, assignment).unwrap();
         assert_eq!(pending.len(), 1);
-        let RunnerResponse::Inference(InferenceResult::Completed { usage, .. }) = response else {
+        let rows = activity(
+            &db,
+            assignment,
+            &SubmitSessionTurnRequest::default(),
+            1,
+            &|_, _| String::new(),
+        )
+        .unwrap();
+        assert_eq!(rows.usage.len(), 1);
+        assert_eq!(rows.usage[0].input_tokens, Some(12));
+        assert!(rows.tools.is_empty() && rows.reasoning.is_empty() && rows.commentary.is_empty());
+        let RunnerResponse::Inference(
+            InferenceResult::Completed { usage, .. } | InferenceResult::Compacted { usage, .. },
+        ) = response
+        else {
             unreachable!()
         };
         let event = guest_usage_event(&pending[0].7, usage.as_ref(), 1, "worker", &agent).unwrap();
@@ -1643,8 +1732,9 @@ mod tests {
         );
         assert_eq!(recovery.events(0).unwrap().0.len(), 1);
         drop(recovery);
+        drop(_journal);
         drop(db);
-        let _ = std::fs::remove_dir_all(path);
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]
@@ -1666,6 +1756,7 @@ mod tests {
         let infer = RunnerRequest::Infer(Operation {
             context: context("infer-example"),
             payload: Infer {
+                context_usage: None,
                 input: vec![],
                 attempt: 0,
             },

@@ -61,10 +61,17 @@ fn feature_specs() -> Vec<FeatureSpec> {
             };
             for mode in modes {
                 let profile = feature.for_mode(*mode);
+                let guidance = profile.guidance.to_owned();
+                #[cfg(feature = "surfaces")]
+                let guidance = if feature.id == beale_surfaces::FEATURE_ID {
+                    beale_research_mcp::surface_guidance_for_mode(*mode)
+                } else {
+                    guidance
+                };
                 if feature.profile.is_some() {
                     prompt_extension.push_str(&format!("### {}\n\n", mode.label()));
                 }
-                prompt_extension.push_str(profile.guidance);
+                prompt_extension.push_str(&guidance);
                 prompt_extension.push_str("\n\n");
                 let mut mode_tool_names = Vec::new();
                 for definition in profile.definitions {
@@ -78,7 +85,7 @@ fn feature_specs() -> Vec<FeatureSpec> {
                 if feature.profile.is_some() {
                     mode_details.push(FeatureModeDetails {
                         mode: *mode as i32,
-                        prompt_extension: profile.guidance.to_owned(),
+                        prompt_extension: guidance,
                         tool_names: mode_tool_names,
                     });
                 }
@@ -308,6 +315,21 @@ async fn set_scope(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "surfaces")]
+    #[test]
+    fn surface_details_describe_the_guidance_served_by_mcp() {
+        let spec = feature_spec(beale_surfaces::FEATURE_ID).unwrap();
+        assert!(spec.has_prompt_extension);
+        for mode in spec.modes {
+            assert_eq!(
+                mode.prompt_extension,
+                beale_research_mcp::surface_guidance_for_mode(
+                    beale_contracts::workspace_mode::WorkspaceMode::try_from(mode.mode).unwrap()
+                )
+            );
+        }
+    }
+
     #[test]
     fn descriptors_keep_catalog_order_and_legacy_constants() {
         let ids: Vec<&str> = feature_specs().iter().map(|spec| spec.id).collect();
@@ -426,7 +448,7 @@ mod tests {
     #[test]
     fn surfaces_tool_range_tracks_mode_profiles() {
         let spec = feature_spec(beale_surfaces::FEATURE_ID).unwrap();
-        assert_eq!((spec.min_tool_count, spec.max_tool_count), (4, 7));
+        assert_eq!((spec.min_tool_count, spec.max_tool_count), (6, 9));
     }
 
     #[cfg(feature = "webfetch")]

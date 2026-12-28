@@ -343,8 +343,10 @@ async fn run_stream(
         (reasoning_streamed, draft_streamed)
     });
     let request = ToolStepRequest {
+        response_schema: None,
+        context_usage: None,
         model,
-        input: &input,
+        input: &[],
         tools: &[],
         instructions: (provider == Provider::OpenAi).then_some(SYSTEM),
         reasoning_effort: None,
@@ -353,29 +355,41 @@ async fn run_stream(
     };
     let mut connection = OpenAiConnection::default();
     let call = async {
-        if provider == Provider::OpenAi {
-            state
-                .provider
-                .openai_tool_step(
-                    mode,
-                    request,
-                    &state.credentials,
-                    Some(&progress_tx),
-                    &mut connection,
-                )
-                .await
-        } else {
-            state
-                .provider
-                .tool_step(
-                    provider,
-                    mode,
-                    request,
-                    &state.credentials,
-                    Some(&progress_tx),
-                )
-                .await
+        for _ in 0..8 {
+            let request = ToolStepRequest {
+                input: &input,
+                ..request
+            };
+            let step = if provider == Provider::OpenAi {
+                state
+                    .provider
+                    .openai_tool_step(
+                        mode,
+                        request,
+                        &state.credentials,
+                        Some(&progress_tx),
+                        &mut connection,
+                    )
+                    .await
+            } else {
+                state
+                    .provider
+                    .tool_step(
+                        provider,
+                        mode,
+                        request,
+                        &state.credentials,
+                        Some(&progress_tx),
+                    )
+                    .await
+            }?;
+            if let Some(compacted) = step.compacted_input {
+                input = compacted;
+            } else {
+                return Ok(step);
+            }
         }
+        anyhow::bail!("Backend context compaction did not converge")
     };
     let result = tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(90), call) => result,

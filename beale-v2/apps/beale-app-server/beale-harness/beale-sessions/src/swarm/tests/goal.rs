@@ -1,6 +1,6 @@
 use super::*;
 
-async fn fixture() -> (Fixture, Assignment, Assignment) {
+pub(super) async fn fixture() -> (Fixture, Assignment, Assignment) {
     let f = Fixture::new().await;
     crate::recovery::migrate(&f.service.db).unwrap();
     beale_goals::migrate(&f.service.db).unwrap();

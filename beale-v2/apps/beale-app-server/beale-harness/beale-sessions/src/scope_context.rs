@@ -3,7 +3,7 @@
 use beale_contracts::v1::WorkspaceSurface;
 use std::collections::{BTreeMap, HashMap};
 
-type GroupKey = (String, String, String, usize);
+type GroupKey = (String, String, usize);
 type Records = Vec<(String, String)>;
 
 pub(super) fn compact(surfaces: &[WorkspaceSurface]) -> String {
@@ -60,7 +60,6 @@ pub(super) fn compact(surfaces: &[WorkspaceSurface]) -> String {
                     "out_of_scope"
                 }
                 .into(),
-                super::scope_state_name(definition.scope_state).into(),
                 definition.type_id.clone(),
                 prefix_ids[prefix],
             ))
@@ -71,8 +70,8 @@ pub(super) fn compact(surfaces: &[WorkspaceSurface]) -> String {
     let mut class_ids = BTreeMap::new();
     let groups: Vec<_> = groups
         .into_iter()
-        .map(|((scope, state, kind, prefix), records)| {
-            let class = (scope, state, kind);
+        .map(|((scope, kind, prefix), records)| {
+            let class = (scope, kind);
             let class_id = *class_ids.entry(class.clone()).or_insert_with(|| {
                 let index = classes.len();
                 classes.push(class);
@@ -83,7 +82,7 @@ pub(super) fn compact(surfaces: &[WorkspaceSurface]) -> String {
         .collect();
     let data = serde_json::json!({"prefixes":prefixes,"classes":classes,"groups":groups,"missing_definitions":missing});
     format!(
-        "Complete recorded surface scope, losslessly prefix-encoded JSON. Each prefixes[index] is [parent_index, literal_suffix]; null parent means the empty root. Expand a prefix by concatenating its parent's expansion and its suffix. Each classes[index] is [scope, scope_state, type_id]. Each group is [class_index, prefix_index, records]. Each record is [surface_id, literal_locator_suffix]; its full locator is the expanded group prefix plus that suffix, without normalization or inserted separators. All records are included; groups and prefixes are compression only, not containment or inherited authorization. Missing definitions grant no authorization.\n{data}"
+        "Complete recorded surface scope, losslessly prefix-encoded JSON. Each prefixes[index] is [parent_index, literal_suffix]; null parent means the empty root. Expand a prefix by concatenating its parent's expansion and its suffix. Each classes[index] is [scope, type_id]. Each group is [class_index, prefix_index, records]. Each record is [surface_id, literal_locator_suffix]; its full locator is the expanded group prefix plus that suffix, without normalization or inserted separators. All records are included; groups and prefixes are compression only, not containment or inherited authorization. Missing definitions grant no authorization.\n{data}"
     )
 }
 
@@ -141,7 +140,6 @@ mod tests {
                             (
                                 class[0].as_str().unwrap(),
                                 class[1].as_str().unwrap(),
-                                class[2].as_str().unwrap(),
                                 format!("{prefix}{}", record[1].as_str().unwrap()),
                             )
                         )
@@ -160,9 +158,8 @@ mod tests {
                     "out_of_scope"
                 }
             );
-            assert_eq!(row.1, super::super::scope_state_name(d.scope_state));
-            assert_eq!(row.2, d.type_id);
-            assert_eq!(row.3, d.locator.as_ref().unwrap().value);
+            assert_eq!(row.1, d.type_id);
+            assert_eq!(row.2, d.locator.as_ref().unwrap().value);
         }
         assert_eq!(records.len(), surfaces.len() - 1);
         assert_eq!(data["missing_definitions"], serde_json::json!(["S99999"]));

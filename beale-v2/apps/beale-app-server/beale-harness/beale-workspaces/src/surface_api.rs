@@ -59,6 +59,7 @@ impl WorkspaceStore {
                 && request.parent_id.len() <= 128,
             ToolError::invalid("surface query exceeds bound")
         );
+        // Older clients may still send review-state filters; only inclusion scope filters results.
         ensure!(
             ["", "in_scope", "out_of_scope"].contains(&request.scope.as_str())
                 && ["", "candidate", "approved", "unknown"].contains(&request.scope_state.as_str()),
@@ -77,16 +78,16 @@ impl WorkspaceStore {
             let text=search(&request.text);let text=if text.is_empty(){text}else{format!("workspace_id:\"{workspace}\" AND content:({text})")};
             let after_row=if after==0{0}else{tx.query_row("SELECT rowid FROM surface_records WHERE workspace_id=?1 AND id=?2",params![workspace,request.after_id],|r|r.get::<_,i64>(0)).optional()?.context(ToolError::invalid("unknown surface cursor"))?};
             let from=if text.is_empty(){"surface_records r"}else{"surface_search CROSS JOIN surface_records r ON r.rowid=surface_search.rowid"};
-            let text_filter=if text.is_empty(){""}else{" AND surface_search MATCH ?8"};
+            let text_filter=if text.is_empty(){""}else{" AND surface_search MATCH ?7"};
             let order=if text.is_empty(){"r.rowid"}else{"surface_search.rowid"};
             let statement=format!("SELECT r.id FROM {from} WHERE r.workspace_id=?1 AND r.retired=0 AND r.rowid>?2
-                AND (?3='' OR r.type_id=?3) AND (?4='' OR r.scope=?4) AND (?5='' OR r.scope_state=?5)
-                AND (?6='' OR r.id IN (SELECT target FROM surface_relationships WHERE workspace_id=?1 AND source=?6 AND type_id='contains'))
-                AND (?7=0 OR NOT EXISTS(SELECT 1 FROM surface_relationships e JOIN surface_records p ON p.workspace_id=e.workspace_id AND p.id=e.source WHERE e.workspace_id=?1 AND e.target=r.id AND e.type_id='contains' AND p.retired=0))
-                AND (?8='' OR ?8<>'') {text_filter}
-                ORDER BY {order} LIMIT ?9");
+                AND (?3='' OR r.type_id=?3) AND (?4='' OR r.scope=?4)
+                AND (?5='' OR r.id IN (SELECT target FROM surface_relationships WHERE workspace_id=?1 AND source=?5 AND type_id='contains'))
+                AND (?6=0 OR NOT EXISTS(SELECT 1 FROM surface_relationships e JOIN surface_records p ON p.workspace_id=e.workspace_id AND p.id=e.source WHERE e.workspace_id=?1 AND e.target=r.id AND e.type_id='contains' AND p.retired=0))
+                AND (?7='' OR ?7<>'') {text_filter}
+                ORDER BY {order} LIMIT ?8");
             let ids={let mut q=tx.prepare(&statement)?;
-                q.query_map(params![workspace,after_row,request.type_id,request.scope,request.scope_state,request.parent_id,request.roots_only,text,i64::try_from(cap+1)?],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
+                q.query_map(params![workspace,after_row,request.type_id,request.scope,request.parent_id,request.roots_only,text,i64::try_from(cap+1)?],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?};
             let mut records=Vec::new();let mut bytes=0;let mut more=ids.len()>cap;
             for id in ids.into_iter().take(cap){let (mut s,retired)=read_one(&tx,workspace,&id,false)?.context("surface query record missing")?;if !request.include_relationships{s.relationships.clear();}
                 let r=record(s,retired)?;let size=r.encoded_len();if bytes+size>wire::MAX_PAGE_BYTES&&!records.is_empty(){more=true;break}ensure!(size<=wire::MAX_PAGE_BYTES,ToolError::rejected("surface record exceeds page bound"));bytes+=size;records.push(r);}
@@ -279,14 +280,8 @@ impl WorkspaceStore {
         })
     }
 }
-pub(super) fn scope_key(d: &StoredDefinition) -> (&str, &str, &str, &str, &str) {
-    (
-        &d.type_id,
-        &d.locator.kind,
-        &d.locator.value,
-        &d.scope,
-        &d.scope_state,
-    )
+pub(super) fn scope_key(d: &StoredDefinition) -> (&str, &str, &str, &str) {
+    (&d.type_id, &d.locator.kind, &d.locator.value, &d.scope)
 }
 fn root(db: &Connection, workspace: &str, id: &str) -> Result<String> {
     let mut current = id.to_owned();

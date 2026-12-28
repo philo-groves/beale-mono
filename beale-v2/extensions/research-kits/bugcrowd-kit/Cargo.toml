@@ -1,0 +1,16 @@
+[package]
+name = "beale-bugcrowd-kit"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+beale-contracts = { path = "../../../apps/beale-app-server/beale-harness/beale-contracts" }
+beale-research-kit-api = { path = "../../../apps/beale-app-server/beale-harness/beale-research-kit-api" }
+reqwest.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

@@ -20,16 +20,23 @@ pub(crate) fn max_concurrent_agents_field(
     crate::workspace_creation::row_with_control(
         "Max Concurrent Agents",
         "Maximum number of agents that can use this resource at once.",
-        crate::workspace_creation::field(edit, key, "1", theme, accessor)
-            .label("Max Concurrent Agents")
-            .on_input_change(move |state: &mut crate::State, _| {
-                let edit = accessor(state);
-                let digits: String = edit.text.chars().filter(char::is_ascii_digit).collect();
-                let normalized = digits.trim_start_matches('0');
-                if normalized != edit.text {
-                    edit.replace_text(normalized.to_owned());
-                }
-            }),
+        crate::workspace_creation::field(
+            edit,
+            key,
+            "Maximum concurrent agents",
+            "1",
+            theme,
+            accessor,
+        )
+        .label("Max Concurrent Agents")
+        .on_input_change(move |state: &mut crate::State, _| {
+            let edit = accessor(state);
+            let digits: String = edit.text.chars().filter(char::is_ascii_digit).collect();
+            let normalized = digits.trim_start_matches('0');
+            if normalized != edit.text {
+                edit.replace_text(normalized.to_owned());
+            }
+        }),
         theme,
     )
 }

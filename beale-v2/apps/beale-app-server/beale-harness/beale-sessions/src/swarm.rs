@@ -2,14 +2,22 @@
 //! lineage, allocation, guest startup, durable dispatch and control.
 pub mod allocation;
 mod artifacts;
+mod coordinator;
 mod coverage;
 mod execution;
 pub(crate) mod goal;
 pub use goal::recover_joining_lead;
 pub(crate) mod execution_http;
+mod holds;
+pub(crate) use holds::HoldCursor;
 pub(crate) mod host;
 mod launch;
 mod memory;
+mod research_progress;
+mod sleep_state;
+mod status;
+pub(crate) use sleep_state::SleepStateError;
+mod tool_receipts;
 use crate::runner::{Journal, Profile};
 use anyhow::{Context, Result, ensure};
 use beale_contracts::{
@@ -38,6 +46,15 @@ type PendingEffect = ((u8, String), String, Directive);
 /// Admit a small number per pass so a newly raised ceiling does not create a
 /// simultaneous provider or guest startup burst.
 const NEW_ADMISSIONS_PER_SESSION_TICK: u32 = 2;
+
+#[derive(Debug)]
+pub(crate) struct CoordinatorUnavailable;
+impl std::fmt::Display for CoordinatorUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Coordinator recovery is unavailable: the work may be stopped, have unresolved effects or review holds, use unsupported execution, or have exhausted its recovery budget. Inspect current status and saved results; do not restart cancelled branches or bypass holds.")
+    }
+}
+impl std::error::Error for CoordinatorUnavailable {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetupError {
@@ -72,6 +89,7 @@ pub struct Service {
     store: Store,
     journal: Journal,
     dispatch: Arc<Mutex<()>>,
+    hold_generation: Arc<std::sync::atomic::AtomicU64>,
     scheduler: Arc<tokio::sync::Mutex<()>>,
     allocator: allocation::Allocator,
     local: Arc<std::sync::OnceLock<crate::runner::local::Executor>>,
@@ -274,6 +292,7 @@ impl Service {
             .call(
                 &candidate.host,
                 beale_contracts::swarm_compute::Request::ShoutRead {
+                    priority: None,
                     assignment_id: self
                         .allocator
                         .reservation_id(&assignment.lease.assignment_id)?,
@@ -316,6 +335,7 @@ impl Service {
             .call(
                 &candidate.host,
                 beale_contracts::swarm_compute::Request::ShoutPost {
+                    priority: call.priority,
                     assignment_id: self
                         .allocator
                         .reservation_id(&assignment.lease.assignment_id)?,
@@ -366,6 +386,7 @@ impl Service {
             .call(
                 &candidate.host,
                 beale_contracts::swarm_compute::Request::ShoutRead {
+                    priority: None,
                     assignment_id: self
                         .allocator
                         .reservation_id(&assignment.lease.assignment_id)?,
@@ -510,12 +531,14 @@ impl Service {
         crate::time_limit::migrate(&db)?;
         crate::swarm_limit::migrate(&db)?;
         goal::migrate(&db)?;
+        coordinator::migrate(&db)?;
         Ok(Self {
             store: Store::open(db.clone(), flows)?,
             allocator: allocation::Allocator::new(db.clone(), journal.clone(), hosts)?,
             db,
             journal,
             dispatch: Arc::new(Mutex::new(())),
+            hold_generation: Arc::default(),
             scheduler: Arc::new(tokio::sync::Mutex::new(())),
             local: Arc::new(std::sync::OnceLock::new()),
             placing: Arc::default(),
@@ -616,9 +639,9 @@ impl Service {
         }
         root.features.retain(|f| f.id != beale_swarm::FEATURE_ID);
         let mut guidance = format!(
-            "{} This session permits up to {} concurrent Swarm agents, including the lead. Delegate independent, authorized work in small batches and avoid duplicate or speculative assignments. The harness admits queued agents gradually. This maximum can change during the session.",
+            "{} This session has {}. Delegate independent, authorized work in small batches and avoid duplicate or speculative assignments. The harness admits queued agents gradually. This maximum can change during the session.",
             beale_swarm::GUIDANCE,
-            crate::swarm_limit::get(&self.db, &root.session_id)?,
+            crate::swarm_limit::description(crate::swarm_limit::get(&self.db, &root.session_id)?),
         );
         if oai948 {
             guidance = format!(
@@ -638,7 +661,7 @@ impl Service {
             parent_id: Some(root.agent_id.clone()),
             role: "orchestrator".into(),
             task: bounded_task(format!(
-                "Coordinate independent workers for this session. User request:\n{}",
+                "Plan bounded worker assignments and coordinate their results. The main agent handles user communication and synthesis. User request:\n{}",
                 task
             )),
             purpose: root.purpose,
@@ -878,6 +901,74 @@ impl Service {
         self.store.board_session_page(request)
     }
 
+    pub(crate) async fn sleep_message_cursors(
+        &self,
+        assignment: &Assignment,
+    ) -> Result<(u64, Option<u64>)> {
+        self.validate_sleep(assignment)?;
+        let shouts = if assignment.runner_id == crate::runner::HOST_RUNNER {
+            None
+        } else {
+            Some(
+                self.recent_shouts_for(assignment)
+                    .await?
+                    .iter()
+                    .map(|message| message.sequence)
+                    .max()
+                    .unwrap_or(0),
+            )
+        };
+        Ok((self.store.board_cursor()?, shouts))
+    }
+
+    pub(crate) fn urgent_sleep_messages(
+        &self,
+        assignment: &Assignment,
+        after_sequence: u64,
+    ) -> Result<Vec<swarm::sleep::MessageDelivery>> {
+        self.validate_sleep(assignment)?;
+        let (run, agent) = self.store.owner(&assignment.lease.assignment_id)?;
+        let resource = (assignment.runner_id == crate::runner::HOST_RUNNER).then_some("local-only");
+        self.store
+            .urgent_after(&run, &agent, resource, after_sequence)
+    }
+
+    pub(crate) async fn urgent_sleep_shouts(
+        &self,
+        assignment: &Assignment,
+        after_sequence: u64,
+    ) -> Result<Vec<swarm::sleep::MessageDelivery>> {
+        self.validate_sleep(assignment)?;
+        let (candidate, _) = self.guest_placement(assignment)?;
+        let response = self
+            .allocator
+            .hosts
+            .call(
+                &candidate.host,
+                beale_contracts::swarm_compute::Request::ShoutRead {
+                    priority: Some(swarm::MessagePriority::Urgent),
+                    assignment_id: self
+                        .allocator
+                        .reservation_id(&assignment.lease.assignment_id)?,
+                    after_sequence,
+                    limit: 20,
+                },
+            )
+            .await?;
+        let beale_contracts::swarm_compute::Response::Shouts { page } = response else {
+            anyhow::bail!("unexpected urgent Shout response");
+        };
+        Ok(page
+            .messages
+            .into_iter()
+            .filter(|note| note.from_agent_id != assignment.agent_id)
+            .map(|note| swarm::sleep::MessageDelivery {
+                channel: swarm::MessageChannel::Shout,
+                note,
+            })
+            .collect())
+    }
+
     /// Read-only operator inspection; the HTTP handler verifies session ownership.
     pub(crate) fn activity_session_page(
         &self,
@@ -923,6 +1014,7 @@ impl Service {
                 && !self.db.session_archived(&run.session_id)?,
             "Swarm tools are unavailable"
         );
+        self.check_hold_action(assignment, name, &arguments)?;
         if self.db.session_compute(&run.session_id)?.is_oai948() {
             ensure!(
                 name != beale_swarm::DELEGATE,
@@ -959,11 +1051,16 @@ impl Service {
                 "only the session orchestrator can admit workers"
             );
             ensure!(
-                crate::swarm_limit::get(&self.db, &run.session_id)? > 1,
+                crate::swarm_limit::get(&self.db, &run.session_id)? != 1,
                 "the session has one Swarm slot; the orchestrator must work directly or the operator must raise the limit"
             );
         }
         match name {
+            swarm::holds::TOOL => self.hold_action(
+                assignment,
+                operation,
+                beale_contracts::tool_error::arguments(arguments)?,
+            ),
             beale_swarm::DELEGATE => {
                 let call: DelegateCall = serde_json::from_value(arguments)?;
                 let parent_id = call
@@ -985,6 +1082,20 @@ impl Service {
                             .is_some_and(|target| target.role == "orchestrator"),
                     "only the main agent can steer the session orchestrator"
                 );
+                if run
+                    .agent(&request.agent_id)
+                    .is_some_and(|target| target.status.terminal())
+                {
+                    self.recover_coordinator(&id)?;
+                    if self
+                        .store
+                        .get(&id)?
+                        .agent(&request.agent_id)
+                        .is_none_or(|target| target.status.terminal())
+                    {
+                        return Err(CoordinatorUnavailable.into());
+                    }
+                }
                 let sequence = self.store.steer(
                     &id,
                     &agent,
@@ -1035,46 +1146,12 @@ impl Service {
                     &read,
                 )?)?)
             }
-            beale_swarm::STATUS => {
-                let selection: swarm::AgentSelection = serde_json::from_value(arguments)?;
-                let target = if selection.agent_id.is_empty() {
-                    &agent
-                } else {
-                    &selection.agent_id
-                };
-                let view = self.store.view(&id, &agent, target)?;
-                // Bound aggregate model output independently of stored outcomes.
-                let mut page = Vec::new();
-                let mut bytes = 0;
-                let mut truncated = false;
-                for item in view {
-                    let encoded = serde_json::to_vec(&item)?;
-                    if bytes + encoded.len() > 256 * 1024 {
-                        truncated = true;
-                        break;
-                    }
-                    bytes += encoded.len();
-                    page.push(item);
-                }
-                Ok(json!({
-                    "agents":page,
-                    "steering":self.store.steering(&id, &agent)?,
-                    "orchestrator_agent_id": if run.flow == FlowId::orchestrated() {
-                        run.agents.iter().find(|member| member.role == "orchestrator" && member.parent_id.as_deref() == Some(&run.root_agent_id)).map(|member| member.id.as_str())
-                    } else { None },
-                    "truncated":truncated,
-                    "max_concurrent_agents":crate::swarm_limit::get(&self.db, &run.session_id)?,
-                    "guidance": if run.flow == FlowId::orchestrated() && agent == run.root_agent_id {
-                        "Inspect orchestrator progress and new user steering. Relay direction with swarm_steer; only the orchestrator admits workers. During Goal Mode, request progress reports while useful research continues; reporting alone does not require a final wrap-up. When concurrency is below the user's requested breadth, obtain the concrete reason and next action from the orchestrator and explain them to the user."
-                    } else if run.flow == FlowId::orchestrated() && run.agent(&agent).is_some_and(|member| member.role != "orchestrator") {
-                        "Request a child with a directed swarm_message_post to orchestrator_agent_id. Only the orchestrator can approve and create it under your lineage. Inspect descendants with swarm_status."
-                    } else if run.flow == FlowId::orchestrated() {
-                        "Read new Swarm board messages at useful checkpoints. During Goal Mode, report progress without draining useful independent work; honor explicit final wrap-up, stop, and time limits. When concurrency is below the user's requested breadth, tell the lead the concrete reason and next action or condition for widening. Distinguish active workers from queued work and cumulative completions; a truncated or descendant-only view is incomplete. Cite observed tool results or errors for resource or provider constraints instead of inferring them from low occupancy; if the reason is unknown, say so and investigate."
-                    } else {
-                        "Query a descendant directly to inspect its subtree. Read new Swarm board messages at useful checkpoints. The harness admits delegated agents gradually up to the session maximum."
-                    }
-                }))
-            }
+            beale_swarm::STATUS => self.status_page(
+                &run,
+                &agent,
+                beale_contracts::tool_error::arguments(arguments)?,
+                &beale_tools::Redactor::default(),
+            ),
             beale_swarm::CANCEL => {
                 let selection: swarm::AgentSelection = serde_json::from_value(arguments)?;
                 ensure!(
@@ -1153,7 +1230,9 @@ impl Service {
                     let limit = crate::swarm_limit::get(&self.db, &run.session_id)?;
                     let used = occupied.entry(run.session_id.clone()).or_default();
                     let newly_admitted = admitted.entry(run.session_id.clone()).or_default();
-                    if *used >= limit || *newly_admitted >= NEW_ADMISSIONS_PER_SESSION_TICK {
+                    if (limit != 0 && *used >= limit)
+                        || *newly_admitted >= NEW_ADMISSIONS_PER_SESSION_TICK
+                    {
                         continue;
                     }
                     *used += 1;
@@ -1202,6 +1281,7 @@ impl Service {
         Ok(pending)
     }
     async fn prepare(&self, id: &str) -> Result<Vec<Directive>> {
+        self.recover_coordinator(id)?;
         goal::recover_with_store(&self.db, &self.store, id)?;
         let run = self.store.get(id)?;
         let limit = crate::time_limit::get(&self.db, &run.session_id)?;
@@ -1348,7 +1428,11 @@ impl Service {
                     }
                     Some(Outcome {
                         ending,
-                        answer: bounded(answer),
+                        answer: bounded(if ending == Ending::Stopped {
+                            self.cancellation_answer(&run, agent, answer)?
+                        } else {
+                            answer
+                        }),
                     })
                 } else {
                     None
@@ -1366,6 +1450,9 @@ impl Service {
         match effect {
             Directive::Dispatch(agent_id) => {
                 let agent = run.agent(&agent_id).context("missing dispatch agent")?;
+                if !self.store.effective_holds(&run, &agent_id)?.is_empty() {
+                    return Ok(());
+                }
                 if agent.cancel_requested
                     || !matches!(agent.status, AgentStatus::Dispatching | AgentStatus::Queued)
                 {
@@ -1411,9 +1498,12 @@ impl Service {
                         }
                         "orchestrator" => {
                             let guidance = format!(
-                                "{} The current session limit is {} concurrent agents, including you. If only one slot is available, do the work directly; workers cannot start while you occupy it.",
+                                "{} This session has {}. If only one slot is available, do the work directly; workers cannot start while you occupy it.",
                                 beale_swarm::ORCHESTRATOR_GUIDANCE,
-                                crate::swarm_limit::get(&self.db, &run.session_id)?,
+                                crate::swarm_limit::description(crate::swarm_limit::get(
+                                    &self.db,
+                                    &run.session_id
+                                )?),
                             );
                             orchestrated_guidance(&mut assignment, &guidance);
                             assignment.checkpoint.state.input =
@@ -1620,6 +1710,20 @@ fn assignment(
     value.agent_id = agent.id.clone();
     value.parent_agent_id = agent.parent_id.clone();
     value.role = agent.role.clone();
+    if agent.parent_id.is_some()
+        && !(orchestrated
+            && agent.id == stable_orchestrator_id(&template.session_id)
+            && agent.role == "orchestrator"
+            && agent.parent_id.as_deref() == Some(&template.agent_id))
+    {
+        for tool in value
+            .tools
+            .iter_mut()
+            .filter(|tool| tool.name == beale_contracts::swarm::sleep::TOOL)
+        {
+            tool.definition = beale_contracts::swarm::sleep::plain_definition();
+        }
+    }
     value.purpose = agent.purpose;
     if agent.parent_id.is_some() && continuation.is_none() {
         value.checkpoint.revision = 0;

@@ -16,6 +16,11 @@ pub(crate) struct Limit {
 }
 
 impl Limit {
+    pub fn minutes(self, started_ms: u128) -> u64 {
+        ((self.soft_ms.max(0) as u128).saturating_sub(started_ms) / 60_000)
+            .min(u128::from(MAX_MINUTES)) as u64
+    }
+
     pub fn soft(self, now_ms: i64) -> bool {
         now_ms >= self.soft_ms
     }
@@ -95,6 +100,7 @@ mod tests {
         assert_eq!(set(&db, "session-example", 1_000, 0).unwrap(), None);
         let limit = set(&db, "session-example", 1_000, 2).unwrap().unwrap();
         assert_eq!(limit.soft_ms, 121_000);
+        assert_eq!(limit.minutes(1_000), 2);
         assert_eq!(limit.hard_ms, 721_000);
         assert!(!limit.soft(120_999));
         assert!(limit.soft(121_000));

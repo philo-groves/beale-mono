@@ -155,6 +155,8 @@ mod tests {
             .route(board::PATH, post(board))
             .with_state(state);
         let body = serde_json::to_vec(&board::Request {
+            participants: None,
+            broadcast_only: false,
             channel: beale_contracts::swarm::MessageChannel::Session,
             version: board::VERSION,
             workspace_id: "workspace-example".into(),

@@ -11,10 +11,13 @@ pub mod inference_route;
 pub mod plugins;
 pub mod questions;
 pub mod research;
+pub mod review;
 pub mod runner;
 pub mod runner_package;
 pub mod surfaces;
 pub mod swarm;
+pub mod timing;
+pub mod tool_arguments;
 pub mod workspace_logo;
 pub mod workspace_mode;
 
@@ -382,6 +385,7 @@ pub mod v1 {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, ::prost::Enumeration)]
     #[repr(i32)]
+    // Legacy review metadata; surface authorization uses scope and workspace rules.
     pub enum SurfaceScopeState {
         Unknown = 0,
         Candidate = 1,
@@ -456,6 +460,7 @@ pub mod v1 {
         #[prost(enumeration = "SurfaceScope", tag = "4")]
         pub scope: i32,
         #[prost(enumeration = "SurfaceScopeState", tag = "5")]
+        /// Legacy compatibility metadata. Never an approval requirement.
         pub scope_state: i32,
         #[prost(string, tag = "6")]
         pub description: String,
@@ -811,6 +816,7 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionMessage {
+        /// User prompt start or assistant response completion; zero when unknown.
         #[prost(uint64, tag = "8")]
         pub completed_at_ms: u64,
         #[prost(enumeration = "SessionRole", tag = "1")]
@@ -859,10 +865,13 @@ pub mod v1 {
         SubagentCompleted = 15,
         Recovering = 17,
         FindingRatingUpdated = 18,
+        SleepUpdated = 19,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionStreamEvent {
+        #[prost(message, optional, tag = "14")]
+        pub sleep: Option<SessionSleepState>,
         #[prost(uint32, optional, tag = "13")]
         pub finding_score: Option<u32>,
         /// Durable leader-session turn owning this live event; zero outside tagged streams.
@@ -889,6 +898,16 @@ pub mod v1 {
         pub subagent_id: String,
         #[prost(message, optional, tag = "11")]
         pub subagent: Option<SessionSubagentSummary>,
+    }
+
+    #[derive(Clone, PartialEq, ::prost::Message)]
+    pub struct SessionSleepState {
+        #[prost(string, tag = "1")]
+        pub tool_id: String,
+        #[prost(uint64, tag = "2")]
+        pub deadline_ms: u64,
+        #[prost(string, tag = "3")]
+        pub phase: String,
     }
 
     #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1014,9 +1033,13 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SessionDetail {
+        /// Configured wall-clock duration; zero means untimed.
+        #[prost(uint64, tag = "34")]
+        pub time_limit_minutes: u64,
         /// Zero means this session has no wall-clock limit.
         #[prost(uint64, tag = "33")]
         pub time_limit_soft_ms: u64,
+        /// Zero means no session-wide concurrent agent ceiling.
         #[prost(uint32, tag = "32")]
         pub swarm_max_agents: u32,
         #[prost(uint32, optional, tag = "31")]
@@ -1062,6 +1085,7 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct UpdateSessionSwarmLimitRequest {
+        /// Zero removes the session-wide agent ceiling.
         #[prost(uint32, tag = "1")]
         pub max_agents: u32,
     }
@@ -1307,6 +1331,7 @@ pub mod v1 {
 
     #[derive(Clone, PartialEq, ::prost::Message)]
     pub struct SubmitSessionTurnRequest {
+        /// Zero starts an unlimited session; subsequent turns retain the saved ceiling.
         #[prost(uint32, tag = "23")]
         pub swarm_max_agents: u32,
         #[prost(message, optional, tag = "21")]
@@ -1968,7 +1993,7 @@ mod fleet_pairing_admin_tests {
 }
 
 pub const PROTOCOL_MAJOR: u32 = 3;
-pub const PROTOCOL_MINOR: u32 = 57;
+pub const PROTOCOL_MINOR: u32 = 63;
 /// Maximum active surface records in a workspace; byte limits apply independently.
 pub const MAX_WORKSPACE_SURFACES: usize = 8_192;
 /// Workspace request bodies, independent of the surface-count bound.
@@ -1976,7 +2001,8 @@ pub const MAX_WORKSPACE_REQUEST_BYTES: usize = 8_000_000;
 /// Workspace manifests and client snapshots, including record history.
 pub const MAX_WORKSPACE_DOCUMENT_BYTES: usize = 64_000_000;
 pub const MAX_SESSION_TIME_LIMIT_MINUTES: u64 = 525_600;
-pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 20;
+/// Zero means no session-wide agent ceiling. Resource admission limits still apply.
+pub const DEFAULT_SESSION_SWARM_MAX_AGENTS: u32 = 0;
 pub const MAX_SESSION_SWARM_MAX_AGENTS: u32 = 1024;
 pub const SERVICE_NAME: &str = "beale-app-server";
 pub const HEALTH_PATH: &str = "/v1/health";

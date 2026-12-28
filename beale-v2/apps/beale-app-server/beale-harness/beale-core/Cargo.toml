@@ -11,9 +11,10 @@ default = ["surfaces", "findings", "agent-feedback", "webfetch", "swarm"]
 swarm = ["beale-sessions/swarm"]
 agent-feedback = ["beale-sessions/agent-feedback", "dep:beale-agent-feedback"]
 findings = ["beale-sessions/findings", "dep:beale-findings"]
-surfaces = ["beale-sessions/surfaces", "dep:beale-surfaces"]
+surfaces = ["beale-sessions/surfaces", "dep:beale-surfaces", "dep:beale-research-mcp"]
 
 [dependencies]
+beale-research-mcp = { path = "../../../../extensions/mcp/beale-research-mcp", default-features = false, features = ["surfaces"], optional = true }
 beale-tools = { path = "../beale-tools" }
 beale-webfetch = { path = "../../../../extensions/features/beale-webfetch", optional = true }
 anyhow.workspace = true

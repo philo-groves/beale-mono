@@ -1,8 +1,10 @@
 use super::*;
 use axum::Json;
+#[cfg(any(feature = "surfaces", test))]
 use beale_contracts::runner::{Request as RunnerRequest, Response as RunnerResponse};
 use beale_contracts::swarm::objects::{self, Request, Response};
 use beale_storage::rusqlite::params;
+#[cfg(any(feature = "surfaces", test))]
 use std::collections::HashSet;
 
 fn table_count(state: &SessionState, table: &str, workspace_id: &str) -> Result<u64, StatusCode> {
@@ -52,6 +54,7 @@ fn session_table_count(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+#[cfg(any(feature = "surfaces", test))]
 fn created_surface_id(name: &str, arguments: &str, output: &str, is_error: bool) -> Option<String> {
     if is_error || (name != "surface_add" && name != "surface_save") {
         return None;
@@ -72,6 +75,7 @@ fn created_surface_id(name: &str, arguments: &str, output: &str, is_error: bool)
         .map(str::to_owned)
 }
 
+#[cfg(any(feature = "surfaces", test))]
 fn session_surface_count(
     state: &SessionState,
     workspace_id: &str,

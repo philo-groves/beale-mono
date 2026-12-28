@@ -27,6 +27,8 @@ pub struct ModelAvailability {
 pub struct StepRequest {
     pub model: ModelCheck,
     pub input: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<crate::inference::ContextUsage>,
     pub tools: Vec<Value>,
     pub instructions: String,
     pub reasoning_effort: Option<String>,

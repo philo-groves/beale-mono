@@ -349,6 +349,7 @@ fn valid_scoped_snapshots(detail: &SessionDetail) -> bool {
 
 pub(crate) fn valid_detail(detail: &SessionDetail) -> bool {
     if detail.swarm_max_agents > beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS
+        || detail.time_limit_minutes > beale_contracts::MAX_SESSION_TIME_LIMIT_MINUTES
         || detail.finding_score.is_some_and(|score| score > 200)
         || detail.committed_turn_number > i64::MAX as u64
         || (detail.committed_turn_number > 0
@@ -541,8 +542,26 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
     if event.kind != SessionStreamKind::UsageUpdated as i32 && event.usage_delta.is_some() {
         return false;
     }
+    if event.kind != SessionStreamKind::SleepUpdated as i32 && event.sleep.is_some() {
+        return false;
+    }
 
     match SessionStreamKind::try_from(event.kind) {
+        Ok(SessionStreamKind::SleepUpdated) => {
+            event.text.is_empty()
+                && event.tool.is_none()
+                && event.detail.is_none()
+                && event.tool_detail.is_none()
+                && event.sleep.as_ref().is_some_and(|sleep| {
+                    uuid::Uuid::parse_str(&sleep.tool_id).is_ok()
+                        && sleep.deadline_ms > 0
+                        && sleep.deadline_ms <= i64::MAX as u64
+                        && matches!(
+                            sleep.phase.as_str(),
+                            "waiting" | "polling" | "pending" | "urgent" | "finished"
+                        )
+                })
+        }
         Ok(SessionStreamKind::FindingRatingUpdated) => {
             event.text.is_empty()
                 && event.tool.is_none()
@@ -622,7 +641,7 @@ fn valid_stream_event(event: &SessionStreamEvent) -> bool {
                         })
                 })
         }
-        _ => false,
+        Ok(SessionStreamKind::Unspecified) | Err(_) => false,
     }
 }
 
@@ -1115,6 +1134,15 @@ async fn submit_authenticated_stream(
                 normalize_legacy_assigned_commentary(&mut event, cursor);
                 normalize_legacy_truncated_activity(&mut event);
                 if !valid_stream_event(&event) {
+                    beale_host_log::error!(
+                        "session event rejected: kind={} turn={} tool_present={} detail_present={} sleep_present={} subagent_present={}",
+                        event.kind,
+                        event.turn_number,
+                        event.tool.is_some(),
+                        event.detail.is_some(),
+                        event.sleep.is_some(),
+                        !event.subagent_id.is_empty(),
+                    );
                     return Err("Invalid app-server session stream event".to_owned());
                 }
                 match SessionStreamKind::try_from(event.kind) {

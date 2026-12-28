@@ -12,7 +12,7 @@ const DEFAULT: &str = include_str!("../SYSTEM.windows.md");
 const DEFAULT: &str = include_str!("../SYSTEM.default.md");
 const COMMENTARY_GUIDANCE: &str = "While working, give brief progress commentary before tool work and when a result, blocker, or change of approach matters. Report observations and next actions, not private reasoning or routine call-by-call narration. Finish with the outcome, supporting evidence, and unresolved limitations or blockers. Stop when the user asks or the harness directs you to wrap up.";
 const CLI_GUIDANCE: &str = "CLI programs depend on the machine running your shell. Check availability there before relying on one. When the user permits tool installation or use in the session prompt or workspace AGENTS.md, set up needed tools in the actual execution environment. Shell calls include the workspace's .beale/tools/bin on PATH across calls; a package manager is also an option. For reusable shared container tools, prefer an operator-approved Dockerfile. An explicit Hive VM command has its own environment. Verify executable availability and version after setup. Follow configured Auto-Review and Guardian rules. After a failure, inspect the error and distinguish invalid arguments, missing prerequisites, transient failure, and an unknown execution outcome. Retry only when safe and justified by that diagnosis; inspect state before repeating an operation that may have changed it. Do not bypass a denied review. Report an unresolved blocker and its effect on the task.";
-const USER_INPUT_GUIDANCE: &str = "Use request_user_input for an unanswered user fact, preference, or decision that materially blocks your next step. Provide a concise question and two to six distinct choices; the UI adds Other with text input. Only your agent waits for the answer. Leave independent Swarm agents running; do not stop the swarm to ask. Tool approvals go through Auto-Review and Guardian automatically; Guardian escalates concrete actions here only when user input is required, then reviews the answer against the same recorded scope. Do not request secrets or use questions to bypass denied actions.";
+pub(crate) const USER_INPUT_GUIDANCE: &str = "Use request_user_input only for an unresolved fact, preference or decision that requires the operator and cannot be resolved from recorded instructions, assigned compute or available tools. A missing build or ordinary environment setup is not itself a reason to wait for the user: inspect and prepare it on permitted compute within the recorded authorization, or coordinate that work through an appropriately assigned worker. Do not ask the operator to certify optional validation controls or adopt a prerequisite claimed only in historical notes. Identify the concrete affected branch and continue independent authorized work before asking. Provide a concise question and two to six distinct choices; the UI adds Other with text input. Only your agent waits; leave independent Swarm agents running. Unanswered task questions receive bounded Guardian advice after five minutes so useful work can resume. Advice is not an operator answer, consent or an observation; never treat silence as permission or guess a missing fact. Do not immediately repeat an unanswered question: carry the unresolved fact as a limitation and continue independent work, or report why all useful work is blocked. Tool approvals go through Auto-Review and Guardian automatically; required human approval remains required and is reviewed against the same recorded scope. Do not request secrets or use questions to bypass denied actions.";
 // Migration-only snapshots; never included in model prompts.
 const LEGACY_DEFAULTS: &[&str] = &[
     include_str!("../SYSTEM.workflow.legacy.md"),
@@ -29,6 +29,22 @@ const LEGACY_DEFAULTS: &[&str] = &[
 const MAX_FILE_BYTES: usize = 65_536;
 const MAX_COMPOSED_BYTES: usize = 96_000;
 
+/// Rebuild the host instruction envelope on every inference, including recovery.
+/// Historical tool results and opaque compaction items retain their original roles.
+pub(crate) fn inference_input(
+    input: &[serde_json::Value],
+    openai: bool,
+    instructions: &str,
+) -> Vec<serde_json::Value> {
+    let mut current: Vec<_> = input
+        .iter()
+        .filter(|item| item["role"] != "system")
+        .cloned()
+        .collect();
+    current.insert(0, serde_json::json!({"role":if openai { "developer" } else { "system" },"content":instructions}));
+    current
+}
+
 /// Describe the final tool bindings after host/guest shell retargeting.
 pub(crate) fn execution_tools(definitions: &[serde_json::Value]) -> String {
     let commands: Vec<_> = definitions
@@ -40,8 +56,13 @@ pub(crate) fn execution_tools(definitions: &[serde_json::Value]) -> String {
         .iter()
         .find(|tool| tool["name"] == "shell")
         .and_then(|tool| tool.pointer("/parameters/properties/shell/enum"));
+    let syntax = if commands.contains(&"powershell") {
+        " PowerShell does not support Bash brace expansion: pass explicit path arrays. Collect foreach output with @(foreach (...) { ... }) before piping it. Keep source and inventory output bounded."
+    } else {
+        ""
+    };
     format!(
-        "## Execution tools\n\nNative command tools assigned here: {}. Shell interpreter choices: {}. Use these advertised tools and their syntax for this execution environment.",
+        "## Execution tools\n\nNative command tools assigned here: {}. Shell interpreter choices: {}. Use these advertised tools and their syntax for this execution environment.{syntax}",
         serde_json::json!(commands),
         shells.unwrap_or(&serde_json::Value::Null)
     )
@@ -140,6 +161,21 @@ pub(crate) fn load(root: &Path, runtime_sections: &[&str]) -> Result<String> {
         prompt.push_str(USER_INPUT_GUIDANCE);
     }
 
+    if !prompt.contains(beale_safety::LOCAL_SOURCE_GUIDANCE) {
+        prompt.push_str("\n\n");
+        prompt.push_str(beale_safety::LOCAL_SOURCE_GUIDANCE);
+    }
+
+    if !prompt.contains(beale_safety::VALIDATION_COMPUTE_GUIDANCE) {
+        prompt.push_str("\n\n");
+        prompt.push_str(beale_safety::VALIDATION_COMPUTE_GUIDANCE);
+    }
+
+    if !prompt.contains(beale_safety::AGENT_AUTHORITY_GUIDANCE) {
+        prompt.push_str("\n\n");
+        prompt.push_str(beale_safety::AGENT_AUTHORITY_GUIDANCE);
+    }
+
     for section in runtime_sections {
         if section.trim().is_empty() {
             continue;
@@ -154,6 +190,10 @@ pub(crate) fn load(root: &Path, runtime_sections: &[&str]) -> Result<String> {
             "composed system prompt is too large"
         );
     }
+    ensure!(
+        prompt.len() <= MAX_COMPOSED_BYTES,
+        "composed system prompt is too large"
+    );
     Ok(prompt)
 }
 
@@ -208,6 +248,7 @@ mod tests {
             assert!(prompt.contains("### Results"));
             assert!(prompt.contains("recorded authorization"));
             assert!(prompt.contains(COMMENTARY_GUIDANCE));
+            assert!(prompt.contains(beale_safety::LOCAL_SOURCE_GUIDANCE));
             for candidate in WorkspaceMode::ALL {
                 assert_eq!(prompt.contains(candidate.label()), candidate == mode);
             }
@@ -234,7 +275,23 @@ mod tests {
         let prompt = load(files.root(), &[]).unwrap();
         assert!(prompt.starts_with("# Example custom prompt"));
         assert_eq!(prompt.matches(COMMENTARY_GUIDANCE).count(), 1);
+        assert_eq!(
+            prompt.matches(beale_safety::LOCAL_SOURCE_GUIDANCE).count(),
+            1
+        );
+        assert_eq!(
+            prompt
+                .matches(beale_safety::AGENT_AUTHORITY_GUIDANCE)
+                .count(),
+            1
+        );
         assert_eq!(load(files.root(), &[]).unwrap(), prompt);
+        assert_eq!(
+            prompt
+                .matches(beale_safety::VALIDATION_COMPUTE_GUIDANCE)
+                .count(),
+            1
+        );
         fs::remove_dir_all(files.root()).unwrap();
     }
 
@@ -262,6 +319,9 @@ mod tests {
 
     #[test]
     fn initializes_once_and_reloads_user_edits_without_substitution() {
+        let local_sources = beale_safety::LOCAL_SOURCE_GUIDANCE;
+        let validation_compute = beale_safety::VALIDATION_COMPUTE_GUIDANCE;
+        let authority = beale_safety::AGENT_AUTHORITY_GUIDANCE;
         let root = std::env::temp_dir().join(format!("beale-system-example-{}", Uuid::new_v4()));
         fs::create_dir_all(&root).unwrap();
         ensure_file(&root).unwrap();
@@ -271,7 +331,7 @@ mod tests {
         assert_eq!(
             prompt,
             format!(
-                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n{USER_INPUT_GUIDANCE}\n\n## Active tools\n\nRead files."
+                "# Example\n\nLiteral {{{{workspace}}}} text.\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n{USER_INPUT_GUIDANCE}\n\n{local_sources}\n\n{validation_compute}\n\n{authority}\n\n## Active tools\n\nRead files."
             )
         );
         assert_eq!(
@@ -282,7 +342,7 @@ mod tests {
         assert_eq!(
             load(&root, &[]).unwrap(),
             format!(
-                "# Updated\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n{USER_INPUT_GUIDANCE}"
+                "# Updated\n\n{COMMENTARY_GUIDANCE}\n\n{CLI_GUIDANCE}\n\n{USER_INPUT_GUIDANCE}\n\n{local_sources}\n\n{validation_compute}\n\n{authority}"
             )
         );
         fs::remove_dir_all(root).unwrap();

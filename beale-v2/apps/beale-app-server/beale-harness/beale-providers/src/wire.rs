@@ -18,7 +18,11 @@ use tokio_tungstenite::{
 
 mod anthropic;
 mod cache;
+mod compaction;
+mod http_diagnostics;
 mod recovery;
+mod structured;
+mod subscription;
 
 const MAX_EVENT_BYTES: usize = 1_048_576;
 const MAX_OUTPUT_BYTES: usize = 2_097_152;
@@ -29,6 +33,8 @@ const MAX_REASONING_SUMMARY_BYTES: usize = 16_384;
 // conversation and receipt have room without imposing an item-count limit.
 const MAX_RESPONSE_OUTPUT_BYTES: usize = beale_contracts::runner::MAX_FRAME_BYTES / 4;
 const MAX_TOOL_CALLS: usize = beale_contracts::runner::MAX_TOOLS;
+const BEALE_USER_AGENT: &str = concat!("Beale/", env!("CARGO_PKG_VERSION"));
+const CODEX_ORIGINATOR: &str = "beale";
 
 #[derive(Clone, Copy, Debug)]
 enum FailureKind {
@@ -46,6 +52,7 @@ struct ProviderFailure {
     param: Option<String>,
     issue: recovery::RequestIssue,
     response_id: Option<String>,
+    http: Option<http_diagnostics::HttpDiagnostics>,
 }
 
 impl fmt::Display for ProviderFailure {
@@ -56,6 +63,9 @@ impl fmt::Display for ProviderFailure {
         }
         if let Some(param) = &self.param {
             write!(formatter, " [param: {param}]")?;
+        }
+        if let Some(http) = &self.http {
+            write!(formatter, " {http}")?;
         }
         Ok(())
     }
@@ -177,6 +187,7 @@ fn terminal_failure(event: &Value, kind: FailureKind) -> ProviderFailure {
         issue: recovery::RequestIssue::classify(event, code),
         response_id: safe_diagnostic_id(event.pointer("/response/id").and_then(Value::as_str))
             .map(str::to_owned),
+        http: None,
         param: safe_param(
             event
                 .pointer("/response/error/param")
@@ -221,6 +232,7 @@ fn rejected_failure(status: u16, body: &[u8]) -> ProviderFailure {
                 recovery::RequestIssue::classify(value, code.as_deref())
             }),
         response_id: None,
+        http: Some(http_diagnostics::HttpDiagnostics::new(status, body)),
         code,
         param,
     }
@@ -248,7 +260,9 @@ fn safeguard_detail(detail: &Value, code: Option<&str>) -> bool {
     // and transport error codes must retain their own remediation.
     if !matches!(
         code.as_deref(),
-        None | Some("invalid_request_error" | "bad_request")
+        None | Some(
+            "invalid_request_error" | "invalid_prompt" | "invalid_response" | "bad_request"
+        )
     ) {
         return false;
     }
@@ -256,6 +270,7 @@ fn safeguard_detail(detail: &Value, code: Option<&str>) -> bool {
         .pointer("/response/error/message")
         .or_else(|| detail.pointer("/error/message"))
         .or_else(|| detail.get("message"))
+        .or_else(|| detail.get("detail"))
         .and_then(Value::as_str)
         .filter(|message| message.len() <= 8_192)
         .is_some_and(|message| {
@@ -266,6 +281,11 @@ fn safeguard_detail(detail: &Value, code: Option<&str>) -> bool {
                 "cyber safeguard",
                 "safety policy",
                 "safety reasons",
+                "prompt was flagged as potentially violating",
+                "prompt has been flagged as potentially violating",
+                "violating our usage policy",
+                "blocked by moderation",
+                "blocked by a moderation check",
             ]
             .iter()
             .any(|phrase| message.contains(phrase))
@@ -278,40 +298,65 @@ pub fn provider_error_safeguard(error: &anyhow::Error) -> bool {
         return matches!(failure.kind, FailureKind::Safeguard);
     }
     match error.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
-        Some(tokio_tungstenite::tungstenite::Error::Http(response)) => matches!(
-            rejected_failure(
-                response.status().as_u16(),
-                response.body().as_deref().unwrap_or_default()
-            )
-            .kind,
-            FailureKind::Safeguard
-        ),
+        Some(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            matches!(rejected_handshake(response).kind, FailureKind::Safeguard)
+        }
         _ => false,
     }
 }
 
+fn rejected_handshake(
+    response: &tokio_tungstenite::tungstenite::http::Response<Option<Vec<u8>>>,
+) -> ProviderFailure {
+    let mut failure = rejected_failure(
+        response.status().as_u16(),
+        response.body().as_deref().unwrap_or_default(),
+    );
+    if let Some(detail) = &mut failure.http {
+        detail.headers(response.headers());
+        detail.phase = http_diagnostics::HttpPhase::WebSocketUpgrade;
+    }
+    failure
+}
+
 async fn rejected_response(mut response: reqwest::Response) -> ProviderFailure {
     let status = response.status().as_u16();
+    let mut metadata = http_diagnostics::HttpDiagnostics::new(status, &[]);
+    metadata.headers(response.headers());
+    metadata.phase = http_diagnostics::HttpPhase::HttpResponse;
     let mut body = Vec::new();
-    if response
-        .content_length()
-        .is_none_or(|length| length <= 8_192)
-    {
-        while body.len() < 8_192 {
-            match response.chunk().await {
-                Ok(Some(chunk)) if body.len() + chunk.len() <= 8_192 => {
-                    body.extend_from_slice(&chunk)
+    let mut incomplete = false;
+    while body.len() < 8_193 {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let remaining = 8_193 - body.len();
+                body.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if chunk.len() > remaining {
+                    incomplete = true;
+                    break;
                 }
-                _ => break,
+            }
+            Ok(None) => break,
+            Err(_) => {
+                incomplete = true;
+                break;
             }
         }
     }
-    rejected_failure(status, &body)
+    let mut failure = rejected_failure(status, if incomplete { &[] } else { &body });
+    let mut shape = http_diagnostics::HttpDiagnostics::new(status, &body);
+    shape.truncated |= incomplete;
+    shape.copy_context_from(metadata);
+    failure.http = Some(shape);
+    failure
 }
 
 pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
     if provider_error_safeguard(error) {
         return false;
+    }
+    if let Some(shape) = error.downcast_ref::<structured::InvalidOutput>() {
+        return shape.retryable();
     }
     if matches!(
         error.downcast_ref::<tokio_tungstenite::tungstenite::Error>(),
@@ -326,20 +371,23 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
     let websocket_failure = error
         .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
         .and_then(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => Some(rejected_failure(
-                response.status().as_u16(),
-                response.body().as_deref().unwrap_or_default(),
-            )),
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                Some(rejected_handshake(response))
+            }
             _ => None,
         });
     if let Some(failure) = error
         .downcast_ref::<ProviderFailure>()
         .or(websocket_failure.as_ref())
     {
+        if matches!(failure.kind, FailureKind::Http(401 | 403)) {
+            return false;
+        }
         if matches!(
             failure.code.as_deref(),
             Some(
-                "insufficient_quota"
+                "invalid_prompt"
+                    | "insufficient_quota"
                     | "billing_hard_limit_reached"
                     | "billing_not_active"
                     | "invalid_api_key"
@@ -354,6 +402,7 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
             failure.code.as_deref(),
             Some(
                 "server_error"
+                    | "invalid_response"
                     | "server_is_overloaded"
                     | "rate_limit_exceeded"
                     | "overloaded_error"
@@ -382,6 +431,26 @@ pub fn provider_error_retryable(error: &anyhow::Error) -> bool {
     })
 }
 
+/// A rejected prompt must not enter transport/session retries. Policy blocks
+/// remain safeguards; other prompt rejections can be reported as blocked calls.
+pub fn provider_error_prompt_rejected(error: &anyhow::Error) -> bool {
+    let http = error
+        .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
+        .and_then(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                Some(rejected_handshake(response))
+            }
+            _ => None,
+        });
+    error
+        .downcast_ref::<ProviderFailure>()
+        .or(http.as_ref())
+        .is_some_and(|failure| {
+            failure.code.as_deref() == Some("invalid_prompt")
+                && !matches!(failure.kind, FailureKind::Safeguard)
+        })
+}
+
 /// Whether OpenAI selected a different Cyber program than the explicit request.
 pub fn provider_error_daybreak_mismatch(error: &anyhow::Error) -> bool {
     error.downcast_ref::<DaybreakSelectionError>().is_some()
@@ -391,24 +460,30 @@ pub fn provider_error_rate_limited(error: &anyhow::Error) -> bool {
     let websocket_failure = error
         .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
         .and_then(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => Some(rejected_failure(
-                response.status().as_u16(),
-                response.body().as_deref().unwrap_or_default(),
-            )),
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                Some(rejected_handshake(response))
+            }
             _ => None,
         });
     error
         .downcast_ref::<ProviderFailure>()
         .or(websocket_failure.as_ref())
         .is_some_and(|failure| {
-            matches!(failure.kind, FailureKind::Http(429))
-                || failure.code.as_deref() == Some("rate_limit_exceeded")
+            failure.code.as_deref() != Some("invalid_prompt")
+                && !matches!(failure.kind, FailureKind::Safeguard)
+                && (matches!(failure.kind, FailureKind::Http(429))
+                    || failure.code.as_deref() == Some("rate_limit_exceeded"))
         })
 }
 
 pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow::Error) -> String {
     if provider_error_safeguard(error) {
         return "The provider stopped this request with a safety safeguard.".into();
+    }
+    if let Some(shape) = error.downcast_ref::<structured::InvalidOutput>() {
+        return format!(
+            "The provider did not return one complete final structured answer ({shape})."
+        );
     }
     if provider == Provider::OpenAi
         && mode == AuthMode::Subscription
@@ -430,10 +505,9 @@ pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow
     let websocket_failure = error
         .downcast_ref::<tokio_tungstenite::tungstenite::Error>()
         .and_then(|error| match error {
-            tokio_tungstenite::tungstenite::Error::Http(response) => Some(rejected_failure(
-                response.status().as_u16(),
-                response.body().as_deref().unwrap_or_default(),
-            )),
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                Some(rejected_handshake(response))
+            }
             _ => None,
         });
     let Some(failure) = error
@@ -477,8 +551,12 @@ pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow
         && mode == AuthMode::Subscription
         && failure.code.as_deref() == Some("access_program_not_enabled")
     {
-        return "Daybreak access is not enabled for this Codex account and selected model."
-            .to_owned();
+        return if matches!(failure.kind, FailureKind::Http(403)) {
+            "Daybreak access is not enabled for this Codex account and selected model (HTTP 403)."
+        } else {
+            "Daybreak access is not enabled for this Codex account and selected model."
+        }
+        .to_owned();
     }
     if matches!(failure.kind, FailureKind::Failed)
         && provider == Provider::OpenAi
@@ -506,14 +584,45 @@ pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow
         FailureKind::Http(401) => {
             "The provider sign-in was rejected. Reconnect this provider.".to_owned()
         }
-        FailureKind::Http(403)
-            if provider == Provider::OpenAi && mode == AuthMode::Subscription =>
-        {
-            "OpenAI denied this Codex request. Check the Codex account, model, and Daybreak access."
-                .to_owned()
-        }
         FailureKind::Http(403) => {
-            "The provider denied this request for the selected account or model.".to_owned()
+            let reason = if failure
+                .http
+                .as_ref()
+                .is_some_and(|http| http.edge_challenge)
+            {
+                "The HTTP response identifies an edge challenge."
+            } else {
+                match failure.issue {
+                    recovery::RequestIssue::ProgramUnsupported => {
+                        "The response identifies an unsupported model/Daybreak-program combination."
+                    }
+                    recovery::RequestIssue::Access => {
+                        "The response identifies a credentials or access-permission problem."
+                    }
+                    recovery::RequestIssue::Quota => {
+                        "The response identifies a billing or usage limit."
+                    }
+                    _ => "The response did not identify a recognized cause.",
+                }
+            };
+            let source = if provider == Provider::OpenAi && mode == AuthMode::Subscription {
+                "OpenAI rejected this Codex request"
+            } else {
+                "The provider rejected this request"
+            };
+            if failure
+                .http
+                .as_ref()
+                .is_some_and(|http| http.phase == http_diagnostics::HttpPhase::WebSocketUpgrade)
+            {
+                format!(
+                    "The provider refused the WebSocket upgrade (HTTP 403) before this inference payload was sent. {reason} See app-server diagnostics; the request was not retried."
+                )
+            } else {
+                format!(
+                    "{source} (HTTP 403). {reason} See app-server diagnostics; the request was not retried."
+                )
+            }
         }
         FailureKind::Http(429) => {
             "The provider rate limit was reached. Try again shortly.".to_owned()
@@ -536,6 +645,10 @@ pub fn provider_error_message(provider: Provider, mode: AuthMode, error: &anyhow
             "The provider stream closed before completing the turn. Try again.".to_owned()
         }
     }
+}
+
+pub(crate) fn openai_supports_subscription_blue(model: &str) -> bool {
+    matches!(model, "gpt-6-astra" | "gpt-6.1-sol")
 }
 
 pub(crate) fn openai_requires_daybreak_red(model: &str) -> bool {
@@ -589,9 +702,11 @@ fn request_cyber_program(
         if model == "gpt-6.3-astra" {
             return Err(DaybreakAccessError.into());
         }
-        // Codex grants GPT-6 Astra Daybreak Blue to selected individual accounts.
+        // Codex grants these models Daybreak Blue to selected individual accounts.
         // API-key projects still follow the API organization approval table.
-        if auth_mode == AuthMode::Subscription && daybreak_mode == "blue" && model == "gpt-6-astra"
+        if auth_mode == AuthMode::Subscription
+            && daybreak_mode == "blue"
+            && openai_supports_subscription_blue(model)
         {
             return Ok(Some("daybreak_blue"));
         }
@@ -644,9 +759,68 @@ pub struct InferenceRequest {
     pub research_mode: beale_contracts::workspace_mode::WorkspaceMode,
 }
 
+/// Host-supplied output contract. It changes response formatting, not authority.
+#[derive(Clone, Copy)]
+pub struct ResponseSchema<'a> {
+    pub name: &'a str,
+    pub schema: &'a Value,
+}
+
+impl ResponseSchema<'_> {
+    fn validate(self) -> Result<()> {
+        ensure!(
+            !self.name.is_empty()
+                && self.name.len() <= 64
+                && self
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                && self.schema.is_object()
+                && self.schema.to_string().len() <= 65_536,
+            "invalid response schema"
+        );
+        Ok(())
+    }
+}
+
+fn apply_response_schema(body: &mut Value, schema: Option<ResponseSchema<'_>>) {
+    if let Some(schema) = schema {
+        body["text"]["format"] = json!({
+            "type":"json_schema", "name":schema.name,
+            "strict":true, "schema":schema.schema,
+        });
+    }
+}
+
+fn structured_refusal(step: &ProviderStep) -> bool {
+    step.continuation.iter().any(|item| {
+        item["content"]
+            .as_array()
+            .is_some_and(|content| content.iter().any(|part| part["type"] == "refusal"))
+    })
+}
+
+fn check_structured_response(step: &ProviderStep, structured: bool) -> Result<()> {
+    if structured && structured_refusal(step) {
+        return Err(ProviderFailure {
+            kind: FailureKind::Safeguard,
+            code: Some("refusal".into()),
+            param: None,
+            issue: recovery::RequestIssue::Unspecified,
+            response_id: step.response_id.clone(),
+            http: None,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
 pub struct ToolStepRequest<'a> {
+    pub response_schema: Option<ResponseSchema<'a>>,
     pub model: &'a str,
     pub input: &'a [Value],
+    pub context_usage: Option<beale_contracts::inference::ContextUsage>,
     pub tools: &'a [Value],
     pub instructions: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
@@ -678,6 +852,8 @@ pub struct ToolCall {
 
 #[derive(Clone, Debug)]
 pub struct ProviderStep {
+    /// A maintenance result, checkpointed before the next model inference.
+    pub compacted_input: Option<Vec<Value>>,
     pub text: String,
     pub calls: Vec<ToolCall>,
     pub reasoning_summaries: Vec<String>,
@@ -913,6 +1089,7 @@ fn route(provider: Provider, mode: AuthMode) -> Route {
 
 pub struct ProviderClient {
     http: reqwest::Client,
+    subscription_connections: subscription::pool::Pool,
 }
 
 /// Connection-local Responses continuation. A disconnected socket cannot reuse a
@@ -923,6 +1100,11 @@ pub struct OpenAiConnection {
     previous_response_id: Option<String>,
     known_input: Vec<Value>,
     known_tools: Vec<Value>,
+    scope: Option<[u8; 32]>,
+    sse_until: Option<tokio::time::Instant>,
+    socket_request_id: Option<String>,
+    upstream_request_id: Option<String>,
+    known_options: Option<[u8; 32]>,
 }
 
 impl OpenAiConnection {
@@ -947,6 +1129,9 @@ fn websocket_body(mut body: Value, input: &[Value], previous_response_id: Option
 
 fn openai_socket_request(token: &str) -> Result<tokio_tungstenite::tungstenite::http::Request<()>> {
     let mut request = "wss://api.openai.com/v1/responses".into_client_request()?;
+    request
+        .headers_mut()
+        .insert("user-agent", HeaderValue::from_static(BEALE_USER_AGENT));
     request.headers_mut().insert(
         "Authorization",
         HeaderValue::from_str(&format!("Bearer {token}"))?,
@@ -977,59 +1162,28 @@ async fn read_openai_socket<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let events = futures_util::stream::unfold(
-        (socket, requested_cyber_program),
-        |(socket, requested_cyber_program)| async move {
-            loop {
-                let event = socket.next().await?;
-                match event {
-                    Ok(Message::Text(value)) => {
-                        if let Ok(event) = serde_json::from_str::<Value>(&value)
-                            && matches!(
-                                event["type"].as_str(),
-                                Some("response.created" | "response.completed")
-                            )
-                            && let Some(selected) =
-                                event["response"]["access_programs"]["cyber"].as_str()
-                            && Some(selected) != requested_cyber_program
-                        {
-                            return Some((
-                                Err(DaybreakSelectionError {
-                                    requested: requested_cyber_program.unwrap_or("none").to_owned(),
-                                    selected: safe_code(Some(selected))
-                                        .unwrap_or_else(|| "unknown".to_owned()),
-                                    phase: if event["type"] == "response.created" {
-                                        "created"
-                                    } else {
-                                        "completed"
-                                    },
-                                    response_id: safe_diagnostic_id(
-                                        event["response"]["id"].as_str(),
-                                    )
-                                    .map(str::to_owned),
-                                }
-                                .into()),
-                                (socket, requested_cyber_program),
-                            ));
-                        }
-                        return Some((
-                            Ok(format!("data: {value}\n\n").into_bytes()),
-                            (socket, requested_cyber_program),
-                        ));
-                    }
-                    Ok(Message::Close(_)) => return None,
-                    Ok(_) => continue,
-                    Err(error) => {
-                        return Some((
-                            Err(anyhow::Error::from(error)),
-                            (socket, requested_cyber_program),
-                        ));
-                    }
+    let events = futures_util::stream::unfold(socket, |socket| async move {
+        loop {
+            let event = socket.next().await?;
+            match event {
+                Ok(Message::Text(value)) => {
+                    return Some((Ok(format!("data: {value}\n\n").into_bytes()), socket));
+                }
+                Ok(Message::Close(_)) => return None,
+                Ok(_) => continue,
+                Err(error) => {
+                    return Some((Err(anyhow::Error::from(error)), socket));
                 }
             }
-        },
-    );
-    read_tool_events(events, WireShape::Responses, progress).await
+        }
+    });
+    read_tool_events_with_program(
+        events,
+        WireShape::Responses,
+        progress,
+        requested_cyber_program,
+    )
+    .await
 }
 
 fn codex_request_body(request: ToolStepRequest<'_>, cyber_program: Option<&str>) -> Value {
@@ -1045,8 +1199,8 @@ fn codex_request_body(request: ToolStepRequest<'_>, cyber_program: Option<&str>)
             cyber_program,
         },
     );
-    // Match v1's Codex Responses wire shape. The Codex backend expects plain
-    // function tools and a complete input on every request.
+    // Prepare complete Codex input for SSE and disconnected-socket replay.
+    // A live WebSocket may send only the suffix of an established continuation.
     body["tools"] = json!(
         request
             .tools
@@ -1064,6 +1218,7 @@ fn codex_request_body(request: ToolStepRequest<'_>, cyber_program: Option<&str>)
             .unwrap_or("You are a helpful assistant.")
     );
     body["text"] = json!({"verbosity":"low"});
+    apply_response_schema(&mut body, request.response_schema);
     body["tool_choice"] = json!("auto");
     body["parallel_tool_calls"] = json!(true);
     if let Some(key) = cache::codex_affinity(request.model, request.input) {
@@ -1094,13 +1249,18 @@ impl ProviderClient {
         progress: Option<&mpsc::Sender<ProviderProgress>>,
         connection: &mut OpenAiConnection,
     ) -> Result<ProviderStep> {
+        if let Some(schema) = request.response_schema {
+            schema.validate()?;
+        }
         ensure!(
             !request.model.is_empty() && request.model.len() <= 200,
             "invalid model name"
         );
         ensure!(!request.input.is_empty(), "empty provider input");
         if mode == AuthMode::Subscription {
-            return self.codex_tool_step(request, store, progress).await;
+            return self
+                .codex_tool_step(request, store, progress, connection)
+                .await;
         }
         let (input, tools) = cache::prepare(request.model, request.input, request.tools);
         let request = ToolStepRequest {
@@ -1118,6 +1278,9 @@ impl ProviderClient {
         for attempt in 0..2 {
             let step = async {
                 let token = self.token(Provider::OpenAi, mode, store).await?;
+                connection.bind_scope(subscription::connection_scope(
+                    "api_websocket", &token, "", &json!({"model":request.model,"instructions":request.instructions,"cyber_program":cyber_program}),
+                ));
                 if connection.socket.is_none() {
                     let handshake = openai_socket_request(&token)?;
                     let (socket, _) = tokio::time::timeout(
@@ -1128,10 +1291,7 @@ impl ProviderClient {
                     .context("OpenAI WebSocket connection timed out")?
                     .map_err(|error| match error {
                         tokio_tungstenite::tungstenite::Error::Http(response) => {
-                            anyhow::Error::new(rejected_failure(
-                                response.status().as_u16(),
-                                response.body().as_deref().unwrap_or_default(),
-                            ))
+                            anyhow::Error::new(rejected_handshake(&response))
                         }
                         other => other.into(),
                     })?;
@@ -1146,7 +1306,7 @@ impl ProviderClient {
                 } else {
                     request.input
                 };
-                let body = tool_request_body(
+                let mut body = tool_request_body(
                     Provider::OpenAi,
                     WireShape::Responses,
                     request.model,
@@ -1158,6 +1318,7 @@ impl ProviderClient {
                         cyber_program,
                     },
                 );
+                apply_response_schema(&mut body, request.response_schema);
                 let payload = websocket_body(
                     body,
                     new_input,
@@ -1200,33 +1361,207 @@ impl ProviderClient {
         bail!("OpenAI WebSocket recovery failed")
     }
 
-    async fn codex_tool_step(
+    async fn pooled_codex_tool_step(
         &self,
         request: ToolStepRequest<'_>,
         store: &CredentialStore,
         progress: Option<&mpsc::Sender<ProviderProgress>>,
     ) -> Result<ProviderStep> {
+        if let Some(schema) = request.response_schema {
+            schema.validate()?;
+        }
+        ensure!(
+            !request.model.is_empty() && request.model.len() <= 200,
+            "invalid model name"
+        );
+        ensure!(!request.input.is_empty(), "empty provider input");
         let credential = crate::codex::credential()?;
-        let model = request.model;
-        let cyber_program = request_cyber_program(
+        let program = request_cyber_program(
             Provider::OpenAi,
             AuthMode::Subscription,
-            model,
+            request.model,
             store,
             request.research_mode,
         )?;
+        self.pooled_codex_step_at(
+            request,
+            &credential,
+            program,
+            progress,
+            route(Provider::OpenAi, AuthMode::Subscription).endpoint,
+        )
+        .await
+    }
+
+    async fn pooled_codex_step_at(
+        &self,
+        request: ToolStepRequest<'_>,
+        credential: &crate::codex::CodexCredential,
+        program: Option<&str>,
+        progress: Option<&mpsc::Sender<ProviderProgress>>,
+        endpoint: &str,
+    ) -> Result<ProviderStep> {
+        let body = codex_request_body(request, program);
+        let key = subscription::connection_scope(
+            endpoint,
+            &credential.access_token,
+            &credential.account_id,
+            &body,
+        );
+        let mut lease = self.subscription_connections.lease(key);
+        // Generic calls have no stable agent/session identity. Share transport,
+        // never a previous response; explicitly owned connections retain deltas.
+        lease.discard_continuation();
+        self.codex_step_at(request, credential, program, progress, endpoint, &mut lease)
+            .await
+    }
+
+    async fn codex_tool_step(
+        &self,
+        request: ToolStepRequest<'_>,
+        store: &CredentialStore,
+        progress: Option<&mpsc::Sender<ProviderProgress>>,
+        connection: &mut OpenAiConnection,
+    ) -> Result<ProviderStep> {
+        let credential = crate::codex::credential()?;
+        let cyber_program = request_cyber_program(
+            Provider::OpenAi,
+            AuthMode::Subscription,
+            request.model,
+            store,
+            request.research_mode,
+        )?;
+        self.codex_step_at(
+            request,
+            &credential,
+            cyber_program,
+            progress,
+            route(Provider::OpenAi, AuthMode::Subscription).endpoint,
+            connection,
+        )
+        .await
+    }
+
+    async fn codex_step_at(
+        &self,
+        request: ToolStepRequest<'_>,
+        credential: &crate::codex::CodexCredential,
+        cyber_program: Option<&str>,
+        progress: Option<&mpsc::Sender<ProviderProgress>>,
+        endpoint: &str,
+        connection: &mut OpenAiConnection,
+    ) -> Result<ProviderStep> {
+        let budget = compaction::budget(request.model);
+        if compaction::estimated_tokens(&request) >= budget.compact_at {
+            connection.reset_stream();
+            return self
+                .codex_compact(request, credential, cyber_program, endpoint, connection)
+                .await;
+        }
+        match self
+            .codex_infer(
+                request,
+                subscription::Subscription {
+                    credential,
+                    cyber_program,
+                    endpoint,
+                },
+                progress,
+                connection,
+            )
+            .await
+        {
+            Err(error) if compaction::context_limit(&error) => {
+                connection.reset_stream();
+                self.codex_compact(request, credential, cyber_program, endpoint, connection)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn codex_compact(
+        &self,
+        request: ToolStepRequest<'_>,
+        credential: &crate::codex::CodexCredential,
+        cyber_program: Option<&str>,
+        endpoint: &str,
+        connection: &mut OpenAiConnection,
+    ) -> Result<ProviderStep> {
+        let mut bounded = request.input.to_vec();
+        beale_contracts::inference::bound_tool_outputs(&mut bounded);
+        let request = ToolStepRequest {
+            input: &bounded,
+            context_usage: None,
+            ..request
+        };
+        let mut limit = compaction::budget(request.model).usable;
+        for attempt in 0..3 {
+            let end = compaction::prefix_end(&request, limit)?;
+            let mut input = request.input[..end].to_vec();
+            input.push(json!({"type":"compaction_trigger"}));
+            connection.reset_stream();
+            let result = self
+                .codex_infer(
+                    ToolStepRequest {
+                        input: &input,
+                        context_usage: None,
+                        response_schema: None,
+                        ..request
+                    },
+                    subscription::Subscription {
+                        credential,
+                        cyber_program,
+                        endpoint,
+                    },
+                    None,
+                    connection,
+                )
+                .await;
+            connection.reset_stream();
+            match result {
+                Ok(mut step) => {
+                    let replacement = compaction::replacement(request.input, end, &step)?;
+                    compaction::validate_progress(&request, &replacement)?;
+                    step.compacted_input = Some(replacement);
+                    step.text.clear();
+                    step.calls.clear();
+                    step.continuation.clear();
+                    step.reasoning_summaries.clear();
+                    return Ok(step);
+                }
+                Err(error) if attempt < 2 && compaction::context_limit(&error) => {
+                    limit /= 2;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        bail!("Backend context compaction failed")
+    }
+
+    async fn codex_send(
+        &self,
+        request: ToolStepRequest<'_>,
+        credential: &crate::codex::CodexCredential,
+        cyber_program: Option<&str>,
+        progress: Option<&mpsc::Sender<ProviderProgress>>,
+        endpoint: &str,
+        initial_attempt: u8,
+    ) -> Result<ProviderStep> {
+        let model = request.model;
         let body = codex_request_body(request, cyber_program);
-        recovery::subscription_step(|attempt| {
+        recovery::subscription_step(initial_attempt, |attempt| {
             let body = &body;
             let credential = &credential;
             async move {
                 let client_request_id = uuid::Uuid::new_v4().to_string();
                 let response = self
                     .http
-                    .post(route(Provider::OpenAi, AuthMode::Subscription).endpoint)
+                    .post(endpoint)
                     .bearer_auth(&credential.access_token)
                     .header("ChatGPT-Account-Id", &credential.account_id)
-                    .header("originator", "pi")
+                    .header("originator", CODEX_ORIGINATOR)
+                    .header("User-Agent", BEALE_USER_AGENT)
                     .header("x-client-request-id", &client_request_id)
                     .header("OpenAI-Beta", "responses=experimental")
                     .header("Accept", "text/event-stream")
@@ -1234,7 +1569,21 @@ impl ProviderClient {
                     .json(body)
                     .send()
                     .await
-                    .context("Codex provider request failed")?;
+                    .context("Codex provider request failed");
+                let response = match response {
+                    Ok(response) => response,
+                    Err(error) => {
+                        recovery::log_failure(
+                            &error,
+                            "codex_sse",
+                            attempt,
+                            &client_request_id,
+                            None,
+                            body,
+                        );
+                        return Err(error);
+                    }
+                };
                 let upstream_request_id = response
                     .headers()
                     .get("x-request-id")
@@ -1245,6 +1594,7 @@ impl ProviderClient {
                     let error = rejected_response(response).await.into();
                     recovery::log_failure(
                         &error,
+                        "codex_sse",
                         attempt,
                         &client_request_id,
                         upstream_request_id.as_deref(),
@@ -1262,6 +1612,7 @@ impl ProviderClient {
                 if let Err(error) = &result {
                     recovery::log_failure(
                         error,
+                        "codex_sse",
                         attempt,
                         &client_request_id,
                         upstream_request_id.as_deref(),
@@ -1305,9 +1656,11 @@ impl ProviderClient {
     pub fn new() -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
+                .user_agent(BEALE_USER_AGENT)
                 .timeout(std::time::Duration::from_secs(120))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
+            subscription_connections: subscription::pool::Pool::default(),
         })
     }
 
@@ -1369,6 +1722,23 @@ impl ProviderClient {
         request: &InferenceRequest,
         store: &CredentialStore,
     ) -> Result<String> {
+        self.infer_with_schema(provider, mode, request, store, None)
+            .await
+    }
+
+    /// OpenAI's response schema is sent on both WebSocket and SSE. Other
+    /// adapters retain the supplied prompt contract and host-side validation.
+    pub async fn infer_with_schema(
+        &self,
+        provider: Provider,
+        mode: AuthMode,
+        request: &InferenceRequest,
+        store: &CredentialStore,
+        response_schema: Option<ResponseSchema<'_>>,
+    ) -> Result<String> {
+        if let Some(schema) = response_schema {
+            schema.validate()?;
+        }
         ensure!(
             !request.model.trim().is_empty() && request.model.len() <= 200,
             "invalid model name"
@@ -1396,25 +1766,40 @@ impl ProviderClient {
                 input.insert(0, json!({"role":"developer","content":instructions}));
             }
         }
-        Ok(self
-            .tool_step(
-                provider,
-                mode,
-                ToolStepRequest {
-                    model: &request.model,
-                    input: &input,
-                    tools: &[],
-                    instructions: (provider != Provider::OpenAi && !instructions.is_empty())
-                        .then_some(instructions.as_str()),
-                    reasoning_effort: None,
-                    workspace_root: None,
-                    research_mode: request.research_mode,
-                },
-                store,
-                None,
-            )
-            .await?
-            .text)
+        for _ in 0..8 {
+            let step_request = ToolStepRequest {
+                response_schema: response_schema.filter(|_| provider == Provider::OpenAi),
+                context_usage: None,
+                model: &request.model,
+                input: &input,
+                tools: &[],
+                instructions: (provider != Provider::OpenAi && !instructions.is_empty())
+                    .then_some(instructions.as_str()),
+                reasoning_effort: None,
+                workspace_root: None,
+                research_mode: request.research_mode,
+            };
+            let step = if provider == Provider::OpenAi && mode == AuthMode::Subscription {
+                self.pooled_codex_tool_step(step_request, store, None)
+                    .await?
+            } else {
+                self.tool_step(provider, mode, step_request, store, None)
+                    .await?
+            };
+            if let Some(compacted) = step.compacted_input {
+                input = compacted;
+                if provider == Provider::OpenAi && !instructions.is_empty() {
+                    input.insert(0, json!({"role":"developer","content":instructions}));
+                }
+            } else {
+                check_structured_response(&step, response_schema.is_some())?;
+                if response_schema.is_some() && provider == Provider::OpenAi {
+                    return structured::text(&step);
+                }
+                return Ok(step.text);
+            }
+        }
+        bail!("Backend context compaction did not converge")
     }
 
     pub async fn tool_step(
@@ -1425,6 +1810,9 @@ impl ProviderClient {
         store: &CredentialStore,
         progress: Option<&mpsc::Sender<ProviderProgress>>,
     ) -> Result<ProviderStep> {
+        if provider == Provider::OpenAi && mode == AuthMode::Subscription {
+            return self.pooled_codex_tool_step(request, store, progress).await;
+        }
         if provider == Provider::OpenAi {
             return self
                 .openai_tool_step(
@@ -1545,6 +1933,7 @@ async fn read_tool_stream_with_program(
     read_tool_events_with_program(stream, shape, progress, requested_cyber_program).await
 }
 
+#[cfg(test)]
 async fn read_tool_events<S>(
     stream: S,
     shape: WireShape,
@@ -1811,6 +2200,7 @@ where
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into());
     }
@@ -1846,6 +2236,7 @@ where
                 }
             }
             Ok(ProviderStep {
+                compacted_input: None,
                 text,
                 calls,
                 reasoning_summaries,
@@ -1871,6 +2262,7 @@ where
                 ]
             };
             Ok(ProviderStep {
+                compacted_input: None,
                 text,
                 calls,
                 reasoning_summaries: Vec::new(),
@@ -2020,6 +2412,7 @@ fn apply_chat_event(
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into());
     }
@@ -2402,6 +2795,7 @@ mod tests {
                 param: None,
                 issue: recovery::RequestIssue::Unspecified,
                 response_id: None,
+                http: None,
             }
             .into();
             assert!(provider_error_retryable(&error));
@@ -2413,6 +2807,7 @@ mod tests {
                 param: None,
                 issue: recovery::RequestIssue::Unspecified,
                 response_id: None,
+                http: None,
             }
             .into();
             assert!(!provider_error_retryable(&error));
@@ -2426,6 +2821,7 @@ mod tests {
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into();
         assert!(provider_error_retryable(&stream_ended));
@@ -2447,6 +2843,7 @@ mod tests {
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into();
         assert!(provider_error_retryable(&overloaded));
@@ -2525,6 +2922,7 @@ mod tests {
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into();
         assert_eq!(
@@ -2538,6 +2936,7 @@ mod tests {
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into();
         assert!(provider_error_rate_limited(&coded));
@@ -2562,7 +2961,7 @@ mod tests {
             tokio_tungstenite::tungstenite::Error::Http(Box::new(response)).into();
         assert_eq!(
             provider_error_message(Provider::OpenAi, AuthMode::Subscription, &error),
-            "OpenAI denied this Codex request. Check the Codex account, model, and Daybreak access."
+            "The provider refused the WebSocket upgrade (HTTP 403) before this inference payload was sent. The response did not identify a recognized cause. See app-server diagnostics; the request was not retried."
         );
         let denial = rejected_failure(
             403,
@@ -2576,7 +2975,7 @@ mod tests {
                 AuthMode::Subscription,
                 &anyhow::Error::new(denial)
             ),
-            "Daybreak access is not enabled for this Codex account and selected model."
+            "Daybreak access is not enabled for this Codex account and selected model (HTTP 403)."
         );
         let error = anyhow::anyhow!("too many provider output items");
         assert_eq!(
@@ -2879,6 +3278,8 @@ mod tests {
         ];
         let body = codex_request_body(
             ToolStepRequest {
+                context_usage: None,
+                response_schema: None,
                 model: "gpt-6-sol",
                 input: &input,
                 tools: &tools,
@@ -2976,6 +3377,7 @@ mod tests {
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into();
         assert!(recoverable_socket_error(&disconnected));
@@ -2991,6 +3393,7 @@ mod tests {
             param: None,
             issue: recovery::RequestIssue::Unspecified,
             response_id: None,
+            http: None,
         }
         .into();
         assert!(!recoverable_socket_error(&rejected));
@@ -3164,27 +3567,29 @@ mod tests {
             .unwrap(),
             Some("daybreak_blue")
         );
-        assert_eq!(
-            request_cyber_program(
-                Provider::OpenAi,
-                AuthMode::Subscription,
-                "gpt-6-astra",
-                &store,
-                beale_contracts::workspace_mode::WorkspaceMode::Security,
-            )
-            .unwrap(),
-            Some("daybreak_blue")
-        );
-        assert!(
-            request_cyber_program(
-                Provider::OpenAi,
-                AuthMode::ApiKey,
-                "gpt-6-astra",
-                &store,
-                beale_contracts::workspace_mode::WorkspaceMode::Security
-            )
-            .is_err()
-        );
+        for model in ["gpt-6-astra", "gpt-6.1-sol"] {
+            assert_eq!(
+                request_cyber_program(
+                    Provider::OpenAi,
+                    AuthMode::Subscription,
+                    model,
+                    &store,
+                    beale_contracts::workspace_mode::WorkspaceMode::Security,
+                )
+                .unwrap(),
+                Some("daybreak_blue")
+            );
+            assert!(
+                request_cyber_program(
+                    Provider::OpenAi,
+                    AuthMode::ApiKey,
+                    model,
+                    &store,
+                    beale_contracts::workspace_mode::WorkspaceMode::Security
+                )
+                .is_err()
+            );
+        }
         store.save_daybreak_mode("red").unwrap();
         assert_eq!(
             request_cyber_program(
@@ -3562,6 +3967,8 @@ mod tests {
             .openai_tool_step(
                 AuthMode::Subscription,
                 ToolStepRequest {
+                    context_usage: None,
+                    response_schema: None,
                     model: "gpt-5.6-sol",
                     input: &input,
                     tools: &tools,

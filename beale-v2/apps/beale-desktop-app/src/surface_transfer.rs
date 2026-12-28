@@ -24,7 +24,7 @@ fn choose(state: &mut State, tx: &mut Tx, import: bool) {
     let Some(id) = state.workspace_id else { return };
     let options = FileDialogOptions {
         title: if import {
-            "Import Surface Map Copy"
+            "Import Map"
         } else {
             "Export Surface Map"
         }

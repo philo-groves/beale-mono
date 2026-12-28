@@ -18,14 +18,14 @@ use tokio::net::TcpListener;
 mod auth;
 
 mod features;
+mod runtime;
 #[cfg(windows)]
 mod tray;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let path = beale_host_log::init("app-server")?;
     beale_host_log::info!("app-server starting; log file: {}", path.display());
-    let result = run().await;
+    let result = runtime::build()?.block_on(run());
     if let Err(error) = &result {
         beale_host_log::error!("app-server exited with an error: {error:#}");
     }

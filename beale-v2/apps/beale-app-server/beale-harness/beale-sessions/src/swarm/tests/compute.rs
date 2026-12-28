@@ -23,6 +23,19 @@ fn snapshot(ram: u64, disk: u64) -> Snapshot {
 
 #[test]
 fn local_only_and_child_purpose_do_not_inherit_the_lead_guest_route() {
+    // Validation does not need any virtualization inventory for Local Only.
+    assert!(
+        allocation::runs_on_host(
+            &Inventory {
+                clusters: vec![],
+                containers: vec![]
+            },
+            &Selection::default(),
+            "workspace-example",
+            Purpose::Validation
+        )
+        .unwrap()
+    );
     let guest = cluster(vec![MemberId::Vm {
         host: "local".into(),
         id: "vm-example".into(),
@@ -1463,6 +1476,7 @@ async fn shouts_cross_origins_on_one_resource_but_not_other_resources() {
         Ok(())
     }).unwrap();
     let post = Request::ShoutPost {
+        priority: beale_contracts::swarm::MessagePriority::Urgent,
         assignment_id: "assignment-a-example".into(),
         operation_id: "operation-example".into(),
         agent_id: "agent-a-example".into(),
@@ -1479,7 +1493,12 @@ async fn shouts_cross_origins_on_one_resource_but_not_other_resources() {
         panic!("expected Shout receipt")
     };
     assert_eq!(replay, first);
+    assert_eq!(
+        first.priority,
+        beale_contracts::swarm::MessagePriority::Urgent
+    );
     let read = |assignment: &str| Request::ShoutRead {
+        priority: None,
         assignment_id: assignment.into(),
         after_sequence: 0,
         limit: 10,
@@ -1493,6 +1512,38 @@ async fn shouts_cross_origins_on_one_resource_but_not_other_resources() {
     };
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0].message, "Synthetic resource notice");
+    assert_eq!(
+        page.messages[0].priority,
+        beale_contracts::swarm::MessagePriority::Urgent
+    );
+    let filtered = |priority| Request::ShoutRead {
+        assignment_id: "assignment-b-example".into(),
+        after_sequence: 0,
+        limit: 10,
+        priority: Some(priority),
+    };
+    let Response::Shouts { page: urgent } = host
+        .call(
+            "origin-b",
+            filtered(beale_contracts::swarm::MessagePriority::Urgent),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected urgent page")
+    };
+    assert_eq!(urgent.messages.len(), 1);
+    let Response::Shouts { page: standard } = host
+        .call(
+            "origin-b",
+            filtered(beale_contracts::swarm::MessagePriority::Standard),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected standard page")
+    };
+    assert!(standard.messages.is_empty());
     let Response::Shouts { page } = host
         .call("origin-c", read("assignment-c-example"))
         .await
@@ -1557,6 +1608,7 @@ async fn container_shouts_share_fixed_instances_and_isolate_scaled_instances() {
         host.call(
             owner,
             Request::ShoutPost {
+                priority: Default::default(),
                 assignment_id: format!("assignment-{owner}"),
                 operation_id: "notice-example".into(),
                 agent_id: format!("agent-{owner}"),
@@ -1568,6 +1620,7 @@ async fn container_shouts_share_fixed_instances_and_isolate_scaled_instances() {
         .unwrap();
     }
     let read = |owner: &str| Request::ShoutRead {
+        priority: None,
         assignment_id: format!("assignment-{owner}"),
         after_sequence: 0,
         limit: 10,

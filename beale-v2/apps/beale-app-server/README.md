@@ -1,12 +1,40 @@
 # Beale App Server
 
+OpenAI Auto-Review and Guardian request strict JSON-schema responses on WebSocket and SSE, including read-only inspection and Guardian questions. The host still validates every decision, reason, file range and question; the schema never authorizes a tool. Explicit structured refusals remain terminal provider safeguards. Other providers retain prompt-based formatting and the same host validation.
+
+Structured review parses the completed assistant final-answer message, not concatenated streaming text. Explicit commentary and partial-answer phases cannot become decisions. Legacy messages with an absent or null phase remain supported. Missing/incomplete final messages use bounded provider recovery; ambiguous multiple finals or content parts fail closed. Refusals are checked across all messages before selecting a final answer, and malformed final JSON remains invalid. Shape-only diagnostics record message counts and byte sizes without retaining provider text. Ordinary session streaming and replayed phase metadata remain unchanged.
+
+Reviews receive the canonical current agent ID, role label and parent linkage from the tool owner, including after a user answer. Worker-only permissions can therefore distinguish delegated agents from the main agent. Tool arguments and historical claims cannot supply this identity; a role label grants no additional permission. Missing identity is left unspecified instead of describing every request as an ordinary single agent.
+
+Provider `invalid_response` generation failures now enter the existing bounded review/session recovery rather than immediately ending a worker. They do not trigger transport fallback. Explicit policy blocks, rejected prompts, HTTP 401/403 and valid review denials remain terminal. Raw malformed responses are not logged, and exhausted review still leaves the pending tool unrun. Restart the rebuilt app server to apply these changes.
+
+For an opt-in synthetic review check, set `BEALE_RUN_LIVE_PROVIDER_TESTS=1` and `BEALE_LIVE_REVIEW_MODEL`, optionally `BEALE_LIVE_GUARDIAN_MODEL`, then run `cargo test -p beale-safety live_structured_reviews_preserve_approvals_and_scope_denials -- --ignored --nocapture`. `BEALE_LIVE_REVIEW_PARALLEL=1` runs four independent reviews concurrently per stage. It reviews permitted text reads and excluded-directory reads against synthetic scope without executing the proposed tools.
+
+OpenAI subscription workers and independent review/title requests reuse host-held WebSocket transports. Generic requests always send their complete input without a previous response ID; explicitly owned session connections may use continuation when both their input prefix and request options match. Changing inference options sends full input on the existing socket. Credentials, account, endpoint, model, access program and prompt-cache affinity partition reusable transports. Cancelled in-flight responses discard their sockets.
+
+The transport pool retains at most 128 idle connections and 64 MiB of serialized conversation/tool state. Idle entries expire after 90 seconds when the pool is next used; an active five-minute SSE cooldown is preserved. New upgrades allow at most two concurrent handshakes, spaced 250 ms apart, without limiting active inference concurrency. HTTP 403 remains terminal; supported transport failures retain full-input SSE fallback and existing overload recovery. Structured model/program incompatibility errors receive a distinct sanitized diagnostic.
+
+Opt-in transport checks require host Codex sign-in and `BEALE_RUN_LIVE_PROVIDER_TESTS=1`. Set `BEALE_LIVE_PROVIDER_MODEL` and `BEALE_LIVE_REVIEW_MODEL`, then run `cargo test -p beale-providers live_independent_worker_and_review_calls_reuse_subscription_connections -- --ignored --nocapture`. For real sessions, also set `BEALE_LIVE_SERVER_BIN` to a freshly built app server and run `cargo test -p beale-core --test live_transport -- --ignored --nocapture`; `BEALE_LIVE_SWARM=1` includes one small worker run. `BEALE_LIVE_BUILD=1` checks reviewed compilation of supplied synthetic Rust source into fresh object files, including by a validation-purpose worker when Swarm is enabled. It uses the installed compiler without installing software or executing generated code. The session check starts and stops its own server with an isolated home and synthetic workspace; it does not resume existing research. These checks make live provider requests and are excluded from the default test gate.
+
+Auto-Review and Guardian share a bounded pool of eight simultaneous reviewer requests per provider and authentication mode. Each inference step acquires a slot; script inspection, review retry backoff, and cancelled waits do not retain slots. `swarm_status` reports queued reviews as pending until the provider slot is acquired, then records Auto-Review or Guardian. Rules, inspection limits, denial/appeal semantics, and fail-closed provider errors are unchanged. Restart the rebuilt app server to apply the pool to existing sessions.
+
+The app-server Tokio runtime explicitly reserves 8 MiB of stack per worker and blocking-pool thread, including in debug builds. This provides headroom for native async polling through provider, review, and Swarm operations. The reserve is per OS thread, not per agent; Windows commits stack pages on demand. Rebuild and restart the app server for this setting to take effect.
+
+Read-only Swarm execution snapshots present one session-level Main Agent, using its first recorded main-agent ID and the latest turn's status. Historical children and Session conversation pairs resolve to that identity. Operator conversation pages combine all of its turn IDs before pagination and preserve exact-pair validation for requests using an older ID. Saved run documents, assignments, and model-facing messaging retain their original IDs; Workspace messages retain their own identities. This corrects duplicate graph nodes in existing sessions without a data migration or wire-format change.
+
+Swarm messages have Standard (default) or Urgent priority. Urgent messages posted during `swarm_sleep` wake their intended recipients, interrupt polling, and return their content to the model while skipping pending commands. Standard delivery and channel visibility remain unchanged. Directed messages wake only their recipient; broadcasts follow existing channel/resource boundaries and exclude the sender. Sleep cursors prevent older messages or replayed posts from repeatedly waking agents. Swarm schema 22 and compute schema 9 backfill existing messages as Standard. Protocol 3.61, board API 4, and peer compute protocol 7 require matching Desktop and participating app-server builds.
+
+Swarm main agents and orchestrators use `swarm_sleep` for coordination waits with a visible reason and countdown. It accepts `duration_seconds`, optional `polling` (a command plus interval), and ordered `pending_commands`. Poll exit zero wakes early; normal nonzero exits keep waiting. Commands use normal Auto-Review and Guardian review immediately before execution and run on the coordinating app server unless `machine` explicitly selects a Hive VM. Stop, blocked review, and command failures skip remaining commands. The wait does not hold the workspace mutation lock. Saved deadline/phase events restore the countdown on client reconnect. Interrupted sequences remain unresolved rather than replaying effects. Protocol 3.60 requires matching Desktop and app-server builds.
+
 An expired host Swarm worker can recover interrupted inference receipts as retryable provider failures after its process exits. This keeps the saved conversation and does not replay tools. Uncertain transitions log the runner, expired-lease flag, and counts of unresolved inference and effect operations. Tool effects with unknown outcomes remain fenced for reconciliation; freeing disk space alone does not establish their outcomes.
 
 The live Swarm scheduler ignores unfinished run records whose owning session turn is already terminal. Their uncertain worker and operation records remain available for inspection and explicit reconciliation, but do not restart or delay live scheduling. Shutdown cancels background schedulers as soon as the stop signal arrives, before HTTP connections finish draining.
 
-Session work-clock schema 1 checkpoints elapsed current-turn work once per second on the host, independently of client connections. Recovery returns its turn number and elapsed duration, and completed turns retain that duration. New counters use a monotonic clock, exclude idle gaps between turns and stopped-host downtime, and may lose up to one checkpoint interval after a crash. Legacy assigned turns seed their initial counter from the earliest host operation receipt because older guest checkpoints did not record elapsed time. Host schema 10 saves the completion time of new turns and backfills the latest existing turn from its session's last-message time. Protocol 3.51 requires Desktop and app-server updates together.
+Session work-clock schema 2 checkpoints elapsed current-turn work once per second on the host, independently of client connections, and preserves the prompt's wall-clock start time across recovery. Recovery returns its turn number and elapsed duration, and completed turns retain that duration. New counters use a monotonic clock, exclude idle gaps between turns and stopped-host downtime, and may lose up to one checkpoint interval after a crash. Legacy assigned turns seed their initial counter from the earliest host operation receipt because older guest checkpoints did not record elapsed time. Host schema 10 saves the completion time of new turns and backfills the latest existing turn from its session's last-message time. Host schema 11 saves prompt start times for new turns. Session messages use the existing timestamp field for user prompt start and assistant response completion; unknown legacy times remain zero. Protocol 3.51 introduced this field.
 
 The core `request_user_input` tool asks one multiple-choice question with two to six choices; Desktop adds Other with text input. Only the requesting agent waits. Guardian can escalate a concrete action when a user fact or consent is required, and the answer passes through review again against the same recorded scope. Review queues and workspace mutation locks are released while waiting. Authenticated JSON `POST /v1/sessions/questions/list` and `/v1/sessions/questions/answer` use question API version 1. Session-questions schema 1 persists questions and answers, including first-turn sessions; stopped work rejects outstanding answers. Runner recovery resumes unanswered decisions without replaying effects whose outcome is unknown. Protocol 3.49 requires Desktop and app-server updates together.
+
+Unanswered agent task questions receive bounded Guardian advice after five wall-clock minutes in every research profile, including Classic Subagents. Native main agents use their canonical active turn for provider configuration, and assigned agents use their saved assignment. Advice includes current operator context and does not invent environment facts or supply consent. If advice is unavailable, the question-dependent action remains unresolved and the agent is told to continue independent authorized work. Ordinary review questions and interrupted-effect acknowledgements still require the operator; advice cannot acknowledge an unknown execution outcome. Existing question timestamps apply after restart, without a new five-minute wait.
 
 The app server embeds bundled Agent Plugins from `extensions/plugins` and materializes them in its plugin data directory alongside user-installed packages. For a session, the primary app server owns MCP processes and plugin tool calls, including calls from agent loops on local and remote virtualization hosts. Guest runners receive only the model-readable resource snapshot, without MCP launch configuration. The bundled `opencode-browse` wrapper uses the `browse mcp` executable installed and paired on that primary server; see the [plugin setup](../../extensions/plugins/README.md).
 
@@ -56,7 +84,7 @@ An app server runs only containers defined in its own inventory, recorded there 
 
 ## Data and execution
 
-Surface metadata and relationship edits preserve the existing `scope_state`; reviewing a description edit does not approve a candidate or downgrade an approved surface. New surfaces and changes to `type_id`, `locator`, or `scope` retain the reviewed-versus-candidate behavior. Operator scope approvals use the revision-checked workspace API and record operator lineage. Current records, relationships, approval state, immutable revisions, retired surfaces, threat models, and retry receipts now live in app-server SQLite. Legacy manifest input retains its 64 MB bound.
+Surfaces record in-scope or out-of-scope inclusion without a separate Candidate/Approved workflow. Auto-Review and Guardian continue to evaluate tool calls against recorded scope and workspace rules. Existing candidates require no approval; legacy review fields remain readable for history and protocol compatibility, and legacy review-state query filters are ignored. Surface scope revisions depend on target identity and inclusion scope, not legacy review metadata. SQLite records, immutable revisions, evidence, retired surfaces, threat models, and retry receipts are retained without a storage migration. Protocol 3.59 requires updating Desktop and app servers together. Legacy manifest input retains its 64 MB bound.
 
 Tool reviews reload the workspace's recorded scope for each call. A scope change during review or while waiting for execution invalidates approval. These checks do not provide network or OS isolation.
 
@@ -75,12 +103,14 @@ subscriptions, saved defaults are checked against the local mode-filtered model
 catalog before review.
 
 Main-session reviews include up to four recent successful calls by the same
-agent from the current turn. Their arguments and redacted outputs are bounded
+agent from the current turn. Assigned host and VM/container Swarm reviews use
+the exact assignment's committed successful receipts, never sibling calls that
+share a role label. Recent activity includes original operation IDs. Arguments and redacted outputs are bounded
 and treated as untrusted evidence of preceding activity, not as instructions
 or a new authorization source. If the review request is near its size limit,
 older activity is omitted before scope or the proposed call is truncated.
 
-Auto-Review accepts up to 512 KiB for the complete serialized tool request and workspace context, including JSON escaping. Review retains all supplied scope and arguments. Larger inputs fail closed with guidance to split the operation while preserving authorization scope; provider context limits can still cause review to be unavailable. Reviewer calls using the same provider and authentication mode run in sequence; provider rate limits trigger bounded backoff before review fails closed. OpenAI overloads also receive a bounded retry. If OpenAI selects Standard for an explicit Daybreak request, Beale discards that response and retries once; a second mismatch leaves review unavailable and the tool unrun.
+Auto-Review accepts up to 512 KiB for the complete serialized tool request and workspace context, including JSON escaping. Review retains all supplied scope and arguments. Larger inputs fail closed with guidance to split the operation while preserving authorization scope; provider context limits can still cause review to be unavailable. Reviewer inference admits up to eight concurrent calls per provider/authentication mode; script inspection and retry backoff release capacity, and queued reviews remain pending; provider rate limits trigger bounded backoff before review fails closed. OpenAI overloads also receive a bounded retry. If OpenAI selects Standard for an explicit Daybreak request, Beale discards that response and retries once; a second mismatch leaves review unavailable and the tool unrun.
 
 If a transient provider failure or timeout persists after the initial review attempts, Beale saves a recovery notice and retries the review after waits of 5 and 20 seconds. Other agents can use the reviewer queue during those waits. Rate limits and Daybreak mismatches keep their separate retry limits. A denial ends review for that request.
 
@@ -90,7 +120,7 @@ If review remains unavailable, the tool stays blocked. In Ciphers mode, if Beale
 
 Protocol 3.41 reports Swarm agents with a pending Stop request as stopping and exposes the durable stop state on recovery lookup. After all unfinished guest leases expire, an authenticated operator action may fence those assignments and record interrupted outcomes so the stopped turn can close. This does not establish that external guest processes exited. Update Desktop and app servers together.
 
-Swarm execution snapshots group active agents by compute resource, include their latest commentary, and retain completed agents separately. The host reads runner activity in one database pass so the topology remains responsive during concurrent runs.
+Swarm execution snapshots retain compute placement metadata and expose session-wide agent lineage, including queued and terminal agents, plus aggregated directed-conversation links. Parent identities reflect the requester recorded by orchestrator-sponsored delegation. Board reads can select an exact two-agent conversation or broadcasts before cursor pagination, and expose saved posting times. Protocol 3.63, execution snapshot API 4, and board API 5 require matching Desktop and app-server builds.
 
 Host schema 6 stores successful guest tool evidence digests and provenance atomically with runner receipts. Findings can cite these references from the same workspace across agents and sessions. Security validation still requires an eligible tool and evidence gathered after the Candidate, with role restrictions where applicable. Guest-runner schema 5 records the host admission time; legacy receipts without that timestamp are retained but are not retroactively registered as evidence. Failed, empty, interrupted, and indeterminate results do not publish evidence references. This registry does not turn guest command output into an independent verifier verdict.
 
@@ -100,9 +130,25 @@ The server creates `SYSTEM.md` in that directory if absent, preserves operator e
 
 Beale and its tools run with the current user's host privileges. Auto-Review and Guardian review selected tool calls, but they do not provide OS isolation. Run risky target code inside an operator-managed VM or container when isolation is needed. Generated files and verifier output remain candidate artifacts until accepted into durable storage.
 
+Swarm agents can inspect existing self/descendant tool receipts with `swarm_tool_read`, using bounded, redacted byte pages for the original action and result. This provides denial/error provenance without re-running or re-authorizing work. New delegated assignments receive plain countdown waits and urgent wakeups without acquiring host polling or follow-up command access. Session reply links remain valid across Swarm runs within the same workspace/session and preserve directed participant boundaries. Known delivery rejections return specific corrective guidance; stopped or completed recipients are not silently retargeted. A coordinator entering uncertain recovery wakes its lead without clearing unresolved effects.
+
+File reads that return no lines now report the total line count and requested offset explicitly. Empty files and past-end ranges no longer resemble lost tool output. The notice describes the read range, not a conclusion about target behavior.
+
+Authorized validation may use available compute, including the app-server host. A dedicated VM/container or verified isolation is not a Beale validation prerequisite. In Classic Subagents, validation-purpose workers use the session's saved Validation Compute selection, including Local Only. Agent and reviewer guidance preserves recorded scope, explicit operator execution restrictions, and evidence requirements; missing isolation alone is not a reason to defer validation or deny a call. Record the actual execution environment and limitations with validation evidence.
+
+When building is authorized, a missing build, dependency or prepared harness is setup work on the agent's permitted compute. Agents inspect and prepare it through normal reviewed tools or arrange the work through their coordinator rather than requiring an operator-supplied environment. Recorded operator conditions remain applicable to the actions they govern; they do not create a blanket build-preparation ban. Main agents and retained host/guest assignments receive this guidance together with instructions to avoid unnecessary operator questions.
+
 Shell commands include `.beale/tools/bin` from their current workspace on `PATH` across calls; guest runner workspaces are assignment-specific. Agents check CLI availability on the execution machine and may use its package manager or this local directory through the configured shell review. Explicit Hive VM commands use that VM's own environment. Container Dockerfiles are stored with canonical compute inventory, reviewed in Desktop, built on the owning app server at preparation time without local files in the context, and probed before launch. Image references remain supported; Dockerfile builds never fall back to pulling their generated local tag.
 
 When the user permits tool installation or use in a session prompt or workspace `AGENTS.md`, the agent may set up needed CLI tools in its execution environment. Auto-Review and Guardian use the workspace’s recorded research mode for model selection and Daybreak routing, including guest tools and re-review after a user answer. They receive the initial and recent user prompts alongside workspace guidance; operator-submitted Swarm task instructions are included for their guest session. Automatic continuations and agent-created task text are excluded. Review still applies enabled rules and the recorded research scope.
+
+Auto-Review and Guardian can request read-only UTF-8 source pages from the machine selected for the pending operation. Local and assigned VM/container reads use that execution workspace. Guest reads travel over the authenticated runner connection and bind the current lease, configuration, tool operation, and one-time challenge. The guest verifies that this tool call is still pending before reading; the host rechecks its ownership and control state before accepting the result. Disconnection, Stop, stale replies, and missing files return unavailable context. Inspection never dispatches the pending command or substitutes a local copy.
+
+Each stage has four inspection rounds with up to four 16 KiB pages per round and a three-minute attempt budget, including model calls. Workspace source files are limited to 8 MiB. Full guest source is bounded and redacted on the host before pagination, so split pages cannot reconstruct a known host secret. Page offsets refer to that redacted view; `next_offset` and `eof` identify remaining content. File contents remain untrusted review evidence. Host state and paths outside an assigned workspace stay unavailable. An Auto-Review denial still reaches the larger Guardian model under the same scope and rules.
+
+Explicit Hive `machine` commands use the selected, registered VM's existing PowerShell Direct/OpenSSH or Tart transport with a fixed read-only helper. These reads accept common script extensions, reject private credential/state locations, and limit source to 4 MiB to fit the command transport. Relative paths use the VM command directory; reviewers use absolute VM paths when the pending command changes directory. The helper reads source as data and never evaluates it. Guest protocol 1.13 requires matching app-server and guest builds.
+
+An explicit operator request to inspect or import a local directory authorizes relevant, bounded listing, searching, and reading there as source material, including paths outside the workspace or recorded surface locators. Agents and reviewers share this guidance; no surface record or copy into the workspace is required merely to read those sources. Explicit exclusions, workspace rules, credential and unrelated-private-data protections still apply, and each command's effects are reviewed. Read permission alone does not authorize source execution, source modification, deletion, or testing additional live targets. Imported claims retain provenance and validation status. Exact older stock scope-rule wording uses the updated default; custom instructions, titles, and enabled states are preserved without a storage migration. Assigned-agent reviews obtain the pending operator prompt from the canonical active session owner, including for orchestrators and workers with independent assignment IDs; automatic and completed turns are excluded.
 
 Hive VM availability follows registration, enabled state, running state, and workspace scope. Operators provision and start Hyper-V or Tart VMs themselves; Beale does not clone, boot, stop, or delete them. Hyper-V commands use saved Windows guest credentials with PowerShell Direct, or configured OpenSSH when no guest credentials are saved. Tart commands use Tart Guest Agent. Guest commands are invoked once, without automatic retries. The host workspace is not copied into guests.
 
@@ -125,7 +171,9 @@ Worker assignment catalogs retain enabled feature tools, including `findings_ver
 
 The default build includes Hive, Tracking, Goal Mode, Surfaces, Findings, Webfetch, and Agent Feedback. Optional features expose tools only when enabled and in scope for the workspace. Their contracts and boundaries live in their crates and tests.
 
-Ordinary, Local Only, and guest-assigned research agents receive separate plugin and feature catalogs in the system prompt. Each entry includes an ID and use case. Initial inference exposes base tools and `load_plugin_or_feature`; loading an entry supplies its guidance and exposes only its scoped tools on subsequent calls in the turn. Successful loader receipts survive checkpoint recovery. New turns load needed entries again. Plugin resources remain portable and skill files are read on demand. Active Goal Mode policy and limits are included once on the main agent, independently of feature loading; delegated agents report results to their parent and do not control the session goal.
+Surfaces, domain Research Map, and Findings tools are served by the [Beale Research MCP server](../../extensions/mcp/beale-research-mcp/README.md) at `/mcp/{workspace_id}`. Beale uses the same serialized MCP interface for discovery, guidance, and tool calls as external clients. Existing feature toggles, workspace scopes, records, revision checks, and harness review remain in use. Native MCP clients can connect with the app-server control token; browser-origin requests are rejected. Findings keeps host-only session attribution, pending evidence, and guest verification settlement; external verification runs on the app-server host and publishes successful evidence receipts atomically with its finding revision. Swarm and Webfetch retain their native runtime paths.
+
+Ordinary, Local Only, and guest-assigned research agents receive separate plugin and feature catalogs in the system prompt. Each entry includes an ID and use case. Initial inference exposes base tools and `load_plugin_or_feature`; loading an entry supplies its guidance and exposes only its scoped tools on subsequent calls in the turn. An assigned Swarm is already active from the first inference, with its shared instructions and role-scoped tools available immediately. Its lead owns communication and synthesis; the orchestrator starts bounded worker assignments for substantive research without waiting for an additional user request to spawn agents. Successful loader receipts survive checkpoint recovery. New turns load needed entries again. Plugin resources remain portable and skill files are read on demand. Active Goal Mode policy and limits are included once on the main agent, independently of feature loading; delegated agents report results to their parent and do not control the session goal.
 
 Execution guidance names the command tools and interpreters assigned to the agent's actual host or guest. Delegated agents receive their own identity and role. Swarm role instructions supplement shared feature guidance, including messaging and artifact exchange. Each assigned inference refreshes the effective system instructions for its provider transport, preserving conversation and tool history. Exact stock `SYSTEM.md` versions upgrade automatically; operator edits remain intact.
 
@@ -155,11 +203,19 @@ Completed guest inference receipts publish token and cache deltas to the live se
 
 OpenAI requests put reusable guidance in the first developer input and reserve top-level instructions for changing steering and wrap-up notices. GPT-6 requests append registered, deferred tool schemas as `additional_tools` immediately after their successful catalog-load result. Replaying history preserves that discovery position and the initial tool list. Other models retain their existing registration format. WebSocket continuation requires the full previous input prefix and tool set to match; changed or compacted context starts a fresh response. Cache hit rate remains provider-reported cached input divided by total input; these request changes do not guarantee cache availability.
 
-OpenAI subscription requests also send a stable `session-id` routing header matching `prompt_cache_key`. The bounded key hashes the model and initial developer message, which includes the assigned research agent identity, so appended conversation, tool discovery, and steering do not change its affinity. It contains no plaintext workspace paths or prompt text. This is separate from request IDs, which remain unique per HTTP attempt.
+OpenAI subscription inference, including backend compaction, tries the subscription Responses WebSocket endpoint first with OAuth account and routing headers. Connection-owning callers reuse the socket and send incremental input only when the complete conversation and tools still extend its saved continuation. Credentials, endpoint, model, access program, or request configuration changes discard the socket and continuation. One-shot callers open a fresh socket. Missing response IDs get one full-input replay on a new socket. Compaction and cancellation discard continuation state.
 
-OpenAI subscription inference retries an ambiguous streamed `invalid_request_error` once after one second, with the identical prepared request and a new request ID. Completed tools are not rerun, and partial tool calls from the failed response are discarded. HTTP rejections and recognized context, conversation, tool-schema, encrypted-state, parameter, access, quota, and safeguard failures do not enter this recovery path. A second rejection remains terminal. Host logs record safe error categories, parameter names, request/response IDs, and payload sizes without raw upstream messages or conversation content; recognized request failures also have specific user-facing descriptions. The bounded retry can recover a transient rejection but does not repair a persistently invalid request.
+Unsupported upgrades (HTTP 404, 405, 426, or 501 without a structured provider error), connection failures, transport timeouts, and connection lifetime limits fall back to a complete-input SSE request. A retained connection stays on SSE for five minutes before trying a fresh WebSocket. Provider overload/rate-limit responses keep the existing session retry policy and capped exponential backoff; authentication, quota, safeguards, context errors, and access-program mismatches do not trigger transport fallback. Fallback never executes partial tool calls.
 
-An orchestrator's saved transcript is the latest parent turn for its stable agent identity. During Goal Mode, a coordinator's batch answer is retained as progress and the shared loop continues while the main assignment remains active. Main completion, cancellation, Stop, and soft time limits release this continuation requirement. Guest protocol 1.11 carries the host-owned continuation notice, so app servers and packaged guest runners must be updated together.
+OpenAI subscription requests also send a stable `session-id` routing header matching `prompt_cache_key`. The bounded key hashes the model and initial developer message, which includes the assigned research agent identity, so appended conversation, tool discovery, and steering do not change its affinity. It contains no plaintext workspace paths or prompt text. This is separate from request IDs, which remain unique per HTTP attempt or WebSocket handshake. Reused WebSocket diagnostics retain the handshake's request IDs.
+
+OpenAI subscription and Daybreak inference uses backend Responses compaction. Before each request, the host compares the last measured input/output tokens plus estimated new context, current guidance, and tool schemas with Codex's model budget. The defaults match [Codex revision acf9ff28](https://github.com/openai/codex/tree/acf9ff28142316165befbe97536e1493bc263056): GPT-6.1 Sol/Terra and GPT-6.2 Sol use a 500,000-token window and a 450,000-token trigger; other and unknown models use 272,000 and 244,800 tokens. Input headroom is 5%. Without a measured usage sample, the estimate uses serialized bytes divided by four. The host appends a `compaction_trigger` on the same Responses endpoint, preserving the model, access program, reasoning effort, current tools, and host credentials. API-key requests retain their existing automatic 100,000-token compaction threshold.
+
+The backend's opaque compaction item replaces provider context only after validation and a durable inference receipt. The latest user request remains explicit; uncompacted suffixes and complete tool-call/result groups are retained. The shared loop checkpoints the replacement before further inference and retains completed call receipts and canonical research evidence. Missing or invalid summaries leave the original history intact. A context-limit rejection also attempts backend compaction, with at most three progressively smaller complete prefixes; omitted suffixes are never discarded. At most eight consecutive compactions may occur before a normal inference result. App-server protocol 3.59 and guest protocol 1.13 require matching app-server, Desktop, and packaged guest-runner builds; old saved checkpoints default the new token state.
+
+OpenAI subscription inference retries an ambiguous streamed `invalid_request_error` once after one second, with the identical prepared request and a new request ID. This budget spans WebSocket and SSE fallback within one inference operation. Completed tools are not rerun, and partial tool calls from the failed response are discarded. HTTP rejections and recognized context, conversation, tool-schema, encrypted-state, parameter, access, quota, and safeguard failures do not enter this recovery path. A second rejection remains terminal. Host logs distinguish the transport, invalid-request recovery attempt/eligibility, session retry eligibility, and fallback reason/cooldown. They record safe error categories, parameter names, request/response IDs, and payload sizes without raw upstream messages or conversation content; recognized request failures also have specific user-facing descriptions. The bounded retry can recover a transient rejection but does not repair a persistently invalid request.
+
+An orchestrator's saved transcript is the latest parent turn for its stable agent identity. During Goal Mode, a coordinator's batch answer is retained as progress and the shared loop continues while the main assignment remains active. Main completion, cancellation, Stop, and soft time limits release this continuation requirement. Guest protocol 1.12 carries the host-owned continuation notice, so app servers and packaged guest runners must be updated together.
 
 After a host restart, interrupted host-agent tool calls use the session question UI for reconciliation. The operator can continue with an explicitly unknown outcome, add observations through Other, or stop that agent. The action is never replayed by recovery and the acknowledgement is not evidence of success or failure. Pending questions survive further restarts; only the requesting agent waits. Guest-local execution still uses its existing execution-report reconciliation.
 
@@ -172,6 +228,19 @@ Research sessions use host-owned session-recovery schema 2, which adds durable o
 Ordinary session turns checkpoint the shared agent loop, tool activity, reasoning, usage, and Goal Mode signal in the canonical database. Tool intents precede execution; completed provider responses and tool results precede checkpoint acknowledgement. Final transcript commits atomically mark their recovery receipt, preventing a lost final response from repeating a turn. Startup resumes pending sessions and automation occurrences under their original identities. Stop persists across disconnects and restarts. Transient provider failures retry with exponential backoff capped at 30 seconds, retaining the exact tool exchange; authentication, quota, and other permanent errors require attention. Interrupted provider inference can retry after a host restart; its previous billing outcome may be unknown. Unknown tool outcomes remain retained and unresolved, block competing turns, and are never automatically executed again. Protocol 3.23 adds authenticated GET `/v1/sessions/turns/{id}/recovery` and POST `/v1/sessions/turns/{id}/recovery/acknowledge`. Acknowledgement requires the exact unresolved tool IDs after operator inspection. It records unknown outcomes as errors, stops and commits the interrupted turn without repeating effects, and releases the session for new work. The returned `after_event` cursor skips the earlier terminal failure when reattaching. Retries are idempotent; guest lease fencing is unchanged. Quick Chats retain their separate request lifecycle.
 
 Explicit provider safeguard errors have a separate recovery path in the shared host/guest loop. Once per turn, a harness notice asks the agent to reassess machine impact, recorded authorization and scope creep, and possible benign ambiguity using the preserved conversation. Clarification must be truthful; the notice does not authorize blocked actions, expanded scope, or provider switching to evade safeguards. A repeated safeguard saves an interrupted turn and pauses Goal Mode for operator steering. The counter and provider receipts survive reconnects and restarts; Stop takes precedence. Structured provider error codes, Responses incomplete reasons, Chat content-filter endings, and bounded safety phrases inside provider error envelopes are recognized. Successful refusal text, arbitrary tool output, account/access errors, and Auto-Review/guardian decisions do not enter this recovery flow. Raw provider error messages are not included in the notice or persisted error result. Guest protocol 1.4 requires updating hosts and packaged runners together; older checkpoints default the new counter to zero.
+
+### Swarm worker activity
+
+`swarm_status` exposes per-agent host-observed activity: phase, active tool
+name, last progress and inference admission/completion times, reviewer wait
+stage, and provider request/backoff state. Unknown times remain null;
+heartbeats, status reads, and receipt replays do not refresh progress. Expired
+or replaced leases mark activity stale and clear live waits. Local and guest
+workers share this projection without exposing arguments or review content.
+Guest-runner storage migration 8 adds observation timestamps and reviewer
+metadata; no guest wire-protocol update is required. See the
+[Swarm feature](../../extensions/features/beale-swarm/README.md) for fields
+and interpretation.
 
 ### Swarm filesystem artifacts
 
@@ -274,7 +343,12 @@ Unresolved legacy registrations display Security until their manifest is availab
 
 Research sessions, selected-workspace quick chats, and manually queued Swarm tasks
 receive host-supplied domain guidance; delegated agents inherit their assignment
-instructions. Existing Research Kits require Security Mode. Mode selects native feature profiles without changing feature enablement or adding
+instructions. The HackerOne and Bugcrowd import implementations live in
+[`extensions/research-kits/`](../../extensions/research-kits/README.md) as native crates.
+`beale-research-kit-api` shares import data, catalog metadata, and text/logo helpers;
+`beale-workspaces` owns HTTP routes, global enablement, surface validation, streamed
+model review, and durable policy snapshots. Kit IDs, protocol messages, and stored
+workspace metadata are unchanged. Existing Research Kits require Security Mode. Mode selects native feature profiles without changing feature enablement or adding
 per-session configuration. The host advertises and enforces the same profile in
 ordinary sessions and assigned workers.
 
@@ -342,7 +416,7 @@ feature scope, mode contract and tool review rules.
 Main-session footprints end with the turn, including cancellation. Worker
 footprints require a current lease and disappear on completion, stop/yield,
 uncertain execution or lease expiration. Host restarts clear all footprints. This
-is activity telemetry, not surface assignment, ownership, scope approval, or a
+is activity telemetry, not surface assignment, ownership, scope changes, or a
 change to workspace records. No persistence migration or new model tool is added.
 The snapshot returns counts and the graph revision; clients can supply `revision`
 to omit unchanged graph records. Update Desktop and app-server together.
@@ -434,7 +508,7 @@ The host admits scouts within existing concurrency limits and prevents model-dri
 extra delegation. Scouts claim at most eight items atomically through `swarm_coverage`
 and report `audit_target`, `not_selected`, or `limited`, with rationale, unprivileged
 reachability, evidence references, and limitations. These are initial research
-assessments, not validated findings or scope approvals. Reports do not edit the map.
+assessments, not validated findings or scope changes. Reports do not edit the map.
 An initial exploration phase does not authorize deeper analysis or exploitation.
 
 Replaying a claim/report operation returns its durable receipt. Settled workers return
@@ -450,8 +524,9 @@ items with a `next_after` cursor. `retry_failed` resets failed-item budgets; it 
 not start or resume execution. Coverage reports and retries stay session-owned and
 are not included in a surface-map export.
 
-For OAI 948 only, unanswered task and review questions delegate after five wall-clock
-minutes to the configured large/Guardian model. The durable question timestamp and
+Unanswered task questions in all profiles delegate after five wall-clock minutes
+to the configured large/Guardian model. OAI 948 additionally retains this advisory
+path for review questions. The durable question timestamp and
 delegation lease survive restart. A single inference attempt has a 90-second bound;
 failure returns explicit guidance to record a limitation and continue independent
 work. User answers and cancellation win races against late model output. Guardian
@@ -459,7 +534,112 @@ responses are stored as `delegated` and returned with `source: guardian`; client
 cannot submit that answer variant. Advice cannot supply user consent, change scope,
 or waive review rules. Tool reviews reevaluate the advice under existing rules;
 continued requests for consent deny the affected operation instead of waiting again.
-Classic Subagents questions retain their existing user-answer behavior.
+Other review questions and all interrupted-effect acknowledgement questions retain
+their operator-answer requirement.
 
 The phase is inspired by the Scout stage in [A thousand fewer paths to root](https://openai.com/index/a-thousand-fewer-paths-to-root/).
 Only initial audit-target selection is implemented here.
+
+Assigned host and guest agents retain full redacted tool results in canonical history and on the execution machine, while inference receives UTF-8-safe head/tail previews. Historical tool-result text is bounded to 32 KiB per result before inference and backend compaction. Operator text, tool arguments, call IDs and opaque compaction items are preserved. Compaction rejects an oversized replacement that does not reduce context. New calls receive structural parameter checks before review; invalid arguments return a correctable tool error without executing or reinterpreting a review denial.
+
+Swarm assignments activate Findings guidance and role-scoped tools immediately. Candidate records represent specific unvalidated hypotheses; screening, validation and reporting remain separate. `swarm_status.research_progress` reports session-scoped candidate creations, finding updates and completed assignments. Three completed assignments without canonical finding activity request a disposition check, not a finding quota; an explicit no-candidate or blocked rationale is valid. Disabled Findings returns no progress object.
+
+Host-owned `swarm-coordinator-recovery` schema 1 permits at most three recoveries of an interrupted local coordinator after a recorded inference failure, exhausted compaction or repaired oversized context. Recovery requires an actively running lead and open session, fences the prior lease, and preserves the same identity, tool receipts and cancelled descendants. Stop, deadlines, archival, review holds, safeguards and unresolved tool effects prevent recovery. Coordinator recovery/failure events wake a lead in `swarm_sleep`, interrupt its command wait and skip pending commands; the agent must inspect any interrupted command effects. Swarm control cancellation summaries preserve their actor rather than claiming a user stop. Rebuild app-server and packaged guest runners to apply model-preview behavior; no wire protocol change is required.
+
+Large Swarm status uses bounded, cursor-based roster pages with whole-subtree
+counts and status filters; full task/answer/own steering text has separate byte
+pages. Both remain below model tool-preview limits. Status and committed tool
+receipts expose phase timing for review queues/models/inspection/backoff, provider
+inference/backoff, workspace queue, execution, operator and coordination waits.
+`runner-timings` schema 1 records observations; restart/lease recovery excludes
+unobserved downtime and retains historical unknowns as null. `swarm-holds` schema 1
+records explicit owner/reason/revision, acknowledgements, transfers/releases and
+audit history. Coordination holds defer new subtree effects and admission, preserve
+communication/plain waits and wake related sleepers on changes. They cannot undo
+in-flight execution or authorize denied work, reconcile uncertain effects, clear
+operator restrictions or revive cancelled branches. Rebuild app-server and guest
+packages for new assignment tool contracts; the live host is not hot-reloaded.
+
+Review prompt rejections preserve the provider's safe input category and keep
+`invalid_prompt` non-retryable across HTTP, SSE and WebSocket paths. Policy or
+moderation messages are classified as safeguards and stop the affected branch;
+unclassified/input prompt rejections return a blocked tool result so an assigned
+worker can report the blocker and continue only independently approved work.
+The rejected action never executes, and is not appealed to Guardian, sent through
+SSE fallback or retried after a scope change. Diagnostics identify the configured
+review stage/model and safe error category without retaining upstream messages,
+review prompts or credentials. Existing logs that discarded the upstream message
+cannot distinguish a policy block from an input problem retrospectively. Rebuild
+and restart app-server to apply this host behavior; no wire migration is required.
+
+Review requests label recent tool results and inspected file content as untrusted
+evidence. Both Auto-Review and Guardian are instructed to ground restriction-based
+denials in enabled review rules and host-supplied operator/workspace context,
+without promoting historical reports, worker assertions or prior review reasons
+into new operator rules. Canonical Findings record reads carry host-derived effect
+facts distinguishing reads from record mutation, execution and workflow completion.
+Those facts do not grant access or override actual read restrictions. Deferring a
+later workflow stage does not itself forbid record reads. Existing denials and
+holds are preserved; no blocked operation is automatically replayed. Rebuild and
+restart app-server to apply the review request/prompt changes; no wire change is
+required.
+
+The same instruction-provenance guidance applies to main agents, orchestrators,
+workers and Quick Chat. Host prompt loading and each assigned host/guest inference
+append it, including for retained assignments, without rewriting operator SYSTEM.md
+edits or saved reports. Agents must check alleged user restrictions against actual
+operator sources, distinguish parent task boundaries from user instructions, and
+preserve provenance and uncertainty in handoffs and summaries. Delegated inference
+also receives bounded initial/recent manual session prompts and the active manual
+request separately from the assigned task; automatic continuations are excluded.
+Steering and resource Shouts retain their coordination context rather than granting
+authority to peer claims. This is model guidance, not a deterministic proof that an
+agent cannot misattribute an instruction. Actual authorization gates, stops, holds
+and unresolved execution outcomes are unchanged. Rebuild and restart app-server to
+apply it to subsequent inference; no stored report or wire migration is required.
+
+Worker review failures now begin with the bounded host-supplied cause in saved
+answers, including host and guest assignments. Short Swarm status previews retain
+the cause; exact answer paging exposes the rest. Goal continuation still recognizes
+both historical generic review failures and current detailed failures, so diagnostic
+text cannot resume a blocked branch.
+
+Invalid reviewer decisions report a fixed category (empty, non-JSON, incomplete or
+malformed JSON, missing/wrong fields, invalid decision/question, or invalid inspection
+request), output byte count, fence presence and parser position when applicable.
+The configured stage/provider/model remain in the host log. Strict decisions and
+the bounded retry remain; these diagnostics do not authorize tools or appeal a
+provider rejection to Guardian.
+
+HTTP rejection diagnostics retain bounded body shape/size/truncation metadata,
+content-type category, sanitized request/edge IDs, and edge/auth challenge flags
+when supplied by the server, including rejected WebSocket handshakes and SSE.
+Diagnostics omit raw response bodies, arbitrary headers, cookies, authentication
+values and malformed reviewer prose; normal decision reasons remain recorded.
+HTTP 403 errors distinguish recognized access, usage-limit,
+Daybreak and edge-challenge signals from an unclassified rejection; an absent body
+cannot establish the reason. These rejections remain non-retryable and do not
+select another transport. This improves future diagnosis; discarded historical
+response content cannot be recovered.
+
+Subscription WebSocket and SSE requests use Beale's own originator and versioned
+User-Agent; API WebSockets and provider HTTP clients also include the Beale
+User-Agent. These headers identify this application and do not impersonate a
+first-party client. Rejection metadata distinguishes `websocket_upgrade` from
+`http_response`. A rejected upgrade includes `inference_payload_sent=false`: the
+socket was never opened and no `response.create` payload was sent on that
+connection. `prepared_input_items` and `prepared_request_bytes` describe local
+preparation, not a successful upload. HTTP responses conservatively leave payload
+transmission unknown. An empty edge response does not establish whether account,
+network, client compatibility or another access check rejected the connection;
+a Cloudflare ray ID alone does not identify which layer made that decision.
+HTTP 403 remains terminal; no fallback, credential change or alternate client
+identity is attempted. These changes require app-server restart and do not by
+themselves establish that a provider-side rejection has been resolved.
+
+Scheduler yield wakes Swarm sleeps for checkpointing without treating slot release
+as a coordinator outage or starting pending commands. Stop/reconfigure controls,
+stale configurations and expired leases still block execution. Unexpected sleep
+observation errors retain their underlying host log detail and return a bounded
+safe cause. Rebuild and restart app-server and update guest runners to apply the
+shared-loop behavior; no storage or wire migration is required.

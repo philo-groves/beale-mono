@@ -14,6 +14,7 @@ use beale_contracts::{
 };
 use prost::Message;
 use reqwest::{Client, StatusCode, header::CONTENT_TYPE};
+use rune::Tx;
 use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, text};
 use std::{collections::HashSet, net::SocketAddr};
 
@@ -138,7 +139,6 @@ pub(crate) struct FeatureEntry {
     pub(crate) description: String,
     pub(crate) enabled: bool,
     pub(crate) has_prompt_extension: bool,
-    pub(crate) tool_count: usize,
     pub(crate) min_tool_count: usize,
     pub(crate) max_tool_count: usize,
     pub(crate) workspace_ids: Vec<String>,
@@ -153,7 +153,6 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             description: beale_agent_feedback::FEATURE_DESCRIPTION.to_owned(),
             enabled: true,
             has_prompt_extension: beale_agent_feedback::HAS_PROMPT_EXTENSION,
-            tool_count: beale_agent_feedback::TOOL_COUNT as usize,
             min_tool_count: beale_agent_feedback::TOOL_COUNT as usize,
             max_tool_count: beale_agent_feedback::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -165,7 +164,6 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             description: beale_webfetch::FEATURE_DESCRIPTION.to_owned(),
             enabled: true,
             has_prompt_extension: beale_webfetch::HAS_PROMPT_EXTENSION,
-            tool_count: beale_webfetch::TOOL_COUNT as usize,
             min_tool_count: beale_webfetch::TOOL_COUNT as usize,
             max_tool_count: beale_webfetch::TOOL_COUNT as usize,
             workspace_ids: Vec::new(),
@@ -177,7 +175,6 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             description: beale_findings::FEATURE_DESCRIPTION.to_owned(),
             enabled: true,
             has_prompt_extension: beale_findings::HAS_PROMPT_EXTENSION,
-            tool_count: beale_findings::TOOL_COUNT as usize,
             min_tool_count: beale_findings::research::definitions(WorkspaceMode::Mathematics).len(),
             max_tool_count: beale_findings::definitions().len(),
             workspace_ids: Vec::new(),
@@ -189,7 +186,6 @@ pub(crate) fn bundled_features() -> Vec<FeatureEntry> {
             description: beale_surfaces::FEATURE_DESCRIPTION.to_owned(),
             enabled: true,
             has_prompt_extension: false,
-            tool_count: beale_surfaces::TOOL_COUNT as usize,
             min_tool_count: beale_surfaces::for_mode(WorkspaceMode::Mathematics)
                 .definitions
                 .len(),
@@ -365,7 +361,6 @@ fn feature_from_wire(feature: FeatureSummary) -> Result<FeatureEntry, String> {
         description: feature.description,
         enabled: feature.enabled,
         has_prompt_extension: feature.has_prompt_extension,
-        tool_count: feature.tool_count as usize,
         min_tool_count: min_tool_count as usize,
         max_tool_count: max_tool_count as usize,
         workspace_ids: feature.workspace_ids,
@@ -1244,7 +1239,7 @@ pub(crate) fn browse_setup_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 
                 )
                 .child(
                     icon_action_button("browse-install-copy", "Copy Browse install command", &COPY, theme)
-                        .on_press_tx(|_: &mut State, tx| tx.copy(BROWSE_INSTALL_COMMAND)),
+                        .on_press(|_: &mut State, tx: &mut Tx| tx.copy(BROWSE_INSTALL_COMMAND)),
                 ),
         )
         .child(
@@ -1270,7 +1265,7 @@ pub(crate) fn browse_setup_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 
                 )
                 .child(
                     icon_action_button("browse-pair-copy", "Copy Browse pair command", &COPY, theme)
-                        .on_press_tx(|_: &mut State, tx| tx.copy(BROWSE_PAIR_COMMAND)),
+                        .on_press(|_: &mut State, tx: &mut Tx| tx.copy(BROWSE_PAIR_COMMAND)),
                 ),
         )
         .child(
@@ -2227,6 +2222,7 @@ pub(crate) fn add_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
             field(
                 &state.plugin_source_edit,
                 "plugin-source-input",
+                "Plugin source",
                 "Git URL or local directory",
                 theme,
                 |state| &mut state.plugin_source_edit,
@@ -2732,7 +2728,7 @@ mod tests {
             .find(|feature| feature.id == beale_webfetch::FEATURE_ID)
             .unwrap();
         assert_eq!(feature.name, "Webfetch");
-        assert_eq!(feature.tool_count, 2);
+        assert_eq!((feature.min_tool_count, feature.max_tool_count), (2, 2));
         assert_eq!(feature_tool_count_label(feature), "2");
         assert!(feature.enabled);
         assert!(feature.has_prompt_extension);

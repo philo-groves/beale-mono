@@ -216,7 +216,7 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     let mut body = col().w_full().gap(12.0)
         .child(text("This removes the workspace from Beale. Its files and saved research data will be kept. You can re-add it using Local Directory in New Workspace.").wrap().font(ui_font(14.0, 400.0)).color(theme.color("#bdbdbd")))
         .child(text(format!("Type {} to confirm.", removal.name)).wrap().font(ui_font(14.0, 500.0)).color(theme.color("#e2e2e2")))
-        .child(crate::workspace_creation::field(&removal.confirmation, "workspace-remove-name", "Workspace name", theme, |state| &mut state.workspace_removal.confirmation).w_full().disabled(removal.busy));
+        .child(crate::workspace_creation::field(&removal.confirmation, "workspace-remove-name", "Workspace name", "Workspace name", theme, |state| &mut state.workspace_removal.confirmation).w_full().disabled(removal.busy));
     if !removal.error.is_empty() {
         body = body.child(
             text(removal.error.clone())

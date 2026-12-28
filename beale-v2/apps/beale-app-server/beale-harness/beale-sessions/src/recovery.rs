@@ -13,6 +13,7 @@ mod clock;
 #[cfg(test)]
 pub(super) use acknowledgement::view;
 pub(super) use acknowledgement::{acknowledge, lookup_turn};
+#[cfg(feature = "swarm")]
 pub(crate) use clock::WorkClock;
 
 const SCHEMA: &str = "

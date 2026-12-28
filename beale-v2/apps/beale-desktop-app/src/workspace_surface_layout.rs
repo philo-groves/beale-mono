@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use beale_contracts::v1::{SurfaceRelationship, SurfaceScope, SurfaceScopeState, WorkspaceSurface};
+use beale_contracts::v1::{SurfaceRelationship, SurfaceScope, WorkspaceSurface};
 
 pub(crate) const INVENTORY_PAGE_SIZE: usize = 50;
 
@@ -186,7 +186,7 @@ pub(crate) fn page(indices: &[usize], requested: usize, size: usize) -> (usize, 
 pub(crate) enum Focus {
     #[default]
     All,
-    Review,
+    Unscoped,
     Unevidenced,
     Excluded,
 }
@@ -208,13 +208,12 @@ pub(crate) fn evidence_count(surface: &WorkspaceSurface) -> usize {
         .len()
 }
 
-pub(crate) fn needs_review(surface: &WorkspaceSurface) -> bool {
+pub(crate) fn missing_scope(surface: &WorkspaceSurface) -> bool {
     surface.definition.as_ref().is_none_or(|definition| {
-        definition.scope_state != SurfaceScopeState::Approved as i32
-            || !matches!(
-                SurfaceScope::try_from(definition.scope),
-                Ok(SurfaceScope::InScope | SurfaceScope::OutOfScope)
-            )
+        !matches!(
+            SurfaceScope::try_from(definition.scope),
+            Ok(SurfaceScope::InScope | SurfaceScope::OutOfScope)
+        )
     })
 }
 
@@ -228,7 +227,7 @@ pub(crate) fn out_of_scope(surface: &WorkspaceSurface) -> bool {
 pub(crate) fn matches(surface: &WorkspaceSurface, focus: Focus, query: &str) -> bool {
     let focused = match focus {
         Focus::All => true,
-        Focus::Review => needs_review(surface),
+        Focus::Unscoped => missing_scope(surface),
         Focus::Unevidenced => evidence_count(surface) == 0,
         Focus::Excluded => out_of_scope(surface),
     };
@@ -303,6 +302,7 @@ pub(crate) fn hierarchy(surfaces: &[WorkspaceSurface]) -> Hierarchy {
 mod tests {
     use super::*;
     use beale_contracts::v1::SurfaceRelationship;
+    use beale_contracts::v1::SurfaceScopeState;
 
     #[test]
     fn large_scope_paging_keeps_every_record_reachable() {
@@ -469,27 +469,27 @@ mod tests {
     }
 
     #[test]
-    fn review_distinguishes_approval_from_recorded_scope() {
+    fn missing_scope_ignores_legacy_approval_states() {
         use beale_contracts::v1::SurfaceDefinition;
         let mut record = surface("S1", None);
-        assert!(needs_review(&record));
+        assert!(missing_scope(&record));
         record.definition = Some(SurfaceDefinition {
             research_question: None,
             scope: SurfaceScope::InScope as i32,
             scope_state: SurfaceScopeState::Approved as i32,
             ..Default::default()
         });
-        assert!(!needs_review(&record));
+        assert!(!missing_scope(&record));
         record.definition.as_mut().unwrap().scope = SurfaceScope::OutOfScope as i32;
-        assert!(!needs_review(&record));
+        assert!(!missing_scope(&record));
         assert!(matches(&record, Focus::Excluded, ""));
         record.definition.as_mut().unwrap().scope = SurfaceScope::Unspecified as i32;
-        assert!(needs_review(&record));
+        assert!(missing_scope(&record));
         record.definition.as_mut().unwrap().scope = 999;
-        assert!(needs_review(&record));
+        assert!(missing_scope(&record));
         record.definition.as_mut().unwrap().scope = SurfaceScope::InScope as i32;
         record.definition.as_mut().unwrap().scope_state = SurfaceScopeState::Candidate as i32;
-        assert!(needs_review(&record));
+        assert!(!missing_scope(&record));
     }
 
     #[test]
@@ -535,7 +535,7 @@ mod tests {
             ..Default::default()
         });
         for query in [" S1 ", "PARSER", "code.module", "decodes", "src/example.rs"] {
-            assert!(matches(&record, Focus::Review, query), "{query}");
+            assert!(matches(&record, Focus::All, query), "{query}");
         }
         assert!(!matches(&record, Focus::Excluded, "parser"));
         assert!(!matches(&record, Focus::All, "missing"));

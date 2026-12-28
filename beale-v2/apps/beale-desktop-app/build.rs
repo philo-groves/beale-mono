@@ -6,6 +6,15 @@ fn main() {
         return;
     }
 
+    // Rune's native debug startup exceeds Windows' default 1 MiB UI-thread stack.
+    // Reserve address space without changing the linker's demand-grown commit size.
+    let stack = if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        "/STACK:8388608"
+    } else {
+        "-Wl,--stack,8388608"
+    };
+    println!("cargo:rustc-link-arg-bin=beale-desktop-app={stack}");
+
     let icon = include_bytes!("assets/app-icon.ico");
     let resource = icon_resource(icon).expect("the bundled Beale icon must be a valid ICO");
     let path = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"))

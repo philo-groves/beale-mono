@@ -115,6 +115,9 @@ async fn step_handler(
 ) -> Result<Json<StepResponse>, StatusCode> {
     authenticated(&state, &headers)?;
     let (provider, mode) = route(&request.model).ok_or(StatusCode::BAD_REQUEST)?;
+    if let Some(usage) = request.context_usage {
+        usage.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
+    }
     if request.model.model.is_empty() || request.model.model.len() > 200 {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -124,6 +127,8 @@ async fn step_handler(
             provider,
             mode,
             ToolStepRequest {
+                response_schema: None,
+                context_usage: request.context_usage,
                 model: &request.model.model,
                 input: &request.input,
                 tools: &request.tools,
@@ -137,6 +142,16 @@ async fn step_handler(
         )
         .await;
     let result = match step {
+        Ok(step) if step.compacted_input.is_some() => InferenceResult::Compacted {
+            input: step.compacted_input.unwrap_or_default(),
+            usage: step
+                .usage
+                .map(|usage| beale_contracts::inference::InferenceUsage {
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cache_read_tokens: usage.cache_read_tokens,
+                }),
+        },
         Ok(step) => InferenceResult::Completed {
             continue_after_answer: None,
             text: step.text,
@@ -295,16 +310,26 @@ pub(super) async fn preflight(
     Ok(())
 }
 
+pub(super) struct StepOptions<'a> {
+    pub model: &'a str,
+    pub tools: Vec<serde_json::Value>,
+    pub instructions: String,
+    pub reasoning_effort: Option<&'a str>,
+}
+
 pub(super) async fn remote_step(
     state: &SessionState,
     assignment: &Assignment,
     profile: &Profile,
     request: &beale_contracts::runner::Infer,
-    model: &str,
-    tools: Vec<serde_json::Value>,
-    instructions: String,
-    reasoning_effort: Option<&str>,
+    options: StepOptions<'_>,
 ) -> Option<InferenceResult> {
+    let StepOptions {
+        model,
+        tools,
+        instructions,
+        reasoning_effort,
+    } = options;
     let selection = state.db.session_compute(&assignment.session_id).ok()?;
     let inventory = state.db.compute_inventory().ok()?.inventory;
     let cluster = selected_cluster(&selection, assignment)?;
@@ -334,6 +359,7 @@ pub(super) async fn remote_step(
                 .ok()?,
         },
         input: request.input.clone(),
+        context_usage: request.context_usage,
         tools,
         instructions,
         reasoning_effort: reasoning_effort.map(str::to_owned),

@@ -1,7 +1,6 @@
 use beale_contracts::swarm::activity;
 use beale_contracts::swarm::board;
 use beale_contracts::swarm::execution;
-use beale_contracts::swarm::objects;
 
 pub(crate) async fn execution(request: &execution::Request) -> Result<execution::Response, String> {
     request.validate().map_err(str::to_owned)?;
@@ -31,27 +30,6 @@ pub(crate) async fn execution(request: &execution::Request) -> Result<execution:
         .map_err(|_| "Invalid Swarm execution response".to_owned())?;
     snapshot.validate(request).map_err(str::to_owned)?;
     Ok(snapshot)
-}
-
-pub(crate) async fn object_counts(request: &objects::Request) -> Result<objects::Response, String> {
-    request.validate().map_err(str::to_owned)?;
-    let (http, base, token) = crate::fleet_connection::local_fleet_client().await?;
-    let response = http
-        .post(format!("{base}{}", objects::PATH))
-        .bearer_auth(token)
-        .json(request)
-        .timeout(std::time::Duration::from_secs(5))
-        .send()
-        .await
-        .map_err(|_| "Could not refresh Swarm object counts".to_owned())?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err("Swarm object counts are unavailable".into());
-    }
-    let bytes = crate::fleet_connection::read_limited(response, objects::MAX_BYTES).await?;
-    let counts: objects::Response =
-        serde_json::from_slice(&bytes).map_err(|_| "Invalid Swarm object counts".to_owned())?;
-    counts.validate(request).map_err(str::to_owned)?;
-    Ok(counts)
 }
 
 pub(crate) async fn board(request: &board::Request) -> Result<board::Response, String> {

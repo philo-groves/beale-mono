@@ -1,0 +1,13 @@
+{
+  "name": "@beale/beale-for-codex",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/package.test.mjs"
+  },
+  "devDependencies": {
+    "@beale/research-mcp-web": "workspace:*"
+  }
+}

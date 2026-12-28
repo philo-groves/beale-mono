@@ -16,7 +16,12 @@ pub const HOST_OWNER: &str = "host";
 /// Ordered host migrations; version N is `HOST_MIGRATIONS[N - 1]`.
 pub const HOST_MIGRATIONS: &[&str] = &[
     HOST_V1, HOST_V2, HOST_V3, HOST_V4, HOST_V5, HOST_V6, HOST_V7, HOST_V8, HOST_V9, HOST_V10,
+    HOST_V11,
 ];
+
+const HOST_V11: &str = "
+ALTER TABLE session_turns ADD COLUMN prompt_at_ms INTEGER NOT NULL DEFAULT 0 CHECK(prompt_at_ms >= 0);
+";
 
 const HOST_V10: &str = "
 ALTER TABLE session_turns ADD COLUMN completed_at_ms INTEGER NOT NULL DEFAULT 0;
@@ -413,37 +418,6 @@ pub(super) fn apply(connection: &mut Connection, owner: &str, migrations: &[&str
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{HOST_MIGRATIONS, HOST_OWNER, apply, ensure_registry};
-    use rusqlite::Connection;
-
-    #[test]
-    fn host_v10_backfills_only_latest_existing_turn() {
-        let mut connection = Connection::open_in_memory().unwrap();
-        ensure_registry(&connection).unwrap();
-        apply(&mut connection, HOST_OWNER, &HOST_MIGRATIONS[..9]).unwrap();
-        connection
-            .execute_batch(
-                "INSERT INTO sessions(id, workspace_id, title, created_at_ms, last_message_at_ms)
-                 VALUES ('session-example', 'workspace-example', 'Example', 100, 500);
-                 INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer)
-                 VALUES ('session-example', 1, 1, 1, 'model-example', 'Prompt 1', 'Answer 1'),
-                        ('session-example', 2, 1, 1, 'model-example', 'Prompt 2', 'Answer 2');",
-            )
-            .unwrap();
-        apply(&mut connection, HOST_OWNER, HOST_MIGRATIONS).unwrap();
-        let values: Vec<i64> = connection
-            .prepare("SELECT completed_at_ms FROM session_turns ORDER BY number")
-            .unwrap()
-            .query_map([], |row| row.get(0))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        assert_eq!(values, [0, 500]);
-    }
-}
-
 impl HostDatabase {
     /// Applies an owner's ordered migrations that have not run yet. Version N is
     /// `migrations[N - 1]`; a database newer than the supplied list is rejected.
@@ -495,5 +469,44 @@ impl HostDatabase {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HOST_MIGRATIONS, HOST_OWNER, apply, ensure_registry};
+    use rusqlite::Connection;
+
+    #[test]
+    fn host_v10_backfills_only_latest_existing_turn() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        ensure_registry(&connection).unwrap();
+        apply(&mut connection, HOST_OWNER, &HOST_MIGRATIONS[..9]).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO sessions(id, workspace_id, title, created_at_ms, last_message_at_ms)
+                 VALUES ('session-example', 'workspace-example', 'Example', 100, 500);
+                 INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer)
+                 VALUES ('session-example', 1, 1, 1, 'model-example', 'Prompt 1', 'Answer 1'),
+                        ('session-example', 2, 1, 1, 'model-example', 'Prompt 2', 'Answer 2');",
+            )
+            .unwrap();
+        apply(&mut connection, HOST_OWNER, HOST_MIGRATIONS).unwrap();
+        let values: Vec<i64> = connection
+            .prepare("SELECT completed_at_ms FROM session_turns ORDER BY number")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(values, [0, 500]);
+        let unknown: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM session_turns WHERE prompt_at_ms=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unknown, 2);
     }
 }

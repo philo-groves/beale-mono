@@ -5,7 +5,48 @@ use prost::Message;
 use tower::ServiceExt;
 mod artifact_cleanup;
 mod compute;
+mod coordinator;
 mod goal;
+mod sleep_state;
+mod tool_receipts;
+
+#[tokio::test]
+async fn status_exposes_activity_within_the_existing_descendant_view() {
+    let f = Fixture::new().await;
+    let child = f.child(&f.root, "delegate-activity-example");
+    let status = f
+        .service
+        .tool(
+            &f.root,
+            "status-activity-example",
+            beale_swarm::STATUS,
+            json!({"agent_id":child.id}),
+        )
+        .unwrap();
+    assert!(status["observed_at_ms"].as_u64().is_some());
+    let agents = status["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0]["id"], child.id);
+    assert_eq!(agents[0]["status"], "queued");
+    assert_eq!(agents[0]["activity"]["phase"], "queued");
+    for name in [
+        "active_tool",
+        "last_progress_at_ms",
+        "last_inference_at_ms",
+        "last_inference_completed_at_ms",
+        "review_wait",
+        "provider_wait",
+    ] {
+        assert!(agents[0]["activity"][name].is_null(), "{name}");
+    }
+    assert_eq!(agents[0]["activity"]["stale"], false);
+    let run = f.service.get(&f.root.lease.assignment_id).unwrap();
+    assert!(
+        serde_json::to_value(run).unwrap()["agents"][0]
+            .get("activity")
+            .is_none()
+    );
+}
 
 fn test_container() -> beale_contracts::compute::Container {
     beale_contracts::compute::Container {
@@ -192,9 +233,176 @@ async fn new_research_guest_turn_commits_with_and_without_swarm_enabled() {
                     coordinator_assignment
                         .tools
                         .iter()
+                        .any(|tool| tool.name == beale_contracts::swarm::sleep::TOOL)
+                );
+                service.validate_sleep(&coordinator_assignment).unwrap();
+                assert!(
+                    coordinator_assignment
+                        .tools
+                        .iter()
                         .any(|tool| tool.name == beale_swarm::DELEGATE)
                 );
                 if turn == 1 {
+                    if coordinator_assignment.runner_id != crate::runner::HOST_RUNNER {
+                        let (candidate, _) =
+                            service.guest_placement(&coordinator_assignment).unwrap();
+                        service
+                            .allocator
+                            .hosts
+                            .call(
+                                &candidate.host,
+                                beale_contracts::swarm_compute::Request::Dispatched {
+                                    assignment_id: service
+                                        .allocator
+                                        .reservation_id(&coordinator_assignment.lease.assignment_id)
+                                        .unwrap(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    service
+                        .sleep_message_cursors(&coordinator_assignment)
+                        .await
+                        .unwrap();
+                    let sleep = beale_contracts::agent_state::PendingCall::new(
+                        beale_contracts::inference::InferenceCall {
+                            id: "sleep-example".into(),
+                            name: beale_contracts::swarm::sleep::TOOL.into(),
+                            arguments:
+                                json!({"reason":"Waiting for example results","duration_seconds":1})
+                                    .to_string(),
+                        },
+                    );
+                    let profile = crate::runner::Profile {
+                        id: coordinator_assignment.inference_profile_id.clone(),
+                        provider: 1,
+                        method: 1,
+                        model: "model-example".into(),
+                        reasoning_effort: 1,
+                        custom_provider_id: String::new(),
+                    };
+                    let reply = crate::runner::Backend::tool(
+                        &crate::runner::HostBackend(state.clone()),
+                        &coordinator_assignment,
+                        &profile,
+                        &sleep,
+                    )
+                    .await
+                    .unwrap();
+                    match reply {
+                        crate::runner::Action::Reply(
+                            beale_contracts::runner::Response::ToolResult(output),
+                        ) => assert!(!output.is_error, "{}", output.model_output),
+                        _ => panic!("expected sleep receipt"),
+                    }
+                    let replay = crate::recovery::Recovery {
+                        db: state.db.clone(),
+                        id: id.to_string(),
+                    }
+                    .events(0)
+                    .unwrap()
+                    .0;
+                    let progress: Vec<_> = replay
+                        .iter()
+                        .filter_map(|event| event.sleep.as_ref())
+                        .filter(|progress| progress.tool_id == sleep.publish_id)
+                        .collect();
+                    assert_eq!(progress.len(), 2);
+                    assert_eq!(progress[0].phase, "waiting");
+                    assert_eq!(progress[1].phase, "finished");
+                    assert_eq!(progress[0].deadline_ms, progress[1].deadline_ms);
+                    if goal_limit == 0 {
+                        let urgent_sleep = beale_contracts::agent_state::PendingCall::new(beale_contracts::inference::InferenceCall {id:"urgent-sleep-example".into(),name:beale_contracts::swarm::sleep::TOOL.into(),arguments:json!({"reason":"Waiting for example coordination","duration_seconds":60,"pending_commands":[{"command":"example-follow-up-must-be-skipped"}]}).to_string()});
+                        let root_assignment = journal
+                            .observation(&assignment_id, crate::runner::now())
+                            .unwrap()
+                            .unwrap()
+                            .assignment;
+                        let finished = std::sync::atomic::AtomicBool::new(false);
+                        let waiting = async {
+                            let result = crate::runner::Backend::tool(
+                                &crate::runner::HostBackend(state.clone()),
+                                &coordinator_assignment,
+                                &profile,
+                                &urgent_sleep,
+                            )
+                            .await
+                            .unwrap();
+                            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                            result
+                        };
+                        let sending = async {
+                            loop {
+                                let events = crate::recovery::Recovery {
+                                    db: state.db.clone(),
+                                    id: id.to_string(),
+                                }
+                                .events(0)
+                                .unwrap()
+                                .0;
+                                if events.iter().any(|event| {
+                                    event.sleep.as_ref().is_some_and(|sleep| {
+                                        sleep.tool_id == urgent_sleep.publish_id
+                                            && sleep.phase == "waiting"
+                                    })
+                                }) {
+                                    break;
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                            }
+                            let message = json!({"message":"Synthetic directed coordination","recipient_agent_id":coordinator_assignment.agent_id,"priority":"standard"});
+                            service
+                                .tool(
+                                    &root_assignment,
+                                    "standard-wait-example",
+                                    beale_swarm::BOARD_POST,
+                                    message.clone(),
+                                )
+                                .unwrap();
+                            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                            assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+                            let mut message = message;
+                            message["priority"] = json!("urgent");
+                            service
+                                .tool(
+                                    &root_assignment,
+                                    "urgent-wait-example",
+                                    beale_swarm::BOARD_POST,
+                                    message,
+                                )
+                                .unwrap();
+                        };
+                        let (reply, ()) =
+                            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                                tokio::join!(waiting, sending)
+                            })
+                            .await
+                            .unwrap();
+                        let crate::runner::Action::Reply(
+                            beale_contracts::runner::Response::ToolResult(output),
+                        ) = reply
+                        else {
+                            panic!("expected sleep receipt")
+                        };
+                        assert!(!output.is_error, "{}", output.model_output);
+                        let report: Value = serde_json::from_str(&output.model_output).unwrap();
+                        assert_eq!(report["end_reason"], "urgent_message");
+                        assert_eq!(report["messages"][0]["note"]["priority"], "urgent");
+                        assert_eq!(report["pending_commands_skipped"], true);
+                        let events = crate::recovery::Recovery {
+                            db: state.db.clone(),
+                            id: id.to_string(),
+                        }
+                        .events(0)
+                        .unwrap()
+                        .0;
+                        assert!(events.iter().any(|event| {
+                            event.sleep.as_ref().is_some_and(|sleep| {
+                                sleep.tool_id == urgent_sleep.publish_id && sleep.phase == "urgent"
+                            })
+                        }));
+                    }
                     let child: Agent = serde_json::from_value(service.tool(
                         &coordinator_assignment,
                         "delegate-example",
@@ -209,6 +417,74 @@ async fn new_research_guest_turn_commits_with_and_without_swarm_enabled() {
                         .unwrap()
                         .unwrap();
                     let mut child_assignment = child_observation.assignment;
+                    assert!(
+                        child_assignment
+                            .tools
+                            .iter()
+                            .any(|tool| tool.name == beale_contracts::swarm::sleep::TOOL)
+                    );
+                    assert!(service.validate_sleep(&child_assignment).is_ok());
+                    assert!(service.validate_sleep_commands(&child_assignment).is_err());
+                    // The fixture has no guest loop to send its activity ack.
+                    // Match the coordinator's simulated dispatch above before
+                    // exercising resource-channel delivery.
+                    if child_assignment.runner_id != crate::runner::HOST_RUNNER {
+                        let (candidate, _) = service.guest_placement(&child_assignment).unwrap();
+                        service
+                            .allocator
+                            .hosts
+                            .call(
+                                &candidate.host,
+                                beale_contracts::swarm_compute::Request::Dispatched {
+                                    assignment_id: service
+                                        .allocator
+                                        .reservation_id(&child_assignment.lease.assignment_id)
+                                        .unwrap(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    service
+                        .sleep_message_cursors(&child_assignment)
+                        .await
+                        .unwrap();
+                    let sleep = child_assignment
+                        .tools
+                        .iter()
+                        .find(|tool| tool.name == beale_contracts::swarm::sleep::TOOL)
+                        .unwrap();
+                    assert!(
+                        beale_contracts::tool_arguments::validate(
+                            &sleep.definition,
+                            &json!({"reason":"Awaiting example reply","duration_seconds":1})
+                        )
+                        .is_ok()
+                    );
+                    assert!(beale_contracts::tool_arguments::validate(&sleep.definition, &json!({"reason":"Awaiting example reply","duration_seconds":1,"pending_commands":[{"command":"example-must-not-run"}]})).is_err());
+                    let plain = beale_contracts::agent_state::PendingCall::new(
+                        beale_contracts::inference::InferenceCall {
+                            id: "worker-wait-example".into(),
+                            name: beale_contracts::swarm::sleep::TOOL.into(),
+                            arguments:
+                                json!({"reason":"Awaiting example reply","duration_seconds":1})
+                                    .to_string(),
+                        },
+                    );
+                    let waited = crate::runner::Backend::tool(
+                        &crate::runner::HostBackend(state.clone()),
+                        &child_assignment,
+                        &profile,
+                        &plain,
+                    )
+                    .await
+                    .unwrap();
+                    match waited {
+                        crate::runner::Action::Reply(Response::ToolResult(output)) => {
+                            assert!(!output.is_error, "{}", output.model_output)
+                        }
+                        _ => panic!("expected delegated sleep receipt"),
+                    }
                     child_assignment.checkpoint.revision += 1;
                     child_assignment
                         .checkpoint
@@ -264,6 +540,20 @@ async fn new_research_guest_turn_commits_with_and_without_swarm_enabled() {
             .await
             .unwrap();
             let mut assignment = observation.assignment;
+            if subagents {
+                assert!(
+                    assignment
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name == beale_contracts::swarm::sleep::TOOL)
+                );
+                state
+                    .swarm
+                    .get()
+                    .unwrap()
+                    .validate_sleep(&assignment)
+                    .unwrap();
+            }
             assert!(
                 !assignment
                     .tools
@@ -639,6 +929,64 @@ fn profile() -> Profile {
 }
 
 #[tokio::test]
+async fn execution_snapshot_has_one_session_main_with_current_status_and_historical_children() {
+    let f = Fixture::new().await;
+    let template = f.service.get("assignment-example").unwrap();
+    let roots = ["root-example", "main-middle-example", "main-latest-example"];
+    for (index, root_id) in roots.iter().enumerate() {
+        let mut run = template.clone();
+        run.id = if index == 0 {
+            "assignment-example".into()
+        } else {
+            format!("run-turn-example-{index}")
+        };
+        run.root_agent_id = (*root_id).into();
+        run.agents[0].id = (*root_id).into();
+        run.agents[0].assignment_id = format!("assignment-main-example-{index}");
+        run.agents[0].role = "main".into();
+        run.agents[0].status = if index == 2 {
+            AgentStatus::Running
+        } else {
+            AgentStatus::Completed
+        };
+        let mut worker = run.agents[0].clone();
+        worker.id = format!("worker-turn-example-{index}");
+        worker.assignment_id = format!("assignment-worker-example-{index}");
+        worker.parent_id = Some((*root_id).into());
+        worker.role = "worker".into();
+        run.agents.push(worker);
+        f.service.db.with_connection(|db| {
+            let encoded = serde_json::to_string(&run)?;
+            db.execute("INSERT INTO swarm_runs(id,workspace_id,session_id,document,initial,host_config) VALUES(?1,?2,?3,?4,?4,'{}') ON CONFLICT(id) DO UPDATE SET document=excluded.document,initial=excluded.initial", params![run.id, run.workspace_id, run.session_id, encoded])?;
+            Ok(())
+        }).unwrap();
+    }
+    let request = swarm::execution::Request {
+        version: swarm::execution::VERSION,
+        workspace_id: f.root.workspace_id.clone(),
+        session_id: f.root.session_id.clone(),
+    };
+    let snapshot = f.service.execution_snapshot(&request).await.unwrap();
+    snapshot.validate(&request).unwrap();
+    let mains = snapshot
+        .lineage
+        .iter()
+        .filter(|agent| agent.role == "main")
+        .collect::<Vec<_>>();
+    assert_eq!(mains.len(), 1);
+    assert_eq!(mains[0].id, roots[0]);
+    assert_eq!(mains[0].status, "running");
+    assert_eq!(snapshot.lineage.len(), 4);
+    assert!(
+        snapshot
+            .lineage
+            .iter()
+            .filter(|agent| agent.role == "worker")
+            .all(|agent| agent.parent_agent_id.as_deref() == Some(roots[0]))
+    );
+}
+
+#[tokio::test]
 async fn terminal_turns_are_excluded_from_live_swarm_scheduling() {
     let fixture = Fixture::new().await;
     assert_eq!(
@@ -975,6 +1323,11 @@ async fn session_swarm_max_drains_on_decrease_and_admits_queued_work_on_increase
         f.service.tick().await.unwrap();
     }
     assert_eq!(started(), 3); // The fourth child remains queued.
+    crate::swarm_limit::set(&f.service.db, "session-example", 0).unwrap();
+    for _ in 0..3 {
+        f.service.tick().await.unwrap();
+    }
+    assert_eq!(started(), 4);
 }
 
 #[tokio::test]
@@ -1362,6 +1715,15 @@ async fn main_runs_with_orchestrator_and_exclusively_steers_it() {
     );
     let coordinator_assignment = f.assignment(&coordinator.assignment_id);
     assert!(
+        lead.instructions
+            .contains(beale_swarm::ORCHESTRATED_LEAD_GUIDANCE)
+    );
+    assert!(
+        coordinator_assignment
+            .instructions
+            .contains(beale_swarm::ORCHESTRATOR_GUIDANCE)
+    );
+    assert!(
         !coordinator_assignment
             .tools
             .iter()
@@ -1521,6 +1883,31 @@ async fn main_runs_with_orchestrator_and_exclusively_steers_it() {
     )
     .unwrap();
     assert_eq!(reviewer.parent_id.as_deref(), Some(worker.id.as_str()));
+    let topology_request = swarm::execution::Request {
+        version: swarm::execution::VERSION,
+        workspace_id: f.root.workspace_id.clone(),
+        session_id: f.root.session_id.clone(),
+    };
+    let topology = f
+        .service
+        .execution_snapshot(&topology_request)
+        .await
+        .unwrap();
+    topology.validate(&topology_request).unwrap();
+    assert_eq!(
+        topology
+            .lineage
+            .iter()
+            .find(|agent| agent.id == reviewer.id)
+            .unwrap()
+            .parent_agent_id
+            .as_deref(),
+        Some(worker.id.as_str())
+    );
+    assert!(topology.conversations.iter().any(|conversation| {
+        (conversation.agent_a == worker.id && conversation.agent_b == coordinator.id)
+            || (conversation.agent_b == worker.id && conversation.agent_a == coordinator.id)
+    }));
     assert_eq!(
         serde_json::from_value::<Agent>(
             f.service
@@ -1580,16 +1967,15 @@ async fn main_runs_with_orchestrator_and_exclusively_steers_it() {
     f.complete(&coordinator.assignment_id, Ending::Answer);
     f.service.tick().await.unwrap();
     f.service.tick().await.unwrap();
-    for name in [beale_swarm::DELEGATE] {
-        assert!(!lead.tools.iter().any(|tool| tool.name == name));
-        assert!(
-            f.service
-                .tool(&lead, name, name, json!({}))
-                .unwrap_err()
-                .to_string()
-                .contains("only the session orchestrator")
-        );
-    }
+    let name = beale_swarm::DELEGATE;
+    assert!(!lead.tools.iter().any(|tool| tool.name == name));
+    assert!(
+        f.service
+            .tool(&lead, name, name, json!({}))
+            .unwrap_err()
+            .to_string()
+            .contains("only the session orchestrator")
+    );
 }
 
 #[tokio::test]
@@ -2027,3 +2413,7 @@ async fn coordinator_goal_continuation_depends_on_the_root_lifecycle() {
         );
     }
 }
+
+mod status;
+
+mod holds;

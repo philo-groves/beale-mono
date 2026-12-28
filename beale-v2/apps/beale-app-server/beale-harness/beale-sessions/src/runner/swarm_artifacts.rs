@@ -160,7 +160,7 @@ impl Journal {
                     let old:Response=serde_json::from_str(&old)?;
                     ensure!(matches!(&old,Response::ArtifactTransfer(t) if t.id==op.payload.transfer_id && t.operation_id==operation_id) || old==response,"artifact receipt conflict");
                     let mut context=op.context.clone();context.operation_id=operation_id;
-                    journal::put_response(db,&context,0,&response,"committed")
+                    journal::put_response(db,&context,0,&response,"committed",now())
                 })?;
                 response
             }

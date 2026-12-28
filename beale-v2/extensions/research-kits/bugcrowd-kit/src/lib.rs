@@ -1,19 +1,29 @@
-use super::{
-    research_kits::{self, ResearchKitImport},
-    validate_surface_update_with_counter,
-};
+//! Public Bugcrowd engagement import for Beale Research Kits.
 use beale_contracts::v1::{
     SurfaceDefinition, SurfaceEvidence, SurfaceLocator, SurfaceScope, SurfaceScopeState,
     WorkspaceImportResult, WorkspaceSurfaceInput,
 };
+use beale_research_kit_api::{self as research_kits, ResearchKitDefinition, ResearchKitImport};
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
 
+pub const ID: &str = "bugcrowd";
+pub const DEFINITION: ResearchKitDefinition = ResearchKitDefinition {
+    id: ID,
+    name: "Bugcrowd",
+    description: "Import a public Bugcrowd engagement's published brief and grouped scope for review.",
+    source_base_url: "https://bugcrowd.com/engagements/",
+    policy_filename: "bugcrowd-policy.md",
+    conflict_reason: CONFLICT_REASON,
+    invalid_scope_message: "Bugcrowd scope contained invalid targets; no draft was imported.",
+    normalize_identifier,
+};
+
 const ORIGIN: &str = "https://bugcrowd.com";
 const MAX_REPLY: usize = 2_000_000;
-pub(super) const CONFLICT_REASON: &str = "Bugcrowd lists this target in conflicting scope groups. Verify current authorization before testing.";
+pub const CONFLICT_REASON: &str = "Bugcrowd lists this target in conflicting scope groups. Verify current authorization before testing.";
 
-pub(super) fn normalize_identifier(value: &str) -> Result<String, String> {
+pub fn normalize_identifier(value: &str) -> Result<String, String> {
     let value = value.trim();
     let slug = if value.starts_with("https://") {
         let url = reqwest::Url::parse(value)
@@ -97,7 +107,7 @@ async fn get_bounded(client: &reqwest::Client, url: String) -> Result<Vec<u8>, S
     Ok(bytes.to_vec())
 }
 
-pub(super) async fn fetch(identifier: &str) -> Result<ResearchKitImport, String> {
+pub async fn fetch(identifier: &str) -> Result<ResearchKitImport, String> {
     let slug = normalize_identifier(identifier)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(25))
@@ -331,9 +341,6 @@ fn parse_brief(slug: &str, document: &Value) -> Result<ResearchKitImport, String
             "Bugcrowd policy exceeds the import snapshot limit; no draft was imported.".to_owned(),
         );
     }
-    validate_surface_update_with_counter(surfaces.clone(), &[], 1).map_err(|_| {
-        "Bugcrowd scope contained invalid targets; no draft was imported.".to_owned()
-    })?;
     let facts = json!({"engagement":slug,"name":name,"source_url":source,"brief":brief,
         "scope":groups,"vrt_scope_rules":vrt_rules,"resources":resource_facts});
     let logo_url = document
@@ -354,7 +361,7 @@ fn parse_brief(slug: &str, document: &Value) -> Result<ResearchKitImport, String
                     .to_owned(),
                 "Follow the engagement's reporting and disclosure requirements.".to_owned(),
             ],
-            research_kit_id: research_kits::BUGCROWD_ID.to_owned(),
+            research_kit_id: ID.to_owned(),
             source_identifier: slug.to_owned(),
             source_policy: policy,
             logo_rgba: Vec::new(),
@@ -503,7 +510,7 @@ mod tests {
     #[ignore = "uses Bugcrowd's live public brief"]
     async fn public_brief_import_acceptance() {
         let imported = fetch("bugcrowd").await.unwrap();
-        assert_eq!(imported.result.research_kit_id, research_kits::BUGCROWD_ID);
+        assert_eq!(imported.result.research_kit_id, ID);
         assert!(!imported.result.surfaces.is_empty());
         assert_eq!(
             imported.result.logo_rgba.len(),

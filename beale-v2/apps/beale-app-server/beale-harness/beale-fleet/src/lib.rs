@@ -2,6 +2,8 @@
 
 mod browsers;
 mod execution;
+mod inspection;
+pub use inspection::read_machine_source;
 mod store;
 pub use beale_storage::fleet_coordination::{FleetCoordinationStore, FleetPeer};
 pub use store::{

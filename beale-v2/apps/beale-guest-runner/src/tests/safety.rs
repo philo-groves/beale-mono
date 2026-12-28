@@ -43,6 +43,9 @@ async fn completion(
             "guardian-example" => mock.guardian,
             _ => panic!("unexpected model"),
         };
+        if matches!(outcome, "invalid_prompt" | "policy_prompt") {
+            return (axum::http::StatusCode::BAD_REQUEST,Json(json!({"error":{"code":"invalid_prompt","message":if outcome=="policy_prompt" {"Your prompt was flagged as potentially violating our usage policy: example-private-upstream-marker"} else {"Synthetic rejected prompt: example-private-upstream-marker"}}}))).into_response();
+        }
         if outcome == "error" {
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -50,7 +53,15 @@ async fn completion(
             )
                 .into_response();
         }
-        json!({"role":"assistant","content":json!({"decision":outcome,"reason":"Synthetic policy decision"}).to_string()})
+        if outcome == "forbidden" {
+            return (axum::http::StatusCode::FORBIDDEN, Json(json!({"error":{"code":"permission_denied","message":"example-private-upstream-marker"}}))).into_response();
+        }
+        let content = if outcome == "invalid_output" {
+            "Example private unstructured response".into()
+        } else {
+            json!({"decision":outcome,"reason":"Synthetic policy decision"}).to_string()
+        };
+        json!({"role":"assistant","content":content})
     };
     let event = json!({"choices":[{"index":0,"delta":message,"finish_reason":"stop"}],
         "usage":{"prompt_tokens":1,"completion_tokens":1}});
@@ -451,6 +462,133 @@ async fn replayed_guest_instruction_cannot_start_after_scope_or_policy_change() 
                 .exists()
         );
         assert_eq!(host.provider.reviews.lock().unwrap().len(), 1);
+        connection.abort();
+        let _ = connection.await;
+        drop(client);
+        drop(journal);
+    }
+}
+
+#[tokio::test]
+async fn rejected_review_prompt_keeps_guest_alive_without_execution_retry_or_guardian_bypass() {
+    use beale_contracts::agent_state::{Ending, Phase};
+    for (auto_on, guardian_on, auto, guardian, expected_model, policy) in [
+        (
+            true,
+            true,
+            "invalid_prompt",
+            "approved",
+            "auto-example",
+            false,
+        ),
+        (
+            false,
+            true,
+            "approved",
+            "invalid_prompt",
+            "guardian-example",
+            false,
+        ),
+        (
+            true,
+            true,
+            "policy_prompt",
+            "approved",
+            "auto-example",
+            true,
+        ),
+    ] {
+        let host = HostedSafety::new(auto_on, guardian_on, auto, guardian, Loss::None).await;
+        let (client, connection, journal, job) = host.start().await;
+        tokio::time::timeout(Duration::from_secs(20), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            !files::workspace(&journal, &host.assignment)
+                .unwrap()
+                .join("count.txt")
+                .exists()
+        );
+        let saved = host
+            .runtime
+            .runner_proxy()
+            .journal()
+            .observation(
+                &host.assignment.lease.assignment_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(saved.assignment.checkpoint.state.phase,Phase::Done{ending,..} if ending==if policy {Ending::ReviewUnavailable}else{Ending::Answer})
+        );
+        assert_eq!(
+            host.provider.agent_calls.load(Ordering::SeqCst),
+            if policy { 1 } else { 2 }
+        );
+        {
+            let reviews = host.provider.reviews.lock().unwrap();
+            assert_eq!(reviews.len(), 1);
+            assert_eq!(reviews[0]["model"], expected_model);
+        }
+        connection.abort();
+        let _ = connection.await;
+        drop(client);
+        drop(journal);
+    }
+}
+
+#[tokio::test]
+async fn review_protocol_and_access_errors_reach_saved_guest_answers_without_execution() {
+    use beale_contracts::agent_state::{Ending, Phase};
+    for (response, marker, attempts) in [
+        ("invalid_output", "category=non_json", 2),
+        ("forbidden", "HTTP 403", 1),
+    ] {
+        let host = HostedSafety::new(true, true, response, "approved", Loss::None).await;
+        let (client, connection, journal, job) = host.start().await;
+        tokio::time::timeout(Duration::from_secs(20), job)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let saved = host
+            .runtime
+            .runner_proxy()
+            .journal()
+            .observation(
+                &host.assignment.lease.assignment_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as u64,
+            )
+            .unwrap()
+            .unwrap();
+        let Phase::Done { ending, answer, .. } = &saved.assignment.checkpoint.state.phase else {
+            panic!("expected saved terminal phase")
+        };
+        assert_eq!(*ending, Ending::ReviewUnavailable);
+        assert!(answer.starts_with(beale_agent_loop::answers::REVIEW_UNAVAILABLE_PREFIX));
+        assert!(answer.contains(marker));
+        assert!(!answer.contains("private"));
+        assert!(
+            !files::workspace(&journal, &host.assignment)
+                .unwrap()
+                .join("count.txt")
+                .exists()
+        );
+        assert_eq!(host.provider.agent_calls.load(Ordering::SeqCst), 1);
+        {
+            let reviews = host.provider.reviews.lock().unwrap();
+            assert_eq!(reviews.len(), attempts);
+            assert!(reviews.iter().all(|r| r["model"] == "auto-example"));
+        }
         connection.abort();
         let _ = connection.await;
         drop(client);

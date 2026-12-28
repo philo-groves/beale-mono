@@ -40,7 +40,7 @@ pub(super) async fn recover(state: &crate::SessionState, assignment: &Assignment
         } else {
             action
         };
-        let (_, answer) = crate::questions::wait_answer(state, &owner, crate::questions::Request {
+        let (question, answer) = crate::questions::wait_answer(state, &owner, crate::questions::Request {
             draft: Draft {
                 question: "This agent's tool was interrupted before its result was recorded. Inspect the action's effects before continuing. Continue records an unknown outcome without replaying it; Other adds your observations and continues. Only this agent waits.".into(),
                 options: vec!["Continue with the outcome recorded as unknown".into(), "Stop this agent".into()],
@@ -49,6 +49,10 @@ pub(super) async fn recover(state: &crate::SessionState, assignment: &Assignment
             action,
             fingerprint: encoded.clone(),
         }).await?;
+        ensure!(
+            answer.valid(&question.draft),
+            "Interrupted effects require an operator acknowledgement; Guardian advice is not an operator answer."
+        );
         let stop = matches!(answer, Answer::Option { index: 1 });
         stopping = stop;
         let note = match answer {

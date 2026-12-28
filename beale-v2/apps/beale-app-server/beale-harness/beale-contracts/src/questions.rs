@@ -74,7 +74,7 @@ pub struct Question {
     pub agent_role: String,
     pub kind: Kind,
     pub draft: Draft,
-    /// Sanitized concrete action for review requests; empty for task questions.
+    /// Sanitized action for review or effect reconciliation; empty for agent task questions.
     pub action: String,
 }
 impl Question {
@@ -110,7 +110,7 @@ pub struct AnswerRequest {
 }
 
 pub fn definition() -> serde_json::Value {
-    serde_json::json!({"type":"function","name":TOOL,"description":"Ask the user a question that requires their information or choice. Only this agent waits; other agents continue. Supply 2–6 choices; the UI always adds Other with text input. Use for unresolved user decisions, not matters Auto-Review and Guardian can decide. Never request credentials or secrets.","parameters":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":2048},"options":{"type":"array","minItems":2,"maxItems":6,"items":{"type":"string","minLength":1,"maxLength":240}}},"required":["question","options"],"additionalProperties":false}})
+    serde_json::json!({"type":"function","name":TOOL,"description":"Ask for information or a choice that genuinely requires the operator. First use recorded instructions and available tools; prepare missing builds or tooling on permitted compute instead of asking for a pre-existing environment. Only this agent waits; other agents continue. After five minutes, bounded Guardian advice can resume task work; it is not an operator answer, a verified fact or consent. Supply 2–6 choices; the UI adds Other. Do not use this tool for automatic tool approvals, secrets, or to bypass a denial.","parameters":{"type":"object","properties":{"question":{"type":"string","minLength":1,"maxLength":2048},"options":{"type":"array","minItems":2,"maxItems":6,"items":{"type":"string","minLength":1,"maxLength":240}}},"required":["question","options"],"additionalProperties":false}})
 }
 
 #[cfg(test)]

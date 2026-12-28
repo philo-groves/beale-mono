@@ -484,7 +484,7 @@ mod tests {
         assert!(context.contains("gaps in the record"));
         assert!(!context.contains("Conduct authorized vulnerability research"));
         assert!(context.contains("Use synthetic examples."));
-        assert!(context.contains("boundary-surface [out of scope; unknown] example.test"));
+        assert!(context.contains("boundary-surface [out of scope] example.test"));
         assert!(context.contains("exclusion Excluded by operator"));
         assert!(context.contains(
             "service-surface service.example.test —depends on→ boundary-surface example.test"

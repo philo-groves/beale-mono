@@ -193,7 +193,7 @@ pub(crate) fn goal_signal_for_answer(
 ) -> Option<beale_goals::Signal> {
     if answer.starts_with(INTERRUPTED_ANSWER)
         || answer == STOPPED_ANSWER
-        || answer == REVIEW_UNAVAILABLE_ANSWER
+        || beale_agent_loop::answers::is_review_unavailable(answer)
     {
         None
     } else {
@@ -477,6 +477,30 @@ async fn assemble_catalog(
     for feature in features::native_features() {
         let profile = feature.for_mode(workspace_mode);
         let (enabled, tools, guidance): (bool, Vec<Value>, &str) = match feature.id {
+            #[cfg(feature = "surfaces")]
+            beale_surfaces::FEATURE_ID => (
+                feature_applies(&state.db, feature.id, workspace_id)?,
+                state
+                    .research_mcp
+                    .client(workspace_id)
+                    .map_err(|_| TurnError::Internal)?
+                    .definitions_for(feature.id)
+                    .await
+                    .map_err(|_| TurnError::Internal)?,
+                "",
+            ),
+            #[cfg(feature = "findings")]
+            beale_findings::FEATURE_ID => (
+                feature_applies(&state.db, feature.id, workspace_id)?,
+                state
+                    .research_mcp
+                    .client(workspace_id)
+                    .map_err(|_| TurnError::Internal)?
+                    .definitions_for(feature.id)
+                    .await
+                    .map_err(|_| TurnError::Internal)?,
+                "",
+            ),
             // Swarm tools require a durable agent identity from its coordinator.
             // Ordinary session turns are not implicitly converted into Swarms.
             #[cfg(feature = "swarm")]
@@ -1064,6 +1088,7 @@ pub(crate) async fn run_one_turn(
                         finding_score: None,
                         turn_number: 0,
                         kind: SessionStreamKind::Failed as i32,
+                        sleep: None,
                         text: "The provider answer exceeded this session's history limit."
                             .to_owned(),
                         tool: None,
@@ -1119,6 +1144,7 @@ pub(crate) async fn run_one_turn(
     )
     .map_err(|_| TurnError::Internal)?;
     turns.push(StoredTurn {
+        prompt_at_ms: work_clock.prompt_at_ms,
         completed_at_ms: session.last_message_at_ms,
         number: next_turn_number,
         provider: active_model.provider,
@@ -1199,6 +1225,7 @@ pub(crate) async fn run_one_turn(
             },
             (!repeat_preset.is_empty()).then_some((repeat_preset.as_str(), automation_options)),
             TurnMetadata {
+                prompt_at_ms: i64::try_from(latest.prompt_at_ms)?,
                 model_prompt: None,
                 provider_context_json: provider_context_json.as_deref(),
                 agent_role,
@@ -1214,10 +1241,9 @@ pub(crate) async fn run_one_turn(
     detail(&state.db, &session, &turns).map_err(|error| error.into())
 }
 
-/// Largest replayable provider context saved for the next turn. API-key
-/// requests compact server-side well below this; subscription requests do
-/// not compact, so their context grows each turn. Above the bound the next
-/// turn rebuilds its input from the trimmed text history instead.
+/// Largest replayable provider context saved for the next turn. Both OpenAI
+/// authentication paths support backend compaction. This separate storage
+/// bound rebuilds oversized replay context from trimmed text history.
 const MAX_SAVED_PROVIDER_CONTEXT_BYTES: usize = 2 * MAX_RECENT_HISTORY_BYTES;
 
 /// The encoded OpenAI context to replay next turn, or `None` when it would
@@ -1266,6 +1292,85 @@ struct SessionModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "findings", feature = "surfaces"))]
+    #[tokio::test]
+    async fn loading_findings_from_mcp_does_not_expose_research_map_tools() {
+        let (root, state, recovery) = crate::recovery::registered_fixture_for_mode(
+            beale_contracts::workspace_mode::WorkspaceMode::History,
+        )
+        .await;
+        let workspace = recovery.current().unwrap().0.workspace_id;
+        let turn = assemble_catalog(
+            &state,
+            &workspace,
+            &DynamicFeatures {
+                fleet_note: None,
+                goal_active: false,
+            },
+        )
+        .await
+        .unwrap();
+        let output = turn
+            .catalog
+            .load(
+                &state,
+                &workspace,
+                "session-example",
+                false,
+                json!({"kind":"feature","id":beale_findings::FEATURE_ID}),
+            )
+            .await
+            .unwrap();
+        let loaded =
+            crate::catalog::loaded(std::iter::once((crate::catalog::LOAD, output.as_str())));
+        let visible = turn.catalog.visible(&turn.definitions, &loaded);
+        assert!(
+            visible
+                .iter()
+                .any(|tool| tool["name"] == "research_findings_read")
+        );
+        assert!(!visible.iter().any(|tool| {
+            tool["name"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("research_map_")
+        }));
+        assert_eq!(
+            serde_json::from_str::<Value>(&output).unwrap()["guidance"],
+            beale_findings::research::GUIDANCE
+        );
+        state
+            .db
+            .set_feature_enabled(beale_findings::FEATURE_ID, false)
+            .unwrap();
+        let turn = assemble_catalog(
+            &state,
+            &workspace,
+            &DynamicFeatures {
+                fleet_note: None,
+                goal_active: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !turn
+                .catalog
+                .entries
+                .iter()
+                .any(|entry| entry.id == beale_findings::FEATURE_ID)
+        );
+        assert!(
+            turn.catalog
+                .entries
+                .iter()
+                .any(|entry| entry.id == beale_surfaces::FEATURE_ID)
+        );
+        drop(recovery);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn ordinary_catalog_respects_scope_and_defers_feature_schemas() {

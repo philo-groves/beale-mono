@@ -370,7 +370,8 @@ fn schema_eleven_upgrade_preserves_publications_and_resumable_uploads() {
     f.rpc(&published, Command::Commit);
     let pending = f.start("pending-upgrade");
     f.partial(&pending);
-    f.store.db.with_connection(|db|{db.execute_batch("DROP TABLE swarm_artifact_cleanup; DROP INDEX swarm_artifact_catalog_transfer; DROP INDEX swarm_artifact_sources; UPDATE schema_versions SET version=11 WHERE owner='beale-swarm';")?;Ok(())}).unwrap();
+    // Remove the later board schema so its column migrations can run again.
+    f.store.db.with_connection(|db|{db.execute_batch("DROP TABLE swarm_artifact_cleanup; DROP INDEX swarm_artifact_catalog_transfer; DROP INDEX swarm_artifact_sources; DROP TABLE swarm_board_messages; UPDATE schema_versions SET version=11 WHERE owner='beale-swarm';")?;Ok(())}).unwrap();
     let reopened = Store::open(HostDatabase::open(&f.root).unwrap()).unwrap();
     assert_eq!(
         reopened.db.schema_version(crate::FEATURE_ID).unwrap(),

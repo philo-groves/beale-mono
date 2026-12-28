@@ -132,6 +132,7 @@ impl EnginePorts<'_> {
 
     fn event(&self, kind: SessionStreamKind) -> SessionStreamEvent {
         SessionStreamEvent {
+            sleep: None,
             finding_score: None,
             turn_number: self.next_turn_number as u64,
             kind: kind as i32,
@@ -156,6 +157,7 @@ impl AgentPorts for EnginePorts<'_> {
     async fn infer(
         &mut self,
         input: &[Value],
+        context_usage: Option<beale_contracts::inference::ContextUsage>,
         operation_id: &str,
         retry: bool,
     ) -> anyhow::Result<InferOutcome> {
@@ -203,6 +205,7 @@ impl AgentPorts for EnginePorts<'_> {
                     };
                     if client_tx
                         .send(SessionStreamEvent {
+                            sleep: None,
                             finding_score: None,
                             turn_number,
                             kind: kind as i32,
@@ -233,30 +236,18 @@ impl AgentPorts for EnginePorts<'_> {
         let mode = self.mode;
 
         let soft_limit = limit.is_some_and(|limit| limit.soft(crate::time_limit::now_ms()));
-        let mut updated_input = None;
-        if provider == Provider::OpenAi {
-            let mut value: Vec<_> = input
-                .iter()
-                .filter(|item| item["role"] != "system")
-                .cloned()
-                .collect();
-            value.insert(0, json!({"role":"developer","content":self.system}));
-            updated_input = Some(value);
-        }
-        if soft_limit && provider != Provider::OpenAi {
-            let mut value = input.to_vec();
-            if let Some(first) = value.first_mut()
-                && first.get("role").and_then(Value::as_str) == Some("system")
-            {
-                let original = first
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                first["content"] =
-                    json!(format!("{original}\n\n{}", crate::time_limit::SOFT_NOTICE));
-            }
-            updated_input = Some(value);
-        }
+        // Retained loop state may contain an older system prompt. Always send
+        // current host guidance instead of letting recovery restore its authority.
+        let instructions = if soft_limit && provider != Provider::OpenAi {
+            format!("{}\n\n{}", self.system, crate::time_limit::SOFT_NOTICE)
+        } else {
+            self.system.to_owned()
+        };
+        let updated_input = crate::system_prompt::inference_input(
+            input,
+            provider == Provider::OpenAi,
+            &instructions,
+        );
         let loaded = crate::catalog::loaded(
             self.tool_rows
                 .iter()
@@ -265,8 +256,10 @@ impl AgentPorts for EnginePorts<'_> {
         );
         let definitions = self.catalog.visible(self.definitions, &loaded);
         let step_request = ToolStepRequest {
+            response_schema: None,
+            context_usage,
             model: &self.active_model.model,
-            input: updated_input.as_deref().unwrap_or(input),
+            input: &updated_input,
             tools: &definitions,
             instructions: (provider == Provider::OpenAi && soft_limit)
                 .then_some(crate::time_limit::SOFT_NOTICE),
@@ -318,6 +311,16 @@ impl AgentPorts for EnginePorts<'_> {
                     message: provider_error_message(provider, mode, &error),
                 }
             }
+            Some(Ok(step)) if step.compacted_input.is_some() => InferOutcome::Compacted {
+                input: step.compacted_input.unwrap_or_default(),
+                usage: step
+                    .usage
+                    .map(|usage| beale_contracts::inference::InferenceUsage {
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_read_tokens: usage.cache_read_tokens,
+                    }),
+            },
             Some(Ok(step)) => InferOutcome::Completed(ModelStep {
                 continue_after_answer: None,
                 text: step.text,
@@ -476,7 +479,9 @@ impl AgentPorts for EnginePorts<'_> {
             .await;
         // Human questions are replayable reads of a durable answer, not effects.
         // Keep the effect-intent boundary after the wait so restart can resume it.
-        let question = if call.name == beale_contracts::questions::TOOL {
+        let question = if matches!(&gate, tool_runtime::Gate::Run(_))
+            && call.name == beale_contracts::questions::TOOL
+        {
             match args.as_ref() {
                 Ok(arguments) => Some(
                     crate::questions::ask(

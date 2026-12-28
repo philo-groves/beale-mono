@@ -419,7 +419,7 @@ impl Journal {
                 Request::PublishArtifact(op) => publish(&tx, &assignment, context, &op.payload)?,
                 _ => return Err(fault(ErrorCode::Invalid)),
             };
-            journal::put_response(&tx, context, 0, &response, "committed")?;
+            journal::put_response(&tx, context, 0, &response, "committed", time)?;
             tx.commit()?;
             Ok(response)
         })

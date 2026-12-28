@@ -473,6 +473,7 @@ fn field(
     let color = |value| theme.color(value);
     let mut input = text_input(edit, ui_font(14.5, 400.0))
         .key(key)
+        .label(label)
         .single_line()
         .w_full()
         .h(36.0)

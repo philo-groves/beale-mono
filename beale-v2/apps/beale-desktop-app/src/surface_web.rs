@@ -198,7 +198,7 @@ fn marker(
             }
         })
         .hover_delays(Duration::from_millis(500), Duration::ZERO)
-        .on_press_tx(move |state: &mut State, tx| {
+        .on_press(move |state: &mut State, tx: &mut Tx| {
             if let Some(source) = state.workspace_surface_connecting.take() {
                 if source != index {
                     state.workspace_surface_relationship_target = Some(index);
@@ -506,7 +506,7 @@ pub(super) fn render(
                 .child(
                     button("‹ Back", theme)
                         .key("workspace-surface-web-back")
-                        .on_press_tx(|state: &mut State, tx| {
+                        .on_press(|state: &mut State, tx: &mut Tx| {
                             if state.workspace_surface_explorer.focus_path.len() == 1
                                 && state.workspace_surface_explorer.return_to.is_some()
                             {
@@ -528,7 +528,7 @@ pub(super) fn render(
                         theme,
                     )
                     .key("workspace-surface-web-all")
-                    .on_press_tx(|state: &mut State, tx| {
+                    .on_press(|state: &mut State, tx: &mut Tx| {
                         if state.workspace_surface_explorer.return_to.is_some() {
                             super::surface_graph::back_to_surfaces(state);
                         } else {
@@ -561,7 +561,7 @@ pub(super) fn render(
                 button("Clear filters", theme)
                     .key("workspace-surface-clear-filters")
                     .absolute(24.0, 175.0)
-                    .on_press_tx(|state: &mut State, tx| {
+                    .on_press(|state: &mut State, tx: &mut Tx| {
                         state.workspace_surface_focus = Focus::All;
                         state.workspace_surface_query.clear();
                         state.workspace_surface_explorer.focus_path.clear();
@@ -574,7 +574,7 @@ pub(super) fn render(
     let mut footer = row()
         .key("workspace-surface-actions")
         .absolute(24.0, height - 56.0)
-        .w((width - 48.0).max(1.0))
+        .w((width - 90.0).max(1.0))
         .h(32.0)
         .center_y()
         .gap(6.0);
@@ -598,47 +598,17 @@ pub(super) fn render(
             save
         });
     }
-    footer = footer
-        .child(
-            text(format!(
-                "{} / {} {}",
-                matches.len(),
-                surfaces.len(),
-                state.workspace_mode().map_items_label()
-            ))
-            .key("workspace-surface-match-count")
-            .font(ui_font(12.0, 550.0))
-            .color(theme.color("#b8b8b8")),
-        )
-        .child(
-            el().key("workspace-surface-filter-control")
-                .role("button")
-                .label(format!(
-                    "Filter {}",
-                    state.workspace_mode().map_items_label()
-                ))
-                .help(format!(
-                    "Filter {}",
-                    state.workspace_mode().map_items_label()
-                ))
-                .size(30.0, 30.0)
-                .center()
-                .radius(8.0)
-                .fill(theme.color("#0d0d0d"))
-                .border(1.0, theme.color("#2a2a2a").alpha(0.65))
-                .child(icon(&crate::icons::FILTER, 16.0).color(
-                    if state.workspace_surface_focus != Focus::All
-                        || state.workspace_surface_explorer.show_out_of_scope
-                    {
-                        theme.accent()
-                    } else {
-                        theme.color("#bdbdbd")
-                    },
-                ))
-                .on_press(|state: &mut State| {
-                    toggle_selection_menu(state, SelectionMenu::SurfaceFilter)
-                }),
-        );
+    footer = footer.child(
+        text(format!(
+            "{} / {} {}",
+            matches.len(),
+            surfaces.len(),
+            state.workspace_mode().map_items_label()
+        ))
+        .key("workspace-surface-match-count")
+        .font(ui_font(12.0, 550.0))
+        .color(theme.color("#b8b8b8")),
+    );
     page_el = page_el.child(footer);
     if let Some(index) = state.workspace_surface_hovered.as_deref().and_then(|id| {
         points

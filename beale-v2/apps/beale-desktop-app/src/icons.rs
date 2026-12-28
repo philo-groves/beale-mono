@@ -316,6 +316,12 @@ pub(crate) static ARROW_UP: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m5 12 7-7 7 7M12 19V5"/>"#,
 };
 
+pub(crate) static ARROW_DOWN: Icon = Icon {
+    name: "lucide-arrow-down",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="m5 12 7 7 7-7M12 5v14"/>"#,
+};
+
 pub(crate) static MINIMIZE: Icon = Icon {
     name: "lucide-minus",
     view: 24.0,
@@ -362,6 +368,18 @@ pub(crate) static AGENT: Icon = Icon {
     name: "lucide-bot",
     view: 24.0,
     body: r#"<rect x="3" y="8" width="18" height="13" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 8V4m-2 0h4M3 14H1m22 0h-2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="8.5" cy="14" r="1" fill="currentColor"/><circle cx="15.5" cy="14" r="1" fill="currentColor"/>"#,
+};
+
+pub(crate) static CAPACITY: Icon = Icon {
+    name: "beale-capacity",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5.3 18a9 9 0 1 1 13.4 0ZM12 5v2M5.6 8l1.5 1.5M18.4 8l-1.5 1.5M12 13l3-3"/><circle fill="currentColor" cx="12" cy="13" r="1.5"/>"#,
+};
+
+pub(crate) static SWARM: Icon = Icon {
+    name: "beale-swarm",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" d="M8 5h8M5 8v8M19 8v8M8 19h8M7.2 7.2l9.6 9.6"/><g fill="none" stroke="currentColor" stroke-width="2"><circle cx="5" cy="5" r="3"/><circle cx="19" cy="5" r="3"/><circle cx="5" cy="19" r="3"/><circle cx="19" cy="19" r="3"/></g>"#,
 };
 
 pub(crate) static WRENCH: Icon = Icon {
@@ -429,10 +447,11 @@ pub(crate) static PODMAN: Icon = Icon {
 #[cfg(test)]
 mod tests {
     use super::{
-        AGENT, AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, DOCKER, FILTER, FINDINGS, FLEET_APPLE,
-        FLEET_LINUX, FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED, OPENCODE_BROWSE, PODMAN,
-        SESSION_CACHE_RATE, SESSION_FINDINGS, SESSION_SIDENAV, SESSION_TOKENS, SESSION_TRACKING,
-        SETTINGS_FILLED, TRACKING, VIEW, WORKSPACE_SURFACES,
+        AGENT, AUTOMATION_ACTIVE, AUTOMATIONS_FILLED, CAPACITY, DOCKER, FILTER, FINDINGS,
+        FLEET_APPLE, FLEET_LINUX, FLEET_WINDOWS, HEXAGON_FILLED, HIVE, HOME_FILLED,
+        OPENCODE_BROWSE, PODMAN, SESSION_CACHE_RATE, SESSION_FINDINGS, SESSION_SIDENAV,
+        SESSION_TOKENS, SESSION_TRACKING, SETTINGS_FILLED, SWARM, TRACKING, VIEW,
+        WORKSPACE_SURFACES,
     };
 
     #[test]
@@ -470,14 +489,13 @@ mod tests {
 
     #[test]
     fn automation_action_icons_rasterize_in_rune() {
-        for mark in [&AUTOMATION_ACTIVE] {
-            let coverage = rune::text::icon_coverage(mark, 32);
-            assert!(
-                coverage.iter().filter(|&&pixel| pixel > 0).count() > 40,
-                "{} did not rasterize",
-                mark.name
-            );
-        }
+        let mark = &AUTOMATION_ACTIVE;
+        let coverage = rune::text::icon_coverage(mark, 32);
+        assert!(
+            coverage.iter().filter(|&&pixel| pixel > 0).count() > 40,
+            "{} did not rasterize",
+            mark.name
+        );
     }
 
     #[test]
@@ -503,6 +521,8 @@ mod tests {
             &SESSION_CACHE_RATE,
             &SESSION_TRACKING,
             &AGENT,
+            &CAPACITY,
+            &SWARM,
             &SESSION_FINDINGS,
         ] {
             let coverage = rune::text::icon_coverage(mark, 16);

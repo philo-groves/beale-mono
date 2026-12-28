@@ -178,6 +178,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
                 if !context.contains("Only inspect synthetic fixtures") {
                     assert!(context.contains("now out of scope"));
                     return beale_safety::ReviewDecision {
+                        failure: None,
                         user_question: None,
                         approved: false,
                         reviewed: true,
@@ -207,6 +208,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
                     .unwrap();
                 assert_eq!(reply.status(), StatusCode::OK);
                 beale_safety::ReviewDecision {
+                    failure: None,
                     user_question: None,
                     approved: true,
                     reviewed: true,
@@ -227,6 +229,7 @@ async fn tool_reviews_reload_scope_and_retry_changes_during_review() {
         |_, context| async move {
             assert!(context.contains("now out of scope"));
             beale_safety::ReviewDecision {
+                failure: None,
                 user_question: None,
                 approved: false,
                 reviewed: true,
@@ -303,6 +306,7 @@ async fn cipher_review_still_stops_if_scope_disappears_during_review() {
         |_, _| async {
             std::fs::rename(&manifest, manifest.with_extension("unavailable")).unwrap();
             beale_safety::ReviewDecision {
+                failure: None,
                 user_question: None,
                 approved: false,
                 reviewed: false,
@@ -357,6 +361,7 @@ async fn repeated_scope_edits_stop_only_the_reviewed_tool() {
                     .unwrap();
                 assert_eq!(reply.status(), StatusCode::OK);
                 beale_safety::ReviewDecision {
+                    failure: None,
                     user_question: None,
                     approved: true,
                     reviewed: true,
@@ -384,10 +389,11 @@ async fn tool_review_includes_workspace_and_user_permission_but_not_automatic_pr
         &state,
         &workspace,
         "new-session-example",
-        Some("I allow installing research CLI tools for this session."),
+        Some("I allow installing research CLI tools for this session. Read relevant prior research from ../example-prior-notes."),
     )
     .unwrap();
     assert!(pending.contains("I allow installing research CLI tools"));
+    assert!(pending.contains("Read relevant prior research from ../example-prior-notes."));
     let session_id = commit(&recovery);
     let stored = state.db.session(&session_id).unwrap().unwrap().session;
     state
@@ -622,6 +628,9 @@ async fn transient_host_failure_notice_is_durable_deduplicated_and_nonterminal()
         .unwrap();
     recovery.recovering_notice().unwrap();
     assert_eq!(recovery.events(0).unwrap().0.len(), 3);
+    drop(reopened);
+    drop(recovery);
+    drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1495,6 +1504,7 @@ async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_ans
     };
     let arguments = json!({"destination":"example.test","report":"synthetic"});
     let request = beale_safety::ReviewRequest {
+        agent: None,
         provider: Provider::OpenAi,
         mode: AuthMode::ApiKey,
         model: "example-model",
@@ -1503,6 +1513,7 @@ async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_ans
         arguments: &arguments,
         workspace_context: "Only publish the synthetic report to example.test.",
         recent_tool_calls: &[],
+        inspector: None,
     };
     let calls = std::sync::atomic::AtomicUsize::new(0);
     let review = review_using(&state, &owner, &request, |context| {
@@ -1513,6 +1524,7 @@ async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_ans
                 assert!(context.contains("Do not publish"));
             }
             beale_safety::ReviewDecision {
+                failure: None,
                 approved: false,
                 reviewed: true,
                 reason: "Synthetic user decision".into(),
@@ -1539,6 +1551,7 @@ async fn guardian_answer_is_re_reviewed_in_exact_scope_and_replay_keeps_that_ans
     let replay = review_using(&state, &owner, &request, |context| async move {
         assert!(context.contains("Do not publish"));
         beale_safety::ReviewDecision {
+            failure: None,
             approved: false,
             reviewed: true,
             reason: "Declined".into(),
@@ -1734,3 +1747,73 @@ async fn interrupted_host_agent_questions_survive_restart_and_never_replay_tools
 
 #[path = "recovery_tests/coverage.rs"]
 mod coverage_tests;
+
+#[tokio::test]
+async fn permanent_review_prompt_rejection_is_a_blocked_call_not_a_dead_worker() {
+    use beale_safety::ReviewFailure;
+    for mode in [
+        beale_contracts::workspace_mode::WorkspaceMode::Security,
+        beale_contracts::workspace_mode::WorkspaceMode::Ciphers,
+        beale_contracts::workspace_mode::WorkspaceMode::History,
+    ] {
+        let (root, state, recovery) = registered_fixture_for_mode(mode).await;
+        let workspace = recovery.current().unwrap().0.workspace_id;
+        for (failure, ends_turn) in [
+            (Some(ReviewFailure::PromptRejected), false),
+            (Some(ReviewFailure::ProviderSafeguard), true),
+            (None, true),
+        ] {
+            let ends_turn = ends_turn
+                && (failure.is_some()
+                    || mode != beale_contracts::workspace_mode::WorkspaceMode::Ciphers);
+            let calls = std::cell::Cell::new(0);
+            let blocked = tool_runtime::review_current_scope(
+                &state,
+                &workspace,
+                "session-example",
+                None,
+                |_, _| {
+                    calls.set(calls.get() + 1);
+                    std::future::ready(beale_safety::ReviewDecision {
+                        failure,
+                        approved: false,
+                        reviewed: false,
+                        user_question: None,
+                        reason: "Synthetic provider rejection; the tool was not run.".into(),
+                    })
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(calls.get(), 1);
+            assert!(blocked.is_error);
+            assert_eq!(blocked.review_unavailable, ends_turn);
+            if failure == Some(ReviewFailure::PromptRejected) {
+                assert!(blocked.output.contains("Do not retry"));
+                assert!(blocked.output.contains("independent work"));
+            }
+        }
+        // Independent authorized work still requires and receives a fresh approval.
+        let decision = tool_runtime::review_current_scope(
+            &state,
+            &workspace,
+            "session-example",
+            None,
+            |_, _| {
+                std::future::ready(beale_safety::ReviewDecision {
+                    failure: None,
+                    approved: true,
+                    reviewed: true,
+                    user_question: None,
+                    reason: "Synthetic independent authorized action".into(),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(decision.approved && decision.reviewed);
+        drop(recovery);
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

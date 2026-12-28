@@ -21,8 +21,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 prost.workspace = true
 qrcodegen = "1.8"
 reqwest.workspace = true
-rune = { git = "https://github.com/anomalyco/rune", rev = "0ec97aa4b764b35196ba8f4d133c9722f4b37a6c", default-features = false, features = ["native-file-dialog"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "0ec97aa4b764b35196ba8f4d133c9722f4b37a6c", default-features = false, features = ["markdown"] }
+# Use fresh painting to avoid retained topology-cache failures.
+rune = { git = "https://github.com/anomalyco/rune", rev = "26e8fcc087a8ddec3b5ef19ab4f7e85b092d8ef2", default-features = false, features = [
+    "a11y-tree", "aat", "autohint", "jpeg", "json", "layer-effects", "metal-backend",
+    "native-file-dialog", "partial-damage", "png", "svg", "text-edit",
+    "tooling", "tt-hinting", "webp", "wgsl-compiler", "x11",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "26e8fcc087a8ddec3b5ef19ab4f7e85b092d8ef2", default-features = false, features = ["markdown", "syntax"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

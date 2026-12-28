@@ -929,3 +929,54 @@ fn search_is_workspace_scoped_and_draft_relationships_commit_atomically() {
     drop(store);
     fs::remove_dir_all(base).unwrap();
 }
+
+#[test]
+fn retired_approval_filters_do_not_hide_legacy_surfaces() {
+    let (base, store, workspace) = fixture();
+    for state in [
+        SurfaceScopeState::Unknown,
+        SurfaceScopeState::Candidate,
+        SurfaceScopeState::Approved,
+    ] {
+        let mut surface = input(&format!("Example legacy surface {}", state as i32));
+        surface.definition.as_mut().unwrap().scope_state = state as i32;
+        store
+            .mutate_surfaces(
+                &workspace,
+                wire::Mutate {
+                    operation_id: Uuid::new_v4().to_string(),
+                    mutations: vec![wire::Mutation {
+                        surface: Some(surface),
+                        ..Default::default()
+                    }],
+                },
+                "operator",
+            )
+            .unwrap();
+    }
+    for state in ["", "unknown", "candidate", "approved"] {
+        let page = store
+            .query_surfaces(
+                &workspace,
+                wire::Query {
+                    scope_state: state.into(),
+                    scope: "in_scope".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(page.records.len(), 3, "retired filter {state}");
+    }
+    let page = store
+        .query_surfaces(
+            &workspace,
+            wire::Query {
+                scope: "out_of_scope".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(page.records.is_empty());
+    drop(store);
+    fs::remove_dir_all(base).unwrap();
+}

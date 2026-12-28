@@ -39,6 +39,7 @@ pub async fn run(client: Client, journal: Journal, assignment: Assignment) -> Re
     }
     let workspace = files::materialize(&client, &journal, &assignment).await?;
     let mut ports = Ports {
+        files: beale_tools::AgentFiles::for_session(&assignment.session_id)?,
         client,
         journal,
         assignment,
@@ -142,6 +143,7 @@ pub async fn run(client: Client, journal: Journal, assignment: Assignment) -> Re
 }
 
 struct Ports {
+    files: beale_tools::AgentFiles,
     client: Client,
     journal: Journal,
     assignment: Assignment,
@@ -255,6 +257,7 @@ impl AgentPorts for Ports {
     async fn infer(
         &mut self,
         input: &[Value],
+        context_usage: Option<beale_contracts::inference::ContextUsage>,
         operation_id: &str,
         _retry: bool,
     ) -> Result<InferOutcome> {
@@ -266,6 +269,7 @@ impl AgentPorts for Ports {
                 Request::Infer(Operation {
                     context: context(&self.assignment, operation_id.into()),
                     payload: Infer {
+                        context_usage,
                         input: input.to_vec(),
                         attempt: 0,
                     },
@@ -273,6 +277,9 @@ impl AgentPorts for Ports {
             )
             .await?;
         match response {
+            Response::Inference(InferenceResult::Compacted { input, usage }) => {
+                Ok(InferOutcome::Compacted { input, usage })
+            }
             Response::Inference(InferenceResult::Completed {
                 continue_after_answer,
                 text,
@@ -504,7 +511,11 @@ impl AgentPorts for Ports {
             &Response::ToolResult(result.clone()),
         )?;
         Ok(ToolOutcome {
-            model_output: result.model_output,
+            model_output: if call.call.name == "load_plugin_or_feature" {
+                result.model_output
+            } else {
+                beale_tools::model_preview(&result.model_output, &self.files)
+            },
             review_unavailable: result.review_unavailable,
             operations: result.committed_operations,
         })

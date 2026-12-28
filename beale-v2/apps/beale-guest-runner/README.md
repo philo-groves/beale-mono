@@ -14,7 +14,7 @@ scale containers, enforce Max Concurrent Agents or configure providers.
 
 ## Launch and compatibility
 
-On Unix, shell discovery detects installed POSIX `sh`, Bash, zsh, fish, and PowerShell 7. Worker catalogs expose the available shells through the `shell` base tool. The native command tool follows the guest's Bash, sh, or zsh login shell; macOS prefers zsh when no login preference is reported. Native CI includes the guest probe/enrollment regression. Worker catalogs include `findings_verify` when Findings is enabled. The guest runs verifier processes; the app server evaluates the oracle and records canonical results. Protocol 1.11 requires matching guest and app-server builds and carries host-owned notices that keep Goal Mode coordinator batch answers from completing an active goal turn.
+On Unix, shell discovery detects installed POSIX `sh`, Bash, zsh, fish, and PowerShell 7. Worker catalogs expose the available shells through the `shell` base tool. The native command tool follows the guest's Bash, sh, or zsh login shell; macOS prefers zsh when no login preference is reported. Native CI includes the guest probe/enrollment regression. Worker catalogs include `findings_verify` when Findings is enabled. The guest runs verifier processes; the app server evaluates the oracle and records canonical results. Protocol 1.13 requires matching guest and app-server builds and carries host-owned notices that keep Goal Mode coordinator batch answers from completing an active goal turn.
 
 Run `beale-guest-runner --probe` inside the selected immutable image before
 launch. `--check-image <manifest.json> <image-inspect.json>` additionally checks the selected Docker/Podman image inspection, shell availability, exact versions and this executable's digest, and returns its immutable image ID. Run this preflight inside the same selected image. The JSON probe reports protocol/binary version, OS, architecture and
@@ -148,3 +148,7 @@ effects retain their existing recovery behavior without automatic re-execution.
 Auto-Review and Guardian settings remain host-owned and independently optional;
 Guardian directly reviews when Auto-Review is disabled. Update app servers and
 packaged runners together. See the [host authorization contract](../beale-app-server/docs/guest-runner.md#guest-tool-authorization).
+
+During tool review, the host may request a bounded source read over the existing runner connection. The runner services it only while that exact tool operation remains pending under the live assignment lease and configuration. It reads the materialized guest workspace without executing the requested script or command. Source goes directly to host review for redaction and pagination; it is not a tool execution receipt or durable research observation. Disconnection cancels the read exchange.
+
+Large redacted tool results are retained in full in the guest journal and a session temporary file on the execution machine. The shared loop receives a bounded head/tail preview with a readable file path. Host checkpoint validation verifies the preview against the full committed result; it does not accept arbitrary replacement output. Rebuild packaged runners together with the host for this behavior.

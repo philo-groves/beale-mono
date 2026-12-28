@@ -1,7 +1,13 @@
+#[path = "findings_filter.rs"]
+mod filters;
 #[path = "findings_plot.rs"]
 mod plot;
+#[path = "findings_preferences.rs"]
+mod preferences;
+pub(crate) use filters::{filter_items, filter_menu, select_filter};
 #[path = "research_findings_view.rs"]
 mod research;
+pub(crate) use preferences::Preferences as VisibilityPreferences;
 
 use crate::icons::{EVIDENCE, HEXAGON_FILLED, SESSION_SIDENAV, TRACKING, WORKSPACE_SURFACES};
 use crate::settings_scroll::SettingsScroll;
@@ -18,12 +24,13 @@ use crate::{
     workspace_creation::{field, row_with_control},
 };
 
-pub(crate) fn lane_scrolls() -> [SettingsScroll; 4] {
+pub(crate) fn lane_scrolls() -> [SettingsScroll; 5] {
     [
         SettingsScroll::for_hover_key("findings-lane-candidate-scroll"),
         SettingsScroll::for_hover_key("findings-lane-validated-scroll"),
         SettingsScroll::for_hover_key("findings-lane-screened-scroll"),
         SettingsScroll::for_hover_key("findings-lane-reported-scroll"),
+        SettingsScroll::for_hover_key("findings-lane-rejected-scroll"),
     ]
 }
 
@@ -54,7 +61,8 @@ pub(crate) struct FindingsBoard {
     detail_loading: bool,
     detail_error: String,
     detail_generation: u64,
-    rejected_open: bool,
+    show_rejected: bool,
+    severity: preferences::SeveritySelection,
     create_open: bool,
     create_busy: bool,
     create_generation: u64,
@@ -67,15 +75,69 @@ pub(crate) struct FindingsBoard {
 }
 
 impl FindingsBoard {
+    fn visibility(&self) -> preferences::Visibility {
+        preferences::Visibility {
+            show_rejected: self.show_rejected,
+            show_reported: self.plot_stage_visible(Status::Reported),
+            severity: self.severity,
+        }
+    }
+
+    pub(crate) fn restore_visibility(
+        &mut self,
+        preferences: &VisibilityPreferences,
+        workspace: uuid::Uuid,
+    ) {
+        let saved = preferences.get(workspace);
+        self.show_rejected = saved.show_rejected;
+        self.severity = saved.severity;
+        self.hidden_plot_stages
+            .retain(|status| *status != Status::Reported);
+        if !saved.show_reported {
+            self.hidden_plot_stages.push(Status::Reported);
+        }
+        self.plot_selection = None;
+        self.plot_hovered = None;
+    }
+
     fn plot_stage_visible(&self, status: Status) -> bool {
-        status != Status::Rejected && !self.hidden_plot_stages.contains(&status)
+        if status == Status::Rejected {
+            self.show_rejected
+        } else {
+            !self.hidden_plot_stages.contains(&status)
+        }
+    }
+
+    fn board_stage_visible(&self, status: Status) -> bool {
+        !matches!(status, Status::Rejected | Status::Reported) || self.plot_stage_visible(status)
+    }
+
+    fn plot_record_visible(&self, record: &Summary) -> bool {
+        self.plot_stage_visible(record.status) && self.severity.matches(record)
+    }
+
+    pub(crate) fn filters_active(&self) -> bool {
+        self.visibility() != preferences::Visibility::default()
+    }
+
+    fn visible_lanes(&self) -> Vec<(usize, (Status, &'static str, &'static str))> {
+        let mut lanes = Vec::new();
+        if self.show_rejected {
+            lanes.push((4, REJECTED_LANE));
+        }
+        lanes.extend(
+            LANES
+                .into_iter()
+                .enumerate()
+                .filter(|(_, stage)| self.board_stage_visible(stage.0)),
+        );
+        lanes
     }
 
     pub(crate) fn toggle_plot_stage(&mut self, status: Status) {
         if status == Status::Rejected {
-            return;
-        }
-        if let Some(index) = self
+            self.show_rejected = !self.show_rejected;
+        } else if let Some(index) = self
             .hidden_plot_stages
             .iter()
             .position(|hidden| *hidden == status)
@@ -85,6 +147,7 @@ impl FindingsBoard {
             self.hidden_plot_stages.push(status);
         }
         self.plot_selection = None;
+        self.plot_hovered = None;
     }
 
     pub(crate) fn preview_detail(&mut self) {
@@ -135,6 +198,28 @@ impl FindingsBoard {
                 self.detail_error.clear();
             }
             Err(error) => self.detail_error = error,
+        }
+    }
+}
+
+pub(crate) fn toggle_stage(state: &mut State, status: Status) {
+    state.workspace_findings.toggle_plot_stage(status);
+    if matches!(status, Status::Rejected | Status::Reported) {
+        save_filters(state);
+    }
+}
+
+fn save_filters(state: &mut State) {
+    if let Some(workspace) = state.workspace_id {
+        state
+            .findings_visibility
+            .set(workspace, state.workspace_findings.visibility());
+        if let Some(path) = &state.appearance_path
+            && let Err(error) = state
+                .findings_visibility
+                .write(&path.with_file_name("desktop-findings-visibility.json"))
+        {
+            beale_host_log::error!("Could not save findings visibility: {error}");
         }
     }
 }
@@ -378,14 +463,12 @@ fn open_next_stage_research(state: &mut State) {
         record.id, record.title, instruction,
     );
     close_record(state);
-    close_rejected(state);
     state.start_new_research_in_workspace(record.workspace_id);
     state.new_research_prompt = TextEdit::new(prompt);
 }
 
 pub(crate) fn open_create(state: &mut State) {
     close_record(state);
-    close_rejected(state);
     let board = &mut state.workspace_findings;
     board.create_generation = board.create_generation.wrapping_add(1);
     board.create_open = true;
@@ -396,14 +479,6 @@ pub(crate) fn open_create(state: &mut State) {
     board.create_impact = TextEdit::new("");
     board.create_reachability = TextEdit::new("");
     board.create_error.clear();
-}
-
-pub(crate) fn open_rejected(state: &mut State) {
-    state.workspace_findings.rejected_open = true;
-}
-
-fn close_rejected(state: &mut State) {
-    state.workspace_findings.rejected_open = false;
 }
 
 fn close_create(state: &mut State) {
@@ -544,6 +619,7 @@ const LANES: [(Status, &str, &str); 4] = [
     (Status::Screened, "Screened", "#c6a976"),
     (Status::Reported, "Reported", "#77bf93"),
 ];
+const REJECTED_LANE: (Status, &str, &str) = (Status::Rejected, "Rejected", "#999999");
 
 fn date_label(ms: u64) -> String {
     chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms.min(i64::MAX as u64) as i64)
@@ -748,7 +824,7 @@ fn lane(
     let [width, height] = size;
     let items: Vec<_> = records
         .iter()
-        .filter(|item| item.status == status)
+        .filter(|item| item.status == status && state.workspace_findings.severity.matches(item))
         .collect();
     let count = items.len();
     let scroll_watch = state.findings_lane_scrolls[lane_index].clone();
@@ -931,8 +1007,9 @@ pub(crate) fn render(
     if board.mode == FindingsMode::Plot {
         page = page.child(plot::render(state, theme, page_width, page_height));
     } else {
+        let visible = board.visible_lanes();
         let columns = if page_width >= 920.0 {
-            4
+            visible.len()
         } else if page_width >= 460.0 {
             2
         } else {
@@ -940,10 +1017,10 @@ pub(crate) fn render(
         };
         let width = ((page_width - (columns - 1) as f32) / columns as f32).max(180.0);
         let available = page_height.max(0.0);
-        let rows = 4 / columns;
+        let rows = visible.len().div_ceil(columns);
         let lane_height = ((available - (rows - 1) as f32) / rows as f32).max(0.0);
         let mut lanes = col().key("findings-lanes").w_full();
-        for (group_index, group) in LANES.chunks(columns).enumerate() {
+        for (group_index, group) in visible.chunks(columns).enumerate() {
             if group_index > 0 {
                 lanes = lanes.child(
                     el().key(format!("findings-row-divider-{group_index}"))
@@ -953,7 +1030,14 @@ pub(crate) fn render(
                 );
             }
             let mut line = row().w_full();
-            for (index, &(status, label, accent)) in group.iter().enumerate() {
+            if group.len() < columns
+                && group
+                    .last()
+                    .is_some_and(|(_, stage)| stage.0 == Status::Reported)
+            {
+                line = line.child(el().w((columns - group.len()) as f32 * (width + 1.0)));
+            }
+            for (index, &(lane_index, (status, label, accent))) in group.iter().enumerate() {
                 if index > 0 {
                     line = line.child(
                         el().key(format!("findings-lane-divider-{group_index}-{index}"))
@@ -964,7 +1048,7 @@ pub(crate) fn render(
                 }
                 line = line.child(lane(
                     state,
-                    group_index * columns + index,
+                    lane_index,
                     (status, label, accent),
                     &board.records,
                     [width, lane_height],
@@ -1018,7 +1102,7 @@ fn create_field(
         single_line,
     } = spec;
     let control = if single_line {
-        field(edit, key, placeholder, theme, update)
+        field(edit, key, label, placeholder, theme, update)
             .w(220.0)
             .label(label)
     } else {
@@ -1173,54 +1257,6 @@ fn create_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
     )
 }
 
-fn rejected_dialog(state: &State, theme: ThemeStyle<'_>) -> [El; 2] {
-    let rejected = state
-        .workspace_findings
-        .records
-        .iter()
-        .filter(|item| item.status == Status::Rejected);
-    let mut list = col()
-        .key("findings-rejected-list")
-        .w_full()
-        .max_h(560.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        });
-    let mut count = 0;
-    for (index, item) in rejected.enumerate() {
-        count += 1;
-        if index > 0 {
-            list = list.child(finding_separator(&item.id, theme));
-        }
-        list = list.child(finding_row(item, theme));
-    }
-    if count == 0 {
-        list = list.child(
-            text("No rejected findings.")
-                .font(ui_font(13.0, 400.0))
-                .color(theme.color("#999999")),
-        );
-    }
-    let actions = row().w_full().child(el().grow(1.0)).child(
-        crate::modal_dialog::footer_button("Close", theme)
-            .key("findings-rejected-close")
-            .on_press(close_rejected),
-    );
-    crate::modal_dialog::render(
-        crate::modal_dialog::DialogSpec {
-            key: "findings-rejected-dialog",
-            title: "Rejected findings",
-            width: 640.0,
-            focus_return: "workspace-rejected-findings",
-        },
-        list,
-        actions,
-        theme,
-        close_rejected,
-    )
-}
-
 pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
     let board = &state.workspace_findings;
     if board.create_open {
@@ -1230,9 +1266,6 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
         && research::mode(state) != beale_contracts::workspace_mode::WorkspaceMode::Security
     {
         return research::dialog(state, theme);
-    }
-    if board.selected_id.is_none() && board.rejected_open {
-        return Some(rejected_dialog(state, theme));
     }
     if board.selected_id.is_none() && board.mode == FindingsMode::Plot {
         return plot::selection_dialog(state, theme);
@@ -1404,6 +1437,65 @@ pub(crate) fn dialog(state: &State, theme: ThemeStyle<'_>) -> Option<[El; 2]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn terminal_visibility_is_restored_per_workspace_after_navigation() {
+        let mut state = crate::visual_preview::fixture("findings");
+        let first = state.workspace_id.unwrap();
+        let second = uuid::Uuid::from_u128(77);
+        let mut workspace = state.workspaces[0].clone();
+        workspace.id = second.to_string();
+        workspace.name = "Second example workspace".into();
+        state.workspaces.push(workspace);
+        toggle_stage(&mut state, Status::Rejected);
+        toggle_stage(&mut state, Status::Reported);
+        let first_visibility = preferences::Visibility {
+            show_rejected: true,
+            show_reported: false,
+            ..preferences::Visibility::default()
+        };
+        assert_eq!(state.workspace_findings.visibility(), first_visibility);
+        state.apply_view_location(crate::ViewLocation::Home);
+        state.apply_view_location(crate::ViewLocation::Workspace(
+            second,
+            crate::workspace_view::WorkspaceTab::Findings,
+        ));
+        assert_eq!(
+            state.workspace_findings.visibility(),
+            preferences::Visibility::default()
+        );
+        toggle_stage(&mut state, Status::Reported);
+        let second_visibility = preferences::Visibility {
+            show_rejected: false,
+            show_reported: false,
+            ..preferences::Visibility::default()
+        };
+        state.apply_view_location(crate::ViewLocation::Workspace(
+            first,
+            crate::workspace_view::WorkspaceTab::Findings,
+        ));
+        assert_eq!(state.workspace_findings.visibility(), first_visibility);
+        toggle_stage(&mut state, Status::Reported);
+        state.apply_view_location(crate::ViewLocation::Workspace(
+            second,
+            crate::workspace_view::WorkspaceTab::Findings,
+        ));
+        assert_eq!(state.workspace_findings.visibility(), second_visibility);
+        state.apply_view_location(crate::ViewLocation::Workspace(
+            first,
+            crate::workspace_view::WorkspaceTab::Findings,
+        ));
+        assert!(
+            state
+                .workspace_findings
+                .plot_stage_visible(Status::Reported)
+        );
+        assert!(
+            state
+                .workspace_findings
+                .plot_stage_visible(Status::Rejected)
+        );
+    }
+
     use super::*;
     use crate::{PrimaryView, WorkspaceSummary, workspace_view::WorkspaceTab};
     use rune::{Env, Runtime};
@@ -1540,7 +1632,7 @@ mod tests {
     }
 
     #[test]
-    fn findings_tab_shows_four_lanes_and_keeps_rejected_outside_them() {
+    fn findings_visibility_toggles_keep_terminal_lanes_at_the_board_edges() {
         let workspace_id = uuid::Uuid::parse_str("00000000-0000-4000-8000-000000000073").unwrap();
         let mut state = State {
             primary_view: PrimaryView::Workspace,
@@ -1645,16 +1737,31 @@ mod tests {
         assert!(runtime.find("findings-lane-divider-0-1").is_some());
         assert!(runtime.find("findings-lane-rejected").is_none());
         assert!(runtime.find("finding-row-F5").is_none());
-        let (add, _) = runtime.presented("workspace-add-finding").unwrap();
-        let (rejected, _) = runtime.presented("workspace-rejected-findings").unwrap();
-        assert!(rejected[0] >= add[0] + add[2]);
-        assert!(((add[1] + add[3] / 2.0) - (rejected[1] + rejected[3] / 2.0)).abs() < 1.0);
-        let (x, y) = runtime.find("workspace-rejected-findings").unwrap();
-        runtime.pointer_down(x, y);
-        runtime.pointer_up(x, y);
-        runtime.frame(1.0 / 60.0);
-        assert!(runtime.find("findings-rejected-dialog").is_some());
+        let (rejected, _) = runtime
+            .presented("workspace-findings-filter-control")
+            .unwrap();
+        let surface = runtime.presented("content-surface").unwrap().0;
+        assert!((surface[0] + surface[2] - rejected[0] - rejected[2] - 24.0).abs() < 1.0);
+        assert!((surface[1] + surface[3] - rejected[1] - rejected[3] - 24.0).abs() < 1.0);
+        let initial_board = runtime.presented("findings-lanes").unwrap().0;
+        choose_filter(&mut runtime, "lane_rejected");
+        assert!(runtime.find("findings-rejected-dialog").is_none());
+        assert!(runtime.find("findings-lane-rejected").is_some());
         assert!(runtime.find("finding-row-F5").is_some());
+        let lane_x: Vec<_> = ["rejected", "candidate", "validated", "screened", "reported"]
+            .map(|stage| {
+                runtime
+                    .presented(&format!("findings-lane-{stage}"))
+                    .unwrap()
+                    .0[0]
+            })
+            .to_vec();
+        assert!(lane_x.windows(2).all(|pair| pair[0] < pair[1]));
+        let expanded_board = runtime.presented("findings-lanes").unwrap().0;
+        assert_eq!(initial_board, expanded_board);
+        choose_filter(&mut runtime, "lane_reported");
+        assert!(runtime.find("findings-lane-reported").is_none());
+        assert!(runtime.find("finding-row-F4").is_none());
         runtime.pointer_down(
             runtime.find("finding-row-F5").unwrap().0,
             runtime.find("finding-row-F5").unwrap().1,
@@ -1668,6 +1775,10 @@ mod tests {
         close_record(&mut runtime.state);
         runtime.frame(3.0 / 60.0);
         assert!(runtime.find("findings-rejected-dialog").is_none());
+        assert!(runtime.find("findings-lane-rejected").is_some());
+        choose_filter(&mut runtime, "lane_rejected");
+        assert!(runtime.find("findings-lane-rejected").is_none());
+        assert!(runtime.find("findings-lane-candidate").is_some());
     }
 
     #[test]
@@ -1718,7 +1829,9 @@ mod tests {
         }
         let (toggle, _) = narrow.presented("findings-view-toggle").unwrap();
         let (add, _) = narrow.presented("workspace-add-finding").unwrap();
-        let (rejected, _) = narrow.presented("workspace-rejected-findings").unwrap();
+        let (rejected, _) = narrow
+            .presented("workspace-findings-filter-control")
+            .unwrap();
         let (title, _) = narrow.presented("workspace-title-squircle").unwrap();
         let (title_text, _) = narrow.presented("workspace-view-title").unwrap();
         let (tabs, _) = narrow.presented("workspace-view-tabs").unwrap();
@@ -1728,9 +1841,7 @@ mod tests {
         assert!(((add[1] + add[3] / 2.0) - (toggle[1] + toggle[3] / 2.0)).abs() < 1.0);
         assert!((title_text[1] + title_text[3] / 2.0 - toggle[1] - toggle[3] / 2.0).abs() < 2.0);
         assert!(add[0] + add[2] < tabs[0]);
-        assert!(add[0] + add[2] <= rejected[0]);
-        assert!(rejected[0] + rejected[2] <= tabs[0]);
-        assert!(((add[1] + add[3] / 2.0) - (rejected[1] + rejected[3] / 2.0)).abs() < 1.0);
+        assert!(rejected[1] > tabs[1] + tabs[3]);
         assert_balanced_padding(&narrow);
 
         let state = crate::visual_preview::fixture("findings");
@@ -1866,19 +1977,36 @@ mod tests {
             (600.0, 800.0),
             (500.0, 800.0),
         ] {
-            let state = crate::visual_preview::fixture("findings");
-            let mut runtime =
-                Runtime::new(state, crate::view, (width, height), Env::new(true, 1.0));
-            runtime.frame(0.0);
-            runtime.frame(1.0);
-            let (content, _) = runtime.presented("content-surface").unwrap();
-            let (lanes, _) = runtime.presented("findings-lanes").unwrap();
-            let gap = content[1] + content[3] - lanes[1] - lanes[3];
-            assert!(
-                (4.0..=14.0).contains(&gap),
-                "size {width}x{height}: bottom gap {gap}"
-            );
-            assert_eq!(runtime.state.workspace_scroll.overflow_opacity().get(), 0.0);
+            for (rejected, reported) in [(false, true), (true, true), (false, false), (true, false)]
+            {
+                let mut state = crate::visual_preview::fixture("findings");
+                if rejected {
+                    state.workspace_findings.toggle_plot_stage(Status::Rejected);
+                }
+                if !reported {
+                    state.workspace_findings.toggle_plot_stage(Status::Reported);
+                }
+                let mut runtime =
+                    Runtime::new(state, crate::view, (width, height), Env::new(true, 1.0));
+                runtime.frame(0.0);
+                runtime.frame(1.0);
+                let (content, _) = runtime.presented("content-surface").unwrap();
+                let (lanes, _) = runtime.presented("findings-lanes").unwrap();
+                let gap = content[1] + content[3] - lanes[1] - lanes[3];
+                assert!(
+                    (4.0..=14.0).contains(&gap),
+                    "size {width}x{height}: bottom gap {gap}"
+                );
+                assert_eq!(runtime.state.workspace_scroll.overflow_opacity().get(), 0.0);
+                if reported {
+                    let reported = runtime.presented("findings-lane-reported").unwrap().0;
+                    assert!((reported[0] + reported[2] - lanes[0] - lanes[2]).abs() < 1.0);
+                }
+                if rejected {
+                    let rejected = runtime.presented("findings-lane-rejected").unwrap().0;
+                    assert!((rejected[0] - lanes[0]).abs() < 1.0);
+                }
+            }
         }
     }
 
@@ -1906,6 +2034,239 @@ mod tests {
             assert_eq!(runtime.state.workspace_scroll.overflow_opacity().get(), 0.0);
         }
     }
+    #[test]
+    fn findings_filter_combines_optional_lanes_and_severity_in_both_views() {
+        let state = crate::visual_preview::fixture("findings-plot");
+        let mut runtime = Runtime::new(state, crate::view, (1440.0, 1000.0), Env::new(true, 1.0));
+        runtime.frame(1.0);
+        assert!(runtime.find("workspace-show-rejected").is_none());
+        assert!(runtime.find("workspace-show-reported").is_none());
+        click(&mut runtime, "workspace-findings-filter-control");
+        assert!(runtime.find("findings-filter-lanes-heading").is_some());
+        assert!(runtime.find("findings-filter-severity-heading").is_some());
+        let items = filter_items(&runtime.state);
+        assert!(items[0].selected);
+        assert!(!items[1].selected);
+        assert!(items[2].selected);
+        runtime.update(|state, _| state.selection_menu = None);
+        runtime.frame(1.0);
+        choose_filter(&mut runtime, "severity_critical");
+        assert!(runtime.find("finding-point-100-100").is_some());
+        assert!(runtime.find("finding-point-88-86").is_none());
+        choose_filter(&mut runtime, "lane_reported");
+        assert!(runtime.find("finding-point-100-100").is_none());
+        choose_filter(&mut runtime, "lane_rejected");
+        assert!(runtime.find("finding-point-90-90").is_some());
+        click(&mut runtime, "findings-mode-ledger");
+        assert!(runtime.find("finding-row-F11").is_some());
+        assert!(runtime.find("finding-row-F1").is_none());
+        assert!(runtime.find("findings-lane-reported").is_none());
+        choose_filter(&mut runtime, "severity_all");
+        choose_filter(&mut runtime, "severity_unscored");
+        assert!(runtime.find("finding-row-F6").is_some());
+        assert!(runtime.find("finding-row-F7").is_some());
+        assert!(runtime.find("finding-row-F11").is_none());
+        choose_filter(&mut runtime, "severity_all");
+        assert!(runtime.find("finding-row-F1").is_some());
+    }
+
+    #[test]
+    fn floating_filters_align_across_findings_and_surface_views_and_transfers_use_the_header() {
+        for width in [500.0, 840.0, 1440.0] {
+            let state = crate::visual_preview::fixture("findings");
+            let mut runtime = Runtime::new(state, crate::view, (width, 900.0), Env::new(true, 1.0));
+            runtime.frame(1.0);
+            runtime.frame(1.0);
+            let position = runtime
+                .presented("workspace-findings-filter-control")
+                .unwrap()
+                .0;
+            click(&mut runtime, "findings-mode-plot");
+            assert_eq!(
+                runtime
+                    .presented("workspace-findings-filter-control")
+                    .unwrap()
+                    .0,
+                position
+            );
+            click(&mut runtime, "workspace-tab-surfaces");
+            assert_eq!(
+                runtime
+                    .presented("workspace-surface-filter-control")
+                    .unwrap()
+                    .0,
+                position
+            );
+            let header = runtime.presented("workspace-view-header").unwrap().0;
+            let add = runtime
+                .presented("saved-workspace-add-in-scope-surface")
+                .unwrap()
+                .0;
+            let export = runtime.presented("surface-export").unwrap().0;
+            let tabs = runtime.presented("workspace-view-tabs").unwrap().0;
+            assert!(runtime.find("surface-import").is_none());
+            assert!(export[0] >= add[0] + add[2]);
+            assert!(export[0] + export[2] <= tabs[0]);
+            assert_eq!(export[3], add[3]);
+            assert!(export[1] >= header[1] && export[1] + export[3] <= header[1] + header[3]);
+            let content = runtime.presented("content-surface").unwrap().0;
+            let graph = runtime.presented("workspace-surface-network").unwrap().0;
+            assert!((graph[1] + graph[3] - content[1] - content[3]).abs() < 1.0);
+            click(&mut runtime, "workspace-surface-view-Inventory");
+            assert_eq!(
+                runtime
+                    .presented("workspace-surface-filter-control")
+                    .unwrap()
+                    .0,
+                position
+            );
+            let inventory = runtime
+                .elements()
+                .into_iter()
+                .find(|el| {
+                    el.key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("surface-inventory-page-"))
+                })
+                .unwrap()
+                .rect;
+            assert!((inventory[1] + inventory[3] - content[1] - content[3] + 8.0).abs() < 1.0);
+        }
+    }
+
+    #[test]
+    fn surface_import_only_appears_when_available() {
+        for width in [500.0, 840.0, 1440.0] {
+            let state = crate::visual_preview::fixture("surfaces-empty");
+            let mut runtime = Runtime::new(state, crate::view, (width, 900.0), Env::new(true, 1.0));
+            runtime.frame(1.0);
+            runtime.frame(1.0);
+            let import = runtime.presented("surface-import").unwrap().0;
+            assert!(runtime.find("surface-export").is_none());
+            let add = runtime
+                .presented("saved-workspace-add-in-scope-surface")
+                .unwrap()
+                .0;
+            let tabs = runtime.presented("workspace-view-tabs").unwrap().0;
+            assert!((import[0] - add[0] - add[2] - 12.0).abs() < 1.0);
+            assert!(import[0] + import[2] <= tabs[0]);
+            for busy in 0..3 {
+                runtime.update(move |state, _| match busy {
+                    0 => state.workspace_surface_loading = true,
+                    1 => state.workspace_details_loading = true,
+                    _ => state.workspace_save_busy = Some(WorkspaceTab::Surfaces),
+                });
+                runtime.frame(1.0);
+                assert!(runtime.find("surface-import").is_none());
+                assert!(runtime.find("surface-export").is_none());
+                runtime.update(|state, _| {
+                    state.workspace_surface_loading = false;
+                    state.workspace_details_loading = false;
+                    state.workspace_save_busy = None;
+                });
+                runtime.frame(1.0);
+                assert!(runtime.find("surface-import").is_some());
+            }
+            runtime.update(|state, _| state.workspace_details = None);
+            runtime.frame(1.0);
+            assert!(runtime.find("surface-import").is_none());
+            assert!(runtime.find("surface-export").is_none());
+        }
+    }
+
+    #[test]
+    fn severity_selection_combines_high_and_critical_and_restores_each_workspace() {
+        let state = crate::visual_preview::fixture("findings-plot");
+        let mut runtime = Runtime::new(state, crate::view, (1440.0, 1000.0), Env::new(true, 1.0));
+        runtime.frame(1.0);
+        choose_filter(&mut runtime, "severity_high");
+        choose_filter(&mut runtime, "severity_critical");
+        assert!(runtime.find("finding-point-88-86").is_some());
+        assert!(runtime.find("finding-point-100-100").is_some());
+        assert!(runtime.find("finding-point-35-78").is_none());
+        let selected = runtime.state.workspace_findings.severity;
+        assert!(selected.selected(preferences::Severity::High));
+        assert!(selected.selected(preferences::Severity::Critical));
+        assert!(!selected.selected(preferences::Severity::All));
+        let items = filter_items(&runtime.state);
+        assert!(
+            items
+                .iter()
+                .find(|item| item.value == "severity_high")
+                .unwrap()
+                .selected
+        );
+        assert!(
+            items
+                .iter()
+                .find(|item| item.value == "severity_critical")
+                .unwrap()
+                .selected
+        );
+        click(&mut runtime, "findings-mode-ledger");
+        assert!(runtime.find("finding-row-F1").is_some());
+        assert!(runtime.find("finding-row-F10").is_some());
+        assert!(runtime.find("finding-row-F4").is_none());
+        let first = runtime.state.workspace_id.unwrap();
+        let second = uuid::Uuid::from_u128(78);
+        let mut workspace = runtime.state.workspaces[0].clone();
+        workspace.id = second.to_string();
+        workspace.name = "Second severity example workspace".into();
+        runtime.state.workspaces.push(workspace);
+        runtime
+            .state
+            .apply_view_location(crate::ViewLocation::Workspace(
+                second,
+                crate::workspace_view::WorkspaceTab::Findings,
+            ));
+        assert!(
+            runtime
+                .state
+                .workspace_findings
+                .severity
+                .selected(preferences::Severity::All)
+        );
+        select_filter(&mut runtime.state, "severity_low");
+        runtime
+            .state
+            .apply_view_location(crate::ViewLocation::Workspace(
+                first,
+                crate::workspace_view::WorkspaceTab::Findings,
+            ));
+        assert_eq!(runtime.state.workspace_findings.severity, selected);
+        runtime
+            .state
+            .apply_view_location(crate::ViewLocation::Workspace(
+                second,
+                crate::workspace_view::WorkspaceTab::Findings,
+            ));
+        assert!(
+            runtime
+                .state
+                .workspace_findings
+                .severity
+                .selected(preferences::Severity::Low)
+        );
+        assert!(
+            !runtime
+                .state
+                .workspace_findings
+                .severity
+                .selected(preferences::Severity::Critical)
+        );
+    }
+
+    fn choose_filter(runtime: &mut Runtime<State>, value: &str) {
+        click(runtime, "workspace-findings-filter-control");
+        let index = filter_items(&runtime.state)
+            .iter()
+            .position(|item| item.value == value)
+            .unwrap();
+        click(runtime, &format!("selection-menu-item-{index}"));
+        runtime.update(|state, _| state.selection_menu = None);
+        runtime.frame(1.0);
+    }
+
     fn click(runtime: &mut Runtime<State>, key: &str) {
         runtime.update(|_, tx| {
             tx.instant();
@@ -1987,14 +2348,16 @@ mod tests {
         click(&mut runtime, "findings-unrated-toggle");
         assert!(runtime.find("finding-row-F6").is_some());
         assert!(runtime.find("finding-row-F7").is_some());
-        click(&mut runtime, "workspace-rejected-findings");
-        assert!(runtime.find("findings-rejected-dialog").is_some());
-        assert!(runtime.find("finding-row-F11").is_some());
-        click(&mut runtime, "findings-rejected-close");
-        assert!(runtime.find("findings-rejected-dialog").is_none());
+        choose_filter(&mut runtime, "lane_rejected");
+        assert!(runtime.find("finding-point-90-90").is_some());
+        assert!(runtime.find("findings-plot-stage-rejected").is_some());
         click(&mut runtime, "findings-mode-ledger");
         assert_eq!(runtime.state.workspace_findings.mode, FindingsMode::Ledger);
         assert!(runtime.find("findings-lanes").is_some());
+        assert!(runtime.find("findings-lane-rejected").is_some());
+        assert!(runtime.find("finding-row-F11").is_some());
+        choose_filter(&mut runtime, "lane_rejected");
+        assert!(runtime.find("findings-lane-rejected").is_none());
     }
 
     #[test]
@@ -2137,7 +2500,7 @@ mod tests {
             .find(|el| el.key.as_deref() == Some("finding-point-88-86"))
             .unwrap();
         assert!(point.label.unwrap().starts_with("2 findings"));
-        assert!(runtime.find("workspace-rejected-findings").is_some());
+        assert!(runtime.find("workspace-findings-filter-control").is_some());
     }
 
     #[test]
@@ -2160,9 +2523,25 @@ mod tests {
                 .plot_stage_visible(Status::Screened)
         );
         assert!(runtime.find("finding-point-88-86").is_none());
+        choose_filter(&mut runtime, "lane_rejected");
+        choose_filter(&mut runtime, "lane_reported");
+        let board = &mut runtime.state.workspace_findings;
+        board.finish_load(board.generation, Ok(board.records.clone()));
+        runtime.frame(1.0);
+        assert!(runtime.find("finding-point-90-90").is_some());
+        click(&mut runtime, "findings-mode-ledger");
+        assert!(runtime.find("findings-lane-rejected").is_some());
+        assert!(runtime.find("findings-lane-reported").is_none());
+        assert!(runtime.find("findings-lane-screened").is_some());
         runtime.state.workspace_findings.reset();
         for (status, _, _) in LANES {
             assert!(runtime.state.workspace_findings.plot_stage_visible(status));
         }
+        assert!(
+            !runtime
+                .state
+                .workspace_findings
+                .plot_stage_visible(Status::Rejected)
+        );
     }
 }

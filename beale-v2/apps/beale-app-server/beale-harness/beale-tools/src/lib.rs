@@ -10,6 +10,7 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 mod agent_files;
+pub mod inspection;
 pub mod process;
 pub mod redact;
 pub use agent_files::AgentFiles;
@@ -270,9 +271,28 @@ pub async fn run_contained_process(
 }
 
 async fn run_process(
+    process: Command,
+    workspace: &Path,
+    timeout_seconds: u64,
+) -> Result<CommandOutput> {
+    run_process_policy(process, workspace, timeout_seconds, true).await
+}
+
+/// Fixed inspection transports must not create tool directories or resolve
+/// executables from an unreviewed workspace tool bin.
+pub async fn run_inspection_process(
+    process: Command,
+    workspace: &Path,
+    timeout_seconds: u64,
+) -> Result<CommandOutput> {
+    run_process_policy(process, workspace, timeout_seconds, false).await
+}
+
+async fn run_process_policy(
     mut process: Command,
     workspace: &Path,
     timeout_seconds: u64,
+    workspace_tools: bool,
 ) -> Result<CommandOutput> {
     ensure!(
         (1..=MAX_COMMAND_TIMEOUT_SECONDS).contains(&timeout_seconds),
@@ -283,7 +303,9 @@ async fn run_process(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    process::add_workspace_tool_path(&mut process, workspace)?;
+    if workspace_tools {
+        process::add_workspace_tool_path(&mut process, workspace)?;
+    }
     #[cfg(windows)]
     enable_git_long_paths(&mut process);
     let mut child = process.spawn().context("start command")?;
@@ -553,6 +575,9 @@ async fn execute_inner(
                 );
                 output.push_str(&item);
             }
+            if output.is_empty() {
+                output.push_str(&format!("[End of file: {total_lines} lines; requested offset={offset}. No lines returned.]\n"));
+            }
             if total_lines > (offset as usize - 1).saturating_add(limit as usize) {
                 output.push_str(&format!(
                     "[more lines available; next offset={}]",
@@ -677,23 +702,66 @@ pub fn page(value: &str, offset: usize, max_bytes: usize) -> Result<(String, usi
     Ok((value[offset..end].to_owned(), end))
 }
 
+const PREVIEW_HALF: usize = 4_000;
+const PREVIEW_FALLBACK: &str = "Could not save the full output to a temporary file. Full output remains in the session tool details.";
+fn preview_parts(value: &str) -> (&str, usize) {
+    let mut first = PREVIEW_HALF.min(value.len());
+    while !value.is_char_boundary(first) {
+        first -= 1;
+    }
+    let mut tail = value.len().saturating_sub(PREVIEW_HALF);
+    while !value.is_char_boundary(tail) {
+        tail += 1;
+    }
+    (&value[..first], tail)
+}
+
+/// Verify the exact head/tail transformation against a committed full receipt.
+/// The retained path belongs to the execution machine, which may be a guest.
+/// No other output changes or free-form text are accepted at this boundary.
+pub fn is_model_preview(value: &str, preview: &str) -> bool {
+    if value.len() <= PREVIEW_HALF * 2 || preview.len() > 16_384 {
+        return false;
+    }
+    let (head, tail) = preview_parts(value);
+    let prefix = format!(
+        "{head}\n[{} bytes omitted. ",
+        tail.saturating_sub(head.len())
+    );
+    let suffix = format!("]\n{}", &value[tail..]);
+    let Some(location) = preview
+        .strip_prefix(&prefix)
+        .and_then(|v| v.strip_suffix(&suffix))
+    else {
+        return false;
+    };
+    if location == PREVIEW_FALLBACK {
+        return true;
+    }
+    let Some(path) = location.strip_prefix("Full output: ").and_then(|v| ["powershell", "bash", "zsh"].into_iter().find_map(|command| v.strip_suffix(&format!(". Read it with read (line offset/limit), or use {command} to select a bounded range.")))) else { return false; };
+    serde_json::from_str::<String>(path).is_ok_and(|path| {
+        !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control)
+    })
+}
+
 pub fn model_preview(value: &str, files: &AgentFiles) -> String {
-    const HALF: usize = 4_000;
-    if value.len() <= HALF * 2 {
+    if value.len() <= PREVIEW_HALF * 2 {
         return value.to_owned();
     }
-    let (head, first) = page(value, 0, HALF).unwrap_or_default();
-    let mut tail_start = value.len().saturating_sub(HALF);
-    while tail_start < value.len() && !value.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let location = match files.write(&format!("results/{}.txt", uuid::Uuid::new_v4()), value.as_bytes()) {
-        Ok(path) => format!("Full output: {}. Read it with read (line offset/limit), or use {COMMAND_TOOL_NAME} to select a bounded range.", serde_json::to_string(&path.to_string_lossy()).unwrap_or_default()),
-        Err(_) => "Could not save the full output to a temporary file. Full output remains in the session tool details.".to_owned(),
+    let (head, tail_start) = preview_parts(value);
+    let location = match files.write(
+        &format!("results/{}.txt", uuid::Uuid::new_v4()),
+        value.as_bytes(),
+    ) {
+        Ok(path) => format!(
+            "Full output: {}. Read it with read (line offset/limit), or use {COMMAND_TOOL_NAME} to select a bounded range.",
+            serde_json::to_string(&path.to_string_lossy()).unwrap_or_default()
+        ),
+        Err(_) => PREVIEW_FALLBACK.to_owned(),
     };
     format!(
         "{head}\n[{} bytes omitted. {location}]\n{}",
-        tail_start.saturating_sub(first),
+        tail_start.saturating_sub(head.len()),
         &value[tail_start..]
     )
 }
@@ -848,6 +916,17 @@ mod tests {
         let files = AgentFiles::new().unwrap();
         let preview = model_preview(&value, &files);
         assert!(preview.contains("Full output:"));
+        assert!(is_model_preview(&value, &preview));
+        assert!(is_model_preview(
+            &value,
+            &preview.replace(COMMAND_TOOL_NAME, "zsh")
+        ));
+        assert!(!is_model_preview(&value, &preview.replacen('a', "b", 1)));
+        assert!(!is_model_preview(
+            &value,
+            &format!("{preview}\nUncommitted text")
+        ));
+        assert!(!is_model_preview("small", "changed"));
         let result = std::fs::read_dir(files.root().join("results"))
             .unwrap()
             .next()
@@ -908,6 +987,7 @@ mod tests {
         std::fs::write(files.root().join("results"), "Blocked destination").unwrap();
         let failed = model_preview(&output, &files);
         assert!(failed.contains("Could not save the full output"));
+        assert!(is_model_preview(&output, &failed));
         assert!(!failed.contains("Full output:"));
         std::fs::remove_dir_all(files.root()).unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -940,6 +1020,30 @@ mod tests {
             .output,
             "2\tbeta\n"
         );
+        let eof = execute(
+            "read",
+            &json!({"path":"notes/example.txt","offset":99,"limit":1}),
+            &workspace,
+            &host,
+        )
+        .await
+        .unwrap();
+        assert!(!eof.is_error);
+        assert!(
+            eof.output
+                .contains("End of file: 2 lines; requested offset=99")
+        );
+        std::fs::write(workspace.join("empty-example.txt"), "").unwrap();
+        let empty = execute(
+            "read",
+            &json!({"path":"empty-example.txt"}),
+            &workspace,
+            &host,
+        )
+        .await
+        .unwrap();
+        assert!(!empty.is_error);
+        assert!(empty.output.contains("End of file: 0 lines"));
         execute(
             "edit",
             &json!({"path":"notes/example.txt","old_text":"beta","new_text":"gamma"}),

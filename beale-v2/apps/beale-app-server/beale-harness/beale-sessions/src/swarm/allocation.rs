@@ -473,16 +473,16 @@ impl Allocator {
                         .or_else(|| bootstrap.replacement_instance.clone());
                     bootstrap = if let Some(instance) = replacement {
                         self.journal.renew_enrollment(
-                            &runner,
-                            &runtime_id,
+                            runner,
+                            runtime_id,
                             &instance,
                             &endpoint,
                             crate::runner::now(),
                         )?
                     } else {
                         self.journal.renew_initial_enrollment(
-                            &runner,
-                            &runtime_id,
+                            runner,
+                            runtime_id,
                             &endpoint,
                             crate::runner::now(),
                         )?

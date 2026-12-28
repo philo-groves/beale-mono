@@ -52,8 +52,11 @@ mod surface_activity;
 mod surface_canvas;
 mod surface_transfer;
 mod surface_transport;
+mod swarm_canvas;
 mod swarm_client;
 mod swarm_graph;
+mod swarm_layout;
+mod swarm_routing;
 mod token_charts;
 mod tracking_data;
 mod tracking_view;
@@ -269,6 +272,7 @@ enum SelectionMenu {
     Container(hive_inventory_view::ContainerField),
     ResearchKit,
     SurfaceFilter,
+    FindingsFilter,
     SurfaceKind,
     WorkspaceSurfaceKind,
     ColorTheme,
@@ -737,7 +741,10 @@ struct State {
     session_error: String,
     session_recovery: Option<beale_contracts::v1::SessionRecovery>,
     session_pending_prompt: Option<String>,
-    session_steering_messages: Vec<String>,
+    session_pending_prompt_at_ms: u64,
+    session_message_hovered: Option<String>,
+    session_message_footer_focused: Option<String>,
+    session_steering_messages: Vec<(String, u64)>,
     session_pending_role: String,
     session_pending_turn: u64,
     session_stream_turn: u64,
@@ -746,7 +753,13 @@ struct State {
     session_agent_role: String,
     session_agent_tab_manual: bool,
     session_swarm_graph_open: bool,
-    session_swarm_panel: swarm_graph::Panel,
+    swarm_layout: swarm_layout::LayoutCache,
+    swarm_graph_zoom: Option<f32>,
+    swarm_routes: swarm_routing::RouteCache,
+    swarm_hovered_agent: Option<String>,
+    swarm_hovered_conversation: Option<[String; 2]>,
+    canvas_swarm: Option<swarm_canvas::View>,
+    canvas_swarm_scroll: SettingsScroll,
     swarm_board: swarm_graph::BoardViewer,
     hovered_header_tab: Option<String>,
     window_focused: bool,
@@ -761,6 +774,7 @@ struct State {
     session_elapsed_base_ms: u64,
     session_turn_started: Option<Instant>,
     session_agent_started_at: std::collections::HashMap<String, Instant>,
+    // A canvas temporarily hides the sidebar without changing this preference.
     session_sidenav_visible: bool,
     orchestrator_activity: session_sidenav::ActivityViewer,
     session_findings: session_sidenav::FindingsViewer,
@@ -787,9 +801,6 @@ struct State {
     session_execution_popup: Option<String>,
     session_execution_popup_hovered: bool,
     swarm_visual: swarm_graph::VisualActivity,
-    swarm_object_counts: Option<beale_contracts::swarm::objects::Response>,
-    swarm_object_counts_loading: bool,
-    swarm_object_counts_requested_at: Option<std::time::Instant>,
     session_usage_snapshot_index: usize,
     session_subagent_expanded: [bool; 3],
     session_work_expanded: std::collections::HashSet<usize>,
@@ -818,6 +829,7 @@ struct State {
     workspace_details_loading: bool,
     workspace_details_error: String,
     workspace_findings: findings_view::FindingsBoard,
+    findings_visibility: findings_view::VisibilityPreferences,
     workspace_details_generation: u64,
     workspace_foundation_revision: u64,
     workspace_surfaces_revision: u64,
@@ -983,15 +995,17 @@ struct State {
     sidenav_width: f32,
     canvas_open: bool,
     canvas_subagent: Option<subagent_canvas::SubagentCanvas>,
+    canvas_subagent_scroll: SettingsScroll,
     canvas_surface_scroll: SettingsScroll,
     home_scroll: SettingsScroll,
+    session_scroll: SettingsScroll,
     sidenav_scrolls: SidenavScrolls,
     settings_scroll: SettingsScroll,
     workspace_scroll: SettingsScroll,
     workspace_surface_graph_scroll: SettingsScroll,
     workspace_surface_hovered: Option<String>,
     swarm_graph_scroll: SettingsScroll,
-    findings_lane_scrolls: [SettingsScroll; 4],
+    findings_lane_scrolls: [SettingsScroll; 5],
 }
 
 struct SidenavScrolls {
@@ -1045,15 +1059,11 @@ impl Default for State {
             new_research_effort: new_research::Effort::default(),
             new_research_goal_mode: false,
             new_research_time_limit_minutes: TextEdit::new(""),
-            new_research_swarm_max_agents: TextEdit::new(
-                beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string(),
-            ),
+            new_research_swarm_max_agents: TextEdit::new(""),
             new_research_capacity_open: false,
             new_research_time_left_open: false,
             session_swarm_limit_open: false,
-            session_swarm_limit_edit: TextEdit::new(
-                beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string(),
-            ),
+            session_swarm_limit_edit: TextEdit::new(""),
             session_swarm_limit_busy: false,
             quick_chat_open: false,
             quick_chat_draft: TextEdit::new(""),
@@ -1092,6 +1102,9 @@ impl Default for State {
             session_error: String::new(),
             session_recovery: None,
             session_pending_prompt: None,
+            session_pending_prompt_at_ms: 0,
+            session_message_hovered: None,
+            session_message_footer_focused: None,
             session_steering_messages: Vec::new(),
             session_pending_role: String::new(),
             session_pending_turn: 0,
@@ -1101,7 +1114,13 @@ impl Default for State {
             session_agent_role: "main".to_owned(),
             session_agent_tab_manual: false,
             session_swarm_graph_open: false,
-            session_swarm_panel: swarm_graph::Panel::Status,
+            swarm_layout: swarm_layout::LayoutCache::default(),
+            swarm_graph_zoom: None,
+            swarm_routes: swarm_routing::RouteCache::default(),
+            swarm_hovered_agent: None,
+            swarm_hovered_conversation: None,
+            canvas_swarm: None,
+            canvas_swarm_scroll: SettingsScroll::for_key("swarm-canvas-scroll"),
             swarm_board: swarm_graph::BoardViewer::default(),
             hovered_header_tab: None,
             window_focused: true,
@@ -1142,9 +1161,6 @@ impl Default for State {
             session_execution_popup: None,
             session_execution_popup_hovered: false,
             swarm_visual: swarm_graph::VisualActivity::default(),
-            swarm_object_counts: None,
-            swarm_object_counts_loading: false,
-            swarm_object_counts_requested_at: None,
             session_usage_snapshot_index: 0,
             session_subagent_expanded: [false; 3],
             session_work_expanded: std::collections::HashSet::new(),
@@ -1173,6 +1189,7 @@ impl Default for State {
             workspace_details_loading: false,
             workspace_details_error: String::new(),
             workspace_findings: findings_view::FindingsBoard::default(),
+            findings_visibility: findings_view::VisibilityPreferences::default(),
             workspace_details_generation: 0,
             workspace_foundation_revision: 0,
             workspace_surfaces_revision: 0,
@@ -1350,8 +1367,10 @@ impl Default for State {
             sidenav_width: SIDENAV_DEFAULT_WIDTH,
             canvas_open: false,
             canvas_subagent: None,
+            canvas_subagent_scroll: SettingsScroll::for_key("subagent-transcript-scroll"),
             canvas_surface_scroll: SettingsScroll::for_key("surface-canvas-scroll"),
             home_scroll: SettingsScroll::for_key("home-overview"),
+            session_scroll: SettingsScroll::for_key("session-transcript-scroll"),
             sidenav_scrolls: SidenavScrolls::default(),
             settings_scroll: SettingsScroll::default(),
             workspace_scroll: SettingsScroll::for_key("workspace-scroll"),
@@ -1464,6 +1483,9 @@ impl State {
             state.appearance = AppearancePreferences::read(path);
             state.session_checks =
                 home_activity::Checks::read(&path.with_file_name("desktop-session-checks.json"));
+            state.findings_visibility = findings_view::VisibilityPreferences::read(
+                &path.with_file_name("desktop-findings-visibility.json"),
+            );
         }
         state.sync_color_edits();
         state
@@ -1552,6 +1574,13 @@ impl State {
         self.session_insights_compare_loading = false;
         self.session_insights_compare_error.clear();
         let mut load_workspace = None;
+        if location == ViewLocation::NewResearch
+            && self.canvas_swarm == Some(swarm_canvas::View::Main)
+        {
+            self.canvas_swarm = None;
+            self.canvas_open =
+                self.canvas_subagent.is_some() || self.canvas_surface.active().is_some();
+        }
         self.session_swarm_graph_open = location == ViewLocation::Swarm;
         if self.session_swarm_graph_open {
             self.session_sidenav_visible = false;
@@ -1559,6 +1588,8 @@ impl State {
             swarm_graph::start_board_load(self);
         } else {
             self.session_execution_popup = None;
+            self.swarm_hovered_agent = None;
+            self.swarm_hovered_conversation = None;
             self.session_execution_hovered = None;
             self.session_execution_popup_hovered = false;
         }
@@ -1627,6 +1658,8 @@ impl State {
                     self.workspace_details = None;
                     self.surface_activity = surface_activity::Cache::default();
                     self.workspace_findings.reset();
+                    self.workspace_findings
+                        .restore_visibility(&self.findings_visibility, id);
                     self.findings_lane_scrolls = findings_view::lane_scrolls();
                     load_workspace = Some(id);
                 }
@@ -1795,10 +1828,14 @@ impl State {
     fn start_new_research(&mut self) {
         let had_recovery = self.session_recovery.take().is_some();
         self.canvas_subagent = None;
+        self.canvas_swarm = None;
+        self.canvas_open = self.canvas_surface.active().is_some();
         self.session_input_history.reset();
         self.clear_tool_detail();
         self.session_live_events.clear();
         self.session_steering_messages.clear();
+        self.session_message_hovered = None;
+        self.session_message_footer_focused = None;
         self.session_steering_pending = false;
         self.session_agent_role = "main".to_owned();
         self.session_agent_tab_manual = false;
@@ -1841,8 +1878,7 @@ impl State {
             self.new_research_prompt.clear();
             self.new_research_goal_mode = false;
             self.new_research_time_limit_minutes.clear();
-            self.new_research_swarm_max_agents =
-                TextEdit::new(beale_contracts::DEFAULT_SESSION_SWARM_MAX_AGENTS.to_string());
+            self.new_research_swarm_max_agents.clear();
             self.new_research_capacity_open = false;
             self.new_research_time_left_open = false;
             self.session_swarm_limit_open = false;
@@ -1949,6 +1985,8 @@ impl State {
                 self.restore_session_model(detail.provider, detail.method, &detail.model);
                 self.active_session = Some(detail);
                 self.canvas_subagent = None;
+                self.canvas_swarm = None;
+                self.canvas_open = self.canvas_surface.active().is_some();
                 self.set_session_sidenav_after_load(has_activity);
                 if let Some(role) = self.active_session.as_ref().and_then(|detail| {
                     detail
@@ -2082,6 +2120,19 @@ impl State {
             }
             Ok(SessionStreamKind::ToolStarted) => {
                 self.session_live_events.push(event);
+            }
+            Ok(SessionStreamKind::SleepUpdated) => {
+                if let Some(sleep) = &event.sleep {
+                    if let Some(existing) = self.session_live_events.iter_mut().find(|item| {
+                        item.sleep
+                            .as_ref()
+                            .is_some_and(|prior| prior.tool_id == sleep.tool_id)
+                    }) {
+                        *existing = event;
+                    } else {
+                        self.session_live_events.push(event);
+                    }
+                }
             }
             Ok(SessionStreamKind::ToolFinished) => {
                 let visual_agent = self
@@ -2693,6 +2744,12 @@ fn parse_positive_limit(value: &str) -> Option<u64> {
     }
 }
 
+fn parse_swarm_limit(value: &str) -> Option<u32> {
+    u32::try_from(parse_positive_limit(value)?)
+        .ok()
+        .filter(|value| *value <= beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS)
+}
+
 fn update_session_swarm_limit(state: &mut State) {
     if state.session_swarm_limit_busy {
         return;
@@ -2705,14 +2762,9 @@ fn update_session_swarm_limit(state: &mut State) {
     else {
         return;
     };
-    let Some(value) = state
-        .session_swarm_limit_edit
-        .text
-        .parse::<u32>()
-        .ok()
-        .filter(|value| (1..=beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS).contains(value))
-    else {
-        state.session_error = "Swarm maximum must be a whole number from 1 to 1024.".to_owned();
+    let Some(value) = parse_swarm_limit(&state.session_swarm_limit_edit.text) else {
+        state.session_error =
+            "Swarm maximum must be 1 to 1024, or blank for unlimited agents.".to_owned();
         return;
     };
     let Some(handle) = AUTH_HANDLE.get().cloned() else {
@@ -2811,14 +2863,9 @@ fn start_session_turn(state: &mut State) {
     };
 
     let swarm_max_agents = if session_id.is_empty() && new_research::subagents_selected(state) {
-        let Some(value) = state
-            .new_research_swarm_max_agents
-            .text
-            .parse::<u32>()
-            .ok()
-            .filter(|value| (1..=beale_contracts::MAX_SESSION_SWARM_MAX_AGENTS).contains(value))
-        else {
-            state.session_error = "Swarm maximum must be a whole number from 1 to 1024.".to_owned();
+        let Some(value) = parse_swarm_limit(&state.new_research_swarm_max_agents.text) else {
+            state.session_error =
+                "Swarm maximum must be 1 to 1024, or blank for unlimited agents.".to_owned();
             return;
         };
         value
@@ -2918,6 +2965,7 @@ fn begin_session_stream_after(
             .map_or(1, |d| d.committed_turn_number.saturating_add(1));
         state.restore_work_clock(work_time.0, work_time.1);
         state.session_pending_prompt = Some(prompt);
+        state.session_pending_prompt_at_ms = new_research::message_time_now();
         state.session_steering_messages.clear();
         state.session_pending_role = if request.agent_role.is_empty() {
             state.session_agent_role.clone()
@@ -3012,6 +3060,7 @@ fn send_session_steering(state: &mut State) {
     };
     let generation = state.session_generation;
     state.session_steering_pending = true;
+    let sent_at_ms = new_research::message_time_now();
     state.new_research_prompt.clear();
     state.session_error.clear();
     std::thread::spawn(move || {
@@ -3040,7 +3089,7 @@ fn send_session_steering(state: &mut State) {
             state.session_steering_pending = false;
             match result {
                 Ok(()) => {
-                    state.session_steering_messages.push(message);
+                    state.session_steering_messages.push((message, sent_at_ms));
                     if state.session_steering_messages.len() > 16 {
                         state.session_steering_messages.remove(0);
                     }
@@ -4300,6 +4349,7 @@ fn selection_menu_items(state: &State, menu: SelectionMenu) -> Vec<in_place_menu
             })
             .collect(),
         SelectionMenu::SurfaceFilter => workspace_view::surface_filter_items(state),
+        SelectionMenu::FindingsFilter => findings_view::filter_items(state),
         SelectionMenu::ResearchWorkspace | SelectionMenu::ResearchWorkspaceHeading => {
             let selected_id = state
                 .selected_research_workspace()
@@ -4453,6 +4503,7 @@ fn selection_menu_anchor(menu: SelectionMenu) -> String {
         SelectionMenu::ResearchKit => "workspace-research-kit-control",
         SelectionMenu::WorkspaceMode => "workspace-mode-control",
         SelectionMenu::SurfaceFilter => "workspace-surface-filter-control",
+        SelectionMenu::FindingsFilter => "workspace-findings-filter-control",
         SelectionMenu::ResearchWorkspace => "new-research-heading-workspace-control",
         SelectionMenu::ResearchWorkspaceHeading => "new-research-heading-workspace-control",
         SelectionMenu::QuickChatWorkspace => "quick-chat-workspace-control",
@@ -4526,6 +4577,7 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
             | SelectionMenu::ClusterWorkspaces { .. }
             | SelectionMenu::ClusterMembers(_)
             | SelectionMenu::Container(hive_inventory_view::ContainerField::Host)
+            | SelectionMenu::FindingsFilter
     ) && !(menu == SelectionMenu::SurfaceFilter && value == "show_out_of_scope")
     {
         state.selection_menu = None;
@@ -4570,6 +4622,7 @@ fn choose_selection_menu_item(state: &mut State, menu: SelectionMenu, value: Str
             }
         }
         SelectionMenu::SurfaceFilter => workspace_view::select_surface_filter(state, &value),
+        SelectionMenu::FindingsFilter => findings_view::select_filter(state, &value),
         SelectionMenu::ResearchWorkspace | SelectionMenu::ResearchWorkspaceHeading => {
             state.new_research_workspace_id = Some(value);
             refresh_openai_model_catalogs(state);
@@ -4868,18 +4921,37 @@ fn window_control(
             icon(glyph, if key == "header-maximize" { 14.0 } else { 16.0 }).color(color("#c8c8c8")),
         );
     match key {
-        "header-minimize" => button.on_press_tx(|_: &mut State, tx| minimize_window(tx)),
+        "header-minimize" => button.on_press(|_: &mut State, tx: &mut Tx| minimize_window(tx)),
         "header-maximize" => button.on_press(|_: &mut State| {
             #[cfg(target_os = "windows")]
             toggle_maximize_window();
         }),
-        _ => button.on_press_tx(|_: &mut State, tx| tx.close_window()),
+        _ => button.on_press(|_: &mut State, tx: &mut Tx| tx.close_window()),
     }
 }
 
 fn in_session(state: &State) -> bool {
     state.primary_view == PrimaryView::NewResearch
         && (state.active_session.is_some() || state.session_pending_prompt.is_some())
+}
+
+fn session_sidenav_slot(state: &State, theme: ThemeStyle<'_>) -> El {
+    col()
+        .key("session-sidenav-slot")
+        .w(session_sidenav::WIDTH + session_sidenav::INSET)
+        .h_full()
+        .pt(session_sidenav::INSET)
+        .pr(session_sidenav::INSET)
+        .fill(theme.content_surface_background())
+        .transition(
+            Transition::offset(session_sidenav::WIDTH + session_sidenav::INSET, 0.0)
+                .combined(Transition::opacity()),
+        )
+        .child(if state.active_session.is_some() {
+            session_sidenav::stack(state, theme)
+        } else {
+            el()
+        })
 }
 
 fn session_sidenav_toggle(open: bool, theme: ThemeStyle<'_>) -> El {
@@ -4897,7 +4969,7 @@ fn session_sidenav_toggle(open: bool, theme: ThemeStyle<'_>) -> El {
         .hover(theme.color("#303030"))
         .child(icon(&SESSION_PANEL, 17.0).color(theme.color("#c8c8c8")))
         .on_press(|state: &mut State| {
-            state.session_sidenav_visible = !state.session_sidenav_visible;
+            state.session_sidenav_visible = state.canvas_open || !state.session_sidenav_visible;
             if state.session_sidenav_visible {
                 state.canvas_open = false;
                 session_sidenav::start_activity_load(state);
@@ -5205,7 +5277,7 @@ fn header(state: &State, prefix_width: f32, window_width: f32, macos_controls_vi
         .child(title_area);
     if in_session(state) {
         bar = bar.child(
-            session_sidenav_toggle(state.session_sidenav_visible, theme)
+            session_sidenav_toggle(state.session_sidenav_visible && !state.canvas_open, theme)
                 .opacity(if state.window_focused {
                     1.0
                 } else {
@@ -5988,7 +6060,12 @@ fn settings_form_card(rows: impl IntoIterator<Item = El>, theme: ThemeStyle<'_>)
         .border(1.0, color("#2a2a2a"));
     for (index, item) in rows.into_iter().enumerate() {
         if index > 0 {
-            items = items.child(el().w_full().h(1.0).fill(color("#2c2c2c")));
+            items = items.child(
+                el().key(format!("settings-form-divider-{index}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(color("#2c2c2c")),
+            );
         }
         items = items.child(item);
     }
@@ -6379,6 +6456,7 @@ fn provider_detail(state: &State) -> El {
                 .child(
                     text_input(&state.api_key_edit, ui_font(15.0, 400.0))
                         .key("api-key-input")
+                        .label("API key")
                         .single_line()
                         .secure()
                         .w_full()
@@ -6446,9 +6524,9 @@ fn provider_detail(state: &State) -> El {
                         .font(ui_font(14.0, 400.0))
                         .color(color("#b8b8b8")),
                 )
-                .child(form_button("Open sign-in page", theme).on_press_tx({
+                .child(form_button("Open sign-in page", theme).on_press({
                     let url = prompt.url.clone();
-                    move |_: &mut State, tx| {
+                    move |_: &mut State, tx: &mut Tx| {
                         let _ = tx.open_url(&url);
                     }
                 }))
@@ -6687,7 +6765,7 @@ fn appearance_theme_palette_settings(state: &State) -> El {
                         .size(27.0, 27.0)
                         .radius(7.0)
                         .fill(rune::color::hex(hex).unwrap_or(Color::BLACK))
-                        .on_press_tx(move |s: &mut State, tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             tx.instant();
                             toggle_color_picker(s, ColorTarget::Theme(field));
                         }),
@@ -6695,6 +6773,7 @@ fn appearance_theme_palette_settings(state: &State) -> El {
                 .child(
                     text_input(&state.palette_edits[index], ui_font(14.0, 450.0))
                         .key(format!("palette-hex-{}", field.key()))
+                        .label(format!("{} theme color", field.name()))
                         .single_line()
                         .w(96.0)
                         .h(26.0)
@@ -6817,7 +6896,7 @@ fn appearance_colors_settings(state: &State) -> El {
                         .size(27.0, 27.0)
                         .radius(7.0)
                         .fill(rune::color::hex(hex).unwrap_or(Color::BLACK))
-                        .on_press_tx(move |s: &mut State, tx| {
+                        .on_press(move |s: &mut State, tx: &mut Tx| {
                             tx.instant();
                             toggle_color_picker(s, ColorTarget::Heat(level));
                         }),
@@ -6825,6 +6904,7 @@ fn appearance_colors_settings(state: &State) -> El {
                 .child(
                     text_input(&state.heat_edits[index], ui_font(14.0, 450.0))
                         .key(format!("heat-hex-{index}"))
+                        .label(format!("{} heat color", level.name()))
                         .single_line()
                         .w(96.0)
                         .h(26.0)
@@ -6857,6 +6937,7 @@ fn appearance_colors_settings(state: &State) -> El {
         );
     }
     col()
+        .key("appearance-colors-settings")
         .w_full()
         .gap(22.0)
         .child(header)
@@ -6952,7 +7033,12 @@ fn appearance_text_settings(state: &State) -> El {
                         .color(color("#969696")),
                 ),
         );
-    let mut content = col().w_full().gap(22.0).child(options).child(sample);
+    let mut content = col()
+        .key("appearance-text-settings")
+        .w_full()
+        .gap(22.0)
+        .child(options)
+        .child(sample);
     if !state.appearance_error.is_empty() {
         content = content.child(
             text(state.appearance_error.clone())
@@ -7016,6 +7102,7 @@ fn providers_settings_view(state: &State, cx: &mut Cx<State>) -> Vec<El> {
     if !state.lead_error.is_empty() {
         content.push(
             text(state.lead_error.clone())
+                .key("provider-lead-error")
                 .font(ui_font(12.0, 400.0))
                 .color(color(PROVIDER_ERROR_COLOR)),
         );
@@ -7052,7 +7139,7 @@ fn appearance_settings_view(state: &State, cx: &mut Cx<State>) -> Vec<El> {
         AppearanceTab::Colors => appearance_colors_settings(state),
         AppearanceTab::Typography => appearance_text_settings(state),
     };
-    vec![controls, detail.mt(6.0)]
+    vec![controls.key("appearance-view-controls"), detail.mt(6.0)]
 }
 
 fn archive_settings_view(state: &State, _cx: &mut Cx<State>) -> Vec<El> {
@@ -7081,10 +7168,11 @@ fn poll_surface_hexagons(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 fn poll_app(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let animated = poll_surface_hexagons(state, now, tx);
     let countdown = state.primary_view == PrimaryView::NewResearch
-        && state
-            .active_session
-            .as_ref()
-            .is_some_and(|detail| detail.time_limit_soft_ms != 0);
+        && (new_research::sleep_countdown_active(state)
+            || state
+                .active_session
+                .as_ref()
+                .is_some_and(|detail| detail.time_limit_soft_ms != 0));
     if countdown && !animated {
         tx.wake_after(Duration::from_secs(1));
     }
@@ -7102,8 +7190,14 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
     let window_height = cx.layout_size("window").map_or(720.0, |size| size[1]);
     let available_width = (window_width - navigation_content_offset(state) - 8.0).max(0.0);
     let compact_auxiliary = available_width < 680.0;
+    let text_session =
+        state.primary_view == PrimaryView::NewResearch && !state.session_swarm_graph_open;
+    let show_session_sidenav = (in_session(state) || state.session_loading_id.is_some())
+        && state.session_sidenav_visible
+        && !state.canvas_open
+        && !compact_auxiliary;
     let mut content = col()
-        .key("settings-page")
+        .key(format!("settings-page-{:?}", state.view_location()))
         .w_full()
         .max_w(match state.primary_view {
             PrimaryView::Settings => 760.0,
@@ -7221,9 +7315,33 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         let width = cx
             .layout_size("content-surface")
             .map_or(720.0, |size| size[0]);
-        let content_width = (width - 80.0).max(180.0);
-        main_content =
-            main_content.child(new_research::render(state, theme, content_width).shrink());
+        let sidenav_width = if show_session_sidenav {
+            session_sidenav::WIDTH + session_sidenav::INSET
+        } else {
+            0.0
+        };
+        let content_width = (width - sidenav_width - 80.0).max(180.0);
+        let composer_height = cx
+            .layout_size("new-research-composer-stack")
+            .map_or(100.0, |size| size[1]);
+        let mut session_area = row()
+            .key("session-content-area")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(
+                new_research::render(state, theme, content_width, composer_height)
+                    .grow(1.0)
+                    .shrink(),
+            );
+        if show_session_sidenav {
+            session_area = session_area.child(session_sidenav_slot(state, theme));
+        }
+        if new_research::transcript_visible(state) {
+            session_area = session_area.child(state.session_scroll.bar(theme));
+        }
+        main_content = main_content.child(session_area);
     } else if state.primary_view == PrimaryView::Home {
         let page_width = cx
             .layout_size("content-surface")
@@ -7309,32 +7427,14 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             )
             .child(scroll_bar.bar(theme));
     }
+    if let Some(filter) = workspace_view::floating_filter(state, theme) {
+        main_content = main_content.child(filter);
+    }
     if !(state.canvas_open && compact_auxiliary) {
         settings_surface = settings_surface.child(main_content);
     }
-    if (in_session(state) || state.session_loading_id.is_some())
-        && state.session_sidenav_visible
-        && !state.canvas_open
-        && !compact_auxiliary
-    {
-        settings_surface = settings_surface.child(
-            col()
-                .key("session-sidenav-slot")
-                .w(session_sidenav::WIDTH + session_sidenav::INSET)
-                .h_full()
-                .pt(session_sidenav::INSET)
-                .pr(session_sidenav::INSET)
-                .fill(content_background)
-                .transition(
-                    Transition::offset(session_sidenav::WIDTH + session_sidenav::INSET, 0.0)
-                        .combined(Transition::opacity()),
-                )
-                .child(if state.active_session.is_some() {
-                    session_sidenav::stack(state, theme)
-                } else {
-                    el()
-                }),
-        );
+    if show_session_sidenav && !text_session {
+        settings_surface = settings_surface.child(session_sidenav_slot(state, theme));
     }
     if state.canvas_open {
         let window_width = cx.layout_size("app-surface").map_or(1040.0, |size| size[0]);
@@ -7348,18 +7448,21 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         let canvas_height = (window_height - surface_top - 6.0).max(0.0);
         let mut canvas_content = col().w_full().h(canvas_height).min_h(0.0);
         let mut tab_height = 0.0;
-        if let Some(tabs) =
-            surface_canvas::tab_bar(state, theme).or_else(|| subagent_canvas::tab_bar(state, theme))
+        if let Some(tabs) = surface_canvas::tab_bar(state, theme)
+            .or_else(|| swarm_canvas::tab_bar(state, theme))
+            .or_else(|| subagent_canvas::tab_bar(state, theme))
         {
             tab_height = surface_canvas::TAB_BAR_HEIGHT;
             canvas_content = canvas_content.child(tabs);
         }
         canvas_content = canvas_content.child(if state.canvas_surface.active().is_some() {
             surface_canvas::render(state, theme, (canvas_height - tab_height).max(0.0))
+        } else if state.canvas_swarm.is_some() {
+            swarm_canvas::render(state, theme, (canvas_height - tab_height).max(0.0))
         } else if state.canvas_subagent.is_some() {
             subagent_canvas::render(state, theme, (canvas_height - tab_height).max(0.0))
         } else {
-            col().into()
+            col()
         });
         settings_surface = settings_surface.child(
             row()
@@ -7827,6 +7930,12 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             SelectionMenu::SurfaceFilter => {
                 state.primary_view == PrimaryView::Workspace && workspace_view::graph_open(state)
             }
+            SelectionMenu::FindingsFilter => {
+                state.primary_view == PrimaryView::Workspace
+                    && state.workspace_tab == workspace_view::WorkspaceTab::Findings
+                    && state.workspace_mode()
+                        == beale_contracts::workspace_mode::WorkspaceMode::Security
+            }
             SelectionMenu::AutomationList => {
                 (state.sidenav_visible && state.primary_view == PrimaryView::Automations)
                     || flyout.is_some_and(|flyout| flyout.view == PrimaryView::Automations)
@@ -7889,11 +7998,16 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
             }
         }
     {
-        if menu == SelectionMenu::SurfaceFilter {
-            window = window.child(
+        if matches!(
+            menu,
+            SelectionMenu::SurfaceFilter | SelectionMenu::FindingsFilter
+        ) {
+            let panel = if menu == SelectionMenu::SurfaceFilter {
                 workspace_view::surface_filter_menu(state, theme)
-                    .modal(true, |s: &mut State| s.selection_menu = None),
-            );
+            } else {
+                findings_view::filter_menu(state, theme)
+            };
+            window = window.child(panel.modal(true, |s: &mut State| s.selection_menu = None));
         } else {
             let items = selection_menu_items(state, menu);
             if !items.is_empty() {
@@ -7913,6 +8027,7 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
                     SelectionMenu::SurfaceKind => ("Surface Type", 178.0),
                     SelectionMenu::WorkspaceSurfaceKind => ("Surface Type", 178.0),
                     SelectionMenu::SurfaceFilter => ("Filter surfaces", 190.0),
+                    SelectionMenu::FindingsFilter => ("Filter findings", 230.0),
                     SelectionMenu::ColorTheme => ("Theme", 178.0),
                     SelectionMenu::InterfaceFont => ("Interface Font", 178.0),
                     SelectionMenu::TextSize => ("Text Size", 178.0),
@@ -8040,6 +8155,196 @@ fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
     }
     window
+}
+
+#[cfg(test)]
+#[test]
+fn settings_and_workspace_navigation_preserve_keyed_identity() {
+    use rune::{Env, Runtime};
+    let mut runtime = Runtime::new(
+        visual_preview::fixture("providers"),
+        view,
+        (1440.0, 1000.0),
+        Env::new(true, 1.0),
+    );
+    runtime.enable_key_warnings();
+    runtime.frame(0.0);
+    for location in [
+        ViewLocation::Appearance(AppearanceTab::Colors),
+        ViewLocation::Appearance(AppearanceTab::Typography),
+        ViewLocation::Safety(permission_settings::PermissionTab::AutoReview),
+        ViewLocation::Providers(Provider::OpenAi),
+        ViewLocation::WorkspaceCreation(workspace_creation::CreationTab::Import),
+        ViewLocation::WorkspaceCreation(workspace_creation::CreationTab::Foundation),
+        ViewLocation::WorkspaceCreation(workspace_creation::CreationTab::Rules),
+        ViewLocation::Providers(Provider::Anthropic),
+    ] {
+        runtime.update(|state, _| state.navigate_to(location));
+        runtime.frame(1.0 / 60.0);
+        assert!(
+            runtime.key_warnings().unwrap().is_empty(),
+            "{location:?}: {:?}",
+            runtime.key_warnings()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn desktop_editors_expose_accessible_names() {
+    use rune::{A11yAuditRule, Env, Runtime};
+    for variant in [
+        "providers",
+        "api-key",
+        "appearance",
+        "typography",
+        "workspace",
+        "rules",
+        "workspace-name",
+        "workspace-rule",
+        "surface-add",
+        "relationship",
+        "custom-editor",
+        "fleet-connect",
+        "fleet-import",
+        "plugin-add",
+        "safety-rule",
+        "finding-create",
+        "automations-schedule",
+        "automations-listener",
+        "session-question-other",
+        "research",
+    ] {
+        let mut runtime = Runtime::new(
+            visual_preview::fixture(variant),
+            view,
+            (1440.0, 1000.0),
+            Env::new(true, 1.0),
+        );
+        runtime.frame(0.0);
+        let unnamed: Vec<_> = runtime
+            .a11y_audit()
+            .into_iter()
+            .filter(|issue| {
+                issue.rule == A11yAuditRule::UnnamedControl && issue.role.contains("input")
+            })
+            .collect();
+        assert!(unnamed.is_empty(), "{variant}: {unnamed:?}");
+    }
+    for tab in [
+        workspace_creation::CreationTab::Import,
+        workspace_creation::CreationTab::Foundation,
+        workspace_creation::CreationTab::Rules,
+    ] {
+        let mut state = visual_preview::fixture("home");
+        state.primary_view = PrimaryView::WorkspaceCreation;
+        state.workspace_draft.tab = tab;
+        state.workspace_draft.import_source = workspace_creation::ImportSource::CustomInstructions;
+        let mut runtime = Runtime::new(state, view, (1440.0, 1000.0), Env::new(true, 1.0));
+        runtime.frame(0.0);
+        let unnamed: Vec<_> = runtime
+            .a11y_audit()
+            .into_iter()
+            .filter(|issue| {
+                issue.rule == A11yAuditRule::UnnamedControl && issue.role.contains("input")
+            })
+            .collect();
+        assert!(unnamed.is_empty(), "{tab:?}: {unnamed:?}");
+        for edit in [
+            workspace_creation::BasicEdit::Name,
+            workspace_creation::BasicEdit::Directory,
+        ] {
+            runtime.update(|state, _| state.workspace_draft.basic_dialog = Some(edit));
+            runtime.frame(1.0 / 60.0);
+            let unnamed: Vec<_> = runtime
+                .a11y_audit()
+                .into_iter()
+                .filter(|issue| {
+                    issue.rule == A11yAuditRule::UnnamedControl && issue.role.contains("input")
+                })
+                .collect();
+            assert!(unnamed.is_empty(), "{tab:?} dialog: {unnamed:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn provider_model_save_can_complete_after_home_navigation() {
+    use rune::{Env, Runtime};
+
+    let mut state = visual_preview::fixture("providers");
+    state.selected = Provider::OpenAi;
+    state.auth_status[Provider::OpenAi.index()].subscription = true;
+    state.auth_status[Provider::OpenAi.index()].api_key = false;
+    let index = catalog_index(Provider::OpenAi, AuthMethod::Subscription);
+    state.model_catalogs[index] = Some(ModelCatalog {
+        models: (0..24)
+            .map(|i| provider_models::ModelEntry {
+                id: format!("example-model-{i}"),
+                name: format!("Example research model {i}"),
+            })
+            .collect(),
+        lead: "example-model-0".into(),
+        small: "example-model-1".into(),
+    });
+    let mut runtime = Runtime::new(state, view, (1040.0, 720.0), Env::new(true, 1.5));
+    runtime.set_paint_keep_copies(true);
+    runtime.frame(0.0);
+    runtime.update(|state, _| {
+        state.selection_menu = Some(SelectionMenu::Model {
+            provider: Provider::OpenAi,
+            method: AuthMethod::Subscription,
+            role: ModelRole::Lead,
+        });
+    });
+    runtime.frame(1.0 / 60.0);
+    runtime.update(|state, _| {
+        state.selection_menu = None;
+        state.model_saving = true;
+    });
+    runtime.frame(1.0 / 60.0);
+    let (x, y) = runtime.find("nav-home").unwrap();
+    runtime.pointer_move(x, y);
+    runtime.frame(1.0 / 60.0);
+    runtime.pointer_down(x, y);
+    runtime.pointer_up(x, y);
+    runtime.frame(1.0 / 60.0);
+    assert_eq!(runtime.state.primary_view, PrimaryView::Home);
+
+    // The app-server reply may arrive after the provider page has unmounted.
+    runtime.update(|state, _| {
+        state.model_saving = false;
+        state.model_catalogs[index].as_mut().unwrap().lead = "example-model-2".into();
+    });
+    runtime.frame_after_gap(5.0);
+    runtime.rest();
+    runtime.frame(1.0 / 60.0);
+    assert_eq!(runtime.state.primary_view, PrimaryView::Home);
+    assert_eq!(
+        runtime.state.model_catalogs[index].as_ref().unwrap().lead,
+        "example-model-2"
+    );
+    assert!(runtime.find("home-overview").is_some());
+}
+
+#[cfg(test)]
+mod render_tests;
+
+fn desktop_app(spec: AppSpec<State>) -> rune::App<State> {
+    // Retained popup layers can need shader-backed clipping after an isolation-only
+    // frame. Register those effects before the first frame, including late flyouts.
+    rune::App::new(spec)
+        .prewarm_effects(rune::PrewarmEffects::ISOLATION | rune::PrewarmEffects::MASK)
+        .chrome(rune::Chrome {
+            drag_regions: true,
+            traffic_lights: if cfg!(target_os = "macos") {
+                Some(MACOS_TRAFFIC_LIGHT_ORIGIN)
+            } else {
+                None
+            },
+            ..rune::Chrome::DEFAULT
+        })
 }
 
 fn main() -> std::process::ExitCode {
@@ -8194,24 +8499,13 @@ fn main() -> std::process::ExitCode {
             view,
         )
     };
-    let app = rune::App::new(spec).chrome(rune::Chrome {
-        drag_regions: true,
-        traffic_lights: if cfg!(target_os = "macos") {
-            Some(MACOS_TRAFFIC_LIGHT_ORIGIN)
-        } else {
-            None
-        },
-        ..rune::Chrome::DEFAULT
-    });
+    let app = desktop_app(spec);
     #[cfg(target_os = "macos")]
     let app = app.on_window(|_| macos_status::install());
     #[cfg(target_os = "windows")]
     let app = app
         .on_close(|_, _| with_windows_window(window_state::save_now))
-        .window_options(rune::WindowOptions {
-            borderless: true,
-            ..rune::WindowOptions::default()
-        })
+        .window_options(rune::WindowOptions::default().borderless(true))
         .on_window(|window| {
             let slot = MAIN_WINDOW.get_or_init(|| std::sync::Mutex::new(None));
             if let Ok(mut current) = slot.lock() {
@@ -8477,7 +8771,6 @@ fn main() -> std::process::ExitCode {
                     session_questions::start_load(state);
                     session_coverage::start_load(state);
                     session_sidenav::start_execution_load(state);
-                    swarm_graph::start_object_counts_load(state);
                     swarm_graph::start_board_load(state);
                     session_sidenav::start_activity_load(state);
                 }

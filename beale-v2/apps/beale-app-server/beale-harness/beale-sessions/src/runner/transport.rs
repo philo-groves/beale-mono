@@ -58,6 +58,7 @@ async fn serve(proxy: Proxy, principal: Principal, socket: axum::extract::ws::We
     let (mut sink, mut stream) = socket.split();
     let (sender, mut receiver) = tokio::sync::mpsc::channel::<Frame<Response>>(32);
     let mut initialized = false;
+    let mut inspection_registration = None;
     let mut announced = HashSet::new();
     let mut controls = std::collections::HashMap::new();
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -79,6 +80,10 @@ async fn serve(proxy: Proxy, principal: Principal, socket: axum::extract::ws::We
                     let Request::Hello(hello) = &frame.body else { break; };
                     if proxy.journal.hello(&principal,hello).is_err() { break; }
                     initialized = true;
+                    if let Some(broker) = proxy.backend.review_inspections() {
+                        let Ok(registration) = broker.register(&principal, sender.clone()) else { break; };
+                        inspection_registration = Some(registration);
+                    }
                     let reply = Frame { version:VERSION,message_id:frame.message_id,body:Response::Welcome {
                         runner_id:principal.runner_id.clone(),heartbeat_interval_ms:10_000,credential_expires_at_ms:principal.expires } };
                     if send(&mut sink,&reply).await.is_err() { break; }
@@ -140,6 +145,7 @@ async fn serve(proxy: Proxy, principal: Principal, socket: axum::extract::ws::We
             },
         }
     }
+    drop(inspection_registration);
 }
 
 async fn send(

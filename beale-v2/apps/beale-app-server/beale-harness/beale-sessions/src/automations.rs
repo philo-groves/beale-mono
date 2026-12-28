@@ -641,9 +641,11 @@ async fn poll_listener(
                 &definition.id,
                 definition.next_run_at_ms,
                 now.saturating_add(60_000),
-                "",
-                false,
-                "Saved listener definition is invalid.",
+                beale_storage::automation_definitions::ListenerObservation {
+                    value: "",
+                    matched: false,
+                    error: "Saved listener definition is invalid.",
+                },
                 now,
             );
             return None;
@@ -654,9 +656,11 @@ async fn poll_listener(
             &definition.id,
             definition.next_run_at_ms,
             now.saturating_add(60_000),
-            "",
-            false,
-            "Saved listener definition is invalid.",
+            beale_storage::automation_definitions::ListenerObservation {
+                value: "",
+                matched: false,
+                error: "Saved listener definition is invalid.",
+            },
             now,
         );
         return None;
@@ -677,9 +681,11 @@ async fn poll_listener(
         &definition.id,
         definition.next_run_at_ms,
         next,
-        &value,
-        matched,
-        &error,
+        beale_storage::automation_definitions::ListenerObservation {
+            value: &value,
+            matched,
+            error: &error,
+        },
         now,
     ) {
         Ok(claim) => claim.map(|mut claim| {

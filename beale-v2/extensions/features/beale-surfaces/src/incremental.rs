@@ -14,12 +14,14 @@ pub(super) fn query(store: &WorkspaceStore, workspace: &str, args: &Value) -> Re
         "map_revision",
         "parent_id",
         "roots_only",
+        "include_relationships",
     ];
     ensure!(
         args.as_object()
             .is_some_and(|a| a.keys().all(|k| allowed.contains(&k.as_str()))),
         ToolError::invalid("unknown query argument")
     );
+    let _legacy_scope_state = optional_text(args, "scope_state")?;
     let page = store.query_surfaces(
         workspace,
         wire::Query {
@@ -37,14 +39,19 @@ pub(super) fn query(store: &WorkspaceStore, workspace: &str, args: &Value) -> Re
             text: optional_text(args, "text")?.unwrap_or("").into(),
             type_id: optional_text(args, "type_id")?.unwrap_or("").into(),
             scope: optional_text(args, "scope")?.unwrap_or("").into(),
-            scope_state: optional_text(args, "scope_state")?.unwrap_or("").into(),
+            // Accept the retired filter from older clients without filtering the map.
+            scope_state: String::new(),
             parent_id: optional_text(args, "parent_id")?.unwrap_or("").into(),
             roots_only: args
                 .get("roots_only")
                 .map(|v| beale_contracts::tool_error::arguments::<bool>(v.clone()))
                 .transpose()?
                 .unwrap_or(false),
-            include_relationships: false,
+            include_relationships: args
+                .get("include_relationships")
+                .map(|v| beale_contracts::tool_error::arguments::<bool>(v.clone()))
+                .transpose()?
+                .unwrap_or(false),
         },
     )?;
     let surfaces = page
@@ -108,6 +115,7 @@ pub(super) fn edit(
     let operation_id = optional_text(args, "operation_id")?
         .map(str::to_owned)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    // Preserve receipt fingerprints for retries created before review-state retirement.
     let fingerprint = format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(
@@ -129,17 +137,7 @@ pub(super) fn edit(
     );
     let old = row.and_then(|r| r.surface.as_ref());
     let previous = old.and_then(|s| s.definition.clone());
-    let mut updated = definition(args.get("definition"), previous.clone())?;
-    let scope_changed = previous.as_ref().is_none_or(|d| {
-        d.scope != updated.scope || d.type_id != updated.type_id || d.locator != updated.locator
-    });
-    if scope_changed {
-        updated.scope_state = if reviewed {
-            SurfaceScopeState::Approved
-        } else {
-            SurfaceScopeState::Candidate
-        } as i32;
-    }
+    let updated = definition(args.get("definition"), previous)?;
     if let Some(hint) = beale_workspaces::surface_definition_hint(&updated) {
         bail!(ToolError::invalid(hint));
     }

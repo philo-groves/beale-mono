@@ -5,7 +5,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 pub const PATH: &str = "/v1/swarm/compute";
 pub const MAX_BYTES: usize = 2 * 1024 * 1024;
 
@@ -85,6 +85,8 @@ pub enum Request {
         assignment_id: String,
     },
     ShoutPost {
+        #[serde(default)]
+        priority: crate::swarm::MessagePriority,
         assignment_id: String,
         operation_id: String,
         agent_id: String,
@@ -92,6 +94,8 @@ pub enum Request {
         message: String,
     },
     ShoutRead {
+        #[serde(default)]
+        priority: Option<crate::swarm::MessagePriority>,
         assignment_id: String,
         after_sequence: u64,
         limit: usize,

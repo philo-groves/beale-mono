@@ -1,0 +1,11 @@
+import { build } from 'esbuild';
+import { mkdir, readdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { root, buildShared } from './build.mjs';
+await buildShared();
+await mkdir(join(root,'.build/tests'),{recursive:true});
+const tests = (await readdir(join(root,'tests'))).filter(file => file.endsWith('.test.ts'));
+await build({entryPoints:tests.map(file => join(root,'tests',file)),outdir:join(root,'.build/tests'),outExtension:{'.js':'.mjs'},bundle:true,platform:'node',format:'esm',target:'node22'});
+const child = spawn(process.execPath,['--test',...tests.map(file => join(root,'.build/tests',file.replace(/\.ts$/,'.mjs')))],{stdio:'inherit',cwd:root});
+child.on('exit',code => {process.exitCode = code ?? 1;});

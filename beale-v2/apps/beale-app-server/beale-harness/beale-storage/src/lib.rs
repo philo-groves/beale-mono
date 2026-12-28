@@ -403,6 +403,8 @@ pub struct TurnActivity<'a> {
 
 #[derive(Default)]
 pub struct TurnMetadata<'a> {
+    /// Recorded start of the user prompt; zero when unknown for older turns.
+    pub prompt_at_ms: i64,
     /// Full model input when it differs from the user-facing transcript text.
     pub model_prompt: Option<&'a str>,
     pub provider_context_json: Option<&'a str>,
@@ -833,6 +835,18 @@ impl HostDatabase {
             connection
                 .query_row(
                     "SELECT completed_at_ms FROM session_turns WHERE session_id=?1 AND number=?2",
+                    params![session_id, turn_number],
+                    |row| row.get(0),
+                )
+                .map_err(Into::into)
+        })
+    }
+
+    pub fn session_turn_prompt_at(&self, session_id: &str, turn_number: i64) -> Result<i64> {
+        self.with_connection(|connection| {
+            connection
+                .query_row(
+                    "SELECT prompt_at_ms FROM session_turns WHERE session_id=?1 AND number=?2",
                     params![session_id, turn_number],
                     |row| row.get(0),
                 )
@@ -1750,6 +1764,7 @@ impl HostDatabase {
         metadata: TurnMetadata<'_>,
     ) -> Result<()> {
         let TurnMetadata {
+            prompt_at_ms,
             model_prompt,
             provider_context_json,
             agent_role,
@@ -1757,6 +1772,7 @@ impl HostDatabase {
             child_turns,
             extensions,
         } = metadata;
+        ensure!(prompt_at_ms >= 0, "invalid prompt timestamp");
         ensure!(
             provider_context_json.is_none_or(|value| value.len() <= 8_388_608),
             "provider context is too large"
@@ -1785,9 +1801,9 @@ impl HostDatabase {
                 )?;
             }
             transaction.execute(
-                "INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer, duration_ms, internal_prompt, agent_role, model_prompt, completed_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-                params![session.id, turn.number, turn.provider, turn.method, turn.model, turn.prompt, turn.answer, turn.duration_ms, turn.internal_prompt, agent_role, model_prompt, session.last_message_at_ms],
+                "INSERT INTO session_turns(session_id, number, provider, method, model, prompt, answer, duration_ms, internal_prompt, agent_role, model_prompt, completed_at_ms, prompt_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                params![session.id, turn.number, turn.provider, turn.method, turn.model, turn.prompt, turn.answer, turn.duration_ms, turn.internal_prompt, agent_role, model_prompt, session.last_message_at_ms, prompt_at_ms],
             )?;
             if let Some(model_usage) = model_usage {
                 for (ordinal, item) in model_usage.iter().enumerate() {

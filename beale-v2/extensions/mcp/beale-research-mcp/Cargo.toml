@@ -1,0 +1,33 @@
+[package]
+name = "beale-research-mcp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["surfaces"]
+surfaces = ["dep:beale-surfaces"]
+findings = ["dep:beale-findings", "dep:uuid"]
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+beale-contracts = { path = "../../../apps/beale-app-server/beale-harness/beale-contracts" }
+beale-feature-api = { path = "../../../apps/beale-app-server/beale-harness/beale-feature-api" }
+beale-host-log = { path = "../../../apps/beale-app-server/beale-harness/beale-host-log" }
+beale-storage = { path = "../../../apps/beale-app-server/beale-harness/beale-storage" }
+beale-surfaces = { path = "../../features/beale-surfaces", optional = true }
+beale-findings = { path = "../../features/beale-findings", optional = true }
+uuid = { workspace = true, optional = true }
+beale-tools = { path = "../../../apps/beale-app-server/beale-harness/beale-tools" }
+beale-workspaces = { path = "../../../apps/beale-app-server/beale-harness/beale-workspaces" }
+serde.workspace = true
+serde_json.workspace = true
+tower = { version = "0.5", features = ["util"] }
+tokio.workspace = true
+
+[dev-dependencies]
+prost.workspace = true
+reqwest.workspace = true
+uuid.workspace = true

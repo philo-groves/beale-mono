@@ -3,6 +3,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use beale_contracts::v1::SurfaceScopeState;
 use beale_contracts::{
     WORKSPACES_PATH,
     v1::{CreateWorkspaceRequest, WorkspaceSummary},
@@ -125,13 +126,38 @@ async fn history_name_snapshot_includes_retired_surfaces_without_reopening_manif
 }
 
 #[tokio::test]
-async fn metadata_and_relationship_edits_preserve_persisted_scope_state() {
+async fn edits_preserve_legacy_metadata_without_exposing_an_approval_gate() {
     let (base, store, workspace) = workspace().await;
     let parent = add(&store, &workspace, false);
     for approved in [false, true] {
         let added = add(&store, &workspace, approved);
         let id = added["id"].as_str().unwrap();
-        let expected = if approved { "approved" } else { "candidate" };
+        let expected = if approved {
+            SurfaceScopeState::Approved
+        } else {
+            SurfaceScopeState::Candidate
+        } as i32;
+        let mut current = store.surfaces_for_host(&workspace).unwrap();
+        current
+            .surfaces
+            .iter_mut()
+            .find(|record| record.id == id)
+            .unwrap()
+            .definition
+            .as_mut()
+            .unwrap()
+            .scope_state = expected;
+        store
+            .update_surfaces_for_agent(
+                &workspace,
+                current.revision,
+                current
+                    .surfaces
+                    .into_iter()
+                    .map(input_from_surface)
+                    .collect(),
+            )
+            .unwrap();
         for reviewed in [true, false] {
             for args in [
                 json!({"definition":{"description":format!("Example audit note {reviewed}")}}),
@@ -143,12 +169,23 @@ async fn metadata_and_relationship_edits_preserve_persisted_scope_state() {
                 json!({"parent_id":""}),
             ] {
                 let edited = edit(&store, &workspace, id, args, reviewed);
-                assert_eq!(edited["definition"]["scope_state"], expected);
+                assert!(edited["definition"].get("scope_state").is_none());
                 let read: Value = serde_json::from_str(
                     &execute(&store, &workspace, GET, &json!({"id":id}), false).unwrap(),
                 )
                 .unwrap();
-                assert_eq!(read["surface"]["definition"]["scope_state"], expected);
+                assert!(read["surface"]["definition"].get("scope_state").is_none());
+                assert_eq!(
+                    store
+                        .surface_for_host(&workspace, id)
+                        .unwrap()
+                        .unwrap()
+                        .0
+                        .definition
+                        .unwrap()
+                        .scope_state,
+                    expected
+                );
                 assert_eq!(read["surface"]["definition"]["scope"], "in_scope");
             }
         }
@@ -158,7 +195,7 @@ async fn metadata_and_relationship_edits_preserve_persisted_scope_state() {
 }
 
 #[tokio::test]
-async fn target_and_scope_changes_still_require_their_own_review() {
+async fn target_and_scope_changes_do_not_create_an_approval_requirement() {
     let (base, store, workspace) = workspace().await;
     for reviewed in [false, true] {
         for change in [
@@ -174,10 +211,10 @@ async fn target_and_scope_changes_still_require_their_own_review() {
                 json!({"definition":change}),
                 reviewed,
             );
-            assert_eq!(
-                edited["definition"]["scope_state"],
-                if reviewed { "approved" } else { "candidate" }
-            );
+            assert!(edited["definition"].get("scope_state").is_none());
+            for (field, value) in change.as_object().unwrap() {
+                assert_eq!(edited["definition"][field], *value);
+            }
         }
     }
     drop(store);
